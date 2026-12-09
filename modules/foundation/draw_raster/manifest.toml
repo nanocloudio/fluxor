@@ -27,19 +27,28 @@ capabilities = ["video.draw", "video.raster"]
 # A faulted stream is logged with the fault and the byte offset, the frame
 # in progress is discarded, and records are skipped to the next STREAM.
 #
-# Two builds. The default draws every operation: TRANSFORM, ALPHA, PAINT
+# Three builds. The default draws every operation: TRANSFORM, ALPHA, PAINT
 # (linear, radial and sweep gradients and patterns, up to 32 stops),
-# PALETTE, dashed strokes and shadows straight into the band, and groups
+# PALETTE, dashed strokes, shadows and arc bands straight into the band,
+# and groups
 # (LAYER_BEGIN/LAYER_END), masks and clip paths through buffers of the
 # band: `layer_depth` group buffers (four bytes a pixel), `mask_depth`
 # mask buffers and `clip_paths` clip-path masks (a byte a pixel each),
 # each level 7,680 pixels — the band of the default `band_bytes` (23,040 /
 # 3, sixteen rows of 480). An instance with any of them non-zero and a
-# larger band is refused, naming the buffer. `panel` draws every operation
+# larger band is refused, naming the buffer. With `filter_results` above
+# 0 it draws FILTER too: each band is then at most the rows of the widest
+# stream `band_bytes` holds, every level of those buffers is that band
+# widened by `filter_reach` on every side, and the growth, the program and
+# the filter images come from `filter_bytes`. `panel` draws every operation
 # that needs no buffer (up to 16 stops) and has none of those three
 # params; a producer that may send LAYER_BEGIN, a mask or CLIP_PATH is
 # refused by its facts. In both the PAINT slots and the SAVE stack are
 # the instance state's (one slot of `gradient_stops` stops a SAVE level).
+# `basic` draws the operations of the first contract alone: no TRANSFORM,
+# ALPHA, PAINT, PALETTE, dash, shadow, FILL_ARC_BAND or FILTER_AREA
+# either, and none of their code (a feature per operation; the builds'
+# `features` below).
 #
 # `dither = 1` ordered-dithers RGB565 output at the conversion (4 × 4
 # Bayer); the pixels drawn, and RGBA8 output, are unchanged.
@@ -68,7 +77,7 @@ capabilities = ["video.draw", "video.raster"]
 # | 7   | record_bytes   | u32  | 2048    | The largest record read: a producer keeps each RES_DATA and GLYPHS record within it. |
 # | 8   | surface_bytes  | u32  | 0       | The largest surface `surface0` and `surface1` each hold, in its own format. |
 # | 9-12 | pack0 … pack3 | str  | unset   | An asset RES_REF records may name: a `GPK1` glyph pack, one strike, a path, a path pack or a `PPK1` picture pack. |
-# | 13  | path_bytes     | u32  | 7680    | Cells paths are drawn through, four bytes a pixel: at least one row of the widest stream. A path is drawn as many rows at a time as fit at the columns it reaches. |
+# | 13  | path_bytes     | u32  | 7680    | Cells paths are drawn through, four bytes a pixel: at least one row of the widest stream and 129 cells (516 bytes), the fewest a stroke is drawn through. A path is drawn as many rows at a time as fit at the columns it reaches. |
 # | 14  | surfaces       | u8   | 0       | Raster inputs in use, `surface0` to `surface<surfaces-1>`, at most 15: the `surfaces` fact. |
 # | 15  | max_resources  | u16  | 16      | Resource ids a stream may define, each a table entry in the heap: the `max_resources` fact. |
 # | 16  | pack_bytes     | u32  | 0       | Heap for the packs read from programs with no address and from files, together. |
@@ -78,6 +87,9 @@ capabilities = ["video.draw", "video.raster"]
 # | 35  | mask_depth     | u8   | 2       | Default build: masks live at once, at most `layer_depth` (the `mask_depth` fact); a mask buffer of the band each. |
 # | 36  | clip_paths     | u8   | 8       | Default build: clip paths live at once (the `clip_paths` fact); a clip-path mask of the band each. |
 # | 37  | dither         | u8   | 0       | 1: RGB565 output is ordered-dithered. |
+# | 38  | filter_reach   | u16  | 0       | Default build: the farthest a filter program reads, whole pixels, at most 1024 (the `filter_reach` fact). |
+# | 39  | filter_results | u8   | 0       | Default build: result slots a filter program writes, at most 8 (the `filter_results` fact); 0 admits no filter. |
+# | 40  | filter_bytes   | u32  | 0       | Default build: the heap filters take, which the instance names when short: the program (4,096), `filter_results` + 2 images of the band widened by `filter_reach` on every side (four bytes a pixel), and each group, mask and clip-path level's growth to that widened band. |
 
 [[params]]
 name = "pack0"
@@ -120,32 +132,52 @@ access = "read"
 optional = true
 active_when_params = ["pack0", "pack1", "pack2", "pack3", "pack4", "pack5", "pack6", "pack7"]
 
-# The default build draws every operation; `panel` draws what needs no
-# buffer of the band (its facts below). The default's three buffer params
-# are counted here: each level is 7,680 pixels of the band (sixteen rows
-# of 480, the default `band_bytes` / 3), so a group buffer is 7,680 × 4 =
-# 30,720 bytes, a mask buffer and a clip-path mask 7,680 × 1 = 7,680.
-# At the defaults 4 × 30,720 + 2 × 7,680 + 8 × 7,680 = 199,680 bytes.
+# Each Amendment C operation is a feature of the module's own, named as
+# the op (`transform` … `clip_path`), and a build carries code for its
+# features' operations alone. The default build draws every operation;
+# `panel` draws what needs no buffer of the band, and `basic` the
+# operations of the first contract alone (their facts below). The
+# default's buffer params are counted here. `filter_bytes` counts one
+# byte each. For the other three, each level is 7,680 pixels of the band
+# (sixteen rows of 480, the default `band_bytes` / 3), so a group buffer
+# is 7,680 × 4 = 30,720 bytes, a mask buffer and a clip-path mask
+# 7,680 × 1 = 7,680. At the defaults 4 × 30,720 + 2 × 7,680 + 8 × 7,680
+# = 199,680 bytes.
 [[variant]]
 name = "full"
-features = ["buffers"]
+features = ["transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "palette", "filter_area", "layer", "mask", "clip_path", "filter"]
 default = true
 [variant.capacities]
 heap_per_param = { params = [
     { tag = 34, default = 4, bytes_each = 30720 },
     { tag = 35, default = 2, bytes_each = 7680 },
     { tag = 36, default = 8, bytes_each = 7680 },
+    { tag = 40, default = 0, bytes_each = 1 },
 ] }
 
 [[variant]]
 name = "panel"
-features = []
+features = ["transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "palette", "filter_area"]
 [variant.ports.draw.facts]
-ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "palette"]
+ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "palette", "filter_area"]
 layer_depth = 0
 mask_depth = 0
 clip_paths = 0
+filter_reach = 0
+filter_results = 0
 gradient_stops = 16
+
+[[variant]]
+name = "basic"
+features = []
+[variant.ports.draw.facts]
+ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture"]
+layer_depth = 0
+mask_depth = 0
+clip_paths = 0
+filter_reach = 0
+filter_results = 0
+gradient_stops = 0
 
 [[ports]]
 name = "draw"
@@ -156,10 +188,12 @@ required = true
 # holds them where the target has the room.
 buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
 [ports.facts]
-ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "layer", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "clip_path", "dash", "shadow", "mask", "palette"]
+ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "layer", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "clip_path", "dash", "shadow", "arc_band", "mask", "palette", "filter_area", "filter"]
 layer_depth = { param = "layer_depth" }
 mask_depth = { param = "mask_depth" }
 clip_paths = { param = "clip_paths" }
+filter_reach = { param = "filter_reach" }
+filter_results = { param = "filter_results" }
 gradient_stops = 32
 pixmap_formats = ["rgba8", "rgb565"]
 glyph_formats = ["a1", "a8", "picture", "rgba8"]
@@ -375,7 +409,9 @@ required = true
 # holds them where the target has the room.
 buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
 [ports.facts]
-formats = ["rgb565", "rgba8"]
+# The pixels are in the instance's `format`: a display taking only rgb565
+# is wired to an rgb565 instance and refuses an rgba8 one.
+formats = { param = "format" }
 regions = ["damage"]
 
 [capacities]

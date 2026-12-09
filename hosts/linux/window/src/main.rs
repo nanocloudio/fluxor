@@ -6,8 +6,13 @@
 //! the raster contract refuses is counted and skipped, and the picture
 //! stays as last presented. Each presented frame goes where `mode` says: a
 //! window, a PPM file named by `path` (`%04d` the frame number), or
-//! nowhere. The extent presented goes up on `traits` once at the start and
-//! whenever a window's changes.
+//! nowhere; headless, to a PPM file when `path` names one. The extent
+//! presented goes up on `traits` once at the start and whenever a window's
+//! (or the headless script's) changes.
+//!
+//! Headless, the `events` script stands in for the window as the input
+//! source: its pointer, key and text records are the ones a window would
+//! send for the same input.
 //!
 //! In window mode the window is an input source: pointer, key and text
 //! records go up as the window reports them, positions in surface pixels;
@@ -45,6 +50,8 @@ struct Display {
     ime: Option<ImeTarget>,
     ime_area: Option<Area>,
     window: Option<WindowBackend>,
+    /// Headless mode's input script, being played.
+    script: Option<fluxor_provider_window::events::Player>,
     /// Records refused by a full ring, sent again on the next pass.
     pointer: RecordQueue,
     keys: RecordQueue,
@@ -57,8 +64,9 @@ struct Display {
 impl Display {
     fn present(&mut self, picture: Picture<'_>) {
         match self.args.mode {
-            Mode::File => {
-                if self.failed {
+            Mode::File | Mode::Headless => {
+                if self.failed || self.args.path.is_empty() {
+                    self.frame_counter = self.frame_counter.wrapping_add(1);
                     return;
                 }
                 let path = display::frame_path(&self.args.path, self.frame_counter);
@@ -136,14 +144,32 @@ impl Handler for Display {
     }
 
     fn wake(&self) -> Wake {
+        let second = Duration::from_secs(1);
+        let script = self
+            .script
+            .as_ref()
+            .and_then(|s| s.due_in(std::time::Instant::now()));
         Wake {
             fd: self.window.as_ref().map(WindowBackend::ready_fd),
-            within: Duration::from_secs(1),
+            within: script.map_or(second, |d| d.min(second)),
         }
     }
 
     fn poll(&mut self, out: &mut Outbox<'_>) -> Poll {
         let mut moved = false;
+        if let Some(script) = self.script.as_mut() {
+            moved |= script.play(
+                self.frame_counter,
+                std::time::Instant::now(),
+                self.args.wired,
+                &mut fluxor_provider_window::events::Sinks {
+                    pointer: &mut self.pointer,
+                    keys: &mut self.keys,
+                    text: &mut self.text,
+                    extent: &mut self.extent,
+                },
+            );
+        }
         if let Some(w) = self.window.as_ref() {
             w.take(|input| {
                 for (from, to) in [
@@ -209,7 +235,23 @@ fn main() {
     } else {
         None
     };
-    if args.mode != Mode::Window && (args.wired.pointer || args.wired.keys || args.wired.text) {
+    let script = if args.mode == Mode::Headless && !args.events.is_empty() {
+        let played = std::fs::read_to_string(&args.events)
+            .map_err(|e| format!("events {}: {e}", args.events))
+            .and_then(|text| fluxor_provider_window::events::parse(&text));
+        match played {
+            Ok(steps) => Some(fluxor_provider_window::events::Player::new(steps)),
+            Err(why) => {
+                let _ = provider::unable(&format!("headless mode: {why}"));
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+    if !matches!(args.mode, Mode::Window | Mode::Headless)
+        && (args.wired.pointer || args.wired.keys || args.wired.text)
+    {
         fluxor_host_lane::warn!(
             "pointer, keys and text come from the window; \
              mode={:?} sends none",
@@ -223,6 +265,7 @@ fn main() {
         ime: args.wired.tree.then(ImeTarget::new),
         ime_area: None,
         window,
+        script,
         pointer: RecordQueue::default(),
         keys: RecordQueue::default(),
         text: RecordQueue::default(),

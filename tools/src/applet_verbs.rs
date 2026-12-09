@@ -103,9 +103,18 @@ pub struct Arg {
     /// Its value chooses among the verb's implementations (`when`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub selects: bool,
+    /// A file option given once per file (`--font a.ttf --font b.ttf`),
+    /// binding a list param; absent, the list is empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multiple: bool,
     /// The graph param it binds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub param: Option<String>,
+    /// Graph params its value sets: for each of its `values`, the literal
+    /// each param takes (`--format apng` setting `container` and `format`).
+    /// Every value sets the same params.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sets: BTreeMap<String, BTreeMap<String, ParamValue>>,
 }
 
 /// Where an option without a value on argv takes one from: another option's
@@ -136,6 +145,7 @@ impl Arg {
     pub fn spec(&self) -> ParamSpec {
         ParamSpec {
             ty: self.ty,
+            list: self.multiple,
             required: self.required,
             default: self.default.clone(),
             min: self.min,
@@ -148,6 +158,16 @@ impl Arg {
 
     fn is_option(&self) -> bool {
         self.long.is_some()
+    }
+
+    /// Whether its value sets param `p` (`sets`).
+    fn sets_param(&self, p: &str) -> bool {
+        self.sets.values().any(|m| m.contains_key(p))
+    }
+
+    /// Whether it gives graph param `p` a value: binds it or sets it.
+    fn gives(&self, p: &str) -> bool {
+        self.param.as_deref() == Some(p) || self.sets_param(p)
     }
 }
 
@@ -219,7 +239,11 @@ pub struct ArgTable {
     pub default_from: Option<DefaultFrom>,
     #[serde(default)]
     pub selects: bool,
+    #[serde(default)]
+    pub multiple: bool,
     pub param: Option<String>,
+    #[serde(default)]
+    pub sets: BTreeMap<String, BTreeMap<String, ParamValue>>,
 }
 
 impl From<ArgTable> for Arg {
@@ -239,7 +263,9 @@ impl From<ArgTable> for Arg {
             example: a.example,
             default_from: a.default_from,
             selects: a.selects,
+            multiple: a.multiple,
             param: a.param,
+            sets: a.sets,
         }
     }
 }
@@ -589,8 +615,20 @@ fn verb_errors(v: &Verb) -> Vec<String> {
         for e in params::spec_errors(&a.shown(), &a.spec(), needs_default) {
             errors.push(at(e));
         }
-        if a.param.is_none() && !a.selects {
-            errors.push(at("binds no param and selects nothing".into()));
+        if a.param.is_none() && !a.selects && a.sets.is_empty() {
+            errors.push(at("binds no param, sets none and selects nothing".into()));
+        }
+        if !a.sets.is_empty() {
+            errors.extend(sets_errors(a).into_iter().map(&at));
+            let first = a.sets.values().next().into_iter().flat_map(|m| m.keys());
+            for p in first {
+                if bound.contains(&p.as_str()) {
+                    errors.push(at(format!(
+                        "param '{p}' is bound twice; one option or operand binds a param"
+                    )));
+                }
+                bound.push(p);
+            }
         }
         if let Some(p) = a.param.as_deref() {
             if !params::is_param_name(p) {
@@ -604,6 +642,20 @@ fn verb_errors(v: &Verb) -> Vec<String> {
                 )));
             }
             bound.push(p);
+        }
+        if a.multiple && !a.is_option() {
+            errors.push(at(
+                "an operand is given once; `multiple` is an option's, given once per file".into(),
+            ));
+        }
+        if let Some(d) = &a.default_from {
+            if v.arg(&d.option).is_some_and(|from| from.multiple) {
+                errors.push(at(format!(
+                    "default_from names {}, which takes several files and so has no one \
+                     extension",
+                    v.arg(&d.option).map_or_else(String::new, Arg::shown)
+                )));
+            }
         }
         if a.selects
             && !(a.ty == ParamType::Boolean || (a.ty == ParamType::String && !a.values.is_empty()))
@@ -647,6 +699,53 @@ fn verb_errors(v: &Verb) -> Vec<String> {
     errors
 }
 
+/// The rules of an option's `sets`: it is keyed by the option's values, every
+/// value sets the same params, and each names a param.
+fn sets_errors(a: &Arg) -> Vec<String> {
+    let mut errors = Vec::new();
+    if a.ty != ParamType::String || a.values.is_empty() {
+        errors.push(
+            "`sets` is keyed by the option's values, so it is on a string with `values`".into(),
+        );
+        return errors;
+    }
+    for k in a.sets.keys() {
+        if !a.values.contains(k) {
+            errors.push(format!(
+                "sets names '{k}', which is not one of its values ({})",
+                a.values.join(", ")
+            ));
+        }
+    }
+    for v in &a.values {
+        if !a.sets.contains_key(v) {
+            errors.push(format!(
+                "sets gives nothing for its value '{v}'; every value sets the same params"
+            ));
+        }
+    }
+    let mut entries = a.sets.iter();
+    if let Some((first, params)) = entries.next() {
+        for p in params.keys().filter(|p| !params::is_param_name(p)) {
+            errors.push(format!(
+                "sets param '{p}', which is not a param name ([a-z][a-z0-9_]*)"
+            ));
+        }
+        let names: Vec<&String> = params.keys().collect();
+        for (k, other) in entries {
+            if other.keys().collect::<Vec<_>>() != names {
+                errors.push(format!(
+                    "sets '{k}' names other params than '{first}'; every value sets the same params"
+                ));
+            }
+        }
+        if names.is_empty() {
+            errors.push(format!("sets '{first}' names no param"));
+        }
+    }
+    errors
+}
+
 /// The graph params every verb package's implementation declares, checked
 /// against its verbs: one declaration per name across the package's graphs;
 /// every param a verb's graph declares bound by exactly one option or
@@ -683,16 +782,39 @@ pub fn bind_params(
             .collect();
         for d in &declared {
             for name in d.keys() {
-                if !v.args().any(|a| a.param.as_deref() == Some(name)) {
+                if !v.args().any(|a| a.gives(name)) {
                     errors.push(format!(
                         "verb '{}': its graph declares param '{name}', and no option or operand \
-                         of the verb binds it",
+                         of the verb binds or sets it",
                         v.name
                     ));
                 }
             }
         }
         for a in v.args() {
+            for (value, set) in &a.sets {
+                for (p, literal) in set {
+                    if !declared.iter().any(|d| d.contains_key(p)) {
+                        errors.push(format!(
+                            "verb '{}': {} sets param '{p}', which none of the verb's graphs \
+                             declares",
+                            v.name,
+                            a.shown()
+                        ));
+                        continue;
+                    }
+                    let Some(spec) = all.get(p) else { continue };
+                    if spec.ty == ParamType::File {
+                        errors.push(format!(
+                            "verb '{}': {} sets param '{p}', a file; a file is the caller's to name",
+                            v.name,
+                            a.shown()
+                        ));
+                    } else if let Err(e) = params::check_value(p, spec, literal) {
+                        errors.push(format!("verb '{}': {} {value} sets {e}", v.name, a.shown()));
+                    }
+                }
+            }
             let Some(p) = a.param.as_deref() else {
                 continue;
             };
@@ -1001,13 +1123,33 @@ pub fn parse<'a>(s: &Surface<'a>, argv: &[String]) -> Result<Parsed<'a>, Usage> 
     }))
 }
 
-/// Record `a`'s value, refusing a second one.
+/// Record `a`'s value: a `multiple` option's appended to its list, at most
+/// [`params::MAX_LIST_ITEMS`]; any other's refusing a second one.
 fn set(
     given: &mut BTreeMap<String, ParamValue>,
     a: &Arg,
     v: ParamValue,
     fail: &mut impl FnMut(String),
 ) {
+    if a.multiple {
+        let ParamValue::String(item) = v else {
+            return fail(format!("{} takes a file", a.shown()));
+        };
+        let entry = given
+            .entry(a.key().to_string())
+            .or_insert_with(|| ParamValue::List(Vec::new()));
+        if let ParamValue::List(items) = entry {
+            if items.len() == params::MAX_LIST_ITEMS {
+                return fail(format!(
+                    "{} is given more than {} times",
+                    a.shown(),
+                    params::MAX_LIST_ITEMS
+                ));
+            }
+            items.push(item);
+        }
+        return;
+    }
     if given.insert(a.key().to_string(), v).is_some() {
         fail(format!("{} is given more than once", a.shown()));
     }
@@ -1168,7 +1310,7 @@ pub fn select(s: &Surface<'_>, inv: &Invocation<'_>, cwd: &Path) -> Result<Selec
     for p in chosen.params {
         let a = verb
             .args()
-            .find(|a| a.param.as_deref() == Some(p))
+            .find(|a| a.gives(p))
             .ok_or_else(|| usage(format!("nothing binds param '{p}'")))?;
         let v = match finals.get(a.key()) {
             Some(v) => v.clone(),
@@ -1187,9 +1329,22 @@ pub fn select(s: &Surface<'_>, inv: &Invocation<'_>, cwd: &Path) -> Result<Selec
             }
         };
         let v = match (a.ty, v) {
+            (_, ParamValue::String(chosen)) if a.param.as_deref() != Some(p.as_str()) => a
+                .sets
+                .get(&chosen)
+                .and_then(|set| set.get(p))
+                .cloned()
+                .ok_or_else(|| usage(format!("{} {chosen} sets no param '{p}'", a.shown())))?,
             (ParamType::File, ParamValue::String(path)) => {
                 ParamValue::String(readable_file(a, &cwd.join(path)).map_err(usage)?)
             }
+            (ParamType::File, ParamValue::List(paths)) => ParamValue::List(
+                paths
+                    .iter()
+                    .map(|path| readable_file(a, &cwd.join(path)))
+                    .collect::<Result<_, _>>()
+                    .map_err(usage)?,
+            ),
             (_, v) => v,
         };
         values.insert(p.clone(), v);
@@ -1210,6 +1365,9 @@ fn final_value(
 ) -> Result<Option<ParamValue>, String> {
     if let Some(v) = given.get(a.key()) {
         return Ok(Some(v.clone()));
+    }
+    if a.multiple {
+        return Ok(Some(ParamValue::List(Vec::new())));
     }
     if let Some(d) = &a.default_from {
         let from = verb.arg(&d.option);
@@ -1254,6 +1412,7 @@ fn shown_value(v: &ParamValue) -> String {
         ParamValue::String(s) => s.clone(),
         ParamValue::Integer(i) => i.to_string(),
         ParamValue::Boolean(b) => b.to_string(),
+        ParamValue::List(items) => items.join(", "),
     }
 }
 
@@ -1361,6 +1520,12 @@ pub fn verb_help(s: &Surface<'_>, v: &Verb) -> String {
         if a.required {
             parts.push("required".into());
         }
+        if a.multiple {
+            parts.push(format!(
+                "repeatable, once per file, at most {}",
+                params::MAX_LIST_ITEMS
+            ));
+        }
         if !a.values.is_empty() {
             parts.push(format!("one of {}", a.values.join(", ")));
         }
@@ -1390,6 +1555,13 @@ pub fn verb_help(s: &Surface<'_>, v: &Verb) -> String {
         }
         if a.selects {
             parts.push("selects the implementation".into());
+        }
+        for (value, set) in &a.sets {
+            let each: Vec<String> = set
+                .iter()
+                .map(|(p, v)| format!("{p}={}", shown_value(v)))
+                .collect();
+            parts.push(format!("{value} sets {}", each.join(", ")));
         }
         let mut text = parts.join("; ");
         if let Some(d) = &a.description {
@@ -1902,13 +2074,19 @@ forward = "all"
             ("{ long = \"x\", type = \"string\", default = \"a\", param = \"p\" }, { long = \"y\", aliases = [\"x\"], type = \"string\", default = \"a\", param = \"q\" }", "'x' names two"),
             ("{ long = \"x\", short = \"a\", type = \"string\", default = \"a\", param = \"p\" }, { long = \"y\", short = \"a\", type = \"string\", default = \"a\", param = \"q\" }", "short '-a' names two"),
             ("{ long = \"x\", type = \"integer\", default = 1, values = [\"a\"], param = \"p\" }", "an enumeration is a string's"),
-            ("{ long = \"x\", type = \"string\", default = \"a\" }", "binds no param and selects nothing"),
+            ("{ long = \"x\", type = \"string\", default = \"a\" }", "binds no param, sets none and selects nothing"),
             ("{ long = \"x\", type = \"string\", default = \"a\", selects = true }", "a boolean or a string with `values`"),
             ("{ long = \"x\", type = \"string\", default = \"a\", param = \"p\" }, { long = \"y\", type = \"string\", default = \"a\", param = \"p\" }", "bound twice"),
             ("{ long = \"x\", type = \"string\", values = [\"a\"], default_from = { option = \"nope\", by = \"extension\" }, selects = true }", "names 'nope'"),
             ("{ long = \"x\", type = \"string\", values = [\"a\"], default_from = { option = \"x\", by = \"sniff\" }, selects = true }", "the one rule is \"extension\""),
             ("{ long = \"x\", type = \"string\", default = \"z\", values = [\"a\"], param = \"p\" }", "not one of its values"),
             ("{ long = \"x\", type = \"string\", param = \"p\" }", "declares no default"),
+            ("{ long = \"x\", type = \"string\", default = \"a\", sets = { a = { p = \"1\" } } }", "on a string with `values`"),
+            ("{ long = \"x\", type = \"string\", values = [\"a\", \"b\"], default = \"a\", sets = { a = { p = \"1\" } } }", "sets gives nothing for its value 'b'"),
+            ("{ long = \"x\", type = \"string\", values = [\"a\"], default = \"a\", sets = { a = { p = \"1\" }, c = { p = \"2\" } } }", "sets names 'c', which is not one of its values"),
+            ("{ long = \"x\", type = \"string\", values = [\"a\", \"b\"], default = \"a\", sets = { a = { p = \"1\" }, b = { q = \"2\" } } }", "sets 'b' names other params than 'a'"),
+            ("{ long = \"x\", type = \"string\", values = [\"a\"], default = \"a\", sets = { a = { P = \"1\" } } }", "sets param 'P', which is not a param name"),
+            ("{ long = \"x\", type = \"string\", values = [\"a\"], default = \"a\", sets = { a = { p = \"1\" } } }, { long = \"y\", type = \"string\", default = \"a\", param = \"p\" }", "param 'p' is bound twice"),
         ] {
             let e = one_verb(opts).join("\n");
             assert!(e.contains(want), "{opts}\n→ {e}\n(wanted {want:?})");
@@ -1983,6 +2161,7 @@ forward = "all"
     fn options_bind_declared_params_by_the_forward_rule() {
         let f = spectra();
         let spec = |ty: ParamType| ParamSpec {
+            list: false,
             ty,
             required: true,
             default: None,
@@ -2012,6 +2191,7 @@ forward = "all"
         );
         // The forward rule: a narrower param refuses a wider option.
         let quality = ParamSpec {
+            list: false,
             ty: ParamType::Integer,
             required: false,
             default: Some(ParamValue::Integer(23)),
@@ -2129,6 +2309,102 @@ option = [
         );
     }
 
+    /// A `multiple` file option is given once per file and binds a list
+    /// param; absent, the list is empty, and one graph serves both.
+    #[test]
+    fn a_multiple_option_is_given_once_per_file() {
+        const RENDER: &str = r#"
+[[verb]]
+name = "render"
+operand = [{ name = "page", type = "file", required = true, example = "a.html", param = "page" }]
+option = [{ long = "font", short = "f", type = "file", multiple = true, param = "fonts" }]
+"#;
+        let p = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let f = Fixture {
+            verbs: verbs(RENDER),
+            whens: vec![("render", BTreeMap::new(), p(&["page", "fonts"]))],
+        };
+        let none = BTreeMap::new();
+        let selectors = [Selector {
+            label: "i".into(),
+            target: "host".into(),
+            process: true,
+            verb: Some("render"),
+            when: &none,
+        }];
+        assert_eq!(
+            validate("cli", Some("render"), &f.verbs, &selectors),
+            Vec::<String>::new()
+        );
+        let mut graph: BTreeMap<String, ParamSpec> = BTreeMap::new();
+        graph.insert("page".into(), f.verbs[0].operands[0].spec());
+        graph.insert("fonts".into(), f.verbs[0].options[0].spec());
+        assert!(graph["fonts"].list);
+        assert!(bind_params(&f.verbs, &[("render", &graph)]).is_ok());
+        let mut one = graph.clone();
+        one.get_mut("fonts").unwrap().list = false;
+        let e = bind_params(&f.verbs, &[("render", &one)])
+            .unwrap_err()
+            .join("\n");
+        assert!(
+            e.contains("takes one value, and the graph forwards a param that takes a list"),
+            "{e}"
+        );
+
+        let s = f.surface(Some("render"));
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["a.html", "a.ttf", "b.otf"] {
+            std::fs::write(dir.path().join(n), b"x").unwrap();
+        }
+        let pick = |a: &str| select(&s, &run(&s, a), dir.path());
+        let abs = |n: &str| dir.path().join(n).display().to_string();
+        let sel = pick("a.html --font b.otf -f a.ttf").unwrap();
+        assert_eq!(
+            sel.values["fonts"],
+            ParamValue::List(vec![abs("b.otf"), abs("a.ttf")])
+        );
+        let sel = pick("a.html").unwrap();
+        assert_eq!(sel.values["fonts"], ParamValue::List(Vec::new()));
+        let e = pick("a.html --font c.ttf").unwrap_err().message;
+        assert!(e.contains("--font") && e.contains("c.ttf"), "{e}");
+        let many = format!(
+            "a.html{}",
+            " --font a.ttf".repeat(params::MAX_LIST_ITEMS + 1)
+        );
+        assert!(refused(&s, &many).contains("is given more than"));
+        let Ok(Parsed::Help(h)) = parse(&s, &argv("render --help")) else {
+            panic!()
+        };
+        assert!(h.contains("repeatable, once per file"), "{h}");
+
+        let json = serde_json::to_string(&f.verbs[0]).unwrap();
+        assert!(json.contains(r#""multiple":true"#), "{json}");
+        let back: Verb = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, f.verbs[0]);
+    }
+
+    #[test]
+    fn a_multiple_option_is_a_file_option_that_derives_nothing() {
+        for (opts, want) in [
+            (
+                "{ long = \"x\", type = \"string\", multiple = true, param = \"p\" }",
+                "a list is of files",
+            ),
+            (
+                "{ long = \"x\", type = \"file\", multiple = true, param = \"p\" }, { long = \"k\", type = \"string\", values = [\"a\"], default = \"a\", default_from = { option = \"x\", by = \"extension\" }, selects = true }",
+                "default_from names --x, which takes several files",
+            ),
+        ] {
+            let e = one_verb(opts).join("\n");
+            assert!(e.contains(want), "{opts}\n→ {e}\n(wanted {want:?})");
+        }
+        let e = verbs(
+            "[[verb]]\nname = \"v\"\noperand = [{ name = \"x\", type = \"file\", multiple = true, param = \"p\" }]\n",
+        );
+        let errors = verb_errors(&e[0]).join("\n");
+        assert!(errors.contains("an operand is given once"), "{errors}");
+    }
+
     #[test]
     fn help_lists_verbs_options_and_combinations() {
         let f = spectra();
@@ -2153,5 +2429,118 @@ option = [
             assert!(h.contains(want), "{want}\n{h}");
         }
         assert_eq!(h, verb_help(&s, &f.verbs[0]), "help is a pure function");
+    }
+
+    /// One option's value sets several graph params (`--format apng` sets
+    /// the container and the pixel format): each value sets the same
+    /// params, the graph declares them, and a launch renders the literals
+    /// of the value argv (or the default) gives.
+    #[test]
+    fn an_option_value_sets_the_params_it_names() {
+        const SNAP: &str = r#"
+[[verb]]
+name = "snap"
+operand = [{ name = "page", type = "string", required = true, example = "a.html", param = "page" }]
+option = [
+  { long = "format", type = "string", values = ["png", "apng", "gif"], default = "png", sets = { png = { container = "png", pixel = "rgba8" }, apng = { container = "apng", pixel = "rgba8" }, gif = { container = "gif", pixel = "indexed8" } } },
+]
+"#;
+        let p = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let f = Fixture {
+            verbs: verbs(SNAP),
+            whens: vec![("snap", BTreeMap::new(), p(&["page", "container", "pixel"]))],
+        };
+        let w = BTreeMap::new();
+        let sel = [Selector {
+            label: "i".into(),
+            target: "host".into(),
+            process: true,
+            verb: Some("snap"),
+            when: &w,
+        }];
+        assert_eq!(
+            validate("cli", Some("snap"), &f.verbs, &sel),
+            Vec::<String>::new()
+        );
+        let spec = |values: &[&str]| ParamSpec {
+            list: false,
+            ty: ParamType::String,
+            required: true,
+            default: None,
+            min: None,
+            max: None,
+            values: values.iter().map(|v| v.to_string()).collect(),
+            description: None,
+            example: Some(st(values.first().copied().unwrap_or("x"))),
+        };
+        let graph: BTreeMap<String, ParamSpec> = [
+            ("page".to_string(), spec(&[])),
+            ("container".to_string(), spec(&["png", "apng", "gif"])),
+            ("pixel".to_string(), spec(&["rgba8", "indexed8"])),
+        ]
+        .into();
+        assert!(bind_params(&f.verbs, &[("snap", &graph)]).is_ok());
+        // A literal outside the param's values, a set param no graph
+        // declares, and a file param a value would name, are refused.
+        let mut narrow = graph.clone();
+        narrow.insert("pixel".into(), spec(&["rgba8"]));
+        let e = bind_params(&f.verbs, &[("snap", &narrow)])
+            .unwrap_err()
+            .join("\n");
+        assert!(
+            e.contains("--format gif sets param 'pixel' = \"indexed8\" is not one of its values"),
+            "{e}"
+        );
+        let mut less = graph.clone();
+        less.remove("pixel");
+        let e = bind_params(&f.verbs, &[("snap", &less)])
+            .unwrap_err()
+            .join("\n");
+        assert!(e.contains("--format sets param 'pixel', which none"), "{e}");
+        let mut file = graph.clone();
+        file.insert(
+            "pixel".into(),
+            ParamSpec {
+                ty: ParamType::File,
+                ..spec(&[])
+            },
+        );
+        let e = bind_params(&f.verbs, &[("snap", &file)])
+            .unwrap_err()
+            .join("\n");
+        assert!(e.contains("a file is the caller's to name"), "{e}");
+        // Unset, a graph param no option gives.
+        let mut more = graph.clone();
+        more.insert("speed".into(), spec(&[]));
+        let e = bind_params(&f.verbs, &[("snap", &more)])
+            .unwrap_err()
+            .join("\n");
+        assert!(
+            e.contains("no option or operand of the verb binds or sets it"),
+            "{e}"
+        );
+
+        let s = f.surface(Some("snap"));
+        let dir = tempfile::tempdir().unwrap();
+        let pick = |a: &str| select(&s, &run(&s, a), dir.path()).unwrap().values;
+        let v = pick("a.html --format apng");
+        assert_eq!(v["container"], st("apng"));
+        assert_eq!(v["pixel"], st("rgba8"));
+        assert_eq!(v["page"], st("a.html"));
+        let v = pick("a.html --format=gif");
+        assert_eq!(
+            (&v["container"], &v["pixel"]),
+            (&st("gif"), &st("indexed8"))
+        );
+        assert_eq!(pick("a.html")["container"], st("png"));
+        assert!(refused(&s, "a.html --format webp").contains("--format"));
+        let Ok(Parsed::Help(h)) = parse(&s, &argv("snap --help")) else {
+            panic!()
+        };
+        assert!(
+            h.contains("apng sets container=apng, pixel=rgba8")
+                && h.contains("gif sets container=gif, pixel=indexed8"),
+            "{h}"
+        );
     }
 }

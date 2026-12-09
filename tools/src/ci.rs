@@ -619,6 +619,38 @@ pub fn run(project_root: &Path, skip: &SkipSet, verbose: bool) -> Result<Vec<Pha
         });
     }
 
+    // ───── native GPU provider on a known adapter ─────────────────────────
+    //
+    // The process host's GPU provider runs its suite against a real Vulkan
+    // device, and skips when the machine has none, so a run on whatever
+    // the loader finds proves nothing by passing. Mesa's software
+    // rasteriser is a device every builder can install: with it, the suite
+    // runs pinned to it (`VK_DRIVER_FILES`) and must open it
+    // (`FLUXOR_GPU_ADAPTER`), then once more on the loader's own choice, a
+    // hardware adapter where there is one. Without it the phase is reported
+    // skipped, naming what to install.
+    if kernel_workspace {
+        results.push(if skip.cargo {
+            skipped("gpu-native")
+        } else {
+            run_gpu_native(project_root, verbose)
+        });
+    }
+
+    // ───── the GPU conformance script in a real browser ──────────────────
+    //
+    // The browser's WebGPU provider runs the conformance script in headless
+    // Chromium on SwiftShader, and must pass its oracle; the native suite
+    // runs the same script on lavapipe, and the two images must be the same
+    // bytes. Skipped, naming what to install, without a Chromium.
+    if kernel_workspace {
+        results.push(if skip.cargo {
+            skipped("gpu-browser")
+        } else {
+            run_gpu_browser(project_root, verbose)
+        });
+    }
+
     // ───── tracked examples build-check ──────────────────────────────────
     //
     // `examples/` is the front door, and a graph naming a module the repo does
@@ -885,6 +917,158 @@ fn run_node_tests(project_root: &Path, verbose: bool) -> PhaseResult {
                 failed.join("\n  ")
             ))
         }
+    })
+}
+
+/// Where a Vulkan loader finds its drivers' manifests.
+const VULKAN_ICD_DIRS: [&str; 3] = [
+    "/usr/share/vulkan/icd.d",
+    "/usr/local/share/vulkan/icd.d",
+    "/etc/vulkan/icd.d",
+];
+
+/// Mesa's software rasteriser's manifest, when it is installed.
+fn lavapipe_icd() -> Option<PathBuf> {
+    VULKAN_ICD_DIRS.iter().find_map(|d| {
+        std::fs::read_dir(d)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("lvp_icd") && n.ends_with(".json"))
+            })
+    })
+}
+
+/// Run the process host's native GPU suite on Mesa's software rasteriser,
+/// which it must open, then on the loader's own adapter.
+fn run_gpu_native(project_root: &Path, verbose: bool) -> PhaseResult {
+    const NAME: &str = "gpu-native";
+    let dir = project_root
+        .join("hosts")
+        .join(crate::test_host::host())
+        .join("gpu");
+    if !dir.join("tests/native.rs").is_file() {
+        return PhaseResult {
+            name: NAME,
+            status: PhaseStatus::Skipped,
+            elapsed_ms: 0,
+            message: "this host has no native GPU suite".to_string(),
+        };
+    }
+    let Some(icd) = lavapipe_icd() else {
+        return PhaseResult {
+            name: NAME,
+            status: PhaseStatus::Skipped,
+            elapsed_ms: 0,
+            message: "Mesa's lavapipe Vulkan driver (lvp_icd.json) is not installed; the \
+                      native GPU suite needs an adapter it can name"
+                .to_string(),
+        };
+    };
+    run_step(NAME, verbose, || {
+        for pinned in [true, false] {
+            let mut cmd = Command::new("cargo");
+            cmd.args([
+                "test",
+                "--release",
+                "--target",
+                HARNESS_TARGET,
+                "--test",
+                "native",
+                "--",
+                "--nocapture",
+            ])
+            .current_dir(&dir);
+            let label = if pinned {
+                cmd.env("VK_DRIVER_FILES", &icd)
+                    .env("FLUXOR_GPU_ADAPTER", "llvmpipe");
+                "on lavapipe"
+            } else {
+                cmd.env_remove("FLUXOR_GPU_ADAPTER");
+                "on the loader's adapter"
+            };
+            let out = cmd
+                .output()
+                .map_err(|e| format!("cargo: spawn failed: {e}"))?;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if verbose {
+                if let Some(line) = stderr.lines().find(|l| l.starts_with("adapter ")) {
+                    eprintln!("[ci] {NAME} {label}: {line}");
+                }
+            }
+            if !out.status.success() {
+                let tail: Vec<&str> = stderr.lines().rev().take(12).collect();
+                let tail: Vec<&str> = tail.into_iter().rev().collect();
+                return Err(format!("{label}:\n    {}", tail.join("\n    ")));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Run the GPU conformance script in headless Chromium on SwiftShader and,
+/// through the native suite, on lavapipe: both must pass its oracle, with
+/// every optional profile the script exercises.
+fn run_gpu_browser(project_root: &Path, verbose: bool) -> PhaseResult {
+    const NAME: &str = "gpu-browser";
+    let skip = |message: &str| PhaseResult {
+        name: NAME,
+        status: PhaseStatus::Skipped,
+        elapsed_ms: 0,
+        message: message.to_string(),
+    };
+    if !project_root.join(crate::gpu_browser::GRAPH).is_file() {
+        return skip("this project has no browser GPU conformance graph");
+    }
+    let Some(browser) = crate::gpu_browser::browser() else {
+        return skip(
+            "no Chromium to run WebGPU in: set FLUXOR_WEBGPU_BROWSER, or install \
+             Playwright's (`npx playwright install chromium`)",
+        );
+    };
+    let Some(icd) = lavapipe_icd() else {
+        return skip(
+            "Mesa's lavapipe Vulkan driver (lvp_icd.json) is not installed: the \
+             browser's image has no native provider to be compared with",
+        );
+    };
+    run_step(NAME, verbose, || {
+        let v = crate::gpu_browser::run_in_browser(project_root, &browser, &self_invoke, verbose)?;
+        if !v.passed {
+            return Err(format!("in the browser: {}", v.line));
+        }
+        // The flags pin SwiftShader, which advertises every profile the
+        // script exercises: one it skipped is a provider that stopped
+        // advertising it.
+        for (key, want) in [("indexed", "1"), ("first_instance", "1"), ("mixed", "pass")] {
+            if v.field(key) != Some(want) {
+                return Err(format!("in the browser, {key} is not {want}: {}", v.line));
+            }
+        }
+        if !v.adapter.to_ascii_lowercase().contains("swiftshader") {
+            return Err(format!(
+                "the page's adapter is not SwiftShader but `{}`",
+                v.adapter
+            ));
+        }
+        let gpu = project_root
+            .join("hosts")
+            .join(crate::test_host::host())
+            .join("gpu");
+        let native = crate::gpu_browser::native_digest(&gpu, HARNESS_TARGET, &icd)?;
+        let same = if native == v.digest {
+            "the same image"
+        } else {
+            "images within the oracle's band"
+        };
+        eprintln!(
+            "[ci] {NAME}: {} and lavapipe pass, {same} ({} / {native})",
+            v.adapter, v.digest
+        );
+        Ok(())
     })
 }
 
@@ -3134,6 +3318,7 @@ fn run_modules_build_strict(project_root: &Path, verbose: bool) -> std::result::
         out_root: project_root.join("target/fluxor"),
         strict: true,
         verbose,
+        modules: Vec::new(),
     };
     let report = modules_build::run(&opts).map_err(|e| e.to_string())?;
     let mut failed = Vec::new();

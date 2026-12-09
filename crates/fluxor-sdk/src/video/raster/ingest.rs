@@ -399,7 +399,7 @@ impl<'m> Ingest<'m> {
     /// Make the committed frame the retained one, index its records
     /// (`painter` walks them once), and release the resources the stream
     /// dropped that it does not draw with. Whether a frame was waiting.
-    pub fn present(&mut self, painter: &mut Painter<'_>) -> bool {
+    pub fn present<const OPS: u64>(&mut self, painter: &mut Painter<'_, OPS>) -> bool {
         if !self.pending {
             return false;
         }
@@ -463,7 +463,7 @@ impl<'m> Ingest<'m> {
 
 /// What each fault is called in a diagnostic, in the order `fault_text`
 /// numbers them, each ended by a NUL.
-static FAULT_TEXT: [u8; 703] = *b"unknown kind\0flags\0length\0reserved byte\0\
+static FAULT_TEXT: [u8; 806] = *b"unknown kind\0flags\0length\0reserved byte\0\
 record larger than the read buffer\0value\0geometry\0resource definition\0\
 record out of position\0stream past this instance's limits\0generation\0revision\0\
 damage\0damage is not the whole surface\0band\0RESTORE on an empty stack\0\
@@ -472,7 +472,8 @@ operation or format not admitted\0resource limit\0resource data\0resource not us
 glyph index\0pixmap source\0surface input\0frame larger than frame_bytes\0\
 picture entry\0gradient stops\0no paint set\0record under a transform\0\
 layer past layer_depth\0layer end without begin\0layer open at band or commit\0\
-mask group unused\0mask past mask_depth\0clip paths past clip_paths\0dashes past path_edges\0";
+mask group unused\0mask past mask_depth\0clip paths past clip_paths\0dashes past path_edges\0\
+filter without its group\0filter group inside a filter group\0filter past filter_reach or filter_results\0";
 
 /// A fault's name for the one diagnostic a consumer emits when it refuses
 /// a stream.
@@ -517,6 +518,9 @@ pub fn fault_text(fault: Fault) -> &'static [u8] {
         F::MaskDepth => 35,
         F::ClipPathOverflow => 36,
         F::DashLimit => 37,
+        F::FilterUnpaired => 38,
+        F::FilterNested => 39,
+        F::FilterLimit => 40,
     };
     let mut start = 0usize;
     let mut seen = 0usize;

@@ -620,9 +620,9 @@ pub fn execute(
         }
 
         Work::ExportSurface { fence, .. } => {
-            // No shared surface is advertised, so admission never reaches
-            // here; failing loudly beats a lease nothing can honour.
-            dev.fail(fence, REASON_UNSUPPORTED_FEATURE, FEATURE_SHARED_SURFACE);
+            // No presentation hand-off is advertised, so admission never
+            // reaches here; failing loudly beats a lease nothing can honour.
+            dev.fail(fence, REASON_UNSUPPORTED_FEATURE, FEATURE_PRESENT_HANDOFF);
             Executed::Failed(REASON_UNSUPPORTED_FEATURE)
         }
     }

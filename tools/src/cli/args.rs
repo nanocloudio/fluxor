@@ -563,7 +563,7 @@ enum Commands {
     /// template-render, version-skew, lockfile-consistency, catalog-drift,
     /// sdk-materialisation, live-staleness, limit-register,
     /// abi-surface-pin, modules-build (strict), host-binary, cargo unit
-    /// tests, wasm-host-shims (node), examples, packaging,
+    /// tests, wasm-host-shims (node), gpu-native, gpu-browser, examples, packaging,
     /// kernel-link (rp), irq-neon-free, project-e2e, and the cargo integration tests.
     /// Every phase runs even when an earlier one fails; the summary lists
     /// every phase and the exit status is non-zero if any failed. A
@@ -1126,6 +1126,11 @@ enum ModulesAction {
         /// with `--target`.
         #[arg(long, conflicts_with = "target")]
         all: bool,
+        /// Build only this module (repeatable): a module type, which takes
+        /// every variant of it, or one variant's name (`<type>-<variant>`).
+        /// The rest are left as they are.
+        #[arg(long = "module", value_name = "NAME")]
+        modules: Vec<String>,
         /// Output root for `<abi>/modules/<name>.fmod`. Defaults
         /// to `target/fluxor`. A consumer reads artefacts from another
         /// root through `--module-root <out>/<abi>/modules` (or

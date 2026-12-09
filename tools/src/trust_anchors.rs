@@ -569,6 +569,7 @@ fn rewrite_entries(blob: &[u8], rewrite: &mut Extend<'_>) -> Result<(Vec<u8>, Wi
         workloads: workloads.as_deref(),
         envelope: envelope.as_deref(),
         demand: demand.as_deref(),
+        assets: None,
     })
     .map_err(|e| e.to_string())?;
     Ok((out, widened))
@@ -821,6 +822,7 @@ mod tests {
             workloads: Some(&workloads),
             envelope: Some(&ENVELOPE),
             demand: Some(&DEMAND),
+            assets: None,
         })
         .expect("encodes")
     }

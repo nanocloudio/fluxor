@@ -52,6 +52,10 @@ pub enum Mode {
     Null,
     /// A host window, each surface pixel `scale` x `scale` window pixels.
     Window,
+    /// No window: each presented frame written as a PPM file when `path`
+    /// names one, and the input a window would report played from the
+    /// `events` script ([`crate::events`]).
+    Headless,
 }
 
 /// Which of the display's ports the graph wired.
@@ -76,6 +80,8 @@ pub struct Args {
     pub height: u32,
     pub scale: u32,
     pub wired: Wired,
+    /// Headless mode's input script, a file; empty for none.
+    pub events: String,
 }
 
 impl Args {
@@ -87,6 +93,7 @@ impl Args {
             height: 480,
             scale: 1,
             wired: Wired::default(),
+            events: String::new(),
         };
         for (k, v) in fluxor_contracts::provider_args::parse(text)? {
             let num = |v: &str| {
@@ -99,10 +106,16 @@ impl Args {
                         "file" => Mode::File,
                         "null" => Mode::Null,
                         "window" => Mode::Window,
-                        other => return Err(format!("`mode` is {other:?}: file, null or window")),
+                        "headless" => Mode::Headless,
+                        other => {
+                            return Err(format!(
+                                "`mode` is {other:?}: file, null, window or headless"
+                            ))
+                        }
                     }
                 }
                 "path" => a.path = v,
+                "events" => a.events = v,
                 "width" => a.width = num(&v)?,
                 "height" => a.height = num(&v)?,
                 "scale" => a.scale = num(&v)?,
@@ -134,6 +147,9 @@ impl Args {
         }
         if a.mode == Mode::File && a.path.is_empty() {
             return Err("file mode names no `path`".into());
+        }
+        if a.mode != Mode::Headless && !a.events.is_empty() {
+            return Err("`events` is headless mode's input; this mode takes none".into());
         }
         Ok(a)
     }

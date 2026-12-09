@@ -44,13 +44,16 @@ use fluxor_contracts::channel_table::Entry;
 use fluxor_contracts::host_lane::call::Span;
 
 use crate::control::{
-    self, dir, wants, Control, Gate, Hello, LaneEntry, LaneMsg, OwnerEvent, Recv,
+    self, dir, metrics, wants, Control, Gate, Hello, LaneEntry, LaneMsg, OwnerEvent, Recv,
 };
 use crate::frame::{self, moves_in, moves_out, CallHead, Caller};
 use crate::ring::{Consumer, Producer, Push};
 use crate::served::{served, ServedContract};
 use crate::spawn;
 use crate::spawner::{self, refused, RecordRef, SpawnError};
+
+/// Control messages one [`Lane::poll_control`] reads at most.
+pub const CONTROL_PER_POLL: usize = 64;
 
 /// Calls a lane holds out at once, across every caller.
 pub const CALLS_IN_FLIGHT: usize = 16;
@@ -254,6 +257,10 @@ pub struct Lane {
     exit: Option<i32>,
     /// Owner events the provider sent, oldest first, not yet taken.
     owner_events: Vec<OwnerEvent>,
+    /// A `METRICS` ask is unanswered.
+    metrics_asked: bool,
+    /// The readings of the last answer, not yet taken.
+    metrics: Vec<metrics::Reading>,
 }
 
 /// The table a spec states: its ports both ways, then each contract's call
@@ -363,6 +370,8 @@ impl Lane {
             settle: false,
             exit: None,
             owner_events: Vec::new(),
+            metrics_asked: false,
+            metrics: Vec::new(),
         };
         let mut at = spec.ports.len();
         for &c in &spec.contracts {
@@ -508,6 +517,28 @@ impl Lane {
         std::mem::take(&mut self.owner_events)
     }
 
+    /// Ask the provider for its telemetry readings (`METRICS`), when it
+    /// reports them ([`wants::METRICS`]) and has answered every earlier ask:
+    /// whether the ask was sent. The answer arrives at
+    /// [`Lane::take_metrics`].
+    pub fn ask_metrics(&mut self) -> bool {
+        if self.closed || self.metrics_asked || self.wants & wants::METRICS == 0 {
+            return false;
+        }
+        if self.ctl.send(&metrics::ASK, &[]).is_err() {
+            self.close();
+            return false;
+        }
+        self.metrics_asked = true;
+        true
+    }
+
+    /// The readings of the provider's last `METRICS` answer, once; empty
+    /// until [`Lane::poll_control`] has read one.
+    pub fn take_metrics(&mut self) -> Vec<metrics::Reading> {
+        std::mem::take(&mut self.metrics)
+    }
+
     /// The host's process id of the provider while it runs, as the spawner
     /// stated it: for statement and inspection, never to end it.
     pub fn pid(&self) -> Option<u32> {
@@ -528,13 +559,15 @@ impl Lane {
 
     /// Read what the provider has sent on the control socket without
     /// waiting: doorbells (nothing to do; rings are read every step) and
-    /// end of file, which closes the lane.
+    /// end of file, which closes the lane. At most [`CONTROL_PER_POLL`]
+    /// messages a call, so a provider that keeps sending cannot hold the
+    /// caller; the rest wait for the next.
     pub fn poll_control(&mut self) {
         if self.closed {
             return;
         }
-        let mut buf = [0u8; 64];
-        loop {
+        let mut buf = [0u8; control::PACKET_MAX];
+        for _ in 0..CONTROL_PER_POLL {
             match self.ctl.try_recv(&mut buf) {
                 Ok(Recv::Packet(n, _)) => {
                     if !self.on_packet(&buf[..n]) {
@@ -581,6 +614,15 @@ impl Lane {
                 }
                 None => false,
             },
+            Some(&control::METRICS) if self.metrics_asked => match metrics::parse(p) {
+                Some(readings) => {
+                    self.metrics_asked = false;
+                    self.metrics = readings.collect();
+                    true
+                }
+                None => false,
+            },
+            Some(&control::METRICS) => false,
             Some(&(control::END | control::SETTLE | control::EXIT | control::READY)) => false,
             _ => true,
         }

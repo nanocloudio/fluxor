@@ -1,0 +1,46 @@
+version = "1.0.0"
+hardware_targets = ["wasm"]
+
+# GPU-resident display sink. Consumes `VideoScanout` frames on `frames` and
+# presents each on a WebGPU `<canvas>` by copying the leased texture on the
+# page's one device into the canvas's current texture, through the host
+# shim's `host_present_*` imports. What became of each frame goes back to the
+# exporter on `outcomes`.
+#
+# The frame's pixels never reach CPU-visible memory, and the copy is real:
+# the transfer is `device_copy`, not zero-copy. Presented means queued — the
+# browser composites the canvas at its next frame, which a page cannot
+# observe.
+#
+# `width` and `height` are the canvas's extent, and both are required. The
+# sink's configuration starts at generation 0 and advances whenever its
+# endpoint is lost or replaced (the page device ending); a frame for another
+# generation or extent is answered stale, with the current ones.
+
+capabilities = ["video.scanout", "display.scanout"]
+
+[capability_facts."video.scanout"]
+transfer = "device_copy"
+
+[[ports]]
+name = "frames"
+direction = "input"
+content_type = "VideoScanout"
+required = true
+
+[[ports]]
+name = "outcomes"
+direction = "output"
+content_type = "VideoScanoutOutcome"
+required = true
+
+[observability]
+exempt = "browser-API shim (wasm) — observed via browser devtools; its facts are the outcome records it returns, one per frame"
+
+[[params]]
+name = "width"
+required = true
+
+[[params]]
+name = "height"
+required = true

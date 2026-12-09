@@ -29,7 +29,9 @@ use core::ffi::c_void;
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
-use fluxor_rt::StepReturn;
+use fluxor_rt::{
+    dev_micros, dev_millis, dev_self_index, dev_telemetry_enabled, dev_telemetry_metric, StepReturn,
+};
 
 pub use fluxor_sdk::crypto::sha256::*;
 pub use fluxor_sdk::gpu::*;
@@ -163,6 +165,8 @@ pub struct GpuNullState {
     /// producer as a storm rather than as the single "this stream is over"
     /// that it is. Cleared only by rebuilding the module.
     faulted: bool,
+    /// When the device's metrics were last emitted.
+    last_observe_ms: u64,
 }
 
 // ── Entry points ────────────────────────────────────────────────────────
@@ -204,6 +208,7 @@ pub unsafe extern "C" fn module_new(
     s.out = OutCursor::default();
     s.ready = false;
     s.faulted = false;
+    s.last_observe_ms = 0;
 
     // SAFETY: `syscalls` is the loader's live table for this module, and the
     // heap it draws from was sized by the manifest arena (`module_facts!` above).
@@ -254,7 +259,37 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         return StepReturn::error(abi::answer::FAILED);
     }
     step(s);
+    emit_telemetry(s);
     StepReturn::Continue
+}
+
+/// How often the device's metrics are emitted.
+const OBSERVE_INTERVAL_MS: u64 = 5_000;
+
+/// Emit the device's metrics (`GPU_METRICS`, in `[observability].metrics`
+/// order) on a wall-clock cadence, when something is collecting.
+fn emit_telemetry(s: &mut GpuNullState) {
+    // SAFETY: the loader's live table for this module.
+    let sys = unsafe { &*s.syscalls };
+    // SAFETY: timer and telemetry primitives, called from the step.
+    unsafe {
+        let now = dev_millis(sys);
+        if now.wrapping_sub(s.last_observe_ms) < OBSERVE_INTERVAL_MS {
+            return;
+        }
+        s.last_observe_ms = now;
+        if !dev_telemetry_enabled(sys) {
+            return;
+        }
+        let me = dev_self_index(sys);
+        if me < 0 {
+            return;
+        }
+        let t = dev_micros(sys);
+        for (id, (kind, value)) in s.saved.metrics().into_iter().enumerate() {
+            dev_telemetry_metric(sys, -1, me as u16, t, kind, id as u16, value);
+        }
+    }
 }
 
 /// One cooperative step. Split out of the `extern "C"` shell so the borrow
@@ -296,6 +331,7 @@ fn step(s: &mut GpuNullState) {
         list_len,
         ready: _,
         faulted,
+        last_observe_ms: _,
     } = s;
 
     // SAFETY: every pointer below was allocated in `module_new` from this

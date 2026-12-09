@@ -93,6 +93,8 @@
 /// bytes is not this contract, and there is no other contract to fall back to.
 use crate::wire::le;
 
+use super::video_scanout;
+
 pub const MAGIC: u16 = 0x47F9;
 /// Bytes before the payload.
 pub const HEADER_LEN: usize = 16;
@@ -307,16 +309,28 @@ pub const OP_DRAIN: u16 = 0x0061;
 /// handles, fences, surfaces and pipeline-cache references.
 pub const OP_RESET: u16 = 0x0062;
 
-/// Export a resource as a presentable surface lease. Payload:
+/// Hand a published view to the provider's `display.scanout` sink. Payload
+/// [`EXPORT_SURFACE_LEN`] bytes:
 /// `[view u64][width u32][height u32][format u32][colour_space u32]`
-/// `[producer_fence u64]`. `producer_fence` names the live fence whose
-/// completion publishes the view, so an export can be admitted before the
-/// render finishes; [`HANDLE_NONE`] requires the view to be published
-/// already. Answered with an [`OUT_SURFACE`] descriptor whose producer fence
-/// is that render fence, never the export's own.
+/// `[producer_fence u64][sink_generation u32][0 u32]`
+/// `[damage_x u32][damage_y u32][damage_w u32][damage_h u32][time u64]`.
+///
+/// `producer_fence` names the live fence whose completion publishes the
+/// view, so an export can be admitted before the render finishes;
+/// [`HANDLE_NONE`] requires the view to be published already. The export's
+/// own fence waits on it and completes when the frame has been forwarded to
+/// the sink: the export-completion fence and the render fence stay two
+/// fences. Answered with [`OUT_HANDLE`] (the surface) and [`OUT_SURFACE`]
+/// (the `video_scanout` frame record the sink is sent); later, once, with
+/// [`OUT_SURFACE_RETIRED`] carrying the sink's outcome.
 pub const OP_EXPORT_SURFACE: u16 = 0x0070;
-/// Release a surface lease. Payload: `[surface u64]`.
+/// Release a surface. Payload: `[surface u64]`. Refused with
+/// [`REASON_IN_FLIGHT`] while the export has not been forwarded; once it
+/// has, the release is accepted and the slot, with the storage it retains,
+/// is reclaimed when the sink's outcome arrives.
 pub const OP_RELEASE_SURFACE: u16 = 0x0071;
+/// Payload bytes of [`OP_EXPORT_SURFACE`].
+pub const EXPORT_SURFACE_LEN: usize = 64;
 
 // ── Submission items (u8 sub-opcode inside OP_SUBMIT) ───────────────────
 
@@ -490,14 +504,23 @@ pub const OUT_RESULT: u16 = 0x8008;
 /// A handle was issued. Payload: `[handle u64]`. Follows [`OUT_ACCEPTED`] for
 /// every create/load op, so the caller never has to guess a handle value.
 pub const OUT_HANDLE: u16 = 0x8009;
-/// A surface lease descriptor — see `VideoScanout` in the sink contract.
-/// Payload: [`SURFACE_LEN`] bytes, offsets `surface_*` below.
+/// The frame record a surface export sends its sink: a `video_scanout`
+/// frame, [`video_scanout::FRAME_LEN`] bytes. Carries the opaque lease, never
+/// the producer's view or fence handles.
 pub const OUT_SURFACE: u16 = 0x800A;
 /// One page of the program catalogue. Payload:
 /// `[generation u32][next_cursor u32][entry_count u32][pad u32][entries…]`,
 /// each entry [`CATALOGUE_ENTRY_LEN`] bytes (see `catalogue_*` offsets).
 /// `next_cursor` is `0` on the last page.
 pub const OUT_CATALOGUE: u16 = 0x800B;
+/// The sink's outcome for an exported surface, returned to the producer.
+/// Payload: `[surface u64]` and the sink's `video_scanout` outcome record,
+/// [`video_scanout::OUTCOME_LEN`] bytes. Answers the export's correlation
+/// id; at most one per export, and none for an export whose device epoch
+/// ended first.
+pub const OUT_SURFACE_RETIRED: u16 = 0x800C;
+/// Payload bytes of [`OUT_SURFACE_RETIRED`].
+pub const SURFACE_RETIRED_LEN: usize = 8 + video_scanout::OUTCOME_LEN;
 
 /// `OUT_COMPLETED` flags.
 /// The candidate output was published to its public resource.
@@ -633,6 +656,9 @@ pub const KIND_PIPELINE: u8 = 6;
 pub const KIND_FENCE: u8 = 7;
 pub const KIND_SURFACE: u8 = 8;
 pub const KIND_ITEM_LIST: u8 = 9;
+/// The kind field of a `video_scanout` lease token. A lease is minted for a
+/// sink, not for an owner of this channel, so no operation accepts one.
+pub const KIND_LEASE: u8 = 10;
 
 /// Pack a handle. `generation` must be non-zero for a live handle.
 #[must_use]
@@ -1603,49 +1629,6 @@ pub const CATALOGUE_ENTRY_LEN: usize =
 /// Bytes of an `OUT_CATALOGUE` page head.
 pub const CATALOGUE_PAGE_HEAD: usize = 16;
 
-// ── Surface lease descriptor (OUT_SURFACE payload) ──────────────────────
-//
-// The `VideoScanout` descriptor: what a sink needs in order to
-// consume a device-resident frame safely and to say honestly when it was
-// displayed. GPU completion, output publication, present-queued and actual
-// scanout are four different events, and only the first two are facts this
-// provider owns.
-
-pub const SURFACE_HANDLE: usize = 0; // u64
-pub const SURFACE_PROVIDER_EPOCH: usize = 8; // u32
-pub const SURFACE_DEVICE_EPOCH: usize = 12; // u32
-pub const SURFACE_RESOURCE: usize = 16; // u64  the leased view
-pub const SURFACE_PRODUCER_FENCE: usize = 24; // u64  wait before reading
-pub const SURFACE_WIDTH: usize = 32; // u32
-pub const SURFACE_HEIGHT: usize = 36; // u32
-pub const SURFACE_STRIDE: usize = 40; // u32
-pub const SURFACE_FORMAT: usize = 44; // u32
-pub const SURFACE_COLOUR_SPACE: usize = 48; // u32
-pub const SURFACE_DAMAGE_X: usize = 52; // u32
-pub const SURFACE_DAMAGE_Y: usize = 56; // u32
-pub const SURFACE_DAMAGE_W: usize = 60; // u32
-pub const SURFACE_DAMAGE_H: usize = 64; // u32
-/// Presentation sequence number, monotonic per surface generation.
-pub const SURFACE_SEQUENCE: usize = 68; // u32
-/// Presentation-group time context in the sink clock's units, or 0 when the
-/// producer has no timing intent. Never a fabricated scanout time.
-pub const SURFACE_TIME: usize = 72; // u64
-pub const SURFACE_FLAGS: usize = 80; // u32
-pub const SURFACE_LEN: usize = 88;
-
-/// The lease is device-resident and can be imported without a CPU copy.
-pub const SURFACE_ZERO_COPY: u32 = 1 << 0;
-/// The bytes were read back to CPU-visible memory; the copy cost is real and
-/// is reported rather than hidden.
-pub const SURFACE_READBACK_COPY: u32 = 1 << 1;
-/// A GPU-local copy reached sink-owned storage with no CPU-visible pixels.
-/// Not zero-copy, and not a readback.
-pub const SURFACE_DEVICE_COPY: u32 = 1 << 2;
-/// No transfer flag set: `unproven`. The honest state of an export whose
-/// sink path has not been established; a descriptor is never rewritten after
-/// emission to claim what a sink observed.
-pub const SURFACE_UNPROVEN: u32 = 0;
-
 // ── Encoding helpers ────────────────────────────────────────────────────
 //
 // Checked readers over a caller-owned payload slice. Every one answers
@@ -1740,12 +1723,14 @@ pub const fn is_known_outcome(kind: u16) -> bool {
             | OUT_HANDLE
             | OUT_SURFACE
             | OUT_CATALOGUE
+            | OUT_SURFACE_RETIRED
     )
 }
 
 /// Whether an outcome kind ends a request's life. `OUT_ACCEPTED`,
 /// `OUT_HANDLE`, `OUT_RESULT`, `OUT_CAPS` and `OUT_SURFACE` are progress
-/// records; exactly one terminal outcome follows them.
+/// records; exactly one terminal outcome follows them. `OUT_SURFACE_RETIRED`
+/// is neither: it reports on a surface after its export fence ended.
 #[must_use]
 pub const fn is_terminal_outcome(kind: u16) -> bool {
     matches!(
@@ -3181,31 +3166,58 @@ pub fn req_reset(out: &mut [u8], corr: u64, scope: u8) -> Option<usize> {
     encode_record(out, OP_RESET, corr, &p)
 }
 
-/// `OP_EXPORT_SURFACE` —
-/// `[view u64][width u32][height u32][format u32][colour_space u32]`
-/// `[producer_fence u64]`. Pass [`HANDLE_NONE`] as `producer_fence` for a view
-/// already published.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one argument per field of the request; a struct would only rename them"
-)]
-pub fn req_export_surface(
-    out: &mut [u8],
-    corr: u64,
-    view: u64,
-    width: u32,
-    height: u32,
-    format: u32,
-    colour_space: u32,
-    producer_fence: u64,
-) -> Option<usize> {
-    let mut p = [0u8; 32];
-    le::put_u64(&mut p, 0, view);
-    le::put_u32(&mut p, 8, width);
-    le::put_u32(&mut p, 12, height);
-    le::put_u32(&mut p, 16, format);
-    le::put_u32(&mut p, 20, colour_space);
-    le::put_u64(&mut p, 24, producer_fence);
+/// What [`req_export_surface`] sends: one field per payload field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SurfaceExport {
+    pub view: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub colour_space: u32,
+    /// The fence that publishes the view, or [`HANDLE_NONE`] for a view
+    /// already published.
+    pub producer_fence: u64,
+    /// The sink configuration the frame targets (`video_scanout`).
+    pub sink_generation: u32,
+    /// `[x, y, w, h]`, non-empty and inside the extent.
+    pub damage: [u32; 4],
+    /// Presentation-group time in the sink clock's units, or 0.
+    pub time: u64,
+}
+
+impl SurfaceExport {
+    /// A whole-frame export of a published view with no timing intent.
+    #[must_use]
+    pub const fn whole(view: u64, width: u32, height: u32, format: u32) -> Self {
+        Self {
+            view,
+            width,
+            height,
+            format,
+            colour_space: 0,
+            producer_fence: HANDLE_NONE,
+            sink_generation: 0,
+            damage: [0, 0, width, height],
+            time: 0,
+        }
+    }
+}
+
+/// `OP_EXPORT_SURFACE` — see [`OP_EXPORT_SURFACE`] for the layout.
+pub fn req_export_surface(out: &mut [u8], corr: u64, e: &SurfaceExport) -> Option<usize> {
+    let mut p = [0u8; EXPORT_SURFACE_LEN];
+    le::put_u64(&mut p, 0, e.view);
+    le::put_u32(&mut p, 8, e.width);
+    le::put_u32(&mut p, 12, e.height);
+    le::put_u32(&mut p, 16, e.format);
+    le::put_u32(&mut p, 20, e.colour_space);
+    le::put_u64(&mut p, 24, e.producer_fence);
+    le::put_u32(&mut p, 32, e.sink_generation);
+    le::put_u32(&mut p, 40, e.damage[0]);
+    le::put_u32(&mut p, 44, e.damage[1]);
+    le::put_u32(&mut p, 48, e.damage[2]);
+    le::put_u32(&mut p, 52, e.damage[3]);
+    le::put_u64(&mut p, 56, e.time);
     encode_record(out, OP_EXPORT_SURFACE, corr, &p)
 }
 
@@ -3889,7 +3901,13 @@ pub enum Outcome<'a> {
     },
     Surface {
         corr: u64,
-        descriptor: &'a [u8],
+        frame: video_scanout::Frame,
+    },
+    /// The sink's outcome for an exported surface.
+    SurfaceRetired {
+        corr: u64,
+        surface: u64,
+        outcome: video_scanout::Outcome,
     },
     /// One page of catalogue entries, [`CATALOGUE_ENTRY_LEN`] bytes each.
     Catalogue {
@@ -3958,15 +3976,18 @@ pub fn decode_outcome(bytes: &[u8]) -> Result<Option<(Outcome<'_>, usize)>, u16>
             }
             Outcome::Caps { corr, caps: p }
         }
-        OUT_SURFACE => {
-            if p.len() < SURFACE_LEN {
-                return Err(REASON_MALFORMED);
-            }
-            Outcome::Surface {
-                corr,
-                descriptor: p,
-            }
-        }
+        OUT_SURFACE => Outcome::Surface {
+            corr,
+            frame: video_scanout::Frame::decode(p).ok_or(REASON_MALFORMED)?,
+        },
+        OUT_SURFACE_RETIRED => Outcome::SurfaceRetired {
+            corr,
+            surface: le::u64_at(p, 0).ok_or(REASON_MALFORMED)?,
+            outcome: p
+                .get(8..)
+                .and_then(video_scanout::Outcome::decode)
+                .ok_or(REASON_MALFORMED)?,
+        },
         OUT_CATALOGUE => {
             let count = le::u32_at(p, 8).ok_or(REASON_MALFORMED)? as usize;
             let len = count

@@ -1147,6 +1147,15 @@ fn generate_config_impl(
     println!("{summary}");
 
     let records = composition.records();
+    // A process host's asset table: what `asset://<name>` opens.
+    let asset_files = crate::graph_assets::recorded_files(config);
+    let asset_records: Vec<boot_config::AssetFile<'_>> = asset_files
+        .iter()
+        .map(|(name, file)| boot_config::AssetFile {
+            name: name.as_bytes(),
+            path: file.as_bytes(),
+        })
+        .collect();
     boot_config::encode(&boot_config::BootConfigSpec {
         tick_us,
         graph_sample_rate,
@@ -1156,6 +1165,7 @@ fn generate_config_impl(
         workloads: (!workload_records.is_empty()).then_some(workload_records.as_slice()),
         envelope: (!envelope_records.is_empty()).then_some(envelope_records.as_slice()),
         demand: (!demand_records.is_empty()).then_some(demand_records.as_slice()),
+        assets: (!asset_records.is_empty()).then_some(asset_records.as_slice()),
     })
     .map_err(|e| Error::Config(e.to_string()))
 }
@@ -2074,7 +2084,9 @@ fn check_spi_buses_declared(config: &Value, r: &ModuleResolver) -> Result<()> {
         .map(|a| a.iter().map(|s| s["bus"].as_u64().unwrap_or(0)).collect())
         .unwrap_or_default();
     for entry in config["modules"].as_array().into_iter().flatten() {
-        let BoundParam::Value(bus) = bound_param_value(entry, "spi_bus", r)? else {
+        let (BoundParam::Value(bus) | BoundParam::Named(bus, _)) =
+            bound_param_value(entry, "spi_bus", r)?
+        else {
             continue;
         };
         if !declared.contains(&u64::from(bus)) {
@@ -2097,9 +2109,15 @@ fn bound_param_in(entry: &Value, ps: &schema::ParamSchema, param: &str) -> Bound
             schema::ParamType::U8 | schema::ParamType::U16 | schema::ParamType::U32
         )
     });
+    let Some(def) = ps.find(param).filter(|_| integer) else {
+        return BoundParam::NotAnInteger;
+    };
     match schema::effective_param_value(entry, ps, param) {
-        Some(v) if integer => BoundParam::Value(v),
-        _ => BoundParam::NotAnInteger,
+        Some(v) => match def.enums.iter().find(|&(_, &e)| u32::from(e) == v) {
+            Some((name, _)) => BoundParam::Named(v, name.clone()),
+            None => BoundParam::Value(v),
+        },
+        None => BoundParam::NotAnInteger,
     }
 }
 

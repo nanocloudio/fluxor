@@ -2764,10 +2764,12 @@ pub fn validate_port_capabilities(
 }
 
 /// What a param a fact is bound to resolves to, for one module instance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundParam {
     /// The value the graph sets, or the param's schema default.
     Value(u32),
+    /// The same, for an enum param: the value and its enum name.
+    Named(u32, String),
     /// The module's schema has no integer param of that name.
     NotAnInteger,
     /// The module's schema is not at hand (its artefact is not built).
@@ -2802,33 +2804,61 @@ fn instance_port_facts(
                 .find(|m| m.get("name").and_then(Value::as_str) == Some(instance))
         })
         .unwrap_or(&empty);
-    for (fact, v) in bound_fact_values(entry, &port.fact_params, spec, param_of)? {
-        facts.insert(fact, vec![v.to_string()]);
+    let capability = surface_capability_of(port.content_type);
+    let is_set = |fact: &str| set_fact(capability, fact);
+    for (fact, v) in bound_fact_values(entry, &port.fact_params, spec, &is_set, param_of)? {
+        facts.insert(fact, vec![v]);
     }
     Ok(facts)
 }
 
+/// The surface capability of content type index `ct`, if it has one.
+fn surface_capability_of(ct: u8) -> Option<&'static str> {
+    let name = crate::manifest::CONTENT_TYPES.get(usize::from(ct))?;
+    fluxor_contracts::vocabulary::surface_capability(name)
+}
+
+/// Whether `fact` is a set fact of `capability` (subset-compared).
+fn set_fact(capability: Option<&str>, fact: &str) -> bool {
+    use fluxor_contracts::vocabulary::{fact_rule, facts_for, FactRule};
+    capability
+        .and_then(facts_for)
+        .and_then(|schema| schema.iter().find(|(n, _)| *n == fact))
+        .is_some_and(|&(_, admitted)| fact_rule(fact, admitted) == FactRule::Subset)
+}
+
 /// The value of each param-bound fact in `bindings` (fact to param) for the
 /// module instance `entry`, `what` naming the port or capability for the
-/// refusal. A fact whose module schema is not at hand is left out.
+/// refusal: a number, or for a set fact (`is_set`) the enum name of the
+/// param's value. A fact whose module schema is not at hand is left out.
 fn bound_fact_values(
     entry: &Value,
     bindings: &std::collections::BTreeMap<String, String>,
     what: &str,
+    is_set: &dyn Fn(&str) -> bool,
     param_of: BoundParamOf<'_>,
-) -> Result<Vec<(String, u32)>> {
+) -> Result<Vec<(String, String)>> {
     let instance = entry.get("name").and_then(Value::as_str).unwrap_or("?");
     let mut out = Vec::with_capacity(bindings.len());
     for (fact, param) in bindings {
-        match param_of(entry, param)? {
-            BoundParam::Value(v) => out.push((fact.clone(), v)),
-            BoundParam::NotAnInteger => {
+        match (param_of(entry, param)?, is_set(fact)) {
+            (BoundParam::Named(_, name), true) => out.push((fact.clone(), name)),
+            (BoundParam::Value(v), true) => {
+                return Err(Error::Config(format!(
+                    "`{what}`: set fact `{fact}` is bound to param `{param}`, whose value {v} \
+                     names none of module `{instance}`'s enum values"
+                )))
+            }
+            (BoundParam::Value(v) | BoundParam::Named(v, _), false) => {
+                out.push((fact.clone(), v.to_string()))
+            }
+            (BoundParam::NotAnInteger, _) => {
                 return Err(Error::Config(format!(
                     "`{what}`: fact `{fact}` is bound to param `{param}`, which module \
                      `{instance}` does not declare as an integer param (u8, u16 or u32)"
                 )))
             }
-            BoundParam::NoSchema => {}
+            (BoundParam::NoSchema, _) => {}
         }
     }
     Ok(out)
@@ -2855,12 +2885,12 @@ pub fn bind_capability_facts(
         };
         for (cap, bindings) in manifest.capability_fact_params.clone() {
             let what = format!("{name} {cap}");
-            for (fact, v) in bound_fact_values(entry, &bindings, &what, param_of)? {
+            for (fact, v) in bound_fact_values(entry, &bindings, &what, &|_| false, param_of)? {
                 manifest
                     .capability_facts
                     .entry(cap.clone())
                     .or_default()
-                    .insert(fact, v.to_string());
+                    .insert(fact, v);
             }
         }
     }

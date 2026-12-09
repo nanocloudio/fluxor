@@ -215,6 +215,123 @@ pub fn subcommand(args: &[OsString]) -> Option<&OsString> {
         .find(|a| !a.as_encoded_bytes().starts_with(b"-"))
 }
 
+/// The applet registry, by the CLI's rule: `$FLUXOR_APPLETS`, else
+/// `$XDG_DATA_HOME/fluxor/applets.toml`, else
+/// `~/.local/share/fluxor/applets.toml`. Empty values count as unset.
+pub fn applet_registry_path(
+    applets: Option<OsString>,
+    xdg_data_home: Option<OsString>,
+    home: Option<OsString>,
+) -> PathBuf {
+    let set = |v: Option<OsString>| v.filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(p) = set(applets) {
+        return p;
+    }
+    if let Some(xdg) = set(xdg_data_home) {
+        return xdg.join("fluxor").join("applets.toml");
+    }
+    if let Some(home) = set(home) {
+        return home.join(".local/share/fluxor/applets.toml");
+    }
+    PathBuf::from("applets.toml")
+}
+
+/// The applet a launch runs: argv[0]'s name when it is an applet link (not
+/// `fluxor`), else the `<NAME>` of `fluxor exec <NAME>`, past the flags
+/// `exec` takes (`--ca` and `--identity` carry a value) and before `--`.
+pub fn applet_name(args: &[OsString]) -> Option<OsString> {
+    let stem = Path::new(args.first()?).file_stem()?;
+    if stem != "fluxor" {
+        return Some(stem.to_os_string());
+    }
+    let exec = args.iter().position(|a| Some(a) == subcommand(args))?;
+    if args[exec] != "exec" {
+        return None;
+    }
+    let mut rest = args[exec + 1..].iter();
+    while let Some(a) = rest.next() {
+        let bytes = a.as_encoded_bytes();
+        if bytes == b"--" {
+            return None;
+        }
+        if bytes == b"--ca" || bytes == b"--identity" {
+            rest.next();
+        } else if !bytes.starts_with(b"-") {
+            return Some(a.clone());
+        }
+    }
+    None
+}
+
+/// The project an installed applet launches for, from the registry's text:
+/// the `project` its entry records, else the project its `package` lies in
+/// ([`project_root`], never the variable). The CLI writes each entry as one
+/// `name = { key = "value", … }` line with the values in Rust's string
+/// quoting, and the launcher carries no TOML parser, so it reads that line.
+pub fn applet_project(registry: &str, name: &str) -> Option<PathBuf> {
+    let fields = registry.lines().find_map(|line| {
+        let (key, rest) = line.split_once('=')?;
+        (key.trim() == name).then(|| inline_strings(rest.trim()))?
+    })?;
+    let get = |k: &str| fields.iter().find(|(key, _)| key == k).map(|(_, v)| v);
+    if let Some(project) = get("project") {
+        return Some(PathBuf::from(project));
+    }
+    project_root(Path::new(get("package")?), None)
+}
+
+/// The `key = "value"` pairs of an inline table, `None` when it is not one.
+fn inline_strings(table: &str) -> Option<Vec<(String, String)>> {
+    let mut rest = table.strip_prefix('{')?.trim_start();
+    let mut out = Vec::new();
+    while !rest.starts_with('}') {
+        let (key, after) = rest.split_once('=')?;
+        let (value, after) = quoted(after.trim_start())?;
+        out.push((key.trim().to_string(), value));
+        rest = after.trim_start();
+        rest = rest.strip_prefix(',').unwrap_or(rest).trim_start();
+        if rest.is_empty() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// A string in Rust's quoting at the start of `s`, and what follows it.
+fn quoted(s: &str) -> Option<(String, &str)> {
+    let body = s.strip_prefix('"')?;
+    let mut chars = body.char_indices();
+    let mut out = String::new();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Some((out, &body[i + 1..])),
+            '\\' => out.push(match chars.next()?.1 {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                '0' => '\0',
+                'u' => {
+                    let (_, '{') = chars.next()? else {
+                        return None;
+                    };
+                    let mut code = 0u32;
+                    loop {
+                        let d = chars.next()?.1;
+                        if d == '}' {
+                            break;
+                        }
+                        code = code.checked_mul(16)?.checked_add(d.to_digit(16)?)?;
+                    }
+                    char::from_u32(code)?
+                }
+                other => other,
+            }),
+            c => out.push(c),
+        }
+    }
+    None
+}
+
 /// Whether a launch runs the store's `:latest` CLI even inside a project
 /// that pins one: `update` and `sync` are the verbs that move a project's
 /// pins to upstream's newest state (`sync` for the artifacts of workspace

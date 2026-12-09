@@ -1494,6 +1494,9 @@ const NON_PARAM_KEYS: &[&str] = &[
     // (`graph_assets::ASSET_PARAMS_KEY`), held against the manifest by
     // `check_asset_params`; never a wire param.
     "asset_params",
+    // Those of them given a list asset
+    // (`graph_assets::ASSET_LIST_PARAMS_KEY`), likewise.
+    "asset_list_params",
     "wiring",
     "preset",
     "presets",
@@ -1552,6 +1555,30 @@ fn check_asset_params(
     manifest: Option<&Manifest>,
     pic_schema: Option<&schema::ParamSchema>,
 ) -> Result<()> {
+    // A param that takes a list reads its value split at `,`: a literal
+    // value holding one would be read as two.
+    let recorded_names: Vec<&str> = module
+        .get(crate::graph_assets::ASSET_PARAMS_KEY)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let inner = module.get("params");
+    for param in manifest.map_or(&[][..], |m| m.asset_list_params.as_slice()) {
+        if recorded_names.contains(&param.as_str()) {
+            continue;
+        }
+        let value = module
+            .get(param)
+            .or_else(|| inner.and_then(|i| i.get(param)))
+            .and_then(Value::as_str);
+        if let Some(v) = value.filter(|v| v.contains(',')) {
+            return Err(Error::Config(format!(
+                "module '{name}': `{param}: {v:?}` holds a `,`, but module type '{type_name}' \
+                 reads `{param}` as a list of values joined by `,` (`asset = \"list\"`), so it \
+                 would read this one as several"
+            )));
+        }
+    }
     let Some(recorded) = module.get(crate::graph_assets::ASSET_PARAMS_KEY) else {
         return Ok(());
     };
@@ -1559,6 +1586,22 @@ fn check_asset_params(
         .as_array()
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
+    let lists: Vec<&str> = module
+        .get(crate::graph_assets::ASSET_LIST_PARAMS_KEY)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    for param in lists {
+        if !manifest.is_some_and(|m| m.asset_list_params.iter().any(|p| p == param)) {
+            return Err(Error::Config(format!(
+                "module '{name}': `{param}` is given a list asset (`${{asset:<list>}}`, its \
+                 elements joined by `,`), but module type '{type_name}' does not declare \
+                 that param as one that takes a list. If it reads one \
+                 (`fluxor_rt::asset::each`), mark it in its manifest:\n\
+                 [[params]]\nname = \"{param}\"\nasset = \"list\""
+            )));
+        }
+    }
     for param in params {
         if !manifest.is_some_and(|m| m.asset_params.iter().any(|p| p == param)) {
             return Err(Error::Config(format!(
@@ -1844,13 +1887,8 @@ fn instance_heap_cap(
         }
         (total, what)
     });
-    let wired_term = (wired_extra.0 > 0).then(|| {
-        (
-            wired_extra.0,
-            wired_extra.1.join(" + "),
-            "heap_when_wired",
-        )
-    });
+    let wired_term =
+        (wired_extra.0 > 0).then(|| (wired_extra.0, wired_extra.1.join(" + "), "heap_when_wired"));
     let per_unit: Option<(u64, String, &str)> = [demand, counted, wired_term]
         .into_iter()
         .flatten()
@@ -1903,7 +1941,9 @@ fn instance_heap_cap(
         warn_below_type_cap(n);
         return Ok(Some(n));
     }
-    let floor = type_cap.map(u64::from).filter(|&t| derived.is_none_or(|d| t > d));
+    let floor = type_cap
+        .map(u64::from)
+        .filter(|&t| derived.is_none_or(|d| t > d));
     let Some(cap) = floor.or(derived) else {
         return Ok(None);
     };
@@ -2198,7 +2238,14 @@ fn validate_required_params(
         };
         // Strings (including the enum default representation) must
         // be non-empty — an empty string here is the same failure
-        // shape as omission, just spelled differently.
+        // shape as omission, just spelled differently. A list asset is
+        // the exception: an empty list is a value, its elements none.
+        let lists = obj
+            .get(crate::graph_assets::ASSET_LIST_PARAMS_KEY)
+            .and_then(Value::as_array);
+        if lists.is_some_and(|l| l.iter().any(|p| p.as_str() == Some(name.as_str()))) {
+            continue;
+        }
         if let Some(s) = v.as_str() {
             if s.is_empty() {
                 return Err(Error::Config(format!(

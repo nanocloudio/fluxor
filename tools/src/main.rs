@@ -383,21 +383,24 @@ fn main() {
             ModulesAction::Build {
                 target,
                 all,
+                modules,
                 out,
                 strict,
                 lenient,
                 sign_key,
                 project_root,
-            } => cmd_modules_build(
-                target,
-                all,
-                &out,
-                // `--lenient` is the implicit default when neither is set.
-                strict && !lenient,
-                sign_key.as_deref(),
-                project_root.as_deref(),
-                verbose,
-            ),
+            } => modules_build_targets(target, all).and_then(|selector| {
+                cmd_modules_build(
+                    selector,
+                    modules,
+                    &out,
+                    // `--lenient` is the implicit default when neither is set.
+                    strict && !lenient,
+                    sign_key.as_deref(),
+                    project_root.as_deref(),
+                    verbose,
+                )
+            }),
             ModulesAction::Clean { out } => cmd_modules_clean(&out),
             ModulesAction::List { project_root, json } => {
                 cmd_modules_list(project_root.as_deref(), json)

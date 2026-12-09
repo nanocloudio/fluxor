@@ -5,7 +5,9 @@
 //! otherwise serve itself (`host_provider` is the record that names it). It
 //! consumes and produces exactly the records of those ports, framed as their
 //! content types frame them, and answers exactly the ops of those contracts;
-//! the lane adds no ABI of its own. This module is the lane's contract: what
+//! the lane adds no ABI of its own. What it adds is control: the messages
+//! below, among them the provider's telemetry readings (`METRICS`), which
+//! the runtime emits as the instance's own. This module is the lane's contract: what
 //! every host implements, whatever its operating system gives it to do so. A
 //! host's *binding* chooses the mechanisms; the terms below are what each
 //! binding must provide.
@@ -86,6 +88,8 @@
 //! | `END` | `[entry:u8][dir:u8]` | either, to or from a provider that takes ends ([`wants::ENDS`]) | no more records on that ring: sent after its last record, so the ring's reader has the end once it has seen `END` and then found the ring empty |
 //! | `SETTLE` | — | provider that takes ends | end each of its inputs as soon as the runtime's side of it is empty, without waiting for its producers |
 //! | `EXIT` | `[status:i32]` | provider that takes ends | the run is over with `status`; the runtime accepts it from the run's terminal alone |
+//! | `METRICS` | — | runtime, to a provider that reports metrics ([`wants::METRICS`]) | report your readings now; sent only while something collects telemetry, at most one unanswered |
+//! | `METRICS` | `[n:u8][(id:u16, kind:u8, value:u64) × n]` | that provider, once per ask | its scalar readings ([`metrics`]): instrument id, `METRIC_*` kind and value, each emitted by the runtime as a metric record of the instance the provider serves; one not asked for is a protocol error |
 //!
 //! A table entry is `[ct_len:u8][content_type][framing:u8][len_off:u8]
 //! [len_width:u8][len_add:u32][max_record:u32][dirs:u8]` (`channel_table`).
@@ -132,6 +136,7 @@ pub const END: u8 = 14;
 pub const SETTLE: u8 = 15;
 pub const EXIT: u8 = 16;
 pub const READY: u8 = 17;
+pub const METRICS: u8 = 18;
 
 /// `HELLO`'s magic.
 pub const HELLO_MAGIC: [u8; 4] = *b"FXLN";
@@ -159,6 +164,93 @@ pub mod wants {
     pub const LANES: u8 = 1 << 0;
     /// Ends of rings and the run's exit (`END`, `SETTLE`, `EXIT`).
     pub const ENDS: u8 = 1 << 2;
+    /// Telemetry readings, asked for and answered (`METRICS`).
+    pub const METRICS: u8 = 1 << 3;
+}
+
+/// A provider's `METRICS` answer: `[METRICS][n:u8]` and `n` readings of
+/// [`metrics::READING`] bytes, `(id:u16, kind:u8, value:u64)`.
+pub mod metrics {
+    use super::METRICS;
+
+    /// Bytes of one reading.
+    pub const READING: usize = 11;
+    /// Most readings one answer carries.
+    pub const MAX: usize = 64;
+    /// Bytes of an answer of `MAX` readings.
+    pub const ANSWER_MAX: usize = 2 + MAX * READING;
+
+    /// One reading: an instrument's id, its `METRIC_*` kind, its value.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Reading {
+        pub id: u16,
+        pub kind: u8,
+        pub value: u64,
+    }
+
+    /// The asking message.
+    pub const ASK: [u8; 1] = [METRICS];
+
+    /// Write the answer carrying `readings` to `out`; its length, or
+    /// `None` when there are more than [`MAX`] or `out` is short.
+    pub fn encode(readings: &[Reading], out: &mut [u8]) -> Option<usize> {
+        let n = readings.len();
+        let len = 2 + n * READING;
+        if n > MAX || out.len() < len {
+            return None;
+        }
+        *out.get_mut(0)? = METRICS;
+        *out.get_mut(1)? = n as u8;
+        let mut at = 2;
+        for r in readings {
+            let bytes =
+                r.id.to_le_bytes()
+                    .into_iter()
+                    .chain([r.kind])
+                    .chain(r.value.to_le_bytes());
+            for (k, b) in bytes.enumerate() {
+                *out.get_mut(at + k)? = b;
+            }
+            at += READING;
+        }
+        Some(len)
+    }
+
+    /// The readings of answer `p`, or `None` when `p` is not one whole
+    /// answer.
+    pub fn parse(p: &[u8]) -> Option<Readings<'_>> {
+        let (&kind, rest) = p.split_first()?;
+        let (&n, body) = rest.split_first()?;
+        let n = usize::from(n);
+        if kind != METRICS || n > MAX || body.len() != n * READING {
+            return None;
+        }
+        Some(Readings { body })
+    }
+
+    /// The readings of one answer, in order.
+    #[derive(Clone, Debug)]
+    pub struct Readings<'a> {
+        body: &'a [u8],
+    }
+
+    impl Iterator for Readings<'_> {
+        type Item = Reading;
+
+        fn next(&mut self) -> Option<Reading> {
+            let r = self.body.get(..READING)?;
+            self.body = self.body.get(READING..).unwrap_or(&[]);
+            let mut value = [0u8; 8];
+            for (k, b) in value.iter_mut().enumerate() {
+                *b = *r.get(3 + k)?;
+            }
+            Some(Reading {
+                id: u16::from_le_bytes([*r.first()?, *r.get(1)?]),
+                kind: *r.get(2)?,
+                value: u64::from_le_bytes(value),
+            })
+        }
+    }
 }
 
 /// `LANE` ops.

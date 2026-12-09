@@ -65,8 +65,8 @@ deferred_ready = true
 #
 # Two builds. The default, `panel`, draws every operation that needs no
 # buffer of the band: TRANSFORM, ALPHA, PAINT (linear, radial and sweep
-# gradients and patterns, up to 16 stops), PALETTE, dashed strokes and
-# shadows, straight into the band. `full` also draws groups
+# gradients and patterns, up to 16 stops), PALETTE, dashed strokes,
+# shadows and arc bands, straight into the band. `full` also draws groups
 # (LAYER_BEGIN/LAYER_END), masks and clip paths, through `layer_depth`
 # group buffers (four bytes a pixel), `mask_depth` mask buffers and
 # `clip_paths` clip-path masks (a byte a pixel each) of the band, each
@@ -74,6 +74,10 @@ deferred_ready = true
 # non-zero and `band_rows × width` above that is refused, naming the
 # buffer. At its defaults (1, 1, 1) `full` takes 30,720 + 7,680 + 7,680 =
 # 46,080 bytes more heap; deeper values are for a board with the memory.
+# With `filter_results` above 0 `full` draws FILTER too: every level of
+# those buffers is then the band widened by `filter_reach` on every side,
+# and the growth, the program and the filter images come from
+# `filter_bytes`.
 # In both the PAINT slots and the SAVE stack are the instance state's.
 #
 # `dither = 1` ordered-dithers each band at the RGB565 conversion (4 × 4
@@ -116,11 +120,14 @@ deferred_ready = true
 # | 25  | status_s        | u8   | 0       | Seconds between `[st7701s] measured_mhz=… refreshes=… underruns=…` log lines; 0 for none. |
 # | 26-29 | pack0 … pack3 | str  | unset   | An asset RES_REF records may name: a `GPK1` glyph pack, one strike, a path or a path pack. |
 # | 30  | cache_bytes     | u32  | 0       | The band cache: 0 for none, else at least four bytes a band. |
-# | 31  | path_bytes      | u32  | 7680    | Cells paths are drawn through, four bytes a pixel: at least one row of `width`. A path is drawn as many rows at a time as fit at the columns it reaches. |
+# | 31  | path_bytes      | u32  | 7680    | Cells paths are drawn through, four bytes a pixel: at least one row of `width` and 129 cells (516 bytes), the fewest a stroke is drawn through. A path is drawn as many rows at a time as fit at the columns it reaches. |
 # | 32  | layer_depth     | u8   | 1       | `full` only: groups open at once, at most 4 (the `layer_depth` fact); a group buffer of the band each. |
 # | 33  | mask_depth      | u8   | 1       | `full` only: masks live at once, at most `layer_depth` (the `mask_depth` fact); a mask buffer of the band each. |
 # | 34  | clip_paths      | u8   | 1       | `full` only: clip paths live at once (the `clip_paths` fact); a clip-path mask of the band each. |
 # | 35  | dither          | u8   | 0       | 1: bands are ordered-dithered at the RGB565 conversion. |
+# | 36  | filter_reach    | u16  | 0       | `full` only: the farthest a filter program reads, whole pixels, at most 1024 (the `filter_reach` fact). |
+# | 37  | filter_results  | u8   | 0       | `full` only: result slots a filter program writes, at most 8 (the `filter_results` fact); 0 admits no filter. |
+# | 38  | filter_bytes    | u32  | 0       | `full` only: the heap filters take, which the instance names when short: the program (4,096), `filter_results` + 2 images of `band_rows × width` widened by `filter_reach` on every side (four bytes a pixel), and each group, mask and clip-path level's growth to that widened band. |
 
 [[params]]
 name = "pack0"
@@ -138,31 +145,45 @@ asset = true
 name = "pack3"
 asset = true
 
-# `panel` (the default) draws what needs no buffer of the band; `full`
-# draws every operation. Its three buffer params are counted here: each
-# level is 16 rows of 480 pixels (the `ring_rows × 960` shape: the term
-# is per level at the widest panel and the default band), so a group
-# buffer is 7,680 × 4 = 30,720 bytes, a mask buffer and a clip-path mask
-# 7,680 × 1 = 7,680. At the defaults 30,720 + 7,680 + 7,680 = 46,080.
+# Each Amendment C operation is a feature of the module's own, named as
+# the op (`transform` … `clip_path`), and a build carries code for its
+# features' operations alone. `panel` (the default) draws what needs no
+# buffer of the band; `basic` the operations of the first contract alone;
+# `full` draws every operation. Its buffer params are counted here.
+# `filter_bytes` counts one byte each. For the other three, each level is
+# 16 rows of 480 pixels (the `ring_rows × 960` shape: the term is per
+# level at the widest panel and the default band), so a group buffer is
+# 7,680 × 4 = 30,720 bytes, a mask buffer and a clip-path mask 7,680 × 1
+# = 7,680. At the defaults 30,720 + 7,680 + 7,680 = 46,080.
 [[variant]]
 name = "panel"
-features = []
+features = ["transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "palette", "filter_area"]
 default = true
 
 [[variant]]
+name = "basic"
+features = []
+[variant.ports.draw.facts]
+ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture"]
+gradient_stops = 0
+
+[[variant]]
 name = "full"
-features = ["buffers"]
+features = ["transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "palette", "filter_area", "layer", "mask", "clip_path", "filter"]
 [variant.capacities]
 heap_per_param = { params = [
     { tag = 32, default = 1, bytes_each = 30720 },
     { tag = 33, default = 1, bytes_each = 7680 },
     { tag = 34, default = 1, bytes_each = 7680 },
+    { tag = 38, default = 0, bytes_each = 1 },
 ] }
 [variant.ports.draw.facts]
-ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "layer", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "clip_path", "dash", "shadow", "mask", "palette"]
+ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "layer", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "clip_path", "dash", "shadow", "arc_band", "mask", "palette", "filter_area", "filter"]
 layer_depth = { param = "layer_depth" }
 mask_depth = { param = "mask_depth" }
 clip_paths = { param = "clip_paths" }
+filter_reach = { param = "filter_reach" }
+filter_results = { param = "filter_results" }
 
 [[ports]]
 name = "draw"
@@ -173,7 +194,7 @@ required = false
 # when the picture changes, not once a refresh.
 rate_class_default = "transaction"
 [ports.facts]
-ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "palette"]
+ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "palette", "filter_area"]
 gradient_stops = 16
 pixmap_formats = ["rgba8", "rgb565"]
 glyph_formats = ["a1", "a8", "picture", "rgba8"]

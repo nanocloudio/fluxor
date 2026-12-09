@@ -43,6 +43,10 @@ pub const MAX_PARAM_NAME_BYTES: usize = 64;
 /// Most values one string parameter's `values:` enumeration lists.
 pub const MAX_PARAM_VALUES: usize = 64;
 
+/// Most files one list parameter takes. A list names the files one build
+/// step repeats over (one asset each), and each element is a build.
+pub const MAX_LIST_ITEMS: usize = 16;
+
 /// The placeholder opener: `${param:<name>}`.
 const PLACEHOLDER: &str = "${param:";
 
@@ -59,6 +63,13 @@ const PLACEHOLDER: &str = "${param:";
 /// anything is built when the file is not there. It has no default: the
 /// file is the consumer's, not the package's. Its example names a sample
 /// relative to the source manifest, which the checks build with.
+///
+/// A file param declared `list: true` takes any number of files, at most
+/// [`MAX_LIST_ITEMS`], each held to a file's rules. Its value renders as a
+/// sequence of absolute paths, and a graph names it only as the whole
+/// `from:` of a build step in `assets:`, which builds one asset per file.
+/// An optional list is empty when none is given; a required one takes at
+/// least one file and declares an example list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ParamType {
@@ -86,14 +97,25 @@ pub enum ParamValue {
     Boolean(bool),
     Integer(i64),
     String(String),
+    /// A list parameter's values, in order.
+    List(Vec<String>),
 }
 
 impl ParamValue {
+    /// The type of the value, or of each element of a list.
     pub fn ty(&self) -> ParamType {
         match self {
             ParamValue::Boolean(_) => ParamType::Boolean,
             ParamValue::Integer(_) => ParamType::Integer,
-            ParamValue::String(_) => ParamType::String,
+            ParamValue::String(_) | ParamValue::List(_) => ParamType::String,
+        }
+    }
+
+    /// How a message names its type.
+    fn label(&self) -> &'static str {
+        match self {
+            ParamValue::List(_) => "a list",
+            v => v.ty().label(),
         }
     }
 
@@ -107,6 +129,12 @@ impl ParamValue {
             ParamValue::Boolean(b) => serde_yaml::Value::Bool(*b),
             ParamValue::Integer(i) => serde_yaml::Value::Number((*i).into()),
             ParamValue::String(s) => serde_yaml::Value::String(s.clone()),
+            ParamValue::List(items) => serde_yaml::Value::Sequence(
+                items
+                    .iter()
+                    .map(|s| serde_yaml::Value::String(s.clone()))
+                    .collect(),
+            ),
         }
     }
 }
@@ -117,10 +145,15 @@ impl ParamValue {
 pub struct ParamSpec {
     #[serde(rename = "type")]
     pub ty: ParamType,
+    /// A list of files rather than one ([`ParamType`]). Only a file is a
+    /// list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub list: bool,
     #[serde(default)]
     pub required: bool,
     /// The value an optional parameter takes when none is given. Required
-    /// for an optional parameter, refused on a required one.
+    /// for an optional parameter, refused on a required one. An optional
+    /// list declares none: it is empty when none is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<ParamValue>,
     /// Integer bounds, inclusive.
@@ -150,6 +183,8 @@ pub struct ParamSpec {
 struct ParamSource {
     #[serde(rename = "type")]
     ty: ParamType,
+    #[serde(default)]
+    list: bool,
     #[serde(default)]
     required: bool,
     default: Option<toml::Value>,
@@ -198,6 +233,38 @@ pub(crate) fn typed_toml(what: &str, ty: ParamType, v: &toml::Value) -> Result<P
     }
 }
 
+/// A TOML value as a declaration's type: for a list, an array whose every
+/// element is the element type.
+pub(crate) fn typed_toml_spec(
+    what: &str,
+    spec: &ParamSpec,
+    v: &toml::Value,
+) -> Result<ParamValue, String> {
+    if !spec.list {
+        return typed_toml(what, spec.ty, v);
+    }
+    let toml::Value::Array(items) = v else {
+        return Err(format!(
+            "{what} must be a list of {}s, got {}",
+            spec.ty.label().trim_start_matches("a "),
+            toml_type_word(v)
+        ));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        match typed_toml(&format!("{what}[{i}]"), spec.ty, item)? {
+            ParamValue::String(s) => out.push(s),
+            other => {
+                return Err(format!(
+                    "{what}[{i}] must be a string, got {}",
+                    other.label()
+                ))
+            }
+        }
+    }
+    Ok(ParamValue::List(out))
+}
+
 /// The key a graph, stack or package graph declares its params under.
 pub const PARAMS_KEY: &str = "params";
 
@@ -226,32 +293,72 @@ pub fn parse_params(v: &serde_yaml::Value) -> Result<BTreeMap<String, ParamSpec>
             .clone()
             .try_into()
             .map_err(|e| format!("params.{name}: {e}"))?;
+        let mut spec = ParamSpec {
+            ty: src.ty,
+            list: src.list,
+            required: src.required,
+            default: None,
+            min: src.min,
+            max: src.max,
+            values: src.values.clone(),
+            description: src.description.clone(),
+            example: None,
+        };
         let typed = |field: &str, v: &Option<toml::Value>| -> Result<Option<ParamValue>, String> {
             v.as_ref()
-                .map(|v| typed_toml(&format!("params.{name}.{field}"), src.ty, v))
+                .map(|v| typed_toml_spec(&format!("params.{name}.{field}"), &spec, v))
                 .transpose()
         };
-        out.insert(
-            name.clone(),
-            ParamSpec {
-                ty: src.ty,
-                required: src.required,
-                default: typed("default", &src.default)?,
-                min: src.min,
-                max: src.max,
-                values: src.values.clone(),
-                description: src.description.clone(),
-                example: typed("example", &src.example)?,
-            },
-        );
+        let default = typed("default", &src.default)?;
+        let example = typed("example", &src.example)?;
+        spec.default = default;
+        spec.example = example;
+        out.insert(name.clone(), spec);
     }
     Ok(out)
 }
 
 /// A value against its parameter's declaration: type, integer bounds,
 /// string length, no NUL byte in a string, and a string inside its
-/// `values:` when it declares them.
+/// `values:` when it declares them. A list is held to [`MAX_LIST_ITEMS`]
+/// (and to at least one element when required), and each element to the
+/// element type's rules.
 pub(crate) fn check_value(name: &str, spec: &ParamSpec, v: &ParamValue) -> Result<(), String> {
+    match (spec.list, v) {
+        (true, ParamValue::List(items)) => {
+            if items.len() > MAX_LIST_ITEMS {
+                return Err(format!(
+                    "param '{name}' lists {} values; a list holds at most {MAX_LIST_ITEMS} \
+                     (MAX_LIST_ITEMS)",
+                    items.len()
+                ));
+            }
+            if spec.required && items.is_empty() {
+                return Err(format!(
+                    "param '{name}' is a required list and takes at least one value"
+                ));
+            }
+            let one = ParamSpec {
+                list: false,
+                ..spec.clone()
+            };
+            for item in items {
+                check_value(name, &one, &ParamValue::String(item.clone()))?;
+            }
+            return Ok(());
+        }
+        (true, other) => {
+            return Err(format!(
+                "param '{name}' is a list of {}s, got {}",
+                spec.ty.label().trim_start_matches("a "),
+                other.label()
+            ))
+        }
+        (false, ParamValue::List(_)) => {
+            return Err(format!("param '{name}' is {}, got a list", spec.ty.label()))
+        }
+        (false, _) => {}
+    }
     if !v.is(spec.ty) {
         return Err(format!(
             "param '{name}' is {}, got {}",
@@ -320,7 +427,13 @@ pub fn spec_errors(name: &str, spec: &ParamSpec, needs_default: bool) -> Vec<Str
             "param '{name}' is required and also declares a default; a required value has none"
         ));
     }
-    if needs_default && !spec.required && spec.default.is_none() {
+    if spec.list && spec.ty != ParamType::File {
+        errors.push(format!(
+            "param '{name}' is a list of {}s; a list is of files, one build step per file",
+            spec.ty.label().trim_start_matches("a ")
+        ));
+    }
+    if needs_default && !spec.list && !spec.required && spec.default.is_none() {
         errors.push(format!(
             "param '{name}' is optional but declares no default; an omitted value must still render"
         ));
@@ -404,7 +517,14 @@ pub fn check_values(
     let mut out = BTreeMap::new();
     let mut errors = Vec::new();
     for (name, spec) in params {
-        let Some(v) = spec.default.clone().or_else(|| spec.example.clone()) else {
+        // An optional list is empty by default; its example, when it
+        // declares one, is what a check builds, so the list is exercised.
+        let Some(v) = spec
+            .default
+            .clone()
+            .or_else(|| spec.example.clone())
+            .or_else(|| spec.list.then(|| ParamValue::List(Vec::new())))
+        else {
             continue;
         };
         let v = match (spec.ty, v) {
@@ -416,6 +536,16 @@ pub fn check_values(
                         continue;
                     }
                 }
+            }
+            (ParamType::File, ParamValue::List(items)) => {
+                let mut abs = Vec::with_capacity(items.len());
+                for p in items {
+                    match existing_file(name, &source_dir.join(&p)) {
+                        Ok(a) => abs.push(a),
+                        Err(e) => errors.push(format!("example: {e}")),
+                    }
+                }
+                ParamValue::List(abs)
             }
             (_, v) => v,
         };
@@ -585,6 +715,12 @@ pub fn render(
                                          {s:?}; a boolean may only stand alone as a whole value"
                                     ));
                                 }
+                                ParamValue::List(_) => {
+                                    return Err(format!(
+                                        "`{PLACEHOLDER}{name}}}` is a list inside other text in \
+                                         {s:?}; a list is the whole `from:` of a build step"
+                                    ));
+                                }
                             },
                         }
                     }
@@ -670,6 +806,82 @@ pub(crate) fn refuse_environment(doc: &serde_yaml::Value, what: &str) -> Result<
     ))
 }
 
+/// Where a graph names a list param: only as the whole `from:` of an
+/// `assets:` entry, which builds one asset per element. Anywhere else a list
+/// would make the graph's shape, or a module's value, a function of how many
+/// files a run gives. Returns every misplaced reference.
+fn list_placement(doc: &serde_yaml::Value, params: &BTreeMap<String, ParamSpec>) -> Vec<String> {
+    let is_list = |n: &str| params.get(n).is_some_and(|s| s.list);
+    fn walk(
+        v: &serde_yaml::Value,
+        at: &str,
+        is_list: &dyn Fn(&str) -> bool,
+        out: &mut Vec<String>,
+    ) {
+        match v {
+            serde_yaml::Value::String(s) => {
+                for p in split(s).unwrap_or_default() {
+                    if let Piece::Param(n) = p {
+                        if is_list(n) {
+                            out.push(format!(
+                                "{at}: `{PLACEHOLDER}{n}}}` is a list, which a graph names only \
+                                 as the whole `from:` of a build step in `assets:`"
+                            ));
+                        }
+                    }
+                }
+            }
+            serde_yaml::Value::Sequence(seq) => {
+                for (i, item) in seq.iter().enumerate() {
+                    walk(item, &format!("{at}[{i}]"), is_list, out);
+                }
+            }
+            serde_yaml::Value::Mapping(map) => {
+                for (k, item) in map {
+                    let key = k.as_str().unwrap_or("?");
+                    walk(item, &format!("{at}.{key}"), is_list, out);
+                }
+            }
+            serde_yaml::Value::Tagged(t) => walk(&t.value, at, is_list, out),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let Some(map) = doc.as_mapping() else {
+        return out;
+    };
+    for (k, v) in map {
+        let key = k.as_str().unwrap_or("?");
+        if key != "assets" {
+            walk(v, key, &is_list, &mut out);
+            continue;
+        }
+        let Some(entries) = v.as_sequence() else {
+            walk(v, key, &is_list, &mut out);
+            continue;
+        };
+        for (i, entry) in entries.iter().enumerate() {
+            let at = format!("assets[{i}]");
+            let Some(fields) = entry.as_mapping() else {
+                walk(entry, &at, &is_list, &mut out);
+                continue;
+            };
+            for (fk, fv) in fields {
+                let field = fk.as_str().unwrap_or("?");
+                let whole = fv.as_str().and_then(|s| match split(s).ok()?.as_slice() {
+                    [Piece::Param(n)] => Some(n.to_string()),
+                    _ => None,
+                });
+                if field == "from" && whole.is_some() {
+                    continue;
+                }
+                walk(fv, &format!("{at}.{field}"), &is_list, &mut out);
+            }
+        }
+    }
+    out
+}
+
 /// A parsed graph: its document without `params:`, and its checked schema.
 #[derive(Clone, Debug)]
 pub struct Graph {
@@ -696,6 +908,7 @@ pub fn parse_graph(text: &str) -> Result<Graph, String> {
         Ok(used) => errors.extend(check_references(&params, &used, "graph")),
         Err(e) => errors.push(e),
     }
+    errors.extend(list_placement(&doc, &params));
     if errors.is_empty() {
         Ok(Graph { doc, params })
     } else {
@@ -747,10 +960,18 @@ impl Values {
             } => {
                 let mut file = file.clone();
                 if let Some(dir) = file_dir {
+                    let anchor = |v: &mut toml::Value| {
+                        if let toml::Value::String(p) = v {
+                            *p = dir.join(&*p).to_string_lossy().into_owned();
+                        }
+                    };
                     for (name, v) in file.iter_mut() {
-                        let is_file = params.get(name).is_some_and(|s| s.ty == ParamType::File);
-                        if let (true, toml::Value::String(p)) = (is_file, &*v) {
-                            *v = toml::Value::String(dir.join(p).to_string_lossy().into_owned());
+                        if !params.get(name).is_some_and(|s| s.ty == ParamType::File) {
+                            continue;
+                        }
+                        match v {
+                            toml::Value::Array(items) => items.iter_mut().for_each(anchor),
+                            v => anchor(v),
                         }
                     }
                 }
@@ -805,7 +1026,8 @@ pub fn parse_flag(raw: &str) -> Result<(String, String), String> {
     Ok((name.to_string(), value.to_string()))
 }
 
-/// A `--params` values file: one flat TOML table of `name = value`.
+/// A `--params` values file: one flat TOML table of `name = value`, a list
+/// param's value an array.
 pub fn read_values_file(path: &Path) -> Result<BTreeMap<String, toml::Value>, String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("--params {}: {e}", path.display()))?;
@@ -813,7 +1035,7 @@ pub fn read_values_file(path: &Path) -> Result<BTreeMap<String, toml::Value>, St
         toml::from_str(&text).map_err(|e| format!("--params {}: {e}", path.display()))?;
     let mut out = BTreeMap::new();
     for (k, v) in table {
-        if matches!(v, toml::Value::Table(_) | toml::Value::Array(_)) {
+        if matches!(v, toml::Value::Table(_)) {
             return Err(format!(
                 "--params {}: '{k}' is {}; a values file is one flat table of name = value",
                 path.display(),
@@ -843,7 +1065,10 @@ fn typed_flag(name: &str, ty: ParamType, raw: &str) -> Result<ParamValue, String
 }
 
 /// The values one run uses: the `--params` file, overridden by `--param`
-/// flags, with defaults for the rest. Every refusal — an unknown name, a
+/// flags, with defaults for the rest. A list param takes its flag once per
+/// element, in order (`--param font=a --param font=b`); flags for it replace
+/// the file's array, and an optional list none gives is empty. Every
+/// refusal — an unknown name, a
 /// missing required value, a type or range error, a file that is not there,
 /// values given to a graph that declares no params — is collected and
 /// reported together. A file value becomes the file's absolute path; a
@@ -877,7 +1102,7 @@ pub fn resolve_values(
             ));
             continue;
         };
-        match typed_toml(&format!("--params '{name}'"), spec.ty, v)
+        match typed_toml_spec(&format!("--params '{name}'"), spec, v)
             .and_then(|pv| check_value(name, spec, &pv).map(|()| pv))
         {
             Ok(pv) => {
@@ -888,15 +1113,20 @@ pub fn resolve_values(
     }
 
     let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut lists: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (name, raw) in flags {
-        if !seen.insert(name) {
-            errors.push(format!("--param {name} is given more than once"));
-            continue;
-        }
         let Some(spec) = params.get(name) else {
             errors.push(format!("unknown param '{name}' (declared: {declared})"));
             continue;
         };
+        if spec.list {
+            lists.entry(name).or_default().push(raw.clone());
+            continue;
+        }
+        if !seen.insert(name) {
+            errors.push(format!("--param {name} is given more than once"));
+            continue;
+        }
         match typed_flag(name, spec.ty, raw)
             .and_then(|pv| check_value(name, spec, &pv).map(|()| pv))
         {
@@ -906,16 +1136,36 @@ pub fn resolve_values(
             Err(e) => errors.push(e),
         }
     }
+    for (name, items) in lists {
+        let pv = ParamValue::List(items);
+        match check_value(name, &params[name], &pv) {
+            Ok(()) => {
+                values.insert(name.to_string(), pv);
+            }
+            Err(e) => errors.push(e),
+        }
+    }
 
     for (name, spec) in params {
         if spec.ty == ParamType::File {
-            if let Some(ParamValue::String(p)) = values.get(name) {
-                match existing_file(name, Path::new(p)) {
+            match values.get(name) {
+                Some(ParamValue::String(p)) => match existing_file(name, Path::new(p)) {
                     Ok(abs) => {
                         values.insert(name.clone(), ParamValue::String(abs));
                     }
                     Err(e) => errors.push(e),
+                },
+                Some(ParamValue::List(items)) => {
+                    let mut abs = Vec::with_capacity(items.len());
+                    for p in items {
+                        match existing_file(name, Path::new(p)) {
+                            Ok(a) => abs.push(a),
+                            Err(e) => errors.push(e),
+                        }
+                    }
+                    values.insert(name.clone(), ParamValue::List(abs));
                 }
+                _ => {}
             }
         }
         if values.contains_key(name) {
@@ -924,6 +1174,9 @@ pub fn resolve_values(
         match &spec.default {
             Some(d) => {
                 values.insert(name.clone(), d.clone());
+            }
+            None if spec.list && !spec.required => {
+                values.insert(name.clone(), ParamValue::List(Vec::new()));
             }
             None => errors.push(format!(
                 "missing required param '{name}'{}",
@@ -1338,6 +1591,156 @@ verbose:
         let e = check_values(&p, &dir.join("elsewhere")).unwrap_err();
         assert!(e.contains("example: param 'ca'"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const LIST_SCHEMA: &str = "fonts: {type: file, list: true, example: [testdata/ca.pem]}\n";
+
+    #[test]
+    fn a_list_is_of_files_and_declares_no_default() {
+        let p = schema(LIST_SCHEMA).unwrap();
+        assert!(p["fonts"].list && !p["fonts"].required);
+        assert!(schema("fonts: {type: file, list: true}").is_ok());
+        let cases: &[(&str, &str)] = &[
+            (
+                "f: {type: string, list: true, example: [a]}",
+                "a list is of files",
+            ),
+            (
+                "f: {type: file, list: true, default: [a]}",
+                "is a file and declares a default",
+            ),
+            (
+                "f: {type: file, list: true, required: true, example: []}",
+                "takes at least one value",
+            ),
+            (
+                "f: {type: file, list: true, required: true}",
+                "declares no example",
+            ),
+            (
+                "f: {type: file, list: true, example: a}",
+                "must be a list of file paths, got a string",
+            ),
+            (
+                "f: {type: file, example: [a]}",
+                "must be a file path, got an array",
+            ),
+        ];
+        for (text, want) in cases {
+            let e = schema(text).unwrap_err();
+            assert!(e.contains(want), "{text}\n→ {e}\n(wanted {want:?})");
+        }
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(json.contains(r#""list":true"#), "{json}");
+        let back: BTreeMap<String, ParamSpec> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, p);
+        let one = schema(FILE_SCHEMA).unwrap();
+        assert!(!serde_json::to_string(&one).unwrap().contains("list"));
+    }
+
+    #[test]
+    fn a_list_takes_its_flag_once_per_file_and_is_empty_when_none_is_given() {
+        let flag = |s: &str| parse_flag(s).unwrap();
+        let dir = scratch_with_ca("list");
+        std::fs::write(dir.join("testdata/b.pem"), "pem").unwrap();
+        let a = dir.join("testdata/ca.pem").display().to_string();
+        let b = dir.join("testdata/b.pem").display().to_string();
+        let p = schema(LIST_SCHEMA).unwrap();
+
+        let v = resolve_values(&p, &BTreeMap::new(), &[]).unwrap();
+        assert_eq!(v["fonts"], ParamValue::List(Vec::new()));
+        let v = resolve_values(
+            &p,
+            &BTreeMap::new(),
+            &[flag(&format!("fonts={b}")), flag(&format!("fonts={a}"))],
+        )
+        .unwrap();
+        assert_eq!(v["fonts"], ParamValue::List(vec![b.clone(), a.clone()]));
+
+        // A values file gives an array; flags replace it.
+        let file: BTreeMap<String, toml::Value> = [(
+            "fonts".to_string(),
+            toml::Value::Array(vec![toml::Value::String(a.clone())]),
+        )]
+        .into();
+        let v = resolve_values(&p, &file, &[]).unwrap();
+        assert_eq!(v["fonts"], ParamValue::List(vec![a.clone()]));
+        let v = resolve_values(&p, &file, &[flag(&format!("fonts={b}"))]).unwrap();
+        assert_eq!(v["fonts"], ParamValue::List(vec![b.clone()]));
+
+        let e = resolve_values(
+            &p,
+            &BTreeMap::new(),
+            &[flag(&format!("fonts={a}")), flag("fonts=/nope/x.pem")],
+        )
+        .unwrap_err();
+        assert!(e.contains("param 'fonts'") && e.contains("x.pem"), "{e}");
+        let many: Vec<(String, String)> = (0..=MAX_LIST_ITEMS)
+            .map(|_| ("fonts".to_string(), a.clone()))
+            .collect();
+        let e = resolve_values(&p, &BTreeMap::new(), &many).unwrap_err();
+        assert!(e.contains("MAX_LIST_ITEMS"), "{e}");
+        let file: BTreeMap<String, toml::Value> =
+            [("fonts".to_string(), toml::Value::String(a.clone()))].into();
+        let e = resolve_values(&p, &file, &[]).unwrap_err();
+        assert!(e.contains("must be a list of file paths"), "{e}");
+
+        let required =
+            schema("fonts: {type: file, list: true, required: true, example: [x]}").unwrap();
+        let e = resolve_values(&required, &BTreeMap::new(), &[]).unwrap_err();
+        assert!(e.contains("missing required param 'fonts'"), "{e}");
+
+        // A check takes the example, each path beside the declaring document.
+        let v = check_values(&p, &dir).unwrap();
+        assert_eq!(v["fonts"], ParamValue::List(vec![a.clone()]));
+        let bare = schema("fonts: {type: file, list: true}").unwrap();
+        assert_eq!(
+            check_values(&bare, &dir).unwrap()["fonts"],
+            ParamValue::List(Vec::new())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_list_renders_only_as_the_whole_from_of_a_build_step() {
+        let template = "params:\n  fonts: {type: file, list: true}\nassets:\n  - { name: f.gpk, \
+                        build: \"@bake\", from: \"${param:fonts}\" }\nmodules:\n  - name: m\n";
+        let values: BTreeMap<String, ParamValue> = [(
+            "fonts".to_string(),
+            ParamValue::List(vec!["/a.ttf".into(), "/b.ttf".into()]),
+        )]
+        .into();
+        let text = render_graph_text(template, &values).unwrap();
+        let reread: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(
+            reread["assets"][0]["from"],
+            serde_yaml::from_str::<serde_yaml::Value>("[/a.ttf, /b.ttf]").unwrap()
+        );
+        for (misplaced, at) in [
+            ("modules:\n  - name: m\n    fonts: ${param:fonts}\n", "modules[0].fonts"),
+            (
+                "assets:\n  - { name: f, build: \"@b\", from: \"x/${param:fonts}\" }\n",
+                "assets[0].from",
+            ),
+            (
+                "assets:\n  - { name: f, build: \"@b\", from: a, params: { p: \"${param:fonts}\" } }\n",
+                "assets[0].params.p",
+            ),
+            ("assets:\n  - \"${param:fonts}\"\n", "assets[0]"),
+            (
+                "include:\n  - { stack: \"@s\", as: s, params: { f: \"${param:fonts}\" } }\n",
+                "include[0].params.f",
+            ),
+        ] {
+            let e = parse_graph(&format!(
+                "params:\n  fonts: {{type: file, list: true}}\n{misplaced}"
+            ))
+            .unwrap_err();
+            assert!(
+                e.contains(&format!("{at}: `${{param:fonts}}` is a list")),
+                "{misplaced}: {e}"
+            );
+        }
     }
 
     #[test]

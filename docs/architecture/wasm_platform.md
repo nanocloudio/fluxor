@@ -130,7 +130,14 @@ Source: `tools/src/wasm_bundle.rs`, blob placeholders in
 `fluxor build config.yaml` for `target: wasm` emits one file, the wasm
 bundle (by default `target/wasm/wasm/<config>.wasm`, under the config's
 subdirectory when it has one; `-o` names another). It is self-contained:
-kernel + selected modules + config.
+kernel + selected modules + config. Beside it the build writes the same
+bundle gzipped, `<bundle>.gz` (`tools/src/deflate.rs`: deterministic, no
+time or name in the header), and a scenario's document root serves that
+one (`fluxor.wasm.gz`): `runtime.html` inflates a bundle that begins with
+gzip's magic through `DecompressionStream`, takes one a server already
+decoded as it is, and fetches the plain `fluxor.wasm` beside it where the
+browser has no `DecompressionStream`. A bundle so travels compressed
+whatever the server does.
 
 The kernel's Cargo build emits two placeholder blob structs as
 `#[no_mangle] pub static` data, each laid out as:

@@ -171,6 +171,12 @@ pub enum ClientEvent<'a> {
         next_cursor: u32,
         entries: &'a [u8],
     },
+    /// The sink's outcome for a surface this owner exported. The surface is
+    /// still this owner's to release.
+    SurfaceRetired {
+        surface: u64,
+        outcome: video_scanout::Outcome,
+    },
 }
 
 /// The producer's side of a GPU conversation.
@@ -922,6 +928,10 @@ impl GpuClient<'_> {
                     0,
                 )
             }
+
+            Outcome::SurfaceRetired {
+                surface, outcome, ..
+            } => (ClientEvent::SurfaceRetired { surface, outcome }, 0),
 
             Outcome::Accepted { .. } | Outcome::Surface { .. } => (ClientEvent::Quiet, 0),
         }

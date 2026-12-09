@@ -15,7 +15,8 @@ use super::round::Euclid;
 use fluxor_abi::contracts::video_draw::path::{Command, Header, Path};
 use fluxor_abi::contracts::video_draw::{
     unit_circle, Transform, CAP_ROUND, CAP_SQUARE, CURVE_SEGMENTS_MAX, JOIN_MITER, JOIN_ROUND,
-    MATRIX_MAX, MITER_MAX, MITER_MIN, PATH_COORD_MAX, PLACE_MAX, STROKE_WIDTH_MAX,
+    MATRIX_MAX, MITER_MAX, MITER_MIN, PATH_COORD_MAX, PLACE_MAX, STROKE_ROW_SEGMENTS,
+    STROKE_WIDTH_MAX,
 };
 
 /// A cell sum of a pixel covered once: twice its area in 1/4096 pixel.
@@ -158,38 +159,37 @@ impl<'c> Cells<'c> {
 
     /// Accumulate the segment from `p` to `q`, device fx.
     pub fn edge(&mut self, p: [i32; 2], q: [i32; 2]) {
-        if p[1] == q[1] {
+        if let Some(line) = Line::of(p, q) {
+            self.part(&line, i32::MIN, i32::MAX, line.sign);
+        }
+    }
+
+    /// Accumulate the part of `line` between heights `ylo` and `yhi`, fx,
+    /// counted `sign` (1 as a segment going down, -1 as one going up). Its
+    /// x at every row boundary is the whole line's, so the parts of one
+    /// row add as `edge` would give them, row by row.
+    fn part(&mut self, line: &Line, ylo: i32, yhi: i32, sign: i32) {
+        let ya = line.ya.max(ylo);
+        let yb = line.yb.min(yhi);
+        if yb <= ya {
             return;
         }
-        // Top endpoint first; a segment going up counts negative.
-        let (sign, [xa, ya], [xb, yb]) = if p[1] < q[1] { (1, p, q) } else { (-1, q, p) };
         // Rows are pixel rows of a surface: their fx fit 32 bits.
         if yb <= self.top * 64 || ya >= (self.top + self.rows) * 64 {
             return;
         }
         let first = (ya >> 6).max(self.top);
         let end = ((yb + 63) >> 6).min(self.top + self.rows);
-        let (dx, dy) = (i64::from(xb) - i64::from(xa), i64::from(yb) - i64::from(ya));
-        let small = dx.unsigned_abs() < 1 << 15 && dy < 1 << 16;
-        // x at row boundary `y`, anchored at the top endpoint.
-        let x_at = |y: i32| -> i32 {
-            if small {
-                let n = (y - ya) * dx as i32;
-                xa + floor_div32(n, dy as i32)
-            } else {
-                (i64::from(xa) + floor_div((i64::from(y) - i64::from(ya)) * dx, dy)) as i32
-            }
-        };
         // Each row boundary's x is computed once, for the rows on both
         // sides of it; at an endpoint the formula gives the endpoint.
         let mut ys = ya.max(first * 64);
-        let mut xs = x_at(ys);
+        let mut xs = line.x(ys);
         for r in first..end {
             let ye = yb.min(r * 64 + 64);
             if ye <= ys {
                 continue;
             }
-            let xe = x_at(ye);
+            let xe = line.x(ye);
             self.piece(r, xs, ys, xe, ye, sign);
             (xs, ys) = (xe, ye);
         }
@@ -294,6 +294,390 @@ impl<'c> Cells<'c> {
             *v = v.wrapping_add(128 * d);
         }
     }
+}
+
+/// A segment as the cells take it: top endpoint first, `sign` 1 when it
+/// goes down and -1 when it goes up.
+#[derive(Clone, Copy)]
+struct Line {
+    xa: i32,
+    ya: i32,
+    yb: i32,
+    dx: i64,
+    dy: i64,
+    small: bool,
+    sign: i32,
+}
+
+impl Line {
+    /// A placeholder: no segment.
+    const LEVEL: Line = Line {
+        xa: 0,
+        ya: 0,
+        yb: 0,
+        dx: 0,
+        dy: 1,
+        small: true,
+        sign: 0,
+    };
+
+    /// The segment from `p` to `q`; `None` when it is level (it leaves no
+    /// area).
+    fn of(p: [i32; 2], q: [i32; 2]) -> Option<Line> {
+        if p[1] == q[1] {
+            return None;
+        }
+        let (sign, [xa, ya], [xb, yb]) = if p[1] < q[1] { (1, p, q) } else { (-1, q, p) };
+        let (dx, dy) = (i64::from(xb) - i64::from(xa), i64::from(yb) - i64::from(ya));
+        Some(Line {
+            xa,
+            ya,
+            yb,
+            dx,
+            dy,
+            small: dx.unsigned_abs() < 1 << 15 && dy < 1 << 16,
+            sign,
+        })
+    }
+
+    /// x at height `y`, anchored at the top endpoint.
+    #[inline(always)]
+    fn x(&self, y: i32) -> i32 {
+        if self.small {
+            let n = (y - self.ya) * self.dx as i32;
+            self.xa + floor_div32(n, self.dy as i32)
+        } else {
+            (i64::from(self.xa) + floor_div((i64::from(y) - i64::from(self.ya)) * self.dx, self.dy))
+                as i32
+        }
+    }
+}
+
+/// Where a stroke's outline goes: the cells, or a list kept for its union.
+pub trait Edges {
+    /// The outline goes from `p` to `q`, device fx.
+    fn edge(&mut self, p: [i32; 2], q: [i32; 2]);
+}
+
+impl Edges for Cells<'_> {
+    fn edge(&mut self, p: [i32; 2], q: [i32; 2]) {
+        Cells::edge(self, p, q);
+    }
+}
+
+/// An outline's segments that reach a span of heights, kept four `i32`
+/// each (`p`, then `q`) in a buffer, level ones left out; counted past
+/// what the buffer holds.
+pub struct EdgeList<'b> {
+    buf: &'b mut [i32],
+    len: usize,
+    ylo: i32,
+    yhi: i32,
+}
+
+impl<'b> EdgeList<'b> {
+    /// `i32`s a segment takes in the buffer, and in the order `union`
+    /// sorts by.
+    pub const EACH: usize = 4;
+
+    /// A list over `buf` of the segments reaching heights `ylo..yhi`, fx.
+    pub fn new(buf: &'b mut [i32], (ylo, yhi): (i32, i32)) -> Self {
+        EdgeList {
+            buf,
+            len: 0,
+            ylo,
+            yhi,
+        }
+    }
+
+    /// The segments given, kept or not.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether no segment was given.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The segments kept: all of them unless the buffer was short.
+    pub fn kept(&self) -> Option<&[i32]> {
+        self.buf.get(..self.len.checked_mul(Self::EACH)?)
+    }
+}
+
+impl Edges for EdgeList<'_> {
+    fn edge(&mut self, p: [i32; 2], q: [i32; 2]) {
+        if p[1] == q[1] || p[1].max(q[1]) <= self.ylo || p[1].min(q[1]) >= self.yhi {
+            return;
+        }
+        let at = self.len * Self::EACH;
+        if let Some(slot) = self.buf.get_mut(at..at + Self::EACH) {
+            slot.copy_from_slice(&[p[0], p[1], q[0], q[1]]);
+        }
+        self.len += 1;
+    }
+}
+
+/// The first height in `(lo, hi]` at which segments `a` and `b`, which
+/// both span `lo..=hi`, are in the other order than at `lo`: where they
+/// cross. `None` when they are in the same order at both ends, or touch
+/// at one. A function of the two segments alone.
+fn crossing(a: &Line, b: &Line) -> Option<i32> {
+    let lo = a.ya.max(b.ya);
+    let hi = a.yb.min(b.yb);
+    if hi <= lo {
+        return None;
+    }
+    let side = |y: i32| (a.x(y) - b.x(y)).signum();
+    let (s_lo, s_hi) = (side(lo), side(hi));
+    if s_lo == 0 || s_hi == 0 || s_lo == s_hi {
+        return None;
+    }
+    // The order at `lo` holds at `l`; `s_hi`'s holds at `h`.
+    let (mut l, mut h) = (lo, hi);
+    while h - l > 1 {
+        let m = l + (h - l) / 2;
+        if side(m) == s_hi {
+            h = m;
+        } else {
+            l = m;
+        }
+    }
+    Some(h)
+}
+
+/// The most segments a row the union sweeps holds.
+const ROW: usize = STROKE_ROW_SEGMENTS as usize;
+// A place in a row is a `u8`.
+const _: () = assert!(ROW <= 256);
+
+/// A row's segments, as the sweep takes them: in the outline's order, each
+/// decoded once.
+struct RowLines {
+    lines: [Line; ROW],
+    len: usize,
+}
+
+impl RowLines {
+    /// The segments of `edges` reaching heights `y0..y1`, or `None` when
+    /// more than `STROKE_ROW_SEGMENTS` do.
+    fn gather(edges: &[i32], (y0, y1): (i32, i32)) -> Option<RowLines> {
+        let mut row = RowLines {
+            lines: [Line::LEVEL; ROW],
+            len: 0,
+        };
+        for e in edges.chunks_exact(EdgeList::EACH) {
+            let (Some(&x0), Some(&p1), Some(&x1), Some(&q1)) =
+                (e.first(), e.get(1), e.get(2), e.get(3))
+            else {
+                continue;
+            };
+            let Some(l) = Line::of([x0, p1], [x1, q1]) else {
+                continue;
+            };
+            if l.ya < y1 && l.yb > y0 {
+                *row.lines.get_mut(row.len)? = l;
+                row.len += 1;
+            }
+        }
+        Some(row)
+    }
+
+    fn get(&self, j: usize) -> Option<&Line> {
+        self.lines.get(..self.len)?.get(j)
+    }
+}
+
+/// Sort `order[..k]`, places in `row`, by x at height `y`, ties by place:
+/// one order whatever the list's arrangement. Each segment's x is taken
+/// once.
+fn sort_at(row: &RowLines, order: &mut [u8; ROW], k: usize, y: i32) {
+    let mut keys = [0i32; ROW];
+    for (key, &j) in keys.iter_mut().zip(order.iter()).take(k) {
+        *key = row.get(usize::from(j)).map_or(i32::MAX, |l| l.x(y));
+    }
+    for j in 1..k {
+        let mut m = j;
+        while m > 0 {
+            let (Some(&a), Some(&b), Some(&ka), Some(&kb)) =
+                (order.get(m - 1), order.get(m), keys.get(m - 1), keys.get(m))
+            else {
+                break;
+            };
+            if ka < kb || (ka == kb && a < b) {
+                break;
+            }
+            order.swap(m - 1, m);
+            keys.swap(m - 1, m);
+            m -= 1;
+        }
+    }
+}
+
+/// The union of an outline whose pieces overlap, into `cells`: what a
+/// stroke covers counted once where its pieces lie on one another.
+///
+/// Each row of the cells is taken alone. Its height is cut into slabs at
+/// every segment end and every crossing of two segments inside it; within
+/// a slab the segments keep one order, and the winding number between
+/// them is constant. A segment across which the winding goes from zero to
+/// not, or back, bounds the union there, and is accumulated over the
+/// slab, down for the first and up for the second; any other lies inside
+/// and is left out. A row in which no segment lies inside, over a slab of
+/// some height, is accumulated as `edge` would: segment by segment, the
+/// same cells. Every cut is a function of the segments that reach the
+/// row, so any strip or band height gives the same pixels.
+///
+/// A segment bounding the union over consecutive slabs the same way is
+/// accumulated once over them all, so a segment that bounds it across a
+/// whole row is accumulated as `edge` would. A row more than
+/// `STROKE_ROW_SEGMENTS` segments reach is accumulated as `edge` would.
+///
+/// `edges` holds the outline's segments as `EdgeList` keeps them. A row
+/// takes them once, into the at most `STROKE_ROW_SEGMENTS` reaching it,
+/// and sweeps those alone.
+pub fn union(cells: &mut Cells<'_>, edges: &[i32]) {
+    for r in cells.top..cells.top + cells.rows {
+        let (y0, y1) = (r * 64, r * 64 + 64);
+        match RowLines::gather(edges, (y0, y1)) {
+            Some(row) if union_row(cells, &row, (y0, y1), false) => {
+                union_row(cells, &row, (y0, y1), true);
+            }
+            Some(row) => {
+                for j in 0..row.len {
+                    if let Some(l) = row.get(j) {
+                        cells.part(l, y0, y1, l.sign);
+                    }
+                }
+            }
+            None => {
+                for e in edges.chunks_exact(EdgeList::EACH) {
+                    let (Some(&x0), Some(&p1), Some(&x1), Some(&q1)) =
+                        (e.first(), e.get(1), e.get(2), e.get(3))
+                    else {
+                        continue;
+                    };
+                    if let Some(l) = Line::of([x0, p1], [x1, q1]) {
+                        cells.part(&l, y0, y1, l.sign);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// No bound open: `open`'s value for a segment not bounding the union.
+const SHUT: i32 = i32::MIN;
+
+/// Accumulate the open bound of the segment at place `j`, if any, up to
+/// height `y`, and shut it.
+fn shut(cells: &mut Cells<'_>, row: &RowLines, open: &mut [i32; ROW], j: usize, y: i32) {
+    let Some(slot) = open.get_mut(j) else {
+        return;
+    };
+    let was = core::mem::replace(slot, SHUT);
+    if was == SHUT {
+        return;
+    }
+    if let Some(l) = row.get(j) {
+        // The bound's top height, and its way: odd down, even up.
+        let sign = if was & 1 != 0 { 1 } else { -1 };
+        cells.part(l, was >> 1, y, sign);
+    }
+}
+
+/// Sweep the slabs of rows `y0..y1`: with `emit`, accumulate the union's
+/// bounds; without, only find whether a segment lies inside the union over
+/// a slab of some height, which is the answer either way. `open` holds,
+/// for each segment bounding the union from some slab on, that slab's top
+/// and the bound's way.
+fn union_row(cells: &mut Cells<'_>, row: &RowLines, (y0, y1): (i32, i32), emit: bool) -> bool {
+    let mut open = [SHUT; ROW];
+    let mut order = [0u8; ROW];
+    let mut overlap = false;
+    let mut cur = y0;
+    while cur < y1 {
+        // The segments across the slab's top, and its bottom: the nearest
+        // end of one below `cur`.
+        let mut next = y1;
+        let mut k = 0usize;
+        for j in 0..row.len {
+            let Some(l) = row.get(j) else {
+                continue;
+            };
+            if l.ya <= cur && l.yb > cur {
+                if let Some(slot) = order.get_mut(k) {
+                    *slot = j as u8;
+                    k += 1;
+                }
+                next = next.min(l.yb);
+            } else if l.ya > cur {
+                next = next.min(l.ya);
+            } else if emit {
+                // A bound whose segment ends here ends with it.
+                shut(cells, row, &mut open, j, cur);
+            }
+        }
+        if k == 0 {
+            cur = next;
+            continue;
+        }
+        // Neighbours at the top that change places cross: the first
+        // crossing ends the slab.
+        sort_at(row, &mut order, k, cur);
+        for j in 1..k {
+            let (Some(a), Some(b)) = (
+                order.get(j - 1).and_then(|&i| row.get(usize::from(i))),
+                order.get(j).and_then(|&i| row.get(usize::from(i))),
+            ) else {
+                continue;
+            };
+            if let Some(y) = crossing(a, b) {
+                if y > cur && y < next {
+                    next = y;
+                }
+            }
+        }
+        sort_at(row, &mut order, k, cur + (next - cur) / 2);
+        let mut w = 0i32;
+        for j in 0..k {
+            let Some(i) = order.get(j).map(|&i| usize::from(i)) else {
+                continue;
+            };
+            let Some(l) = row.get(i) else {
+                continue;
+            };
+            let before = w;
+            w += l.sign;
+            if (before == 0) == (w == 0) {
+                overlap = true;
+                if !emit {
+                    return true;
+                }
+                shut(cells, row, &mut open, i, cur);
+            } else if emit {
+                // Down where the union starts, up where it ends.
+                let way = i32::from(w != 0);
+                let held = open.get(i).copied();
+                if held.is_some_and(|h| h != SHUT && h & 1 != way) {
+                    shut(cells, row, &mut open, i, cur);
+                }
+                if let Some(slot) = open.get_mut(i) {
+                    if *slot == SHUT {
+                        *slot = (cur << 1) | way;
+                    }
+                }
+            }
+        }
+        cur = next;
+    }
+    if emit {
+        for j in 0..row.len {
+            shut(cells, row, &mut open, j, y1);
+        }
+    }
+    overlap
 }
 
 /// A pixel's coverage, `0..=255`, from the running sum of its row's cells.
@@ -584,7 +968,9 @@ fn back(p: [i32; 2], o: [i32; 2]) -> [i32; 2] {
 /// The unit direction, in the path's coordinates, of device segment `p →
 /// q` placed by `place`: the segment through the adjugate of the linear
 /// part (negated for a negative determinant), reduced below 2^15, scaled
-/// to 2^14. `None` for a segment of no length.
+/// to 2^14. `None` for a segment of no length. Every step rounds alike
+/// either side of zero, so `q → p` is exactly the negation: a path traced
+/// backwards has the same outline.
 fn direction(place: &Place, p: [i32; 2], q: [i32; 2]) -> Option<Unit> {
     let (dx, dy) = (
         i64::from(q[0]) - i64::from(p[0]),
@@ -596,7 +982,7 @@ fn direction(place: &Place, p: [i32; 2], q: [i32; 2]) -> Option<Unit> {
         v = neg(v);
     }
     while v[0].abs() >= 1 << 15 || v[1].abs() >= 1 << 15 {
-        v = [v[0] >> 1, v[1] >> 1];
+        v = [v[0] / 2, v[1] / 2];
     }
     // Each part is below 2^15: the squares, the root and the products
     // with 2^14 fit 32 bits.
@@ -605,7 +991,7 @@ fn direction(place: &Place, p: [i32; 2], q: [i32; 2]) -> Option<Unit> {
     if len == 0 {
         return None;
     }
-    let unit = |c: i32| floor_div32(2 * c * UNIT as i32 + len, 2 * len);
+    let unit = |c: i32| c.signum() * floor_div32(2 * c.abs() * UNIT as i32 + len, 2 * len);
     Some([i64::from(unit(x)), i64::from(unit(y))])
 }
 
@@ -653,13 +1039,16 @@ impl Pen {
         })
     }
 
-    /// The device offset of pen offset `k` (2^14 units of half the width).
+    /// The device offset of pen offset `k` (2^14 units of half the width),
+    /// rounded to nearest with halves away from zero: `-k` is exactly the
+    /// negation.
     fn offset(&self, k: Unit) -> [i32; 2] {
         let pl = &self.place;
         let w = self.width;
+        let round = |v: i64| (v.signum() * ((v.abs() + (1 << 30)) >> 31)) as i32;
         [
-            (((pl.a * k[0] + pl.c * k[1]) * w + (1 << 30)) >> 31) as i32,
-            (((pl.b * k[0] + pl.d * k[1]) * w + (1 << 30)) >> 31) as i32,
+            round((pl.a * k[0] + pl.c * k[1]) * w),
+            round((pl.b * k[0] + pl.d * k[1]) * w),
         ]
     }
 
@@ -669,12 +1058,13 @@ impl Pen {
     }
 }
 
-/// A stroke: the outline of each subpath into the cells. Geometry about a
+/// A stroke: the outline of each subpath into the cells, or into a list
+/// for its union (`union`). Geometry about a
 /// vertex outside the strip's rows (widened by the pen's reach), and a
 /// segment both of whose ends are outside on one side, is left out: none
 /// of it reaches the strip.
-pub struct Stroke<'a, 'c> {
-    cells: &'a mut Cells<'c>,
+pub struct Stroke<'a, E: Edges> {
+    cells: &'a mut E,
     pen: &'a Pen,
     /// The rows, fx, outside which geometry is left out.
     rows: (i32, i32),
@@ -692,10 +1082,10 @@ pub struct Stroke<'a, 'c> {
     open: bool,
 }
 
-impl<'a, 'c> Stroke<'a, 'c> {
+impl<'a, E: Edges> Stroke<'a, E> {
     /// A stroke into `cells`, leaving out geometry about points above
     /// `rows.0` or below `rows.1` (device fx).
-    pub fn new(cells: &'a mut Cells<'c>, pen: &'a Pen, rows: (i32, i32)) -> Self {
+    pub fn new(cells: &'a mut E, pen: &'a Pen, rows: (i32, i32)) -> Self {
         Stroke {
             cells,
             pen,
@@ -869,7 +1259,7 @@ impl<'a, 'c> Stroke<'a, 'c> {
     }
 }
 
-impl Outline for Stroke<'_, '_> {
+impl<E: Edges> Outline for Stroke<'_, E> {
     fn start(&mut self, p: [i32; 2]) {
         self.reset();
         self.start = p;

@@ -24,6 +24,16 @@
 //! makes the hand-off expressible; it does not merge the surfaces'
 //! capabilities or oblige either to own a swapchain.
 //!
+//! ## Presentation
+//!
+//! Wired to a `display.scanout` sink — `scanout` out, `scanout_outcomes` in —
+//! the provider presents: an export's fence waits on the render, and once it
+//! is ready the frame record goes out on `scanout` and its lease is lodged
+//! with the page device, where the sink resolves it to the texture it copies
+//! from. The sink's outcome comes back on `scanout_outcomes`; the core's
+//! broker returns it to the producer and only then lets the storage go.
+//! Unwired, nothing is advertised and an export is refused at admission.
+//!
 //! ## Asynchrony
 //!
 //! Nothing here blocks. Adapter acquisition, pipeline compilation, submission
@@ -136,6 +146,11 @@ extern "C" {
     /// Destroy the page device and advance the epoch. 0, or <0 with no device.
     fn host_gpu_service_reset() -> i32;
     fn host_gpu_service_epoch() -> u32;
+    /// Lodge a forwarded frame's lease with the page device: the sink
+    /// resolves it to `resource` at byte `offset`.
+    fn host_gpu_service_lease(lease_lo: u32, lease_hi: u32, resource: u32, offset: u32) -> i32;
+    /// Forget a lease once its outcome has come back.
+    fn host_gpu_service_lease_end(lease_lo: u32, lease_hi: u32) -> i32;
 }
 
 /// What a fence is waiting on in the backend.
@@ -149,12 +164,27 @@ enum Await {
     Ticket,
     /// A readback: the resource, its offset and the byte count still owed.
     Readback(u16, u64, u32),
+    /// A surface export, by surface slot: forwarded once its fence is ready.
+    Export(u16),
 }
 
 #[repr(C)]
 pub(crate) struct GpuComputeState {
     in_chan: i32,
     out_chan: i32,
+    /// The sink's frames out and its outcomes back; `-1` when unwired.
+    scan_out: i32,
+    scan_in: i32,
+    /// The frame record being written to `scan_out`, and how much of it has
+    /// gone. One at a time: the next ready export waits for the channel.
+    scan_frame: [u8; gw::video_scanout::FRAME_LEN],
+    scan_sent: u8,
+    scan_pending: bool,
+    /// An outcome record arriving from `scan_in`, and its bytes so far.
+    scan_outcome: [u8; gw::video_scanout::OUTCOME_LEN],
+    scan_got: u8,
+    /// When the device's metrics were last emitted.
+    last_observe_ms: u64,
     live: bool,
     unavailable: bool,
     /// The backend's device epoch when this provider last looked. A change
@@ -254,7 +284,12 @@ const _: () = assert!(CMD_BUF >= gw::MAX_RECORD);
 ///
 /// # Safety
 /// Runs once, from the constructor, before any step.
-unsafe fn alloc_state(in_chan: i32, out_chan: i32) -> *mut GpuComputeState {
+unsafe fn alloc_state(
+    in_chan: i32,
+    out_chan: i32,
+    scan_out: i32,
+    scan_in: i32,
+) -> *mut GpuComputeState {
     let table = sys();
     let raw =
         (table.heap_alloc)(core::mem::size_of::<GpuComputeState>() as u32) as *mut GpuComputeState;
@@ -344,6 +379,14 @@ unsafe fn alloc_state(in_chan: i32, out_chan: i32) -> *mut GpuComputeState {
         GpuComputeState {
             in_chan,
             out_chan,
+            scan_out,
+            scan_in,
+            scan_frame: [0; gw::video_scanout::FRAME_LEN],
+            scan_sent: 0,
+            scan_pending: false,
+            scan_outcome: [0; gw::video_scanout::OUTCOME_LEN],
+            scan_got: 0,
+            last_observe_ms: 0,
             live: false,
             unavailable: false,
             backend_epoch: 0,
@@ -397,7 +440,36 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::Continue;
         }
         step(st);
+        emit_telemetry(st);
         StepReturn::Continue
+    }
+}
+
+/// How often the device's metrics are emitted.
+const OBSERVE_INTERVAL_MS: u64 = 5_000;
+
+/// Emit the device's metrics (`gw::GPU_METRICS`, in `[observability].metrics`
+/// order) on a wall-clock cadence, when something is collecting.
+///
+/// # Safety
+/// Called from the step.
+unsafe fn emit_telemetry(st: &mut GpuComputeState) {
+    let sys = sys();
+    let now = dev_millis(sys);
+    if now.wrapping_sub(st.last_observe_ms) < OBSERVE_INTERVAL_MS {
+        return;
+    }
+    st.last_observe_ms = now;
+    if !dev_telemetry_enabled(sys) {
+        return;
+    }
+    let me = dev_self_index(sys);
+    if me < 0 {
+        return;
+    }
+    let t = dev_micros(sys);
+    for (id, (kind, value)) in st.saved.metrics().into_iter().enumerate() {
+        dev_telemetry_metric(sys, -1, me as u16, t, kind, id as u16, value);
     }
 }
 
@@ -455,6 +527,13 @@ unsafe fn acquire(st: &mut GpuComputeState) -> bool {
         return false;
     }
     st.limits = encode::limits_from(&facts, LIST_BYTES as u32);
+    // Presenting is a fact of the composition, not of the adapter: only a
+    // provider wired to a sink both ways can hand a frame on and take back
+    // what became of it. The page's sink copies on the shared device.
+    if st.scan_out >= 0 && st.scan_in >= 0 {
+        st.limits.features |= gw::FEATURE_PRESENT_HANDOFF;
+        st.limits.present_transfer = gw::video_scanout::TRANSFER_DEVICE_COPY;
+    }
     st.backend_epoch = host_gpu_service_epoch();
     st.live = true;
     true
@@ -565,8 +644,25 @@ unsafe fn step(st: &mut GpuComputeState) {
         },
     );
 
+    take_scanout_outcomes(st, &mut dev);
+    flush_scanout(st);
+
     dev.advance();
-    while let Some(fence) = dev.next_ready() {
+    for fence in 0..MAX_FENCES as u16 {
+        if dev.fence(fence).is_none_or(|f| f.state != gw::FENCE_READY) {
+            continue;
+        }
+        if let Await::Export(slot) = awaiting[fence as usize] {
+            // One frame in the channel at a time; this one stays ready until
+            // the last has gone.
+            if st.scan_pending {
+                continue;
+            }
+            dev.mark_running(fence);
+            awaiting[fence as usize] = Await::Idle;
+            forward(st, &mut dev, fence, slot);
+            continue;
+        }
         dev.mark_running(fence);
         let op = dev.fence(fence).map_or(0, |f| f.op);
         if op == gw::OP_DRAIN {
@@ -595,6 +691,7 @@ unsafe fn step(st: &mut GpuComputeState) {
         }
     }
 
+    flush_scanout(st);
     poll_backend(&mut dev, awaiting, rb_buf);
     gw::flush_outcomes(&mut dev, out_buf, &mut st.out, &mut write);
     // Saved last: draining is what advances the ring's cursor, and a save
@@ -610,6 +707,17 @@ unsafe fn poll_backend(dev: &mut gw::GpuDevice<'_>, awaiting: &mut [Await], rb: 
     for (slot, entry) in awaiting.iter_mut().enumerate() {
         match *entry {
             Await::Idle => {}
+
+            // Forwarded from the ready pass. A fence the core ended first —
+            // its render failed, or the epoch ended — owes nothing more here.
+            Await::Export(_) => {
+                if dev
+                    .fence(slot as u16)
+                    .is_none_or(|f| f.state == gw::FENCE_TERMINAL || f.state == gw::FENCE_FREE)
+                {
+                    *entry = Await::Idle;
+                }
+            }
 
             Await::Pipeline(pipe) => {
                 let s = host_gpu_service_poll_pipeline(pipe as u32);
@@ -985,16 +1093,100 @@ unsafe fn translate(
             false
         }
 
-        gw::Work::ExportSurface { fence, .. } => {
-            // Neither a shared surface nor the presentation hand-off is
-            // advertised, so admission refuses an export before it gets
-            // here; failing loudly beats a lease nothing can honour.
-            dev.fail(
-                fence,
-                gw::REASON_UNSUPPORTED_FEATURE,
-                gw::FEATURE_PRESENT_HANDOFF,
-            );
+        gw::Work::ExportSurface { fence, slot } => {
+            // Forwarded from the ready pass once the render it waits on has
+            // completed.
+            awaiting[fence as usize] = Await::Export(slot);
             true
+        }
+    }
+}
+
+/// Hand one ready export to the sink: lodge its lease with the page device,
+/// queue its frame record for `scan_out`, and complete its fence.
+///
+/// # Safety
+/// Called from the step with a live device.
+unsafe fn forward(st: &mut GpuComputeState, dev: &mut gw::GpuDevice<'_>, fence: u16, slot: u16) {
+    let Some(s) = dev.surface(slot).copied() else {
+        dev.fail(fence, gw::REASON_BAD_HANDLE, 0);
+        return;
+    };
+    let offset = dev.t.views.get(s.view as usize).map_or(0, |v| v.offset);
+    let Ok(offset) = u32::try_from(offset) else {
+        dev.fail(fence, gw::REASON_BAD_RANGE, 0);
+        return;
+    };
+    let Some(frame) = dev.forward_surface(slot) else {
+        dev.fail(fence, gw::REASON_BAD_HANDLE, 0);
+        return;
+    };
+    let lease = dev.lease_for(slot);
+    if host_gpu_service_lease(
+        lease as u32,
+        (lease >> 32) as u32,
+        s.resource as u32,
+        offset,
+    ) < 0
+    {
+        // Forwarded in the core's books already; the sink will find no lease
+        // and answer dropped, which retires it the ordinary way.
+        dev.fail(fence, gw::REASON_DEVICE_LOST, 0);
+    } else {
+        dev.complete(fence, 0);
+    }
+    st.scan_frame = frame;
+    st.scan_sent = 0;
+    st.scan_pending = true;
+    flush_scanout(st);
+}
+
+/// Write what is left of the pending frame record to `scan_out`.
+///
+/// # Safety
+/// Called from the step.
+unsafe fn flush_scanout(st: &mut GpuComputeState) {
+    if !st.scan_pending || st.scan_out < 0 {
+        return;
+    }
+    let from = st.scan_sent as usize;
+    let rest = st.scan_frame.get(from..).unwrap_or(&[]);
+    let n = (sys().channel_write)(st.scan_out, rest.as_ptr(), rest.len());
+    if n > 0 {
+        st.scan_sent = st.scan_sent.saturating_add(n as u8);
+    }
+    if st.scan_sent as usize >= gw::video_scanout::FRAME_LEN {
+        st.scan_pending = false;
+        st.scan_sent = 0;
+    }
+}
+
+/// Take every whole outcome the sink has sent and hand it to the broker.
+///
+/// # Safety
+/// Called from the step with a live device.
+unsafe fn take_scanout_outcomes(st: &mut GpuComputeState, dev: &mut gw::GpuDevice<'_>) {
+    if st.scan_in < 0 {
+        return;
+    }
+    loop {
+        let got = st.scan_got as usize;
+        let room = gw::video_scanout::OUTCOME_LEN - got;
+        let n = (sys().channel_read)(st.scan_in, st.scan_outcome.as_mut_ptr().add(got), room);
+        if n <= 0 {
+            return;
+        }
+        st.scan_got += n as u8;
+        if (st.scan_got as usize) < gw::video_scanout::OUTCOME_LEN {
+            continue;
+        }
+        st.scan_got = 0;
+        // The page forgets a lease only once the broker has taken its
+        // outcome: a stray answer names nothing the page should drop.
+        if dev.scanout_outcome(&st.scan_outcome).is_some() {
+            if let Some(o) = gw::video_scanout::Outcome::decode(&st.scan_outcome) {
+                host_gpu_service_lease_end(o.lease as u32, (o.lease >> 32) as u32);
+            }
         }
     }
 }
@@ -1024,7 +1216,13 @@ pub unsafe extern "C" fn module_new(
     // module's arena sized, once, before any step.
     unsafe {
         SYSCALLS = syscalls as *const SyscallTable;
-        let provider = alloc_state(in_chan, out_chan);
+        let table = &*SYSCALLS;
+        let provider = alloc_state(
+            in_chan,
+            out_chan,
+            dev_channel_port(table, 1, 1),
+            dev_channel_port(table, 0, 1),
+        );
         if provider.is_null() {
             return abi::answer::NO_MEMORY;
         }

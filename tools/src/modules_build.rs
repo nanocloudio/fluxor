@@ -134,6 +134,21 @@ pub struct BuildOpts {
     pub out_root: PathBuf,
     pub strict: bool,
     pub verbose: bool,
+    /// Build only these modules (`--module`): a module type, which takes
+    /// every variant of it, or one variant's artefact name
+    /// (`<type>-<variant>`). Empty builds every module.
+    pub modules: Vec<String>,
+}
+
+impl BuildOpts {
+    /// Whether `--module` selects `cand`.
+    fn selects(&self, cand: &Candidate) -> bool {
+        self.modules.is_empty()
+            || self
+                .modules
+                .iter()
+                .any(|m| *m == cand.name || *m == cand.embed_name)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -605,6 +620,22 @@ pub fn run(opts: &BuildOpts) -> Result<BuildReport> {
     // gate refuses that key when nothing needs targeting — and an empty
     // build is the honest report for it.
     let candidates = discover(&opts.project_root)?;
+    let unknown: Vec<&str> = opts
+        .modules
+        .iter()
+        .filter(|m| {
+            !candidates
+                .iter()
+                .any(|c| **m == c.name || **m == c.embed_name)
+        })
+        .map(String::as_str)
+        .collect();
+    if !unknown.is_empty() {
+        return Err(Error::Module(format!(
+            "--module names no module of this project: {}",
+            unknown.join(", ")
+        )));
+    }
     if candidates.is_empty() {
         return Ok(BuildReport::default());
     }
@@ -941,6 +972,19 @@ fn build_one_target(
     })?;
     let out_dir = opts.out_root.join(&abi).join("modules");
     std::fs::create_dir_all(&out_dir)?;
+    // One build writes an ABI's modules at a time: rustc's staging
+    // directories, objects and `.fmod`s are named by module, so a second
+    // build of the project would remove what the first is writing. A later
+    // build waits, then finds the first's modules up to date.
+    let lock_path = out_dir.join(".build.lock");
+    let _building = crate::file_lock::FileLock::exclusive(&lock_path, || {
+        eprintln!(
+            "  waiting for another build of {} modules ({})",
+            abi,
+            out_dir.display()
+        );
+    })
+    .map_err(|e| Error::Module(format!("{}: {e}", lock_path.display())))?;
 
     let mut report = TargetReport {
         target: target.to_string(),
@@ -958,7 +1002,7 @@ fn build_one_target(
     // ran.
     let mut pending: Vec<(&Candidate, PathBuf)> = Vec::new();
     for cand in candidates {
-        if !matches_abi(cand, &abi) {
+        if !matches_abi(cand, &abi) || !opts.selects(cand) {
             continue;
         }
         // A manifest pointing at a missing entry is a broken module, not an
@@ -1606,7 +1650,12 @@ fn compile_module_pic(
     if opts.verbose {
         eprintln!("[modules] rustc {cand_name}", cand_name = cand.name);
     }
-    let compiled = run_step(rustc, "rustc");
+    let compiled = run_step(
+        rustc,
+        "rustc",
+        &out_dir.join(format!("{}.log", cand.name)),
+        opts.verbose,
+    );
     let _ = std::fs::remove_dir_all(&scratch);
     compiled?;
     let obj = std::fs::read(&obj_path)
@@ -2400,27 +2449,25 @@ fn compile_module_wasm(
         eprintln!("[modules] rustc (wasm) {cand_name}", cand_name = cand.name);
     }
     let outcome = run_step_capture(rustc, "rustc")?;
-    if !outcome.success {
+    let log = out_dir.join(format!("{}.log", cand.name));
+    if outcome.success {
+        let _ = std::fs::remove_file(&log);
+    } else {
         let _ = std::fs::remove_file(&wasm_path);
         let _ = std::fs::remove_file(&out_path);
-        let detail = outcome
-            .stderr
-            .lines()
-            .take(3)
-            .collect::<Vec<_>>()
-            .join(" | ");
+        let detail = failure_detail(&outcome.stderr, &log, opts.verbose);
         // A module that declares `wasm` in `hardware_targets` must compile for
         // wasm, so a failure there is real breakage (an SDK ABI change, say)
         // and fails the build. A module that does not claim wasm is legitimately
         // not a wasm payload, and skipping it is correct.
         if cand.hardware_targets.iter().any(|t| t == "wasm") {
             return Err(Error::Module(format!(
-                "{}: declares `wasm` target but wasm32 compile failed: {detail}",
+                "{}: declares `wasm` target but wasm32 compile failed:{detail}",
                 cand.name
             )));
         }
         return Ok(BuildOutcome::Skipped(format!(
-            "wasm32 compile failed (module does not declare `wasm`): {detail}"
+            "wasm32 compile failed (module does not declare `wasm`):{detail}"
         )));
     }
 
@@ -2480,27 +2527,53 @@ fn pick_linker_script(cand: &Candidate, project_root: &Path) -> PathBuf {
 /// in-place progress line. Folding the output into the returned error
 /// attaches it to the module that produced it, which is where a reader needs
 /// it when four compiles are in flight.
-fn run_step(mut cmd: Command, name: &str) -> Result<()> {
+/// Run a build step; on failure its whole stderr is written to `log` (a
+/// failed module's `<name>.log` beside its artefact, removed when it
+/// builds) and the error carries [`failure_detail`].
+fn run_step(mut cmd: Command, name: &str, log: &Path, verbose: bool) -> Result<()> {
     let out = cmd
         .output()
         .map_err(|e| Error::Module(format!("{name}: {e}")))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        // The tail, not the head: rustc and ld both put the diagnostic that
-        // matters last, after the notes leading up to it.
-        let tail: Vec<&str> = stderr.lines().rev().take(20).collect();
-        let tail: Vec<&str> = tail.into_iter().rev().collect();
-        let detail = if tail.is_empty() {
-            String::new()
-        } else {
-            format!("\n    {}", tail.join("\n    "))
-        };
         return Err(Error::Module(format!(
-            "{name} exited {}{detail}",
-            out.status.code().unwrap_or(-1)
+            "{name} exited {}{}",
+            out.status.code().unwrap_or(-1),
+            failure_detail(&stderr, log, verbose)
         )));
     }
+    let _ = std::fs::remove_file(log);
     Ok(())
+}
+
+/// Lines of a failed step's stderr an error shows without `--verbose`.
+const FAILURE_TAIL_LINES: usize = 20;
+
+/// What an error says of a failed step's `stderr`: all of it under
+/// `verbose`, else its last [`FAILURE_TAIL_LINES`] (rustc and ld put the
+/// diagnostic that matters last), then where the whole of it was written.
+fn failure_detail(stderr: &str, log: &Path, verbose: bool) -> String {
+    let lines: Vec<&str> = stderr.lines().collect();
+    let shown = if verbose {
+        &lines[..]
+    } else {
+        &lines[lines.len().saturating_sub(FAILURE_TAIL_LINES)..]
+    };
+    let mut detail = String::new();
+    if shown.len() < lines.len() {
+        detail.push_str(&format!(
+            "\n    ({} earlier lines; --verbose shows them)",
+            lines.len() - shown.len()
+        ));
+    }
+    for l in shown {
+        detail.push_str("\n    ");
+        detail.push_str(l);
+    }
+    if std::fs::write(log, stderr).is_ok() {
+        detail.push_str(&format!("\n    full output: {}", log.display()));
+    }
+    detail
 }
 
 struct CaptureOutcome {
@@ -2537,7 +2610,7 @@ pub fn clean(opts: &BuildOpts) -> Result<usize> {
             continue;
         }
         let ext = entry.path().extension().and_then(|s| s.to_str());
-        if matches!(ext, Some("fmod" | "o" | "elf" | "wasm" | "stamp"))
+        if matches!(ext, Some("fmod" | "o" | "elf" | "wasm" | "stamp" | "log"))
             && std::fs::remove_file(entry.path()).is_ok()
         {
             removed += 1;
@@ -3221,6 +3294,7 @@ pub static TICKS_ATOMIC: AtomicU32 = AtomicU32::new(3);
             out_root: root.join("target/fluxor"),
             strict: false,
             verbose: false,
+            modules: Vec::new(),
         }
     }
 
@@ -3251,6 +3325,81 @@ pub static TICKS_ATOMIC: AtomicU32 = AtomicU32::new(3);
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert_eq!(failed[0].0, "gone");
         assert!(failed[0].1.contains("not found"), "{}", failed[0].1);
+    }
+
+    /// `--module` builds the modules it names and leaves the rest; a name
+    /// no module has is refused before anything builds.
+    #[test]
+    fn module_selects_the_modules_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = targeted_project(dir.path());
+        manifest_at(dir.path(), "modules/app/one");
+        manifest_at(dir.path(), "modules/app/two");
+        let failed = |opts: &BuildOpts| -> Vec<String> {
+            run(opts).unwrap().per_target[0]
+                .failed
+                .iter()
+                .map(|(n, _)| n.clone())
+                .collect()
+        };
+        assert_eq!(failed(&opts), ["one", "two"]);
+        opts.modules = vec!["two".into()];
+        assert_eq!(failed(&opts), ["two"]);
+        opts.modules = vec!["three".into(), "one".into()];
+        let e = run(&opts).unwrap_err().to_string();
+        assert!(
+            e.contains("--module names no module of this project: three"),
+            "{e}"
+        );
+    }
+
+    /// A failed compile keeps its whole stderr in `<name>.log` beside the
+    /// artefact and says where; the error shows the tail, or all of it under
+    /// `--verbose`. A build that succeeds removes the log.
+    #[test]
+    fn a_failed_compile_writes_its_whole_output_to_a_log() {
+        let Some(spec) = abi_spec("aarch64") else {
+            panic!("aarch64 recipe");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("mod.rs");
+        // Thirty errors, each several lines of rustc output.
+        let broken: String = (0..30)
+            .map(|i| format!("pub fn f{i}() -> u8 {{ \"not a u8\" }}\n"))
+            .collect();
+        std::fs::write(&entry, format!("#![no_std]\n{broken}")).unwrap();
+        let mut cand = candidate(&["bcm2712"]);
+        cand.name = "broken_probe".into();
+        cand.dir = dir.path().to_path_buf();
+        cand.entry = entry;
+        let sdk = test_rlibs(spec);
+        let log = dir.path().join("broken_probe.log");
+        for verbose in [false, true] {
+            let opts = BuildOpts {
+                project_root: repo_root(),
+                selector: TargetSelector::One("bcm2712".into()),
+                out_root: dir.path().join("out"),
+                strict: false,
+                verbose,
+                modules: Vec::new(),
+            };
+            let err = match compile_module_pic(&cand, spec, dir.path(), &opts, &sdk, 1 << 20) {
+                Ok(_) => panic!("a module that does not compile built"),
+                Err(e) => e.to_string(),
+            };
+            let whole = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(whole.matches("mismatched types").count(), 30, "{whole}");
+            assert!(
+                err.contains(&format!("full output: {}", log.display())),
+                "{err}"
+            );
+            if verbose {
+                assert_eq!(err.matches("mismatched types").count(), 30, "{err}");
+            } else {
+                assert!(err.contains("earlier lines; --verbose shows them"), "{err}");
+                assert!(err.matches("mismatched types").count() < 30, "{err}");
+            }
+        }
     }
 
     /// A host-provider module carries no entry, and that is not a failure;
@@ -3420,6 +3569,7 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
                 out_root: dir.path().join("out"),
                 strict,
                 verbose: false,
+                modules: Vec::new(),
             };
             // The crates a module links, cached across runs: the stamp keeps
             // them current.
@@ -3468,6 +3618,7 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
                 out_root: dir.path().join("out"),
                 strict: true,
                 verbose: false,
+                modules: Vec::new(),
             };
             let sdk = test_rlibs(spec);
             let region = module_image_region_bytes(abi, &repo_root()).expect("a region");
@@ -3537,6 +3688,7 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
             out_root: root.join("target/fluxor"),
             strict: false,
             verbose: false,
+            modules: Vec::new(),
         };
         let report = run(&opts).expect("a project with no module tree is not a build failure");
         assert!(

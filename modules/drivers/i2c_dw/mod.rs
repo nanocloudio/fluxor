@@ -85,6 +85,9 @@ struct BusInfo {
     bus_owner: i8,
     _pad: [u8; 2],
     current_freq: u32,
+    /// The bus's raw claim, taken once by the first transfer on it and
+    /// used by every register call after; negative until then.
+    claim: i32,
 }
 
 #[repr(C)]
@@ -106,7 +109,7 @@ struct I2cState {
 // Register bridge helpers
 // ============================================================================
 
-unsafe fn i2c_reg_write(sys: &SyscallTable, bus: u8, offset: u8, val: u32) {
+unsafe fn i2c_reg_write(sys: &SyscallTable, claim: i32, offset: u8, val: u32) {
     let mut buf = [0u8; 5];
     let bp = buf.as_mut_ptr();
     *bp = offset;
@@ -116,7 +119,7 @@ unsafe fn i2c_reg_write(sys: &SyscallTable, bus: u8, offset: u8, val: u32) {
     *bp.add(3) = v[2];
     *bp.add(4) = v[3];
     (sys.provider_call)(
-        dev_raw_claim(sys, abi::platform::rp::raw_claim::family::I2C, bus),
+        claim,
         abi::registry::rp_raw::I2C_REG_WRITE,
         bp,
         5,
@@ -125,12 +128,12 @@ unsafe fn i2c_reg_write(sys: &SyscallTable, bus: u8, offset: u8, val: u32) {
     );
 }
 
-unsafe fn i2c_reg_read(sys: &SyscallTable, bus: u8, offset: u8) -> u32 {
+unsafe fn i2c_reg_read(sys: &SyscallTable, claim: i32, offset: u8) -> u32 {
     let mut buf = [0u8; 5];
     let bp = buf.as_mut_ptr();
     *bp = offset;
     (sys.provider_call)(
-        dev_raw_claim(sys, abi::platform::rp::raw_claim::family::I2C, bus),
+        claim,
         abi::registry::rp_raw::I2C_REG_READ,
         bp,
         5,
@@ -140,10 +143,10 @@ unsafe fn i2c_reg_read(sys: &SyscallTable, bus: u8, offset: u8) -> u32 {
     u32::from_le_bytes([*bp.add(1), *bp.add(2), *bp.add(3), *bp.add(4)])
 }
 
-unsafe fn i2c_set_enable(sys: &SyscallTable, bus: u8, enable: bool) {
+unsafe fn i2c_set_enable(sys: &SyscallTable, claim: i32, enable: bool) {
     let mut buf = [if enable { 1u8 } else { 0u8 }];
     (sys.provider_call)(
-        dev_raw_claim(sys, abi::platform::rp::raw_claim::family::I2C, bus),
+        claim,
         abi::registry::rp_raw::I2C_SET_ENABLE,
         buf.as_mut_ptr(),
         1,
@@ -156,13 +159,13 @@ unsafe fn i2c_set_enable(sys: &SyscallTable, bus: u8, enable: bool) {
 // I2C configuration
 // ============================================================================
 
-unsafe fn configure_bus(sys: &SyscallTable, bus: u8, freq_hz: u32) {
-    i2c_set_enable(sys, bus, false);
+unsafe fn configure_bus(sys: &SyscallTable, claim: i32, freq_hz: u32) {
+    i2c_set_enable(sys, claim, false);
 
     // IC_CON: master mode, 7-bit addr, restart enable, speed
     let speed_bits = if freq_hz > 100_000 { 0x04 } else { 0x02 }; // FS or SS
     let con = (1 << 6) | (1 << 5) | speed_bits | (1 << 0); // SLAVE_DISABLE | RESTART_EN | SPEED | MASTER
-    i2c_reg_write(sys, bus, IC_CON, con);
+    i2c_reg_write(sys, claim, IC_CON, con);
 
     // Clock counts: assume Fsys=150MHz
     let fsys = 150_000_000u32;
@@ -171,17 +174,17 @@ unsafe fn configure_bus(sys: &SyscallTable, bus: u8, freq_hz: u32) {
     let lcnt = period - hcnt; // ~60% low
 
     if freq_hz <= 100_000 {
-        i2c_reg_write(sys, bus, IC_SS_SCL_HCNT, hcnt);
-        i2c_reg_write(sys, bus, IC_SS_SCL_LCNT, lcnt);
+        i2c_reg_write(sys, claim, IC_SS_SCL_HCNT, hcnt);
+        i2c_reg_write(sys, claim, IC_SS_SCL_LCNT, lcnt);
     } else {
-        i2c_reg_write(sys, bus, IC_FS_SCL_HCNT, hcnt);
-        i2c_reg_write(sys, bus, IC_FS_SCL_LCNT, lcnt);
+        i2c_reg_write(sys, claim, IC_FS_SCL_HCNT, hcnt);
+        i2c_reg_write(sys, claim, IC_FS_SCL_LCNT, lcnt);
     }
 
     // Disable interrupts
-    i2c_reg_write(sys, bus, IC_INTR_MASK, 0);
+    i2c_reg_write(sys, claim, IC_INTR_MASK, 0);
 
-    i2c_set_enable(sys, bus, true);
+    i2c_set_enable(sys, claim, true);
 }
 
 // ============================================================================
@@ -195,18 +198,32 @@ unsafe fn start_i2c_transfer(s: &mut I2cState, idx: usize) {
     let bus = (*hp).bus_id;
     let bi = s.buses.as_mut_ptr().add(bus as usize);
 
+    // Claim the bus once: every claim mints a handle, so the bus keeps the
+    // first and every register call goes through it.
+    if (*bi).claim < 0 {
+        let h = dev_raw_claim(sys, abi::platform::rp::raw_claim::family::I2C, bus);
+        if h < 0 {
+            (*tp).result = h;
+            (*tp).pending = 0;
+            (*tp).done = 1;
+            return;
+        }
+        (*bi).claim = h;
+    }
+    let claim = (*bi).claim;
+
     // Configure bus speed if needed
     if (*bi).current_freq == 0 {
-        configure_bus(sys, bus, 100_000); // default 100KHz
+        configure_bus(sys, claim, 100_000); // default 100KHz
         (*bi).current_freq = 100_000;
     }
 
     // Set target address
-    i2c_set_enable(sys, bus, false);
-    i2c_reg_write(sys, bus, IC_TAR, (*hp).addr as u32);
+    i2c_set_enable(sys, claim, false);
+    i2c_reg_write(sys, claim, IC_TAR, (*hp).addr as u32);
     // Clear any abort
-    let _ = i2c_reg_read(sys, bus, IC_CLR_TX_ABRT);
-    i2c_set_enable(sys, bus, true);
+    let _ = i2c_reg_read(sys, claim, IC_CLR_TX_ABRT);
+    i2c_set_enable(sys, claim, true);
 
     (*tp).tx_pos = 0;
     (*tp).rx_pos = 0;
@@ -222,19 +239,19 @@ unsafe fn poll_i2c_transfer(s: &mut I2cState, idx: usize) {
         return;
     }
 
-    let bus = (*hp).bus_id;
+    let claim = (*s.buses.as_ptr().add((*hp).bus_id as usize)).claim;
 
     // Check for abort
-    let abrt = i2c_reg_read(sys, bus, IC_TX_ABRT_SRC);
+    let abrt = i2c_reg_read(sys, claim, IC_TX_ABRT_SRC);
     if abrt != 0 {
-        let _ = i2c_reg_read(sys, bus, IC_CLR_TX_ABRT);
+        let _ = i2c_reg_read(sys, claim, IC_CLR_TX_ABRT);
         (*tp).result = -5; // IO_FAILED
         (*tp).active = 0;
         (*tp).done = 1;
         return;
     }
 
-    let status = i2c_reg_read(sys, bus, IC_STATUS);
+    let status = i2c_reg_read(sys, claim, IC_STATUS);
 
     // Push TX data or read commands into TX FIFO
     let total_tx = (*tp).tx_len as usize;
@@ -248,13 +265,13 @@ unsafe fn poll_i2c_transfer(s: &mut I2cState, idx: usize) {
                 let byte = (*tp).buf[tx_pos];
                 let last = tx_pos + 1 == total_tx;
                 let cmd = (byte as u32) | if last { CMD_STOP } else { 0 };
-                i2c_reg_write(sys, bus, IC_DATA_CMD, cmd);
+                i2c_reg_write(sys, claim, IC_DATA_CMD, cmd);
                 (*tp).tx_pos = (tx_pos + 1) as u16;
             }
             // Check completion
             if (*tp).tx_pos as usize >= total_tx {
                 // Wait for TX FIFO to drain
-                let txflr = i2c_reg_read(sys, bus, IC_TXFLR);
+                let txflr = i2c_reg_read(sys, claim, IC_TXFLR);
                 if txflr == 0 && (status & STAT_ACTIVITY) == 0 {
                     (*tp).result = total_tx as i32;
                     (*tp).active = 0;
@@ -267,13 +284,13 @@ unsafe fn poll_i2c_transfer(s: &mut I2cState, idx: usize) {
             if tx_pos < total_rx && (status & STAT_TFNF) != 0 {
                 let last = tx_pos + 1 == total_rx;
                 let cmd = CMD_READ | if last { CMD_STOP } else { 0 };
-                i2c_reg_write(sys, bus, IC_DATA_CMD, cmd);
+                i2c_reg_write(sys, claim, IC_DATA_CMD, cmd);
                 (*tp).tx_pos = (tx_pos + 1) as u16;
             }
             // Read RX FIFO
             let rx_pos = (*tp).rx_pos as usize;
             if rx_pos < total_rx && (status & STAT_RFNE) != 0 {
-                let byte = i2c_reg_read(sys, bus, IC_DATA_CMD) as u8;
+                let byte = i2c_reg_read(sys, claim, IC_DATA_CMD) as u8;
                 (*tp).buf[rx_pos] = byte;
                 (*tp).rx_pos = (rx_pos + 1) as u16;
             }
@@ -288,7 +305,7 @@ unsafe fn poll_i2c_transfer(s: &mut I2cState, idx: usize) {
             if tx_pos < total_tx && (status & STAT_TFNF) != 0 {
                 let byte = (*tp).buf[tx_pos];
                 // No STOP after write — restart before read
-                i2c_reg_write(sys, bus, IC_DATA_CMD, byte as u32);
+                i2c_reg_write(sys, claim, IC_DATA_CMD, byte as u32);
                 (*tp).tx_pos = (tx_pos + 1) as u16;
             } else if tx_pos >= total_tx && tx_pos < total_tx + total_rx {
                 // Read phase: push read commands
@@ -297,14 +314,14 @@ unsafe fn poll_i2c_transfer(s: &mut I2cState, idx: usize) {
                     let last = read_idx + 1 == total_rx;
                     let restart = if read_idx == 0 { CMD_RESTART } else { 0 };
                     let cmd = CMD_READ | restart | if last { CMD_STOP } else { 0 };
-                    i2c_reg_write(sys, bus, IC_DATA_CMD, cmd);
+                    i2c_reg_write(sys, claim, IC_DATA_CMD, cmd);
                     (*tp).tx_pos = (tx_pos + 1) as u16;
                 }
             }
             // Collect RX
             let rx_pos = (*tp).rx_pos as usize;
             if rx_pos < total_rx && (status & STAT_RFNE) != 0 {
-                let byte = i2c_reg_read(sys, bus, IC_DATA_CMD) as u8;
+                let byte = i2c_reg_read(sys, claim, IC_DATA_CMD) as u8;
                 (*tp).buf[rx_pos] = byte;
                 (*tp).rx_pos = (rx_pos + 1) as u16;
             }
@@ -529,6 +546,7 @@ pub unsafe extern "C" fn module_new(
         while (bus as usize) < MAX_BUSES {
             let bi = s.buses.as_mut_ptr().add(bus as usize);
             (*bi).bus_owner = -1;
+            (*bi).claim = -1;
             bus += 1;
         }
 

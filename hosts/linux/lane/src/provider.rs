@@ -301,6 +301,12 @@ pub trait Handler {
     /// it before this returns (the runtime waits for the answer).
     fn owner_released(&mut self, _slot: u16, _generation: u32) {}
 
+    /// The runtime asks for this provider's telemetry readings
+    /// ([`wants::METRICS`]): append them to `out`, at most
+    /// [`control::metrics::MAX`], each an instrument the module's manifest
+    /// declares under `[observability] metrics`, by its id.
+    fn metrics(&mut self, _out: &mut Vec<control::metrics::Reading>) {}
+
     /// What wakes the loop for the handler, asked before each sleep.
     fn wake(&self) -> Wake {
         Wake::BEAT
@@ -753,6 +759,16 @@ impl Provider {
                 let _ = self
                     .ctl
                     .send(&control::slot_gen(control::OWNER_RELEASED, s, g), &[]);
+            }
+            Some(&control::METRICS) if self.wants & wants::METRICS != 0 && pkt.len() == 1 => {
+                let mut readings = Vec::new();
+                h.metrics(&mut readings);
+                readings.truncate(control::metrics::MAX);
+                let mut answer = [0u8; control::metrics::ANSWER_MAX];
+                let len = control::metrics::encode(&readings, &mut answer)
+                    .ok_or(ServeError::Protocol("readings past an answer"))?;
+                // A runtime that is gone is seen at the next receive.
+                let _ = self.ctl.send(&answer[..len], &[]);
             }
             Some(&control::LANE) if self.wants & wants::LANES != 0 => {
                 let m = LaneMsg::parse(pkt).ok_or(ServeError::Protocol("a malformed LANE"))?;

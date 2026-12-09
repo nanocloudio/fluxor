@@ -6456,8 +6456,9 @@ mod dynamic_capacity_tests {
             instance_heap_cap("store_big", &module, Some(&m), &tlv_of(&[]), &plan, &[]).unwrap(),
             Some(16 * 1024 * 1024)
         );
-        let params = crate::config::insert_heap_tags(Vec::new(), &module, "store_big", Some(&m), &plan)
-            .expect("heap tags");
+        let params =
+            crate::config::insert_heap_tags(Vec::new(), &module, "store_big", Some(&m), &plan)
+                .expect("heap tags");
         let cap: u32 = 16 * 1024 * 1024;
         assert!(
             params
@@ -6480,8 +6481,15 @@ mod dynamic_capacity_tests {
         }
         // A type without one leaves the cap to the declared arena.
         assert_eq!(
-            instance_heap_cap("kv", &module, Some(&Manifest::default()), &tlv_of(&[]), &plan, &[])
-                .unwrap(),
+            instance_heap_cap(
+                "kv",
+                &module,
+                Some(&Manifest::default()),
+                &tlv_of(&[]),
+                &plan,
+                &[]
+            )
+            .unwrap(),
             None
         );
     }
@@ -7379,6 +7387,46 @@ mod asset_param_tests {
         }
     }
 
+    /// A list asset goes only to a param marked `asset = "list"`; a param
+    /// so marked takes a single asset too.
+    #[test]
+    fn a_list_asset_goes_only_to_a_param_marked_list() {
+        let listed = pic(
+            "[[params]]\nname = \"fonts\"\nasset = \"list\"\n\n[[params]]\nname = \"document\"\nasset = true\n",
+        );
+        assert_eq!(listed.asset_list_params, ["fonts"]);
+        let entry = json!({"name": "v", "fonts": "asset://f.0,asset://f.1",
+                           "asset_params": ["fonts"], "asset_list_params": ["fonts"]});
+        check_asset_params(&entry, "v", "view", Some(&listed), Some(&schema())).unwrap();
+        let single = json!({"name": "v", "fonts": "asset://a", "asset_params": ["fonts"]});
+        check_asset_params(&single, "v", "view", Some(&listed), Some(&schema())).unwrap();
+        let entry = json!({"name": "v", "document": "asset://f.0,asset://f.1",
+                           "asset_params": ["document"], "asset_list_params": ["document"]});
+        // A literal value of a list param holding `,` would read as two.
+        let literal = json!({"name": "v", "fonts": "/data/a,b.bin"});
+        let e = check_asset_params(&literal, "v", "view", Some(&listed), None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("holds a `,`") && e.contains("`fonts"), "{e}");
+        check_asset_params(
+            &json!({"name": "v", "fonts": "/data/a.bin"}),
+            "v",
+            "view",
+            Some(&listed),
+            None,
+        )
+        .unwrap();
+        for manifest in [Some(&listed), Some(&pic(VIEW))] {
+            let e = check_asset_params(&entry, "v", "view", manifest, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("`document` is given a list asset") && e.contains("asset = \"list\""),
+                "{e}"
+            );
+        }
+    }
+
     #[test]
     fn a_declared_asset_param_the_module_does_not_have_as_a_string_is_refused() {
         let m = pic(
@@ -7565,6 +7613,8 @@ mod port_fact_tests {
             ("VideoDraw", "mask_depth"),
             ("VideoDraw", "clip_paths"),
             ("VideoDraw", "gradient_stops"),
+            ("VideoDraw", "filter_reach"),
+            ("VideoDraw", "filter_results"),
             ("AudioEncoded", "max_payload"),
         ] {
             let e = edge_of(ct, &format!("{fact} = 2048"), &format!("{fact} = 1024"))
@@ -7603,6 +7653,8 @@ mod port_fact_tests {
             "mask_depth",
             "clip_paths",
             "gradient_stops",
+            "filter_reach",
+            "filter_results",
             "max_payload",
             // Judged by the banding rule on an edge.
             "band_rows",
@@ -7888,8 +7940,8 @@ mod port_fact_tests {
         );
     }
 
-    /// Only a numeric fact binds to a param, and the table names the param
-    /// and nothing else.
+    /// A fact binds to a param through a table that names the param and
+    /// nothing else; a set fact binds the same way.
     #[test]
     fn a_fact_binding_is_checked_at_parse() {
         let bad = |facts: &str, ct: &str| {
@@ -7908,7 +7960,11 @@ mod port_fact_tests {
         assert!(
             bad("refresh_mhz = { param = \"a\", scale = 2 }", "VideoDraw").contains("{ param =")
         );
-        assert!(bad("ops = { param = \"a\" }", "VideoDraw").contains("string"));
+        let m = port("input", "VideoDraw", "ops = { param = \"a\" }");
+        assert_eq!(
+            m.ports[0].fact_params.get("ops").map(String::as_str),
+            Some("a")
+        );
         // Every numeric port fact binds the same way.
         let m = port("output", "VideoRaster", "width = { param = \"w\" }");
         assert_eq!(
@@ -8081,6 +8137,44 @@ resource_bytes = 16384
         validate_port_facts(&cfg, &m, &defaults_of(st7701s))
     }
 
+    /// `draw_raster`'s `pixels` states the instance's `format` (`formats =
+    /// { param = "format" }`): an rgb565 instance feeds a display taking
+    /// only rgb565, an rgba8 one is refused naming the edge, and a value
+    /// naming no enum value is refused as a binding.
+    #[test]
+    fn a_set_fact_bound_to_an_enum_param_is_the_instances_value() {
+        let edge = |format: BoundParam| {
+            let (cfg, m) = graph(
+                &[
+                    ("raster", shipped(DRAW_RASTER, "full")),
+                    (
+                        "lcd",
+                        port("input", "VideoRaster", "formats = [\"rgb565\"]"),
+                    ),
+                ],
+                json!([{"from": "raster.pixels", "to": "lcd.p"}]),
+            );
+            let param_of = move |e: &Value, name: &str| -> Result<BoundParam> {
+                if name == "format" {
+                    Ok(format.clone())
+                } else {
+                    defaults_of(false)(e, name)
+                }
+            };
+            validate_port_facts(&cfg, &m, &param_of).map_err(|e| e.to_string())
+        };
+        edge(BoundParam::Named(0, "rgb565".into())).expect("an rgb565 instance");
+        let e = edge(BoundParam::Named(1, "rgba8".into())).unwrap_err();
+        assert!(
+            e.contains("rgba8") && e.contains("raster.pixels") && e.contains("lcd.p"),
+            "{e}"
+        );
+        let e = edge(BoundParam::Value(7)).unwrap_err();
+        assert!(e.contains("names none of"), "{e}");
+        // Without the schema at hand the fact is undeclared, so unconstrained.
+        edge(BoundParam::NoSchema).expect("undeclared");
+    }
+
     /// Stage 5c: a producer that may open a group (`layer`) is refused by
     /// `st7701s`'s default `panel` build, which has no group buffer, and
     /// admitted by its `full` build; `draw_raster`'s default `full` build
@@ -8178,17 +8272,21 @@ resource_bytes = 16384
                 .map(|t| (t.tag, t.default, t.bytes_each))
                 .collect()
         };
-        for (path, tags) in [
-            (DRAW_RASTER, [(34, 4), (35, 2), (36, 8)]),
-            (ST7701S, [(32, 1), (33, 1), (34, 1)]),
-        ] {
+        let draw: &[(u8, u32, u32)] = &[(34, 4, 30720), (35, 2, 7680), (36, 8, 7680), (40, 0, 1)];
+        let panel_terms: &[(u8, u32, u32)] =
+            &[(32, 1, 30720), (33, 1, 7680), (34, 1, 7680), (38, 0, 1)];
+        for (path, own) in [(DRAW_RASTER, draw), (ST7701S, panel_terms)] {
             let full = terms(path, "full");
             let panel = terms(path, "panel");
-            for ((tag, default), each) in tags.iter().zip([30720, 7680, 7680]) {
-                assert!(full.contains(&(*tag, *default, each)), "{path} {tag}");
-                assert!(panel.iter().all(|t| t.0 != *tag), "{path} panel {tag}");
+            for term in own {
+                assert!(full.contains(term), "{path} {}", term.0);
+                assert!(
+                    panel.iter().all(|t| t.0 != term.0),
+                    "{path} panel {}",
+                    term.0
+                );
             }
-            assert_eq!(full.len(), panel.len() + 3, "{path}");
+            assert_eq!(full.len(), panel.len() + own.len(), "{path}");
         }
     }
 
@@ -8853,6 +8951,7 @@ mod config_decode_tests {
             }]),
             envelope: Some(&[PoolEntry { pool: 5, n: 40 }]),
             demand: Some(&[PoolEntry { pool: 10, n: 3 }]),
+            assets: None,
         })
         .expect("encodes")
     }

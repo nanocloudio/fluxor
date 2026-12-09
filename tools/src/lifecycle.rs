@@ -806,6 +806,7 @@ pub fn clean(project_root: &Path) -> Result<()> {
             out_root: s.project_root.join("target/fluxor"),
             strict: false,
             verbose: false,
+            modules: Vec::new(),
         })?;
         println!("  removed {removed} artefact file(s)");
     }
@@ -847,6 +848,7 @@ fn run_modules_build(s: &Shape, verbose: bool) -> Result<()> {
         out_root: s.project_root.join("target/fluxor"),
         strict: false,
         verbose,
+        modules: Vec::new(),
     })?;
     // An empty report means discovery found no module to build. Say so:
     // printing nothing at all reads as a step that did not run, and the

@@ -282,8 +282,8 @@ fn bound_fact_param(
     match (table.len(), table.get("param")) {
         (1, Some(toml::Value::String(p))) if !p.is_empty() => Ok(Some(p.clone())),
         _ => Err(Error::Module(format!(
-            "{what}: fact `{fact}` takes an integer, or `{{ param = \"<name>\" }}` to take \
-             its value from one of the module's integer params."
+            "{what}: fact `{fact}` takes `{{ param = \"<name>\" }}` alone to take its value \
+             from one of the module's params."
         ))),
     }
 }
@@ -644,6 +644,20 @@ fn normalise_port_facts(
                     return Err(Error::Module(format!(
                         "{what}: fact `{fact}` takes an integer, or `{{ param = \"<name>\" }}` \
                          to take its value from one of the module's integer params."
+                    )));
+                };
+                bound.insert(fact, param);
+                continue;
+            }
+            // A set bound to an enum param: the instance's value, by name
+            // (checked against the schema's enum names at module build).
+            (FactRule::Subset, toml::Value::Table(t)) => {
+                let what = format!("port `{port}`");
+                let Some(param) = bound_fact_param(&what, &fact, &t)? else {
+                    return Err(Error::Module(format!(
+                        "{what}: fact `{fact}` takes a string, an array of strings, or \
+                         `{{ param = \"<name>\" }}` to take the name of the value of one of the \
+                         module's enum params."
                     )));
                 };
                 bound.insert(fact, param);
@@ -2544,6 +2558,11 @@ pub struct Manifest {
     /// (`[[params]] asset = true`), by name. A graph may give only these
     /// `${asset:<name>}`. TOML-only: the composer's check, never serialized.
     pub asset_params: Vec<String>,
+    /// Those of [`Manifest::asset_params`] that take a list asset
+    /// (`[[params]] asset = "list"`): the module reads the value as assets
+    /// joined by `,` (`fluxor_rt::asset::each`). A graph may give only these
+    /// a list asset (`${asset:<list>}`). TOML-only, never serialized.
+    pub asset_list_params: Vec<String>,
     /// The params a graph must give a PIC module (`[[params]] required =
     /// true`), by name: the composer refuses an instance without one. A
     /// host-provider module's required params are in `params`. TOML-only: the composer's
@@ -2617,6 +2636,7 @@ impl Default for Manifest {
             opt_level: None,
             params: Vec::new(),
             asset_params: Vec::new(),
+            asset_list_params: Vec::new(),
             required_params: Vec::new(),
             timer_class: TimerClass::Unattested,
             step_period_ticks: 0,
@@ -3901,7 +3921,12 @@ impl Manifest {
         // must give.
         let asset_params: Vec<String> = raw_params
             .iter()
-            .filter(|p| p.asset)
+            .filter(|p| p.asset.takes_asset())
+            .map(|p| p.name.clone())
+            .collect();
+        let asset_list_params: Vec<String> = raw_params
+            .iter()
+            .filter(|p| p.asset == AssetMark::List)
             .map(|p| p.name.clone())
             .collect();
         let required_params: Vec<String> = if served {
@@ -3915,7 +3940,7 @@ impl Manifest {
         };
         if !served {
             if let Some(p) = raw_params.iter().find(|p| {
-                !(p.asset || p.required)
+                !(p.asset.takes_asset() || p.required)
                     || p.tag.is_some()
                     || p.ptype.is_some()
                     || p.default.is_some()
@@ -3986,9 +4011,9 @@ impl Manifest {
                 }
             };
 
-            if p.asset && ptype != ManifestParamType::Str {
+            if p.asset.takes_asset() && ptype != ManifestParamType::Str {
                 return Err(Error::Module(format!(
-                    "param '{}': `asset = true` marks a `str` param, whose value names the \
+                    "param '{}': `asset` marks a `str` param, whose value names the \
                      asset; this one is `{ptype_name}`",
                     p.name
                 )));
@@ -4666,6 +4691,7 @@ impl Manifest {
             opt_level,
             params,
             asset_params,
+            asset_list_params,
             required_params,
             timer_class,
             step_period_ticks,
@@ -5169,6 +5195,7 @@ impl Manifest {
             opt_level: None,           // toml-only, not serialized
             params: Vec::new(),        // toml-only, not serialized
             asset_params: Vec::new(),  // toml-only, not serialized
+            asset_list_params: Vec::new(),
             required_params: Vec::new(),
             // timer_class is a TOML-only build-time concern (drives the config
             // validator's adaptive-tick gate); not serialized into the binary, so
@@ -5842,9 +5869,48 @@ struct TomlParam {
     required: bool,
     /// `asset = true`: the module opens this string param's value as an
     /// asset (`fluxor_rt::asset::open`), so a graph may give it
-    /// `${asset:<name>}`. See [`Manifest::asset_params`].
+    /// `${asset:<name>}`. `asset = "list"`: the module reads the value as
+    /// assets joined by `,` (`fluxor_rt::asset::each`), so a graph may give
+    /// it a list asset as well. See [`Manifest::asset_params`].
     #[serde(default)]
-    asset: bool,
+    asset: AssetMark,
+}
+
+/// A `[[params]]` entry's `asset` mark.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum AssetMark {
+    /// Absent, or `asset = false`.
+    #[default]
+    None,
+    /// `asset = true`: one asset.
+    One,
+    /// `asset = "list"`: any number of assets, joined by `,`.
+    List,
+}
+
+impl AssetMark {
+    fn takes_asset(self) -> bool {
+        self != AssetMark::None
+    }
+}
+
+impl<'de> Deserialize<'de> for AssetMark {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Flag(bool),
+            Word(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Flag(false) => Ok(AssetMark::None),
+            Raw::Flag(true) => Ok(AssetMark::One),
+            Raw::Word(w) if w == "list" => Ok(AssetMark::List),
+            Raw::Word(w) => Err(serde::de::Error::custom(format!(
+                "asset = \"{w}\": `asset` is true (one asset) or \"list\" (assets joined by `,`)"
+            ))),
+        }
+    }
 }
 
 /// A capacity value in port TOML: either flat (`buffer_size = 4096`)
@@ -8196,6 +8262,24 @@ default = 1
         .expect("parses");
         assert_eq!(m.required_params, ["width"]);
         assert_eq!(m.asset_params, ["file"]);
+        assert!(m.asset_list_params.is_empty());
+        let m = Manifest::from_toml_str_for_target(
+            "version = \"1.0.0\"\n[[params]]\nname = \"fonts\"\nasset = \"list\"\n\n\
+             [[params]]\nname = \"doc\"\nasset = true\n",
+            None,
+        )
+        .expect("parses");
+        assert_eq!(m.asset_params, ["fonts", "doc"]);
+        assert_eq!(m.asset_list_params, ["fonts"]);
+        let err = Manifest::from_toml_str_for_target(
+            "version = \"1.0.0\"\n[[params]]\nname = \"fonts\"\nasset = \"many\"\n",
+            None,
+        )
+        .expect_err("one word");
+        assert!(
+            err.to_string().contains("true (one asset) or \"list\""),
+            "{err}"
+        );
         assert!(m.params.is_empty(), "a PIC module's schema is its own");
         let err = Manifest::from_toml_str_for_target(
             "version = \"1.0.0\"\n[[params]]\nname = \"width\"\nrequired = true\ntype = \"u16\"\n",

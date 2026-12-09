@@ -11,11 +11,20 @@
 //! until a frame commits. Nothing waits: a full output or an empty input
 //! ends the step.
 //!
-//! Two builds (`[[variant]]`): the default, with feature `buffers`, draws
-//! every operation, groups, masks and clip paths through band-sized
+//! Each operation past the first contract is a feature of its own
+//! (`transform`, `alpha`, `gradient_linear`, `gradient_radial`,
+//! `gradient_sweep`, `pattern`, `dash`, `shadow`, `arc_band`, `palette`,
+//! `filter_area`, `layer`, `mask`, `clip_path`, `filter`), and the painter
+//! is built for exactly the operations the build's features name
+//! (`Painter<OPS>`): a build carries no code for an operation it does not
+//! admit. The builds (`[[variant]]`): the default, `full`, has every
+//! feature and draws groups, masks and clip paths through band-sized
 //! buffers its `layer_depth`, `mask_depth` and `clip_paths` params take
-//! from the heap; `panel`, without it, draws every operation that needs no
-//! buffer, has none of those params and lends the painter no buffer.
+//! from the heap, and filter groups once `filter_results` is above 0, the
+//! band then held to the widest stream's rows and every buffer widened by
+//! `filter_reach`, paid from `filter_bytes`; `panel` every operation that
+//! needs no buffer, with none of those params; `basic` the operations of
+//! the first contract alone.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
@@ -29,7 +38,7 @@ use fluxor_abi as abi;
 
 use fluxor_rt::asset::{self, Asset};
 use fluxor_rt::*;
-#[cfg(feature = "buffers")]
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
 use fluxor_sdk::video::raster::GROUP_BPP;
 use fluxor_sdk::video::raster::{
     self, Band, Entry, Event, Held, Index, Ingest, Input, Painter, Shape, Short, Slot, Store,
@@ -74,10 +83,11 @@ const INPUT_BYTES_PER_STEP: usize = 16 * 1024;
 /// (`path_commands` and `path_edges` on the `draw` port).
 const PATH_COMMANDS: u32 = 4096;
 /// The operations this consumer draws: every one the `ops` fact of the
-/// build's manifest lists (the default variant's `[ports.facts]`, the
-/// `panel` variant's `[variant.ports.draw.facts]`). A record of any other
-/// kind is refused at `ops` by the sequence.
-const OPS: u64 = OPS_PLAIN | OPS_PAINT | OPS_BUFFERS;
+/// build's manifest lists (the default variant's `[ports.facts]`, another
+/// variant's `[variant.ports.draw.facts]`), the first contract's and each
+/// one whose feature the build has. A record of any other kind is refused
+/// at `ops` by the sequence, and the painter has no code for it.
+const OPS: u64 = OPS_PLAIN | OPS_FEATURES;
 /// The operations of the first contract.
 const OPS_PLAIN: u64 = vd::OP_FILL_RECT
     | vd::OP_FILL_RRECT
@@ -93,57 +103,74 @@ const OPS_PLAIN: u64 = vd::OP_FILL_RECT
     | vd::OP_STROKE_PATH
     | vd::OP_CURRENT_COLOR
     | vd::OP_PICTURE;
-/// The Amendment C operations that need no buffer of the band: the paint
-/// state (its PAINT slots are the instance state's) and what draws
-/// straight into the band.
-const OPS_PAINT: u64 = vd::OP_TRANSFORM
-    | vd::OP_ALPHA
-    | vd::OP_GRADIENT_LINEAR
-    | vd::OP_GRADIENT_RADIAL
-    | vd::OP_GRADIENT_SWEEP
-    | vd::OP_PATTERN
-    | vd::OP_DASH
-    | vd::OP_SHADOW
-    | vd::OP_PALETTE;
-/// The operations that draw through a buffer of the band: groups, masks,
-/// clip paths. The default build's alone.
-#[cfg(feature = "buffers")]
-const OPS_BUFFERS: u64 = vd::OP_LAYER | vd::OP_MASK | vd::OP_CLIP_PATH;
-#[cfg(not(feature = "buffers"))]
-const OPS_BUFFERS: u64 = 0;
+/// The bit of `op` when the build has its feature.
+const fn op_if(feature: bool, op: u64) -> u64 {
+    if feature {
+        op
+    } else {
+        0
+    }
+}
+/// The Amendment C operations the build's features name.
+const OPS_FEATURES: u64 = op_if(cfg!(feature = "transform"), vd::OP_TRANSFORM)
+    | op_if(cfg!(feature = "alpha"), vd::OP_ALPHA)
+    | op_if(cfg!(feature = "gradient_linear"), vd::OP_GRADIENT_LINEAR)
+    | op_if(cfg!(feature = "gradient_radial"), vd::OP_GRADIENT_RADIAL)
+    | op_if(cfg!(feature = "gradient_sweep"), vd::OP_GRADIENT_SWEEP)
+    | op_if(cfg!(feature = "pattern"), vd::OP_PATTERN)
+    | op_if(cfg!(feature = "dash"), vd::OP_DASH)
+    | op_if(cfg!(feature = "shadow"), vd::OP_SHADOW)
+    | op_if(cfg!(feature = "arc_band"), vd::OP_ARC_BAND)
+    | op_if(cfg!(feature = "palette"), vd::OP_PALETTE)
+    | op_if(cfg!(feature = "filter_area"), vd::OP_FILTER_AREA)
+    | op_if(cfg!(feature = "layer"), vd::OP_LAYER)
+    | op_if(cfg!(feature = "mask"), vd::OP_MASK)
+    | op_if(cfg!(feature = "clip_path"), vd::OP_CLIP_PATH)
+    | op_if(cfg!(feature = "filter"), vd::OP_FILTER);
+/// The paint operations: what a PAINT record may set.
+const OPS_PAINTS: u64 =
+    vd::OP_GRADIENT_LINEAR | vd::OP_GRADIENT_RADIAL | vd::OP_GRADIENT_SWEEP | vd::OP_PATTERN;
 
 /// The most stops of one gradient (`gradient_stops` on the `draw` port):
 /// each PAINT slot holds that many.
-#[cfg(feature = "buffers")]
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
 const GRADIENT_STOPS: u8 = 32;
-#[cfg(not(feature = "buffers"))]
-const GRADIENT_STOPS: u8 = 16;
+#[cfg(not(any(feature = "layer", feature = "mask", feature = "clip_path")))]
+const GRADIENT_STOPS: u8 = if OPS & OPS_PAINTS != 0 { 16 } else { 0 };
 /// The most groups open at once a `layer_depth` param may ask for: the
 /// SAVE stack and the PAINT slots hold that many levels beyond
 /// `MAX_DEPTH` (a picture's groups stack on the stream's levels).
-#[cfg(feature = "buffers")]
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
 const LAYER_DEPTH_MAX: usize = 8;
-#[cfg(not(feature = "buffers"))]
+#[cfg(not(any(feature = "layer", feature = "mask", feature = "clip_path")))]
 const LAYER_DEPTH_MAX: usize = 0;
 /// SAVE levels the painter keeps: `Painter::stack_levels` at the most
 /// groups.
 const STACK_LEVELS: usize = MAX_DEPTH + LAYER_DEPTH_MAX;
 /// PAINT slots: the live paint and one a level, `Painter::paint_bytes`
-/// at the most groups.
-const PAINT_BYTES: usize = (1 + STACK_LEVELS) * Painter::paint_slot(GRADIENT_STOPS);
+/// at the most groups; none in a build without a paint operation.
+const PAINT_BYTES: usize = if OPS & OPS_PAINTS != 0 {
+    (1 + STACK_LEVELS) * Painter::paint_slot(GRADIENT_STOPS)
+} else {
+    0
+};
 /// Pixels of a band one level of the group, mask and clip-path buffers
 /// holds: the band of the default `band_bytes` (23,040 / 3 = 7,680:
 /// sixteen rows of 480). Each `layer_depth`, `mask_depth` and `clip_paths`
 /// term of the variant's `heap_per_param` pays one level of this; an
 /// instance drawing a larger band with any of them non-zero is refused.
-#[cfg(feature = "buffers")]
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
 const BUFFER_PIXELS: usize = BAND_BYTES_DEFAULT as usize / BAND_BPP;
-#[cfg(feature = "buffers")]
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
 const LAYER_DEPTH_DEFAULT: u8 = 4;
-#[cfg(feature = "buffers")]
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
 const MASK_DEPTH_DEFAULT: u8 = 2;
-#[cfg(feature = "buffers")]
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
 const CLIP_PATHS_DEFAULT: u8 = 8;
+/// The farthest a `filter_reach` param may let a filter program read,
+/// whole pixels.
+#[cfg(feature = "filter")]
+const FILTER_REACH_MAX: u16 = 1024;
 
 const PATH_EDGES: u32 = 16_384;
 
@@ -225,10 +252,23 @@ pub struct State {
     pack_bytes: u32,
     /// Groups open at once, masks live at once and clip paths live at
     /// once: the `layer_depth`, `mask_depth` and `clip_paths` facts. Zero
-    /// in the `panel` build, which has no such params.
+    /// in a build without groups, masks and clip paths, which has no such
+    /// params.
     layer_depth: u8,
     mask_depth: u8,
     clip_paths: u8,
+    /// The `filter_reach` and `filter_results` facts, and the heap a
+    /// filter takes beyond the group, mask and clip-path levels. Zero in a
+    /// build without filters, and in an instance that admits none.
+    filter_reach: u16,
+    filter_results: u8,
+    filter_bytes: u32,
+    /// Pixels a level of the group, mask and clip-path buffers holds:
+    /// `BUFFER_PIXELS`, or the widened band when larger.
+    level_pixels: u32,
+    /// Rows a band holds at most while filters are admitted: the band of
+    /// the widest stream; 0 for as many as `band_bytes` fits.
+    filter_rows: u16,
     /// 1: RGB565 output is ordered-dithered (`Band::set_dither`).
     dither: u8,
     /// The largest surface each raster input holds: `surface_bytes` for
@@ -243,7 +283,7 @@ pub struct State {
     paints: [u8; PAINT_BYTES],
     /// Built once every pack is held: until then no stream is taken.
     ingest: Option<Ingest<'static>>,
-    painter: Option<Painter<'static>>,
+    painter: Option<Painter<'static, OPS>>,
     // The parts of the heap block.
     resources: *mut vd::Resource,
     slots: *mut Slot,
@@ -256,10 +296,13 @@ pub struct State {
     cells: *mut i32,
     /// The group buffers (`layer_depth` levels), the mask buffers
     /// (`mask_depth`) and the clip-path masks (`clip_paths`), each level
-    /// `BUFFER_PIXELS` of the band; empty in the `panel` build.
+    /// `BUFFER_PIXELS` of the band; empty in a build without groups, masks and clip paths.
     layers: *mut u8,
     masks: *mut u8,
     clip_masks: *mut u8,
+    /// A FILTER's program and the filter images (`Painter::filter_bytes`);
+    /// empty while filters are not admitted.
+    filters: *mut u8,
     /// `pack_bytes` of heap the packs read from programs and files fill.
     pack_heap: *mut u8,
     pack_used: u32,
@@ -333,7 +376,25 @@ macro_rules! params_with {
 
 mod params_def {
     use super::*;
-    #[cfg(feature = "buffers")]
+    #[cfg(feature = "filter")]
+    params_with! {
+        34, layer_depth, u8, LAYER_DEPTH_DEFAULT, max LAYER_DEPTH_MAX
+            => |s, d, len| { s.layer_depth = p_u8(d, len, 0, LAYER_DEPTH_DEFAULT); };
+        35, mask_depth, u8, MASK_DEPTH_DEFAULT
+            => |s, d, len| { s.mask_depth = p_u8(d, len, 0, MASK_DEPTH_DEFAULT); };
+        36, clip_paths, u8, CLIP_PATHS_DEFAULT
+            => |s, d, len| { s.clip_paths = p_u8(d, len, 0, CLIP_PATHS_DEFAULT); };
+        38, filter_reach, u16, 0, max FILTER_REACH_MAX
+            => |s, d, len| { s.filter_reach = p_u16(d, len, 0, 0); };
+        39, filter_results, u8, 0, max vd::filter::RESULTS_MAX
+            => |s, d, len| { s.filter_results = p_u8(d, len, 0, 0); };
+        40, filter_bytes, u32, 0
+            => |s, d, len| { s.filter_bytes = p_u32(d, len, 0, 0); };
+    }
+    #[cfg(all(
+        any(feature = "layer", feature = "mask", feature = "clip_path"),
+        not(feature = "filter")
+    ))]
     params_with! {
         34, layer_depth, u8, LAYER_DEPTH_DEFAULT, max LAYER_DEPTH_MAX
             => |s, d, len| { s.layer_depth = p_u8(d, len, 0, LAYER_DEPTH_DEFAULT); };
@@ -342,7 +403,7 @@ mod params_def {
         36, clip_paths, u8, CLIP_PATHS_DEFAULT
             => |s, d, len| { s.clip_paths = p_u8(d, len, 0, CLIP_PATHS_DEFAULT); };
     }
-    #[cfg(not(feature = "buffers"))]
+    #[cfg(not(any(feature = "layer", feature = "mask", feature = "clip_path")))]
     params_with! {}
 }
 
@@ -436,6 +497,10 @@ fn short_text(short: Short) -> &'static [u8] {
         b"the paint slots: one of gradient_stops stops a SAVE level"
     } else if short == Short::Stack {
         b"the SAVE stack: max_depth levels and layer_depth more"
+    } else if short == Short::Filters {
+        b"the filter images: filter_bytes"
+    } else if short == Short::Ops {
+        b"the operations: the limits admit one this build does not draw"
     } else {
         b"the rounded-clip list: max_depth"
     }
@@ -445,8 +510,14 @@ fn short_text(short: Short) -> &'static [u8] {
 /// and the instance's params.
 fn limits(s: &State) -> vd::Limits {
     let widest = (s.band_bytes / BAND_BPP as u32).min(u32::from(s.width)) as u16;
+    // An instance with no filter result slot admits no filter.
+    let ops = if s.filter_results == 0 {
+        OPS & !vd::OP_FILTER
+    } else {
+        OPS
+    };
     vd::Limits {
-        ops: OPS,
+        ops,
         pixmap_formats: (1 << vd::PIXMAP_RGBA8) | (1 << vd::PIXMAP_RGB565),
         glyph_formats: (1 << vd::GLYPH_A1)
             | (1 << vd::GLYPH_A8)
@@ -467,6 +538,8 @@ fn limits(s: &State) -> vd::Limits {
         mask_depth: s.mask_depth,
         clip_paths: s.clip_paths,
         gradient_stops: GRADIENT_STOPS,
+        filter_reach: s.filter_reach,
+        filter_results: s.filter_results,
     }
 }
 
@@ -534,17 +607,84 @@ unsafe fn carve(s: &mut State, block: *mut u8, bufs: &mut [[*mut u8; 2]; INPUTS_
     c.at
 }
 
-/// The group, mask and clip-path buffers: `BUFFER_PIXELS` of the band a
-/// level, what each term of the variant's `heap_per_param` pays.
-#[cfg(feature = "buffers")]
+/// The group, mask and clip-path buffers: `level_pixels` of the band a
+/// level, `BUFFER_PIXELS` of it what each term of the variant's
+/// `heap_per_param` pays and the rest `filter_bytes`; then the filter's
+/// program and images.
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
 unsafe fn carve_buffers(s: &mut State, c: &mut Carve) {
-    s.layers = c.take(usize::from(s.layer_depth) * BUFFER_PIXELS * GROUP_BPP);
-    s.masks = c.take(usize::from(s.mask_depth) * BUFFER_PIXELS);
-    s.clip_masks = c.take(usize::from(s.clip_paths) * BUFFER_PIXELS);
+    let level = s.level_pixels as usize;
+    s.layers = c.take(usize::from(s.layer_depth) * level * GROUP_BPP);
+    s.masks = c.take(usize::from(s.mask_depth) * level);
+    s.clip_masks = c.take(usize::from(s.clip_paths) * level);
+    s.filters = c.take(filter_part(s));
 }
 
-/// The `panel` build lends the painter no buffer.
-#[cfg(not(feature = "buffers"))]
+/// The band a filtering instance draws: the widest stream's width, and
+/// the rows of it `band_bytes` holds.
+fn filter_band(s: &State) -> (u16, u16) {
+    let widest = (s.band_bytes / BAND_BPP as u32).min(u32::from(s.width)) as u16;
+    let rows = (s.band_bytes as usize / BAND_BPP)
+        .checked_div(usize::from(widest))
+        .unwrap_or(0)
+        .min(usize::from(u16::MAX)) as u16;
+    (widest, rows)
+}
+
+/// Pixels of the filtering band widened by `filter_reach` on every side.
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
+fn widened_pixels(s: &State) -> usize {
+    let (w, rows) = filter_band(s);
+    let grow = 2 * usize::from(s.filter_reach);
+    (usize::from(w) + grow) * (usize::from(rows) + grow)
+}
+
+/// Bytes of the filter's program and images; none while filters are not
+/// admitted.
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
+fn filter_part(s: &State) -> usize {
+    let (w, rows) = filter_band(s);
+    Painter::filter_bytes(&limits(s), w, rows)
+}
+
+/// The heap a filtering instance needs beyond its levels of
+/// `BUFFER_PIXELS`: each level's widening, the program and the images.
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
+fn filter_needs(s: &State) -> usize {
+    let filters = filter_part(s);
+    if filters == 0 {
+        return 0;
+    }
+    let per_pixel = usize::from(s.layer_depth) * GROUP_BPP
+        + usize::from(s.mask_depth)
+        + usize::from(s.clip_paths);
+    let wider = (s.level_pixels as usize).saturating_sub(BUFFER_PIXELS);
+    per_pixel * wider + filters
+}
+
+#[cfg(not(any(feature = "layer", feature = "mask", feature = "clip_path")))]
+fn filter_needs(_s: &State) -> usize {
+    0
+}
+
+/// The size of a buffer level, and the band rows while filters are
+/// admitted.
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
+fn set_levels(s: &mut State) {
+    s.level_pixels = BUFFER_PIXELS as u32;
+    s.filter_rows = 0;
+    if limits(s).ops & vd::OP_FILTER != 0 {
+        s.filter_rows = filter_band(s).1;
+        let wide = u32::try_from(widened_pixels(s)).unwrap_or(u32::MAX);
+        s.level_pixels = s.level_pixels.max(wide);
+    }
+}
+
+#[cfg(not(any(feature = "layer", feature = "mask", feature = "clip_path")))]
+fn set_levels(_s: &mut State) {}
+
+/// A build without groups, masks and clip paths lends the painter no buffer.
+#[cfg(not(any(feature = "layer", feature = "mask", feature = "clip_path")))]
 unsafe fn carve_buffers(_s: &mut State, _c: &mut Carve) {}
 
 /// The painter over the instance's SAVE stack, rounded clips and PAINT
@@ -555,23 +695,30 @@ unsafe fn carve_buffers(_s: &mut State, _c: &mut Carve) {}
 /// # Safety
 /// `carve` placed the heap parts; they and the state live, unmoved, as
 /// long as the instance.
-unsafe fn painter(s: &mut State, limits: &vd::Limits) -> Result<Painter<'static>, Short> {
+unsafe fn painter(s: &mut State, limits: &vd::Limits) -> Result<Painter<'static, OPS>, Short> {
     let me = s as *mut State;
     // Every band drawn is `band_bytes / 3` pixels or fewer, whatever its
     // width: admitted as one row of that many.
+    // While filters are admitted the band is held to the widest stream's
+    // rows (`filter_band`), so its widening is bounded.
     let band_pixels = (s.band_bytes as usize / BAND_BPP).min(usize::from(u16::MAX)) as u16;
-    let painter = Painter::new(&mut (*me).stack, &mut (*me).clips)
+    let (w, rows) = if s.filter_rows != 0 {
+        filter_band(s)
+    } else {
+        (band_pixels, 1)
+    };
+    let painter = Painter::admitting(&mut (*me).stack, &mut (*me).clips)
         .with_paths(core::slice::from_raw_parts_mut(
             s.cells,
             s.path_bytes as usize / 4,
         ))
         .with_paints(&mut (*me).paints);
-    lend_buffers(s, painter).admit(limits, band_pixels, 1)
+    lend_buffers(s, painter).admit(limits, w, rows)
 }
 
 /// The painter lent the band buffers `carve_buffers` placed.
-#[cfg(feature = "buffers")]
-unsafe fn lend_buffers(s: &State, painter: Painter<'static>) -> Painter<'static> {
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
+unsafe fn lend_buffers(s: &State, painter: Painter<'static, OPS>) -> Painter<'static, OPS> {
     let part = |p: *mut u8, levels: u8, each: usize| -> &'static mut [u8] {
         if levels == 0 {
             &mut []
@@ -579,14 +726,17 @@ unsafe fn lend_buffers(s: &State, painter: Painter<'static>) -> Painter<'static>
             core::slice::from_raw_parts_mut(p, usize::from(levels) * each)
         }
     };
+    let level = s.level_pixels as usize;
+    let filters = filter_part(s);
     painter
-        .with_layers(part(s.layers, s.layer_depth, BUFFER_PIXELS * GROUP_BPP))
-        .with_masks(part(s.masks, s.mask_depth, BUFFER_PIXELS))
-        .with_clip_paths(part(s.clip_masks, s.clip_paths, BUFFER_PIXELS))
+        .with_layers(part(s.layers, s.layer_depth, level * GROUP_BPP))
+        .with_masks(part(s.masks, s.mask_depth, level))
+        .with_clip_paths(part(s.clip_masks, s.clip_paths, level))
+        .with_filters(part(s.filters, 1, filters))
 }
 
-#[cfg(not(feature = "buffers"))]
-unsafe fn lend_buffers(_s: &State, painter: Painter<'static>) -> Painter<'static> {
+#[cfg(not(any(feature = "layer", feature = "mask", feature = "clip_path")))]
+unsafe fn lend_buffers(_s: &State, painter: Painter<'static, OPS>) -> Painter<'static, OPS> {
     painter
 }
 
@@ -638,8 +788,8 @@ pub unsafe extern "C" fn module_new(
         Some(b"[draw_raster] refusing to construct: width, height and band_bytes must be non-zero")
     } else if s.frame_bytes == 0 || (s.record_bytes as usize) < vd::HEADER + vd::BORDER_LEN {
         Some(b"[draw_raster] refusing to construct: frame_bytes must be non-zero and record_bytes at least 84")
-    } else if s.path_bytes < 4 * u32::from(widest) {
-        Some(b"[draw_raster] refusing to construct: path_bytes must hold a row, four bytes a pixel")
+    } else if (s.path_bytes as usize) < 4 * usize::from(widest).max(Painter::STROKE_CELLS) {
+        Some(b"[draw_raster] refusing to construct: path_bytes must hold a row and 129 cells, four bytes a pixel")
     } else if usize::from(s.surfaces) > INPUTS_MAX {
         Some(b"[draw_raster] refusing to construct: surfaces is at most 15")
     } else if s.max_resources == 0 {
@@ -650,11 +800,24 @@ pub unsafe extern "C" fn module_new(
         Some(b"[draw_raster] refusing to construct: layer_depth is at most 8 and mask_depth at most layer_depth")
     } else if s.dither > 1 {
         Some(b"[draw_raster] refusing to construct: dither is 0 or 1")
+    } else if s.filter_results > vd::filter::RESULTS_MAX
+        || (s.filter_results != 0 && s.layer_depth == 0)
+    {
+        Some(b"[draw_raster] refusing to construct: filter_results is at most 8, and a filter needs a layer_depth")
     } else {
         None
     };
     if let Some(m) = refuse {
         log(sys, m);
+        return abi::answer::INVALID;
+    }
+    set_levels(s);
+    let needs = filter_needs(s);
+    if needs > s.filter_bytes as usize {
+        Line::new()
+            .put(b"[draw_raster] refusing to construct: filter_bytes must be at least ")
+            .dec(u32::try_from(needs).unwrap_or(u32::MAX))
+            .log(sys);
         return abi::answer::INVALID;
     }
     // Every input below `surfaces` holds a surface; none above it is wired.
@@ -952,6 +1115,7 @@ fn start(job: &mut Job, surface: (u16, u16), region: vd::PRect, black: bool) {
 unsafe fn run_job(s: &mut State) -> bool {
     let sys = &*s.syscalls;
     let rasters = Rasters(inputs(s));
+    let filter_rows = s.filter_rows;
     let mut moved = false;
     let mut drawn = false;
     loop {
@@ -971,7 +1135,10 @@ unsafe fn run_job(s: &mut State) -> bool {
                 let fit = (s.band_bytes as usize)
                     .checked_div(usize::from(job.region.w) * BAND_BPP)
                     .unwrap_or(0);
-                let rows = (fit as u32).min(region_end - y);
+                let mut rows = (fit as u32).min(region_end - y);
+                if filter_rows != 0 {
+                    rows = rows.min(u32::from(filter_rows));
+                }
                 if rows == 0 {
                     // No band of this width fits: nothing can be sent.
                     job.active = false;

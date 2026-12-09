@@ -1,0 +1,39 @@
+version = "1.0.0"
+hardware_targets = ["wasm", "process"]
+timer_class = "agnostic"
+
+# The GPU conformance script (`script.rs`) as a module: RFC §15.1's indirect
+# fixture against whichever GPU provider `commands` and `outcomes` are wired
+# to. One dispatch writes the geometry and the indirect records, one pass
+# draws them (from a non-zero first vertex; from a non-zero first index and
+# base vertex, with first instance 1 where advertised), the 64×64 target is
+# read back and held to a CPU oracle outside a 1.5-pixel edge band. Where
+# the provider advertises mixed submissions a new input is uploaded and the
+# same work runs as one general submission, held to the oracle for that
+# input. The native suite runs the same script against the process host's
+# provider: §15.5's cross-provider comparison.
+#
+# One line, once the script ends:
+#
+#   [gpu_conformance] PASS mismatches=0 features=<hex8> indexed=<0|1>
+#     first_instance=<0|1> mixed=<pass|fail:<n>|skipped> uploaded=<n>
+#     read_back=<n> digest=<sha256 hex of the first image>
+#   [gpu_conformance] FAIL step=<n> reason=<n> ...   (the same fields)
+#
+# `uploaded` and `read_back` are the script's own transfers: the inputs and
+# the indices up, each run's final target back, nothing in between.
+
+[[ports]]
+name = "outcomes"
+direction = "input"
+content_type = "GpuOutcome"
+required = true
+
+[[ports]]
+name = "commands"
+direction = "output"
+content_type = "GpuCommand"
+required = true
+
+[observability]
+exempt = "a fixture — it runs one script, logs its verdict and rests"

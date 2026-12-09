@@ -316,9 +316,13 @@ struct PioRef {
     num: u8,
 }
 
-/// Claim PIO block `num` for this module (the kernel answers a block this
-/// module already holds with the same handle). A refused claim leaves the
-/// handle negative, and every op on it is refused in turn.
+/// No claim: the state of a slot between its alloc and its configure.
+const NO_PIO: PioRef = PioRef { h: -1, num: 0 };
+
+/// Claim PIO block `num` for this module. Every claim mints a new kernel
+/// handle, so a slot holds one claim at a time and [`release_pio`] gives it
+/// back. A refused claim leaves the handle negative, and every op on it is
+/// refused in turn.
 unsafe fn claim_pio(sys: &SyscallTable, num: u8) -> PioRef {
     let mut arg = [raw_claim::family::PIO, num];
     let h = (sys.provider_call)(
@@ -330,6 +334,14 @@ unsafe fn claim_pio(sys: &SyscallTable, num: u8) -> PioRef {
         0,
     );
     PioRef { h, num }
+}
+
+/// Give back a slot's claim, if it holds one.
+unsafe fn release_pio(sys: &SyscallTable, pio: &mut PioRef) {
+    if pio.h >= 0 {
+        (sys.provider_close)(pio.h);
+    }
+    *pio = NO_PIO;
 }
 
 #[inline(always)]
@@ -932,6 +944,7 @@ pub unsafe extern "C" fn pio_dispatch(
                 let sp = s.streams.as_mut_ptr().add(i);
                 if (*sp).state == SLOT_FREE {
                     (*sp).state = SLOT_ALLOCATED;
+                    (*sp).pio = NO_PIO;
                     (*sp).dma_handle = -1;
                     (*sp).push_pending = 0;
                     (*sp).dma_active = 0;
@@ -983,6 +996,7 @@ pub unsafe extern "C" fn pio_dispatch(
             (*sp).out_pin = *arg.add(4);
             (*sp).sideset_base = *arg.add(5);
             (*sp).shift_bits = *arg.add(6);
+            release_pio(sys, &mut (*sp).pio);
             (*sp).pio = claim_pio(sys, 0); // default PIO0
             (*sp).sm_num = idx as u8; // SM = slot index
             (*sp).state = SLOT_READY;
@@ -1099,6 +1113,7 @@ pub unsafe extern "C" fn pio_dispatch(
                 pio_instr_free(sys, (*sp).pio, (*sp).instr_mask);
                 (*sp).instr_mask = 0;
             }
+            release_pio(sys, &mut (*sp).pio);
             (*sp).state = SLOT_FREE;
             0
         }
@@ -1464,6 +1479,7 @@ pub unsafe extern "C" fn pio_dispatch(
                 pio_instr_free(sys, (*cp).pio, (*cp).instr_mask);
                 (*cp).instr_mask = 0;
             }
+            release_pio(sys, &mut (*cp).pio);
             (*cp).state = SLOT_FREE;
             0
         }
@@ -1475,6 +1491,7 @@ pub unsafe extern "C" fn pio_dispatch(
                 let rp = s.rxs.as_mut_ptr().add(i);
                 if (*rp).state == SLOT_FREE {
                     (*rp).state = SLOT_ALLOCATED;
+                    (*rp).pio = NO_PIO;
                     (*rp).dma_handle = -1;
                     (*rp).dma_active = 0;
                     (*rp).pull_ready = 0;
@@ -1522,6 +1539,7 @@ pub unsafe extern "C" fn pio_dispatch(
             (*rp).in_pin = *arg.add(4);
             (*rp).sideset_base = *arg.add(5);
             (*rp).shift_bits = *arg.add(6);
+            release_pio(sys, &mut (*rp).pio);
             (*rp).pio = claim_pio(sys, 1); // RX typically on PIO1
             (*rp).sm_num = 0;
             (*rp).state = SLOT_READY;
@@ -1604,6 +1622,7 @@ pub unsafe extern "C" fn pio_dispatch(
                 pio_instr_free(sys, (*rp).pio, (*rp).instr_mask);
                 (*rp).instr_mask = 0;
             }
+            release_pio(sys, &mut (*rp).pio);
             (*rp).state = SLOT_FREE;
             0
         }

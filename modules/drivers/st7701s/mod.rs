@@ -51,10 +51,19 @@
 //!
 //! # Builds
 //!
-//! Two (`[[variant]]`): the default draws every operation that needs no
-//! buffer of the band; `full`, with feature `buffers`, also draws groups,
-//! masks and clip paths, through band-sized buffers its `layer_depth`,
-//! `mask_depth` and `clip_paths` params take from the heap.
+//! Each Amendment C operation is a feature of its own (`transform`,
+//! `alpha`, `gradient_linear`, `gradient_radial`, `gradient_sweep`,
+//! `pattern`, `dash`, `shadow`, `arc_band`, `palette`, `filter_area`, `layer`, `mask`,
+//! `clip_path`, `filter`), and the painter is built for exactly the
+//! operations the build's features name (`Painter<OPS>`): a build carries
+//! no code for an operation it does not admit. Three builds
+//! (`[[variant]]`): the default, `panel`, draws every operation that needs
+//! no buffer of the band; `full` also draws groups, masks and clip paths,
+//! through band-sized buffers its `layer_depth`, `mask_depth` and
+//! `clip_paths` params take from the heap, and filter groups once
+//! `filter_results` is above 0, through the band widened by `filter_reach`
+//! on every side, paid from `filter_bytes`; `basic` draws the operations of
+//! the first contract alone.
 //!
 //! The kernel answers from where the scan is, not from where the driver
 //! last read it: an arm it refuses as busy is a band the scan took while
@@ -80,7 +89,7 @@ mod pio_programs;
 
 use fluxor_rt::asset::{self, Asset};
 use fluxor_rt::*;
-#[cfg(feature = "buffers")]
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
 use fluxor_sdk::video::raster::GROUP_BPP;
 use fluxor_sdk::video::raster::{
     self, Band, BandCache, Entry, Event, Held, Index, Ingest, Input, Painter, Shape, Short, Slot,
@@ -160,10 +169,11 @@ const PATH_BYTES_DEFAULT: u32 = 7680;
 /// (`path_commands` and `path_edges` on the `draw` port).
 const PATH_COMMANDS: u32 = 1024;
 /// The operations this consumer draws: every one the `ops` fact of the
-/// build's manifest lists (`[ports.facts]` for the default build, the
-/// `full` variant's `[variant.ports.draw.facts]`). A record of any other
-/// kind is refused at `ops` by the sequence.
-const OPS: u64 = OPS_PLAIN | OPS_PAINT | OPS_BUFFERS;
+/// build's manifest lists (`[ports.facts]` for the default build, another
+/// variant's `[variant.ports.draw.facts]`), the first contract's and each
+/// one whose feature the build has. A record of any other kind is refused
+/// at `ops` by the sequence, and the painter has no code for it.
+const OPS: u64 = OPS_PLAIN | OPS_FEATURES;
 /// The operations of the first contract.
 const OPS_PLAIN: u64 = vd::OP_FILL_RECT
     | vd::OP_FILL_RRECT
@@ -179,54 +189,72 @@ const OPS_PLAIN: u64 = vd::OP_FILL_RECT
     | vd::OP_STROKE_PATH
     | vd::OP_CURRENT_COLOR
     | vd::OP_PICTURE;
-/// The Amendment C operations that need no buffer of the band: the paint
-/// state (its PAINT slots are the instance state's) and what draws
-/// straight into the band.
-const OPS_PAINT: u64 = vd::OP_TRANSFORM
-    | vd::OP_ALPHA
-    | vd::OP_GRADIENT_LINEAR
-    | vd::OP_GRADIENT_RADIAL
-    | vd::OP_GRADIENT_SWEEP
-    | vd::OP_PATTERN
-    | vd::OP_DASH
-    | vd::OP_SHADOW
-    | vd::OP_PALETTE;
-/// The operations that draw through a buffer of the band: groups, masks,
-/// clip paths. The `full` build's alone.
-#[cfg(feature = "buffers")]
-const OPS_BUFFERS: u64 = vd::OP_LAYER | vd::OP_MASK | vd::OP_CLIP_PATH;
-#[cfg(not(feature = "buffers"))]
-const OPS_BUFFERS: u64 = 0;
+/// The bit of `op` when the build has its feature.
+const fn op_if(feature: bool, op: u64) -> u64 {
+    if feature {
+        op
+    } else {
+        0
+    }
+}
+/// The Amendment C operations the build's features name.
+const OPS_FEATURES: u64 = op_if(cfg!(feature = "transform"), vd::OP_TRANSFORM)
+    | op_if(cfg!(feature = "alpha"), vd::OP_ALPHA)
+    | op_if(cfg!(feature = "gradient_linear"), vd::OP_GRADIENT_LINEAR)
+    | op_if(cfg!(feature = "gradient_radial"), vd::OP_GRADIENT_RADIAL)
+    | op_if(cfg!(feature = "gradient_sweep"), vd::OP_GRADIENT_SWEEP)
+    | op_if(cfg!(feature = "pattern"), vd::OP_PATTERN)
+    | op_if(cfg!(feature = "dash"), vd::OP_DASH)
+    | op_if(cfg!(feature = "shadow"), vd::OP_SHADOW)
+    | op_if(cfg!(feature = "arc_band"), vd::OP_ARC_BAND)
+    | op_if(cfg!(feature = "palette"), vd::OP_PALETTE)
+    | op_if(cfg!(feature = "filter_area"), vd::OP_FILTER_AREA)
+    | op_if(cfg!(feature = "layer"), vd::OP_LAYER)
+    | op_if(cfg!(feature = "mask"), vd::OP_MASK)
+    | op_if(cfg!(feature = "clip_path"), vd::OP_CLIP_PATH)
+    | op_if(cfg!(feature = "filter"), vd::OP_FILTER);
+/// The paint operations: what a PAINT record may set.
+const OPS_PAINTS: u64 =
+    vd::OP_GRADIENT_LINEAR | vd::OP_GRADIENT_RADIAL | vd::OP_GRADIENT_SWEEP | vd::OP_PATTERN;
 
 /// The most stops of one gradient (`gradient_stops` on the `draw` port):
-/// each PAINT slot holds that many.
-const GRADIENT_STOPS: u8 = 16;
+/// each PAINT slot holds that many; none in a build without a paint
+/// operation.
+const GRADIENT_STOPS: u8 = if OPS & OPS_PAINTS != 0 { 16 } else { 0 };
 /// The most groups open at once a `layer_depth` param may ask for: the
 /// SAVE stack and the PAINT slots hold that many levels beyond
 /// `MAX_DEPTH`. Deeper than the default 1 is for a board with the memory.
-#[cfg(feature = "buffers")]
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
 const LAYER_DEPTH_MAX: usize = 4;
-#[cfg(not(feature = "buffers"))]
+#[cfg(not(any(feature = "layer", feature = "mask", feature = "clip_path")))]
 const LAYER_DEPTH_MAX: usize = 0;
 /// SAVE levels the painter keeps: `Painter::stack_levels` at the most
 /// groups.
 const STACK_LEVELS: usize = MAX_DEPTH + LAYER_DEPTH_MAX;
 /// PAINT slots: the live paint and one a level, `Painter::paint_bytes`
-/// at the most groups.
-const PAINT_BYTES: usize = (1 + STACK_LEVELS) * Painter::paint_slot(GRADIENT_STOPS);
+/// at the most groups; none in a build without a paint operation.
+const PAINT_BYTES: usize = if OPS & OPS_PAINTS != 0 {
+    (1 + STACK_LEVELS) * Painter::paint_slot(GRADIENT_STOPS)
+} else {
+    0
+};
 /// Pixels of a band one level of the group, mask and clip-path buffers
 /// holds: the default band, 16 rows of 480. Each `layer_depth`,
 /// `mask_depth` and `clip_paths` term of the `full` variant's
 /// `heap_per_param` pays one level of this (the `ring_rows × 960` shape);
 /// an instance whose `band_rows × width` is larger with any of them
 /// non-zero is refused.
-#[cfg(feature = "buffers")]
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
 const BUFFER_PIXELS: usize = BAND_ROWS_DEFAULT as usize * MAX_WIDTH as usize;
-#[cfg(feature = "buffers")]
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
 const LAYER_DEPTH_DEFAULT: u8 = 1;
-#[cfg(feature = "buffers")]
+/// The farthest a `filter_reach` param may let a filter program read,
+/// whole pixels.
+#[cfg(feature = "filter")]
+const FILTER_REACH_MAX: u16 = 1024;
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
 const MASK_DEPTH_DEFAULT: u8 = 1;
-#[cfg(feature = "buffers")]
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
 const CLIP_PATHS_DEFAULT: u8 = 1;
 
 const PATH_EDGES: u32 = 8192;
@@ -319,6 +347,9 @@ pub struct State {
     timer_handle: i32,
     bl_handle: i32,
     dma_handle: i32,
+    /// The sync and data blocks' raw claims, each claimed once by
+    /// [`claim_block`]; negative until then.
+    pio_handles: [i32; 2],
     phase: Phase,
     start_part: Part,
     spi9: Spi9,
@@ -360,6 +391,12 @@ pub struct State {
     layer_depth: u8,
     mask_depth: u8,
     clip_paths: u8,
+    /// The `filter_reach` and `filter_results` facts, and the heap a
+    /// filter takes beyond the group, mask and clip-path levels. Zero in a
+    /// build without filters, and in an instance that admits none.
+    filter_reach: u16,
+    filter_results: u8,
+    filter_bytes: u32,
     /// 1: bands are ordered-dithered at the RGB565 conversion.
     dither: u8,
     pack_params: [[u8; PACK_PARAM]; PACKS],
@@ -391,7 +428,7 @@ pub struct State {
     clips: [Shape; MAX_DEPTH],
     paints: [u8; PAINT_BYTES],
     ingest: Option<Ingest<'static>>,
-    painter: Option<Painter<'static>>,
+    painter: Option<Painter<'static, OPS>>,
     surface: Option<Input>,
     own_frame: [u8; OWN_FRAME_BYTES],
     own_frame_len: usize,
@@ -506,7 +543,25 @@ macro_rules! params_with {
 
 mod params_def {
     use super::*;
-    #[cfg(feature = "buffers")]
+    #[cfg(feature = "filter")]
+    params_with! {
+        32, layer_depth, u8, LAYER_DEPTH_DEFAULT, max LAYER_DEPTH_MAX
+            => |s, d, len| { s.layer_depth = p_u8(d, len, 0, LAYER_DEPTH_DEFAULT); };
+        33, mask_depth, u8, MASK_DEPTH_DEFAULT
+            => |s, d, len| { s.mask_depth = p_u8(d, len, 0, MASK_DEPTH_DEFAULT); };
+        34, clip_paths, u8, CLIP_PATHS_DEFAULT
+            => |s, d, len| { s.clip_paths = p_u8(d, len, 0, CLIP_PATHS_DEFAULT); };
+        36, filter_reach, u16, 0, max FILTER_REACH_MAX
+            => |s, d, len| { s.filter_reach = p_u16(d, len, 0, 0); };
+        37, filter_results, u8, 0, max vd::filter::RESULTS_MAX
+            => |s, d, len| { s.filter_results = p_u8(d, len, 0, 0); };
+        38, filter_bytes, u32, 0
+            => |s, d, len| { s.filter_bytes = p_u32(d, len, 0, 0); };
+    }
+    #[cfg(all(
+        any(feature = "layer", feature = "mask", feature = "clip_path"),
+        not(feature = "filter")
+    ))]
     params_with! {
         32, layer_depth, u8, LAYER_DEPTH_DEFAULT, max LAYER_DEPTH_MAX
             => |s, d, len| { s.layer_depth = p_u8(d, len, 0, LAYER_DEPTH_DEFAULT); };
@@ -515,7 +570,7 @@ mod params_def {
         34, clip_paths, u8, CLIP_PATHS_DEFAULT
             => |s, d, len| { s.clip_paths = p_u8(d, len, 0, CLIP_PATHS_DEFAULT); };
     }
-    #[cfg(not(feature = "buffers"))]
+    #[cfg(not(any(feature = "layer", feature = "mask", feature = "clip_path")))]
     params_with! {}
 }
 
@@ -604,56 +659,138 @@ fn short_text(short: Short) -> &'static [u8] {
         b"the paint slots: one of gradient_stops stops a SAVE level"
     } else if short == Short::Stack {
         b"the SAVE stack: max_depth levels and layer_depth more"
+    } else if short == Short::Filters {
+        b"the filter images: filter_bytes"
+    } else if short == Short::Ops {
+        b"the operations: the limits admit one this build does not draw"
     } else {
         b"the rounded-clip list: max_depth"
     }
 }
 
-/// The band buffers lent to the painter: `BUFFER_PIXELS` a level each of
-/// the group buffers, the mask buffers and the clip-path masks.
-#[cfg(feature = "buffers")]
+/// The band buffers lent to the painter: `level_pixels` a level each of
+/// the group buffers, the mask buffers and the clip-path masks, then the
+/// filter's program and images.
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
 unsafe fn lend_buffers(
     s: &State,
-    painter: Painter<'static>,
-    buffers: [*mut u8; 3],
-) -> Painter<'static> {
+    painter: Painter<'static, OPS>,
+    buffers: [*mut u8; 4],
+) -> Painter<'static, OPS> {
     let part = |p: *mut u8, levels: u8, each: usize| -> &'static mut [u8] {
-        if levels == 0 {
+        if levels == 0 || each == 0 {
             &mut []
         } else {
             core::slice::from_raw_parts_mut(p, usize::from(levels) * each)
         }
     };
+    let level = level_pixels(s);
     painter
-        .with_layers(part(buffers[0], s.layer_depth, BUFFER_PIXELS * GROUP_BPP))
-        .with_masks(part(buffers[1], s.mask_depth, BUFFER_PIXELS))
-        .with_clip_paths(part(buffers[2], s.clip_paths, BUFFER_PIXELS))
+        .with_layers(part(buffers[0], s.layer_depth, level * GROUP_BPP))
+        .with_masks(part(buffers[1], s.mask_depth, level))
+        .with_clip_paths(part(buffers[2], s.clip_paths, level))
+        .with_filters(part(buffers[3], 1, filter_part(s)))
 }
 
 /// The default build lends the painter no buffer.
-#[cfg(not(feature = "buffers"))]
+#[cfg(not(any(feature = "layer", feature = "mask", feature = "clip_path")))]
 unsafe fn lend_buffers(
     _s: &State,
-    painter: Painter<'static>,
-    _buffers: [*mut u8; 3],
-) -> Painter<'static> {
+    painter: Painter<'static, OPS>,
+    _buffers: [*mut u8; 4],
+) -> Painter<'static, OPS> {
     painter
 }
 
-/// Heap bytes of the band buffers: `BUFFER_PIXELS` a level, what each
-/// term of the `full` variant's `heap_per_param` pays.
-#[cfg(feature = "buffers")]
-fn buffer_bytes(s: &State) -> [usize; 3] {
+/// Pixels of a level of the band buffers: `BUFFER_PIXELS`, what each term
+/// of the `full` variant's `heap_per_param` pays, or the band widened by
+/// `filter_reach` on every side while filters are admitted, if larger.
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
+fn level_pixels(s: &State) -> usize {
+    let limits = limits(s);
+    if limits.ops & vd::OP_FILTER == 0 {
+        return BUFFER_PIXELS;
+    }
+    BUFFER_PIXELS.max(Painter::band_pixels(&limits, s.width, s.band_rows))
+}
+
+/// Bytes of the filter's program and images; none while filters are not
+/// admitted.
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
+fn filter_part(s: &State) -> usize {
+    Painter::filter_bytes(&limits(s), s.width, s.band_rows)
+}
+
+/// The heap a filtering instance needs beyond its levels of
+/// `BUFFER_PIXELS`: each level's widening, the program and the images.
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
+fn filter_needs(s: &State) -> usize {
+    let filters = filter_part(s);
+    if filters == 0 {
+        return 0;
+    }
+    let per_pixel = usize::from(s.layer_depth) * GROUP_BPP
+        + usize::from(s.mask_depth)
+        + usize::from(s.clip_paths);
+    per_pixel * level_pixels(s).saturating_sub(BUFFER_PIXELS) + filters
+}
+
+#[cfg(not(any(feature = "layer", feature = "mask", feature = "clip_path")))]
+fn filter_needs(_s: &State) -> usize {
+    0
+}
+
+/// Heap bytes of the band buffers and the filter's part.
+#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
+fn buffer_bytes(s: &State) -> [usize; 4] {
+    let level = level_pixels(s);
     [
-        usize::from(s.layer_depth) * BUFFER_PIXELS * GROUP_BPP,
-        usize::from(s.mask_depth) * BUFFER_PIXELS,
-        usize::from(s.clip_paths) * BUFFER_PIXELS,
+        usize::from(s.layer_depth) * level * GROUP_BPP,
+        usize::from(s.mask_depth) * level,
+        usize::from(s.clip_paths) * level,
+        filter_part(s),
     ]
 }
 
-#[cfg(not(feature = "buffers"))]
-fn buffer_bytes(_s: &State) -> [usize; 3] {
-    [0; 3]
+#[cfg(not(any(feature = "layer", feature = "mask", feature = "clip_path")))]
+fn buffer_bytes(_s: &State) -> [usize; 4] {
+    [0; 4]
+}
+
+/// The limits the stream is held to: the manifest's facts for this build
+/// and the instance's params.
+fn limits(s: &State) -> vd::Limits {
+    // An instance with no filter result slot admits no filter.
+    let ops = if s.filter_results == 0 {
+        OPS & !vd::OP_FILTER
+    } else {
+        OPS
+    };
+    vd::Limits {
+        ops,
+        pixmap_formats: (1 << vd::PIXMAP_RGBA8) | (1 << vd::PIXMAP_RGB565),
+        glyph_formats: (1 << vd::GLYPH_A1)
+            | (1 << vd::GLYPH_A8)
+            | (1 << vd::GLYPH_PICTURE)
+            | (1 << vd::GLYPH_RGBA8),
+        max_width: s.width,
+        max_height: s.height,
+        max_depth: MAX_DEPTH as u8,
+        max_resources: MAX_RESOURCES as u16,
+        resource_bytes: s.resource_bytes,
+        frame_bytes: s.frame_bytes,
+        band_rows: 0,
+        damage_full: true,
+        surfaces: 1,
+        path_commands: PATH_COMMANDS,
+        path_edges: PATH_EDGES,
+        layer_depth: s.layer_depth,
+        mask_depth: s.mask_depth,
+        clip_paths: s.clip_paths,
+        gradient_stops: GRADIENT_STOPS,
+        filter_reach: s.filter_reach,
+        filter_results: s.filter_results,
+    }
 }
 
 unsafe fn refuse(sys: &SyscallTable, why: &[u8]) -> i32 {
@@ -884,10 +1021,32 @@ unsafe fn timer_expired(sys: &SyscallTable, timer_handle: i32) -> bool {
 // PIO
 // ============================================================================
 
-/// One call on PIO block `pio`'s raw claim.
-unsafe fn pio_call(sys: &SyscallTable, pio: u8, op: u32, arg: &mut [u8]) -> i32 {
+/// A PIO block and the driver's claim of it.
+#[derive(Clone, Copy)]
+struct Pio {
+    h: i32,
+    num: u8,
+}
+
+/// The sync block (`SYNC`) or the data block (`DATA`), with its claim.
+const SYNC: usize = 0;
+const DATA: usize = 1;
+
+fn pio_of(s: &State, which: usize) -> Pio {
+    Pio {
+        h: s.pio_handles[which],
+        num: if which == SYNC {
+            s.pio_sync
+        } else {
+            s.pio_data
+        },
+    }
+}
+
+/// One call on a PIO block through the driver's claim of it.
+unsafe fn pio_call(sys: &SyscallTable, pio: Pio, op: u32, arg: &mut [u8]) -> i32 {
     (sys.provider_call)(
-        dev_raw_claim(sys, abi::platform::rp::raw_claim::family::PIO, pio),
+        pio.h,
         op,
         arg.as_mut_ptr(),
         arg.len(),
@@ -896,44 +1055,44 @@ unsafe fn pio_call(sys: &SyscallTable, pio: u8, op: u32, arg: &mut [u8]) -> i32 
     )
 }
 
-unsafe fn pio_write_reg(sys: &SyscallTable, pio: u8, sm: u8, reg: u8, value: u32) {
+unsafe fn pio_write_reg(sys: &SyscallTable, pio: Pio, sm: u8, reg: u8, value: u32) {
     let v = value.to_le_bytes();
-    let mut arg = [pio, sm, reg, v[0], v[1], v[2], v[3]];
+    let mut arg = [pio.num, sm, reg, v[0], v[1], v[2], v[3]];
     pio_call(sys, pio, abi::registry::rp_raw::PIO_SM_WRITE_REG, &mut arg);
 }
 
-unsafe fn pio_enable(sys: &SyscallTable, pio: u8, mask: u8, enable: bool) {
-    let mut arg = [pio, mask, enable as u8];
+unsafe fn pio_enable(sys: &SyscallTable, pio: Pio, mask: u8, enable: bool) {
+    let mut arg = [pio.num, mask, enable as u8];
     pio_call(sys, pio, abi::registry::rp_raw::PIO_SM_ENABLE, &mut arg);
 }
 
-unsafe fn pio_restart(sys: &SyscallTable, pio: u8, mask: u8) {
-    let mut arg = [pio, mask];
+unsafe fn pio_restart(sys: &SyscallTable, pio: Pio, mask: u8) {
+    let mut arg = [pio.num, mask];
     pio_call(sys, pio, abi::registry::rp_raw::PIO_SM_RESTART, &mut arg);
 }
 
-unsafe fn pio_exec(sys: &SyscallTable, pio: u8, sm: u8, instr: u16) {
+unsafe fn pio_exec(sys: &SyscallTable, pio: Pio, sm: u8, instr: u16) {
     let i = instr.to_le_bytes();
-    let mut arg = [pio, sm, i[0], i[1]];
+    let mut arg = [pio.num, sm, i[0], i[1]];
     pio_call(sys, pio, abi::registry::rp_raw::PIO_SM_EXEC, &mut arg);
 }
 
-unsafe fn pio_push(sys: &SyscallTable, pio: u8, sm: u8, value: u32) {
+unsafe fn pio_push(sys: &SyscallTable, pio: Pio, sm: u8, value: u32) {
     let v = value.to_le_bytes();
-    let mut arg = [pio, sm, v[0], v[1], v[2], v[3]];
+    let mut arg = [pio.num, sm, v[0], v[1], v[2], v[3]];
     pio_call(sys, pio, abi::registry::rp_raw::PIO_TXF_WRITE, &mut arg);
 }
 
-unsafe fn pio_pin(sys: &SyscallTable, pin: u8, pio: u8, pull: u8) {
-    let mut arg = [pin, pio, pull];
+unsafe fn pio_pin(sys: &SyscallTable, pin: u8, pio: Pio, pull: u8) {
+    let mut arg = [pin, pio.num, pull];
     pio_call(sys, pio, abi::registry::rp_raw::PIO_PIN_SETUP, &mut arg);
 }
 
 /// Load `program` into block `pio`: its origin, or the kernel's answer. A
 /// JMP's target (the low five bits of an instruction whose top three are
 /// zero) is moved by the origin.
-unsafe fn pio_load(sys: &SyscallTable, pio: u8, program: &[u16]) -> i32 {
-    let mut arg = [pio, program.len() as u8, 0, 0, 0, 0];
+unsafe fn pio_load(sys: &SyscallTable, pio: Pio, program: &[u16]) -> i32 {
+    let mut arg = [pio.num, program.len() as u8, 0, 0, 0, 0];
     let origin = pio_call(sys, pio, abi::registry::rp_raw::PIO_INSTR_ALLOC, &mut arg);
     if origin < 0 {
         return origin;
@@ -945,7 +1104,7 @@ unsafe fn pio_load(sys: &SyscallTable, pio: u8, program: &[u16]) -> i32 {
             *instr
         };
         let b = placed.to_le_bytes();
-        let mut arg = [pio, origin as u8 + i as u8, b[0], b[1]];
+        let mut arg = [pio.num, origin as u8 + i as u8, b[0], b[1]];
         pio_call(sys, pio, abi::registry::rp_raw::PIO_INSTR_WRITE, &mut arg);
     }
     origin
@@ -996,7 +1155,7 @@ impl Pins {
 
 /// Make `count` pins from `base` outputs of state machine `sm`, five at a
 /// time (what one `set` reaches), then leave the machine with `pins`.
-unsafe fn pio_outputs(sys: &SyscallTable, pio: u8, sm: u8, base: u8, count: u8, pins: Pins) {
+unsafe fn pio_outputs(sys: &SyscallTable, pio: Pio, sm: u8, base: u8, count: u8, pins: Pins) {
     let mut done = 0u8;
     while done < count {
         let n = (count - done).min(5);
@@ -1024,7 +1183,7 @@ struct LoadedProgram {
 /// Configure one state machine: its program's wrap, its pins, its divider.
 unsafe fn pio_machine(
     sys: &SyscallTable,
-    pio: u8,
+    pio: Pio,
     sm: u8,
     program: LoadedProgram,
     pins: Pins,
@@ -1102,6 +1261,7 @@ pub unsafe extern "C" fn module_new(
         word: 0,
     };
     s.dma_handle = -1;
+    s.pio_handles = [-1; 2];
 
     // Geometry.
     if s.width == 0 || s.width > MAX_WIDTH || s.height == 0 {
@@ -1144,8 +1304,11 @@ pub unsafe extern "C" fn module_new(
             b"frame_bytes must be non-zero and record_bytes at least 84",
         );
     }
-    if s.path_bytes < 4 * u32::from(s.width) {
-        return refuse(sys, b"path_bytes must hold a row, four bytes a pixel");
+    if (s.path_bytes as usize) < 4 * usize::from(s.width).max(Painter::STROKE_CELLS) {
+        return refuse(
+            sys,
+            b"path_bytes must hold a row and 129 cells, four bytes a pixel",
+        );
     }
     if usize::from(s.layer_depth) > LAYER_DEPTH_MAX || s.mask_depth > s.layer_depth {
         return refuse(
@@ -1155,6 +1318,19 @@ pub unsafe extern "C" fn module_new(
     }
     if s.dither > 1 {
         return refuse(sys, b"dither is 0 or 1");
+    }
+    if s.filter_results > vd::filter::RESULTS_MAX || (s.filter_results != 0 && s.layer_depth == 0) {
+        return refuse(
+            sys,
+            b"filter_results is at most 8, and a filter needs a layer_depth",
+        );
+    }
+    let needs = filter_needs(s);
+    if needs > s.filter_bytes as usize {
+        Line::new(b"[st7701s] refusing to construct: filter_bytes must be at least ")
+            .number(u32::try_from(needs).unwrap_or(u32::MAX))
+            .send(sys, 1);
+        return abi::answer::INVALID;
     }
     s.bands = bands as u16;
     s.slots = slots as u16;
@@ -1240,7 +1416,7 @@ pub unsafe extern "C" fn module_new(
     // `surface0`, the band cache, the path cells and the band buffers.
     let scratch_bytes = usize::from(s.band_rows) * usize::from(s.width) * BAND_BPP;
     let ring_bytes = s.slot_bytes as usize * slots as usize;
-    let [layer_bytes, mask_bytes, clip_bytes] = buffer_bytes(s);
+    let [layer_bytes, mask_bytes, clip_bytes, filter_bytes] = buffer_bytes(s);
     let parts = [
         s.record_bytes as usize,
         s.frame_bytes as usize,
@@ -1255,6 +1431,7 @@ pub unsafe extern "C" fn module_new(
         layer_bytes,
         mask_bytes,
         clip_bytes,
+        filter_bytes,
     ];
     let mut total = 0usize;
     for part in parts {
@@ -1305,35 +1482,18 @@ pub unsafe extern "C" fn module_new(
     core::ptr::write(&raw mut s.cache, cache);
     // Carved at an eight-byte boundary: a slice of `i32`.
     let cells = carve(parts[9]).cast::<i32>();
-    let buffers = [carve(parts[10]), carve(parts[11]), carve(parts[12])];
+    let buffers = [
+        carve(parts[10]),
+        carve(parts[11]),
+        carve(parts[12]),
+        carve(parts[13]),
+    ];
 
-    let limits = vd::Limits {
-        ops: OPS,
-        pixmap_formats: (1 << vd::PIXMAP_RGBA8) | (1 << vd::PIXMAP_RGB565),
-        glyph_formats: (1 << vd::GLYPH_A1)
-            | (1 << vd::GLYPH_A8)
-            | (1 << vd::GLYPH_PICTURE)
-            | (1 << vd::GLYPH_RGBA8),
-        max_width: s.width,
-        max_height: s.height,
-        max_depth: MAX_DEPTH as u8,
-        max_resources: MAX_RESOURCES as u16,
-        resource_bytes: s.resource_bytes,
-        frame_bytes: s.frame_bytes,
-        band_rows: 0,
-        damage_full: true,
-        surfaces: 1,
-        path_commands: PATH_COMMANDS,
-        path_edges: PATH_EDGES,
-        layer_depth: s.layer_depth,
-        mask_depth: s.mask_depth,
-        clip_paths: s.clip_paths,
-        gradient_stops: GRADIENT_STOPS,
-    };
+    let limits = limits(s);
     // The painter, held to every operation the build admits at the
     // instance's facts and band: a buffer the params leave short is
     // refused here, never met by a record.
-    let painter = Painter::new(&mut (*me).stack, &mut (*me).clips)
+    let painter = Painter::admitting(&mut (*me).stack, &mut (*me).clips)
         .with_paths(core::slice::from_raw_parts_mut(cells, parts[9] / 4))
         .with_paints(&mut (*me).paints);
     let painter = match lend_buffers(s, painter, buffers).admit(&limits, s.width, s.band_rows) {
@@ -1491,16 +1651,28 @@ fn layout(s: &State) -> Layout {
     }
 }
 
-/// Put block `pio` on the window's GPIO base with its machines stopped.
-unsafe fn claim_block(s: &State, pio: u8) {
+/// Claim block `which` (once: the claim is kept in the state for every
+/// later call) and put it on the window's GPIO base with its machines
+/// stopped. The kernel's answer when the claim is refused.
+unsafe fn claim_block(s: &mut State, which: usize) -> Result<(), i32> {
     let sys = &*s.syscalls;
-    let mut base = [pio, (s.gpio_base == 16) as u8];
+    if s.pio_handles[which] < 0 {
+        let num = pio_of(s, which).num;
+        let h = dev_raw_claim(sys, abi::platform::rp::raw_claim::family::PIO, num);
+        if h < 0 {
+            return Err(h);
+        }
+        s.pio_handles[which] = h;
+    }
+    let pio = pio_of(s, which);
+    let mut base = [pio.num, (s.gpio_base == 16) as u8];
     pio_call(sys, pio, abi::registry::rp_raw::PIO_GPIOBASE, &mut base);
     pio_enable(sys, pio, 0x0F, false);
+    Ok(())
 }
 
 /// Load `program` into block `pio` as program `which` of `origins`.
-unsafe fn load_into(s: &mut State, pio: u8, which: usize, program: &[u16]) -> Result<(), i32> {
+unsafe fn load_into(s: &mut State, pio: Pio, which: usize, program: &[u16]) -> Result<(), i32> {
     let origin = pio_load(&*s.syscalls, pio, program);
     if origin < 0 {
         return Err(origin);
@@ -1515,14 +1687,14 @@ unsafe fn load_into(s: &mut State, pio: u8, which: usize, program: &[u16]) -> Re
 /// when a call fails.
 unsafe fn start_part(s: &mut State, part: Part) -> Result<bool, i32> {
     let sys = &*s.syscalls;
-    let (sync, data) = (s.pio_sync, s.pio_data);
+    let (sync, data) = (pio_of(s, SYNC), pio_of(s, DATA));
     let pins = layout(s);
     match part {
         // Sync block: machine 0 makes HSYNC and, one pin up, the pixel
         // clock; machine 1 makes VSYNC, counting machine 0's lines.
         Part::HsyncProgram => {
-            claim_block(s, sync);
-            load_into(s, sync, 0, &pio_programs::HSYNC_PROGRAM)?;
+            claim_block(s, SYNC)?;
+            load_into(s, pio_of(s, SYNC), 0, &pio_programs::HSYNC_PROGRAM)?;
         }
         Part::VsyncProgram => load_into(s, sync, 1, &pio_programs::VSYNC_PROGRAM)?,
         Part::SyncMachines => {
@@ -1559,8 +1731,8 @@ unsafe fn start_part(s: &mut State, part: Part) -> Result<bool, i32> {
         // Data block: machine 0 makes DE from the sync pins; machine 1
         // puts a pixel on the 16 data pins each pixel clock DE is high.
         Part::DeProgram => {
-            claim_block(s, data);
-            load_into(s, data, 2, &pio_programs::RGB_DE_PROGRAM)?;
+            claim_block(s, DATA)?;
+            load_into(s, pio_of(s, DATA), 2, &pio_programs::RGB_DE_PROGRAM)?;
         }
         Part::PixelProgram => load_into(s, data, 3, &pio_programs::RGB_PROGRAM)?,
         Part::DataMachines => {
@@ -1609,7 +1781,7 @@ unsafe fn start_part(s: &mut State, part: Part) -> Result<bool, i32> {
 /// sync machines. The kernel's answer when a call fails.
 unsafe fn start_scan(s: &mut State) -> Result<(), i32> {
     let sys = &*s.syscalls;
-    let (sync, data) = (s.pio_sync, s.pio_data);
+    let (sync, data) = (pio_of(s, SYNC), pio_of(s, DATA));
     let [hsync_origin, vsync_origin, de_origin, rgb_origin] = s.origins;
     // Each program begins by pulling one word: the HSYNC and pixel
     // machines the width less one, the VSYNC and DE machines the height
@@ -1647,7 +1819,7 @@ unsafe fn start_scan(s: &mut State) -> Result<(), i32> {
         return Err(lent);
     }
     // The pixel machine's TX FIFO: machine 1 of the data block.
-    let dreq = data * 8 + 1;
+    let dreq = data.num * 8 + 1;
     let mut arg = dma_raw::list_start::encode(
         RING_LEND,
         s.bands,

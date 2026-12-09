@@ -25,7 +25,7 @@ AV pipelines move data on channels typed by `content_type`:
 | `VideoEncoded`  | Encoded video access units          | hardware decode, transcoders, broadcast packagers         |
 | `VideoDraw`     | Retained / replayable draw lists    | UI / layout, dashboards, remote-desktop UI (sources); `st7701s`, `draw_raster` (consumers) |
 | `VideoRaster`   | Raw pixel frames / regions          | image codecs, `draw_raster`, `wasm_browser_display_capture` (sources); the host's display window, `wasm_browser_canvas` (sinks); `st7701s` and `draw_raster` (surfaces a draw list places) |
-| `VideoScanout`  | Present-ready frames to a paced sink| compositor → HDMI / DSI sink, page-flip, vsync handoff    |
+| `VideoScanout`  | Present-ready frames to a paced sink| a GPU provider's exported frames → `wasm_browser_present`; compositor → HDMI / DSI sink, page-flip, vsync handoff. The record and its lease: `crates/fluxor-abi/src/contracts/video_scanout.rs`; outcomes return as `VideoScanoutOutcome` |
 | `MediaMuxed`    | Deliberate AV / timing / container  | recording, broadcast packaging, MP4 / TS streams          |
 
 Codec identity is not part of the surface family: a `content_type`
@@ -92,8 +92,8 @@ colours are sRGB `[r][g][b][a]`, not premultiplied.
 | Stream control | `STREAM` (surface extent, band height, nesting depth, resource limits, the producer's generation), `END` |
 | Resources | `RES_DEF` and `RES_DATA` (a glyph strike, a pixmap or a path, usable once whole and its SHA-256 matches), `RES_DROP`, `RES_REF` (bytes the consumer already holds, found by digest: a glyph pack or strike, a path, a path pack or a picture pack) |
 | Frames and bands | `FRAME` (generation, revision, damage), `BAND`, `COMMIT` |
-| Paint state | `SAVE`, `RESTORE`, `CLIP_RECT`, `CLIP_RRECT`, `TRANSLATE`, `CURRENT_COLOR`, `TRANSFORM` (a 2×3 matrix composed onto the state's), `ALPHA`, `PAINT` (a linear, radial or sweep gradient or a pixmap pattern the colour-carrying records draw with under their `FLAG_PAINT`), `PALETTE`, `CLIP_PATH`, `LAYER_BEGIN` and `LAYER_END` (a group composited at an alpha, or a mask the next group is drawn through) |
-| Drawing | `FILL_RECT`, `FILL_RRECT`, `BORDER`, `PIXMAP`, `GLYPHS`, `SURFACE`, `SHADOW_RRECT`, `FILL_PATH`, `STROKE_PATH`, `STROKE_PATH_DASHED`, `PICTURE` |
+| Paint state | `SAVE`, `RESTORE`, `CLIP_RECT`, `CLIP_RRECT`, `TRANSLATE`, `CURRENT_COLOR`, `TRANSFORM` (a 2×3 matrix composed onto the state's), `ALPHA`, `PAINT` (a linear, radial or sweep gradient or a pixmap pattern the colour-carrying records draw with under their `FLAG_PAINT`), `PALETTE`, `CLIP_PATH`, `LAYER_BEGIN` and `LAYER_END` (a group composited at an alpha, a mask the next group is drawn through, or a filter group), `FILTER` (the program of blurs, offsets, floods, colour matrices, composites, merges, transfers, morphology, blends and tiles the filter group after it runs) |
+| Drawing | `FILL_RECT`, `FILL_RRECT`, `BORDER`, `PIXMAP`, `GLYPHS`, `SURFACE`, `SHADOW_RRECT`, `FILL_ARC_BAND`, `FILL_PATH`, `STROKE_PATH`, `STROKE_PATH_DASHED`, `PICTURE` |
 
 - **Frames.** Records from `FRAME` to `COMMIT` are one frame, composited
   in stream order. `damage` is the region the frame repaints.
@@ -193,7 +193,7 @@ gives the same bytes on every target. Its consumers:
 
 | Module | Draws into | Retains | Takes |
 |---|---|---|---|
-| `st7701s` (`draw`) | the panel, a band of `band_rows` rows at a time, again every refresh | two frames of `frame_bytes`; the frame shown changes whole at a refresh | default variant `panel`: every operation but `layer`, `mask` and `clip_path` (gradients of up to 16 stops); variant `full`: every operation, `layer_depth`, `mask_depth` and `clip_paths` its params (default 1 each); damage `full`; one surface (`surface0`); paths of up to 1,024 commands and 8,192 segments; `refresh_mhz` and `dither` are its params ([displays.md](../guides/displays.md)) |
+| `st7701s` (`draw`) | the panel, a band of `band_rows` rows at a time, again every refresh | two frames of `frame_bytes`; the frame shown changes whole at a refresh | default variant `panel`: every operation but `layer`, `mask` and `clip_path` (gradients of up to 16 stops); variant `full`: every operation, `layer_depth`, `mask_depth` and `clip_paths` its params (default 1 each), and `filter_reach`, `filter_results` and `filter_bytes` (no filter by default); damage `full`; one surface (`surface0`); paths of up to 1,024 commands and 8,192 segments; `refresh_mhz` and `dither` are its params ([displays.md](../guides/displays.md)) |
 | `draw_raster` (`draw`) | region rasters on `pixels`, a band at a time, when a frame commits or a surface changes | two frames of `frame_bytes`; its consumer holds the pixels | default variant `full`: every operation, gradients of up to 32 stops, `layer_depth`, `mask_depth` and `clip_paths` its params (default 4, 2, 8); variant `panel`: every operation but `layer`, `mask` and `clip_path` (16 stops); damage `full`; up to 15 surfaces (`surfaces`, its param) and resource ids as its `max_resources` param states; paths of up to 4,096 commands and 16,384 segments; `dither` its param for RGB565 output |
 
 A consumer's groups, masks and clip paths draw through buffers of the

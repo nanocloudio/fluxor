@@ -3,7 +3,9 @@
 //! A graph's `linux_display` runs as a `host_lane` in front of this
 //! process. Its `pixels` records arrive whole on the lane and are composed
 //! into a retained picture ([`display_surface`]); each presented frame goes
-//! to the mode the graph chose: a window, a numbered PPM file, or nowhere.
+//! to the mode the graph chose: a window, a numbered PPM file, or nowhere;
+//! headless, the input a window would report comes from a script
+//! ([`events`]).
 //! In window mode the window is an input source too ([`window_input`]), and
 //! the application's accessibility tree places its input method
 //! ([`ime_target`]). The extent the display presents goes up as a
@@ -13,6 +15,7 @@
 //! the binary owns the window and the lane.
 
 pub mod display_surface;
+pub mod events;
 pub mod ime_target;
 pub mod window_input;
 

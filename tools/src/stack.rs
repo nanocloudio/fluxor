@@ -350,6 +350,13 @@ impl Stack {
         let params = match get("params").map_or(Ok(BTreeMap::new()), params::parse_params) {
             Ok(p) => {
                 errors.extend(params::validate_schema(&p));
+                for name in p.iter().filter(|(_, s)| s.list).map(|(n, _)| n) {
+                    errors.push(format!(
+                        "param '{name}' is a list; a stack takes no list params, because its \
+                         shape takes no params — a graph builds one asset per file in its own \
+                         `assets:` and gives the stack the list asset"
+                    ));
+                }
                 p
             }
             Err(e) => {
@@ -643,6 +650,14 @@ pub(crate) fn forwardable(
     from: &ParamSpec,
     to: &ParamSpec,
 ) -> std::result::Result<(), String> {
+    if from.list != to.list {
+        let word = |list: bool| if list { "a list" } else { "one value" };
+        return Err(format!(
+            "param '{name}' takes {}, and the graph forwards a param that takes {}",
+            word(to.list),
+            word(from.list)
+        ));
+    }
     if from.ty != to.ty {
         return Err(format!(
             "param '{name}' is {}, and the graph forwards a param declared {}",
@@ -2125,6 +2140,26 @@ wiring:
         );
     }
 
+    /// A stack's shape takes no params, so it takes no list: the graph
+    /// builds one asset per file and gives the stack the list asset.
+    #[test]
+    fn a_stack_declares_no_list_param() {
+        let sb = Sandbox::new();
+        std::fs::write(
+            sb.path().join("fonts.yaml"),
+            "stack: fonts\nparams:\n  faces:\n    type: file\n    list: true\nmodules:\n  - name: \
+             v\n    faces: x\n",
+        )
+        .unwrap();
+        let e = sb
+            .expand(json!({"include": [{"stack": "fonts.yaml", "as": "f"}]}))
+            .unwrap_err();
+        assert!(
+            e.contains("param 'faces' is a list; a stack takes no list params"),
+            "{e}"
+        );
+    }
+
     // ── exports, prefixing, instances ──────────────────────────────────
 
     #[test]
@@ -2494,6 +2529,7 @@ wiring:
     #[test]
     fn a_forward_into_an_enumeration_must_enumerate_within_it() {
         let spec = |values: &[&str]| ParamSpec {
+            list: false,
             ty: params::ParamType::String,
             required: false,
             default: values

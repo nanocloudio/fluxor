@@ -28,6 +28,10 @@
 //!       | (protocol u8 | port u16) × endpoint_count | composed graph) × count
 //! ENVL  count u16 | (pool u16 | n u32) × count
 //! DMND  count u16 | (pool u16 | n u32) × count
+//! ASST  count u16 | (name_len u8 | path_len u16 | name | path) × count
+//!       the file a process host's `fs` opens for `asset://<name>`; names
+//!       are one path segment, unique, and neither holds a NUL; at most
+//!       `ASSETS_MAX` of them
 //! ```
 //!
 //! Decoding allocates nothing: [`decode`] validates every section once and
@@ -68,9 +72,11 @@ pub mod tag {
     pub const ENVELOPE: u32 = u32::from_le_bytes(*b"ENVL");
     /// Declared demand: what the graph's modules will ask of each pool.
     pub const DEMAND: u32 = u32::from_le_bytes(*b"DMND");
+    /// The asset table: each asset name's file on a process host.
+    pub const ASSETS: u32 = u32::from_le_bytes(*b"ASST");
 
     /// Every tag a blob may carry, each at most once.
-    pub const ALL: [u32; 5] = [GRAPH, HARDWARE, WORKLOADS, ENVELOPE, DEMAND];
+    pub const ALL: [u32; 6] = [GRAPH, HARDWARE, WORKLOADS, ENVELOPE, DEMAND, ASSETS];
 }
 
 /// Bytes of the graph section's own header.
@@ -83,6 +89,10 @@ pub const POOL_ENTRY_LEN: usize = 6;
 pub const WORKLOAD_HEAD_LEN: usize = 6;
 /// Bytes of one endpoint a workload record grants: `protocol u8 | port u16`.
 pub const WORKLOAD_ENDPOINT_LEN: usize = 3;
+/// Bytes of an asset record before its name and path.
+pub const ASSET_HEAD_LEN: usize = 3;
+/// Most assets an `ASST` section names.
+pub const ASSETS_MAX: u16 = 1024;
 
 /// Domain `adaptive_flags` bit: demand-driven idle.
 pub const ADAPTIVE_IDLE: u8 = 0x01;
@@ -396,6 +406,7 @@ pub struct BootConfig<'a> {
     workloads: Option<Workloads<'a>>,
     envelope: Option<PoolEntries<'a>>,
     demand: Option<PoolEntries<'a>>,
+    assets: Option<Assets<'a>>,
 }
 
 impl<'a> BootConfig<'a> {
@@ -438,6 +449,12 @@ impl<'a> BootConfig<'a> {
     #[must_use]
     pub const fn demand(&self) -> Option<PoolEntries<'a>> {
         self.demand
+    }
+
+    /// The asset table, if the blob carries an `ASST` section.
+    #[must_use]
+    pub const fn assets(&self) -> Option<Assets<'a>> {
+        self.assets
     }
 }
 
@@ -547,6 +564,70 @@ impl<'a> PoolEntries<'a> {
     }
 }
 
+/// One asset of an `ASST` section: its name and the file that holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AssetFile<'a> {
+    pub name: &'a [u8],
+    pub path: &'a [u8],
+}
+
+/// The records of a validated `ASST` section.
+#[derive(Clone, Copy, Debug)]
+pub struct Assets<'a> {
+    count: u16,
+    records: &'a [u8],
+}
+
+impl<'a> Assets<'a> {
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = AssetFile<'a>> + 'a {
+        let records = self.records;
+        let mut off = 0;
+        (0..usize::from(self.count)).map(move |_| {
+            let (asset, next) = asset_at(records, off);
+            off = next;
+            asset
+        })
+    }
+
+    /// The file asset `name` lies in, if the table names it.
+    #[must_use]
+    pub fn file(&self, name: &[u8]) -> Option<&'a [u8]> {
+        self.iter().find(|a| a.name == name).map(|a| a.path)
+    }
+}
+
+/// The asset record at `off` of a validated section, and the offset after it.
+fn asset_at(records: &[u8], off: usize) -> (AssetFile<'_>, usize) {
+    let name_len = usize::from(records[off]);
+    let path_len = usize::from(le::read_u16(records, off + 1));
+    let name = off + ASSET_HEAD_LEN;
+    let path = name + name_len;
+    (
+        AssetFile {
+            name: &records[name..path],
+            path: &records[path..path + path_len],
+        },
+        path + path_len,
+    )
+}
+
+/// Whether `name` may name an asset: one path segment, not starting with
+/// `.`, no NUL.
+#[must_use]
+pub fn is_asset_name(name: &[u8]) -> bool {
+    !name.is_empty() && name[0] != b'.' && !name.iter().any(|&b| b == b'/' || b == 0)
+}
+
 /// Validate a blob and return views into it. `bytes` may run past the blob
 /// (a mapped window); only `total_len` of it is read.
 ///
@@ -628,7 +709,7 @@ pub fn decode(bytes: &[u8]) -> Result<BootConfig<'_>, DecodeError> {
         return Err(DecodeError::TrailingBytes { offset: off });
     }
 
-    let [graph, hardware, workloads, envelope, demand] = found;
+    let [graph, hardware, workloads, envelope, demand, assets] = found;
     Ok(BootConfig {
         total_len,
         checksum: stored,
@@ -641,6 +722,7 @@ pub fn decode(bytes: &[u8]) -> Result<BootConfig<'_>, DecodeError> {
         demand: demand
             .map(|p| decode_pool_entries(tag::DEMAND, p))
             .transpose()?,
+        assets: assets.map(decode_assets).transpose()?,
     })
 }
 
@@ -733,6 +815,61 @@ fn decode_pool_entries(t: u32, p: &[u8]) -> Result<PoolEntries<'_>, DecodeError>
     Ok(PoolEntries { records: &p[2..] })
 }
 
+/// Whether `bytes` holds a NUL. `<[u8]>::contains` calls `memchr`, which a
+/// module's image does not link, so modules decoding a blob scan by hand.
+fn holds_nul(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn decode_assets(p: &[u8]) -> Result<Assets<'_>, DecodeError> {
+    let bad = |what| malformed(tag::ASSETS, what);
+    if p.len() < 2 {
+        return Err(bad("shorter than its count"));
+    }
+    let count = le::read_u16(p, 0);
+    if count > ASSETS_MAX {
+        return Err(bad("more assets than ASSETS_MAX"));
+    }
+    let records = &p[2..];
+    let mut off = 0;
+    for _ in 0..count {
+        if records.len() - off < ASSET_HEAD_LEN {
+            return Err(bad("asset record past the section"));
+        }
+        let lens = usize::from(records[off]) + usize::from(le::read_u16(records, off + 1));
+        if lens > records.len() - off - ASSET_HEAD_LEN {
+            return Err(bad("asset name or path past the section"));
+        }
+        let (asset, next) = asset_at(records, off);
+        if !is_asset_name(asset.name) {
+            return Err(bad("an asset name is not one path segment"));
+        }
+        if asset.path.is_empty() || holds_nul(asset.path) {
+            return Err(bad("an asset path is empty or holds a NUL"));
+        }
+        let mut earlier = 0;
+        while earlier < off {
+            let (seen, after) = asset_at(records, earlier);
+            if seen.name == asset.name {
+                return Err(bad("an asset is named twice"));
+            }
+            earlier = after;
+        }
+        off = next;
+    }
+    if off != records.len() {
+        return Err(bad("bytes after the last asset"));
+    }
+    Ok(Assets { count, records })
+}
+
 // ── Encode ──────────────────────────────────────────────────────────────────
 
 /// What [`encode`] builds a blob from.
@@ -752,6 +889,8 @@ pub struct BootConfigSpec<'a> {
     pub envelope: Option<&'a [PoolEntry]>,
     /// `None` leaves the `DMND` section out.
     pub demand: Option<&'a [PoolEntry]>,
+    /// `None` leaves the `ASST` section out.
+    pub assets: Option<&'a [AssetFile<'a>]>,
 }
 
 /// Why [`encode`] could not represent a spec: the field that does not fit.
@@ -794,6 +933,9 @@ pub fn encode(spec: &BootConfigSpec<'_>) -> Result<Vec<u8>, EncodeError> {
     }
     if let Some(d) = spec.demand {
         sections.push((tag::DEMAND, encode_pool_entries(d, "demand entries")?));
+    }
+    if let Some(a) = spec.assets {
+        sections.push((tag::ASSETS, encode_assets(a)?));
     }
 
     let mut out = Vec::new();
@@ -877,6 +1019,33 @@ fn encode_pool_entries(e: &[PoolEntry], what: &'static str) -> Result<Vec<u8>, E
     for x in e {
         p.extend_from_slice(&x.pool.to_le_bytes());
         p.extend_from_slice(&x.n.to_le_bytes());
+    }
+    Ok(p)
+}
+
+#[cfg(feature = "alloc")]
+fn encode_assets(a: &[AssetFile<'_>]) -> Result<Vec<u8>, EncodeError> {
+    let mut p = Vec::new();
+    let count = count_u16(a.len(), "asset count")?;
+    if count > ASSETS_MAX {
+        return Err(EncodeError("asset count"));
+    }
+    p.extend_from_slice(&count.to_le_bytes());
+    for (i, x) in a.iter().enumerate() {
+        if !is_asset_name(x.name) || a[..i].iter().any(|y| y.name == x.name) {
+            return Err(EncodeError("asset name"));
+        }
+        if x.path.is_empty() || x.path.contains(&0) {
+            return Err(EncodeError("asset path"));
+        }
+        p.push(u8::try_from(x.name.len()).map_err(|_| EncodeError("asset name"))?);
+        p.extend_from_slice(
+            &u16::try_from(x.path.len())
+                .map_err(|_| EncodeError("asset path"))?
+                .to_le_bytes(),
+        );
+        p.extend_from_slice(x.name);
+        p.extend_from_slice(x.path);
     }
     Ok(p)
 }

@@ -127,8 +127,9 @@ impl HostFiles {
 ///
 /// - `index.html`: the runtime shell ([`HostFiles`]), or a link to the
 ///   component's `host_page`;
-/// - `fluxor.wasm`: a link to the component's bundle, which the run builds
-///   there;
+/// - `fluxor.wasm` and `fluxor.wasm.gz`: links to the component's bundle
+///   and its gzipped copy, which the run builds there (the page fetches the
+///   gzipped one);
 /// - `host_shims.js`, `fluxor-worker.js` ([`HostFiles`]);
 /// - `scenario.json`, and `fluxor-manifest.json` when there is a `list:`
 ///   binding;
@@ -219,7 +220,10 @@ pub fn write_document_root(scenario: &Scenario, scenario_path: &Path) -> Result<
                 host.read("fluxor-worker.js", scenario_path)?,
             ),
         ];
-        let bundle_url = format!("{}/fluxor.wasm", prefix.trim_end_matches('/'));
+        // The page fetches the gzipped bundle (`fluxor build` writes it
+        // beside the bundle); `runtime.html` inflates it, and falls back to
+        // `fluxor.wasm` where the browser cannot.
+        let bundle_url = format!("{}/fluxor.wasm.gz", prefix.trim_end_matches('/'));
         if let Some(serve) = serve {
             let comp = scenario.components.get(&serve.serve).ok_or_else(|| {
                 Error::Config(format!(
@@ -236,6 +240,9 @@ pub fn write_document_root(scenario: &Scenario, scenario_path: &Path) -> Result<
             let bundle = wasm_bundle_target_path(scenario_path, &serve.serve, comp)?;
             link(&bundle, &dir.join("fluxor.wasm"))
                 .map_err(|e| at(format!("cannot link {}", bundle.display()), e))?;
+            let gzipped = PathBuf::from(format!("{}.gz", bundle.display()));
+            link(&gzipped, &dir.join("fluxor.wasm.gz"))
+                .map_err(|e| at(format!("cannot link {}", gzipped.display()), e))?;
         }
         files.push((
             "scenario.json",
@@ -404,7 +411,7 @@ fn fluxor_manifest_entries(
 /// ```json
 /// {
 ///   "scenario": "image_viewer",
-///   "bundle":   "/fluxor.wasm",
+///   "bundle":   "/fluxor.wasm.gz",
 ///   "playlist": { "source": "/api/list", "filter": "image" },
 ///   "presentation": { ... }   // verbatim from the wasm component graph
 /// }

@@ -399,9 +399,13 @@ pub const CAPABILITY_FACTS: &[CapabilityFacts] = &[
         // is a measurement, so `unproven` is the honest default and the only
         // value a provider may declare before it has one — the alternative is
         // a graph composed on the belief that a copy it is paying for is not
-        // happening.
+        // happening. `device_copy` is a copy on the device into sink-owned
+        // storage: not zero-copy, and not a readback either.
         "video.scanout",
-        &[("transfer", &["zero_copy", "readback_copy", "unproven"])],
+        &[(
+            "transfer",
+            &["zero_copy", "device_copy", "readback_copy", "unproven"],
+        )],
     ),
     (
         // Where a target's calendar time comes from — the strongest source
@@ -595,6 +599,11 @@ pub const CAPABILITY_FACTS: &[CapabilityFacts] = &[
             // The most stops of one PAINT; a consumer declaring any gradient
             // op declares at least GRADIENT_STOPS_MIN.
             ("gradient_stops", FACT_NUMERIC),
+            // How far, in pixels, a FILTER program reads, and the result
+            // slots it writes; a consumer declaring `filter` declares at
+            // least one slot.
+            ("filter_reach", FACT_NUMERIC),
+            ("filter_results", FACT_NUMERIC),
         ],
     ),
     (
@@ -727,6 +736,9 @@ pub const DRAW_OPS: &[&str] = &[
     "shadow",
     "mask",
     "palette",
+    "filter_area",
+    "arc_band",
+    "filter",
 ];
 
 /// The ops a consumer's `ops` must hold alongside another: `(op, needs)`.
@@ -742,6 +754,8 @@ pub const DRAW_OP_IMPLICATIONS: &[(&str, &str)] = &[
     ("dash", "stroke_path"),
     ("mask", "layer"),
     ("picture", "fill_path"),
+    ("filter_area", "pixmap"),
+    ("filter", "layer"),
 ];
 
 /// The `video.draw` facts a consumer's op needs a floor on: `(op, fact,
@@ -755,6 +769,8 @@ pub const DRAW_OP_FLOORS: &[(&str, &str, u32)] = &[
     ("mask", "layer_depth", 1),
     ("mask", "mask_depth", 1),
     ("clip_path", "clip_paths", 1),
+    ("filter", "layer_depth", 1),
+    ("filter", "filter_results", 1),
 ];
 
 /// The fewest gradient stops a consumer with a gradient op holds, so a
@@ -1026,6 +1042,8 @@ pub const NUMERIC_FACT_RULES: &[(&str, FactRule)] = &[
     ("mask_depth", FactRule::Ceiling),
     ("clip_paths", FactRule::Ceiling),
     ("gradient_stops", FactRule::Ceiling),
+    ("filter_reach", FactRule::Ceiling),
+    ("filter_results", FactRule::Ceiling),
     ("width", FactRule::Ceiling),
     ("height", FactRule::Ceiling),
     ("max_nodes", FactRule::Ceiling),

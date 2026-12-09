@@ -1,0 +1,42 @@
+version = "1.0.0"
+hardware_targets = ["linux"]
+
+# One host file, watched: each time its content changes and then holds for
+# one poll, the whole file goes out on `messages` as one FMP message of the
+# type `message` names, the bytes as its payload. The file is read through
+# the node's `fs` provider (on a Linux node, the host's own filesystem)
+# every `period_ms`. The content found at the first read is the baseline
+# and is not sent; when that read finds no file, the file's first settled
+# content is sent. A file that is absent for a while (an editor saving by
+# rename) is waited for; one past 65535 bytes, an FMP payload's most, is
+# not sent and is logged. A message the channel cannot take yet is held,
+# and the file is not read again until it is taken: a consumer always
+# receives the latest settled content, whole. With `payload = path` the
+# message carries the watched path in place of the file: a change event for
+# a graph that reads the file itself (its size then has no bound).
+
+[[ports]]
+name = "messages"
+direction = "output"
+content_type = "FmpMessage"
+required = true
+# One whole message (6-byte header and a payload of up to 65535 bytes) in
+# one write.
+buffer_size = 131072
+
+[[params]]
+name = "path"
+required = true
+asset = true
+
+[[params]]
+name = "message"
+required = true
+
+[[resources]]
+requires_contract = "fs"
+access = "read"
+
+# Module-scope observability — exempt.
+[observability]
+exempt = "host-side dev/test source — runs on the build host, observed via host tooling, not part of the on-silicon data path"

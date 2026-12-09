@@ -315,6 +315,7 @@ pub fn main() {
     );
     loader::reset_state_arena();
     let modules = header.modules(image);
+    super::assets::install(header.config(image));
     // SAFETY: both regions lie in the image mapping, which stays mapped for
     // the life of the process; `populate_static_state_with_len` bounds the
     // config by its slice and the module table by `modules.len()`.

@@ -28,6 +28,9 @@ Builds for: `rp2350`. [manifest.toml](manifest.toml) is the declaration.
 - `data0_pin`
 - `dither`
 - `de_pin`
+- `filter_bytes` (`full`)
+- `filter_reach` (`full`)
+- `filter_results` (`full`)
 - `frame_bytes`
 - `height`
 - `hsync_pin`

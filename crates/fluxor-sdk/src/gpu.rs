@@ -7,6 +7,7 @@
 
 pub(crate) use crate::crypto::sha256::{sha256, Sha256};
 pub use fluxor_abi::contracts::gpu::*;
+pub use fluxor_abi::contracts::video_scanout;
 use fluxor_abi::wire::le;
 
 mod client;

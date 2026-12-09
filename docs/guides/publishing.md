@@ -308,8 +308,11 @@ artifacts of workspace members, `fluxor sync`); those two verbs run the
 store's `:latest` CLI, the one the new pins name, and every later launch
 runs it from the pin. The project is found as the CLI finds it
 (`$FLUXOR_PROJECT_ROOT`, else the nearest `fluxor.toml` or `.fluxor` at
-or above the working directory). A lock that pins no CLI for the host,
-and any launch outside a project, run `:latest`; `FLUXOR_PINNED_CLI=0`
+or above the working directory). An applet launch, through its link or
+`fluxor exec <name>`, runs the CLI pinned by the project the applet was
+installed from, wherever it is launched, since that is the project its
+launch composes for. A lock that pins no CLI for the host, and any other
+launch outside a project, run `:latest`; `FLUXOR_PINNED_CLI=0`
 runs `:latest` inside a project too. A pinned CLI the store no longer
 holds is an error naming the lock, never a quiet fallback to another
 surface. The pin ledger (`store/pins/`) keeps every pinned blob from

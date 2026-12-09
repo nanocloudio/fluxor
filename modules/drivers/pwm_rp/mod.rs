@@ -59,6 +59,8 @@ struct PwmSlot {
     in_use: bool,
     pin: u8,
     slice: u8,
+    /// The slice's raw claim, held from open to close.
+    claim: i32,
     channel_b: bool, // false=A (even pin), true=B (odd pin)
     top: u16,
     duty: u16,
@@ -77,12 +79,13 @@ struct PwmState {
 // Raw PWM register helpers
 // ============================================================================
 
-unsafe fn raw_slice_write(sys: &SyscallTable, slice: u8, reg: u8, value: u32) -> i32 {
+/// Write `value` to register `reg` of `slice` through `claim`, the slot's
+/// claim of the slice.
+unsafe fn raw_slice_write(sys: &SyscallTable, claim: i32, slice: u8, reg: u8, value: u32) -> i32 {
     let vb = value.to_le_bytes();
     let mut buf = [slice, reg, vb[0], vb[1], vb[2], vb[3]];
-    let h = fluxor_rt::dev_raw_claim(sys, abi::platform::rp::raw_claim::family::PWM, slice);
     (sys.provider_call)(
-        h,
+        claim,
         SYS_PWM_SLICE_WRITE,
         buf.as_mut_ptr(),
         6,
@@ -235,9 +238,18 @@ pub unsafe extern "C" fn pwm_provider_dispatch(
                 return abi::answer::NO_MEMORY; // NO_MEMORY
             }
 
+            // Claim the slice once for the slot's life: every claim mints
+            // a handle, so the slot keeps this one and closes it.
+            let claim =
+                fluxor_rt::dev_raw_claim(sys, abi::platform::rp::raw_claim::family::PWM, slice);
+            if claim < 0 {
+                return claim;
+            }
+
             // Claim GPIO pin
             let gpio_result = gpio_claim(sys, pin);
             if gpio_result < 0 {
+                (sys.provider_close)(claim);
                 return gpio_result;
             }
 
@@ -253,30 +265,31 @@ pub unsafe extern "C" fn pwm_provider_dispatch(
             slot.in_use = true;
             slot.pin = pin;
             slot.slice = slice;
+            slot.claim = claim;
             slot.channel_b = (pin & 1) != 0;
             slot.top = DEFAULT_TOP;
             slot.duty = 0;
 
             // Reset counter
-            raw_slice_write(sys, slice, REG_CTR, 0);
+            raw_slice_write(sys, claim, slice, REG_CTR, 0);
 
             // Set default divider (1.0 = no division)
-            raw_slice_write(sys, slice, REG_DIV, 1 << 4);
+            raw_slice_write(sys, claim, slice, REG_DIV, 1 << 4);
 
             // Set TOP
-            raw_slice_write(sys, slice, REG_TOP, DEFAULT_TOP as u32);
+            raw_slice_write(sys, claim, slice, REG_TOP, DEFAULT_TOP as u32);
 
             // Zero duty for this channel
             if slot.channel_b {
                 // CC register: bits [31:16] = B, [15:0] = A
                 // Read-modify-write: keep A, set B to 0
-                raw_slice_write(sys, slice, REG_CC, 0);
+                raw_slice_write(sys, claim, slice, REG_CC, 0);
             } else {
-                raw_slice_write(sys, slice, REG_CC, 0);
+                raw_slice_write(sys, claim, slice, REG_CC, 0);
             }
 
             // Enable slice: CSR bit 0 = EN
-            raw_slice_write(sys, slice, REG_CSR, 1);
+            raw_slice_write(sys, claim, slice, REG_CSR, 1);
 
             idx
         }
@@ -291,16 +304,20 @@ pub unsafe extern "C" fn pwm_provider_dispatch(
             let pin = slot.pin;
 
             // Zero duty
-            raw_slice_write(sys, slice, REG_CC, 0);
+            raw_slice_write(sys, slot.claim, slice, REG_CC, 0);
 
             // Disable slice
-            raw_slice_write(sys, slice, REG_CSR, 0);
+            raw_slice_write(sys, slot.claim, slice, REG_CSR, 0);
 
             // Reset pin funcsel
             raw_pin_disable(sys, pin);
 
             // Release GPIO
             gpio_release(sys, pin as i32);
+
+            // Release the slice and the handle naming it.
+            (sys.provider_close)(slot.claim);
+            slot.claim = -1;
 
             // Free slice
             let slice_mut = s.slice_used.as_mut_ptr().add(slice as usize);
@@ -340,15 +357,15 @@ pub unsafe extern "C" fn pwm_provider_dispatch(
                 } else {
                     slot.duty as u32
                 };
-                raw_slice_write(sys, slot.slice, REG_CC, cc_val);
+                raw_slice_write(sys, slot.claim, slot.slice, REG_CC, cc_val);
             }
 
             // Set divider: [int:8 << 4 | frac:4]
             let div_val = ((div_int as u32) << 4) | ((div_frac as u32) & 0x0F);
-            raw_slice_write(sys, slot.slice, REG_DIV, div_val);
+            raw_slice_write(sys, slot.claim, slot.slice, REG_DIV, div_val);
 
             // Set TOP
-            raw_slice_write(sys, slot.slice, REG_TOP, top as u32);
+            raw_slice_write(sys, slot.claim, slot.slice, REG_TOP, top as u32);
 
             0
         }
@@ -376,7 +393,7 @@ pub unsafe extern "C" fn pwm_provider_dispatch(
             } else {
                 duty as u32
             };
-            raw_slice_write(sys, slot.slice, REG_CC, cc_val);
+            raw_slice_write(sys, slot.claim, slot.slice, REG_CC, cc_val);
 
             0
         }

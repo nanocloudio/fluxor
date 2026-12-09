@@ -706,37 +706,15 @@ fn phase_of(row: &WorkloadStatus) -> u8 {
 
 /// Holds every other writer of a store out for its lifetime.
 pub struct StoreLock {
-    file: std::fs::File,
+    _held: crate::file_lock::FileLock,
 }
 
 impl StoreLock {
     /// Wait for the store's lock, creating the store if it is not there.
     pub fn acquire(store_dir: &Path) -> io::Result<StoreLock> {
-        use std::os::fd::AsRawFd;
         std::fs::create_dir_all(store_dir)?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(store_dir.join(LOCK_FILE))?;
-        loop {
-            // SAFETY: the fd is valid for the call; flock takes no pointers.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                return Ok(StoreLock { file });
-            }
-            let e = io::Error::last_os_error();
-            if e.kind() != io::ErrorKind::Interrupted {
-                return Err(e);
-            }
-        }
-    }
-}
-
-impl Drop for StoreLock {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        // SAFETY: the fd is valid for the call; flock takes no pointers.
-        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        let held = crate::file_lock::FileLock::exclusive(&store_dir.join(LOCK_FILE), || {})?;
+        Ok(StoreLock { _held: held })
     }
 }
 

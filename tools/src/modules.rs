@@ -1155,7 +1155,58 @@ fn check_schema_fact_params(input: &Path, manifest: &Manifest, schema: &[u8]) ->
         .map(|(_, ty, name, _)| (name.as_str(), *ty <= 2))
         .collect();
     manifest::check_fact_params(manifest, &named)
+        .and_then(|()| check_set_fact_enums(manifest, schema))
         .map_err(|e| Error::Module(format!("{}: {e}", input.display())))
+}
+
+/// A set fact bound to a param (`formats = { param = "format" }`) takes the
+/// enum name of the instance's value, so the param is an enum and each of
+/// its names is a value the fact admits.
+fn check_set_fact_enums(manifest: &Manifest, schema: &[u8]) -> Result<()> {
+    use fluxor_contracts::vocabulary::{fact_rule, facts_for, surface_capability, FactRule};
+    let mut enums: Vec<(String, Vec<String>)> = Vec::new();
+    fluxor_abi::wire::param_schema::for_each_param(schema, |p| {
+        let mut names = Vec::new();
+        p.for_each_enum(|n, _| names.push(String::from_utf8_lossy(n).into_owned()));
+        enums.push((String::from_utf8_lossy(p.name).into_owned(), names));
+    });
+    for port in &manifest.ports {
+        let Some(schema) = crate::manifest::CONTENT_TYPES
+            .get(usize::from(port.content_type))
+            .and_then(|ct| surface_capability(ct))
+            .and_then(facts_for)
+        else {
+            continue;
+        };
+        let name = port.name.as_deref().unwrap_or("<unnamed>");
+        for (fact, param) in &port.fact_params {
+            let Some(&(_, admitted)) = schema.iter().find(|(n, _)| n == fact) else {
+                continue;
+            };
+            if fact_rule(fact, admitted) != FactRule::Subset {
+                continue;
+            }
+            let names = enums
+                .iter()
+                .find(|(n, _)| n == param)
+                .map(|(_, e)| e.as_slice())
+                .unwrap_or_default();
+            if names.is_empty() {
+                return Err(Error::Module(format!(
+                    "port `{name}`: set fact `{fact}` is bound to param `{param}`, which has no \
+                     enum names; a set fact takes the name of the param's value"
+                )));
+            }
+            if let Some(bad) = names.iter().find(|n| !admitted.contains(&n.as_str())) {
+                return Err(Error::Module(format!(
+                    "port `{name}`: param `{param}`'s value `{bad}` is not admitted for fact \
+                     `{fact}`. Expected one of: {}.",
+                    admitted.join(", ")
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A `[[resources]]` claim's `selector_param` or `selector_table` names the
@@ -1863,6 +1914,56 @@ fn param_schema_in_wasm(wasm: &[u8]) -> std::result::Result<Option<Vec<u8>>, Str
 
 #[cfg(test)]
 mod tests {
+
+    /// A set fact bound to a param needs an enum param whose every name the
+    /// fact admits.
+    #[test]
+    fn a_set_fact_binds_only_an_enum_whose_names_it_admits() {
+        use fluxor_abi::wire::param_schema::{encode_into, ty, Entry};
+        let m = crate::manifest::Manifest::from_toml_str_for_target(
+            "version = \"0.1.0\"\n[[ports]]\nname = \"pixels\"\ndirection = \"output\"\n\
+             content_type = \"VideoRaster\"\n[ports.facts]\nformats = { param = \"format\" }\n",
+            None,
+        )
+        .expect("parses");
+        let schema = |enums: &[(&str, u8)]| {
+            let entries = [Entry {
+                tag: 1,
+                ptype: ty::U8,
+                default: 0,
+                min: 0,
+                max: 255,
+                name: "format",
+                enums,
+            }];
+            let mut b = vec![0u8; 64];
+            let n = encode_into(&entries, &mut b);
+            b.truncate(n);
+            b
+        };
+        super::check_set_fact_enums(&m, &schema(&[("rgb565", 0), ("rgba8", 1)]))
+            .expect("both admitted");
+        let e = super::check_set_fact_enums(&m, &schema(&[]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no enum names"), "{e}");
+        let e = super::check_set_fact_enums(&m, &schema(&[("rgb565", 0), ("cmyk", 1)]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("`cmyk` is not admitted for fact `formats`"),
+            "{e}"
+        );
+        // A set fact takes a table only as a param binding.
+        let e = crate::manifest::Manifest::from_toml_str_for_target(
+            "version = \"0.1.0\"\n[[ports]]\nname = \"p\"\ndirection = \"output\"\n\
+             content_type = \"VideoRaster\"\n[ports.facts]\nformats = { other = 1 }\n",
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("enum params"), "{e}");
+    }
 
     /// A module's header holds its whole name, zero-terminated; a name that
     /// would not fit is refused rather than cut to a different name.

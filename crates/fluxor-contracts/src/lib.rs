@@ -242,6 +242,12 @@ pub const CONTENT_TYPES: &[&str] = &[
     // set a value — and a mirror's request for the whole tree: fixed 12-byte
     // records flowing from the mirror back to the application.
     "AccessibilityActions",
+    // What a `display.scanout` sink did with one `VideoScanout` frame —
+    // presented and how far, stale, dropped or refused, the transfer mode it
+    // used and its current configuration: fixed 48-byte records flowing from
+    // the sink back to the exporter, per
+    // `crates/fluxor-abi/src/contracts/video_scanout.rs`.
+    "VideoScanoutOutcome",
 ];
 
 /// The `LEN`-byte records of `bytes`, in order: an exact-size iterator whose
@@ -423,6 +429,7 @@ pub const CONTENT_RATE_CLASS: &[RateClass] = &[
     // A batch per change to the drawn controls; a full tree only on resync.
     Control, // AccessibilityTree
     Control, // AccessibilityActions
+    Control, // VideoScanoutOutcome
 ];
 
 const _: () = assert!(CONTENT_RATE_CLASS.len() == CONTENT_TYPES.len());
@@ -523,6 +530,7 @@ pub const CONTENT_FRAMING: &[Framing] = &[
     Streamed, // TextEvents
     Streamed, // AccessibilityTree
     Streamed, // AccessibilityActions
+    Streamed, // VideoScanoutOutcome
 ];
 
 const _: () = assert!(CONTENT_FRAMING.len() == CONTENT_TYPES.len());

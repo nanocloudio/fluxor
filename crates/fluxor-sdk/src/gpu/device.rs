@@ -460,22 +460,46 @@ impl ListRef {
     };
 }
 
-/// A presentable surface lease over a view.
+/// The export fence has not yet forwarded the frame.
+pub const SURFACE_EXPORTING: u8 = 0;
+/// The frame is with the sink; its storage stays retained until the sink's
+/// outcome arrives.
+pub const SURFACE_AT_SINK: u8 = 1;
+/// The sink's outcome arrived and was returned to the producer.
+pub const SURFACE_RETIRED: u8 = 2;
+
+/// A surface handed to the provider's `display.scanout` sink.
 #[derive(Clone, Copy, Debug)]
 pub struct SurfaceSlot {
     pub generation: u16,
     pub live: bool,
     pub owner: u16,
+    pub state: u8,
+    /// The producer released the surface while the sink still held it; the
+    /// slot is reclaimed when the outcome arrives.
+    pub released: bool,
     pub view: u16,
     pub view_gen: u16,
-    pub producer_fence: u64,
+    /// The export's own fence, which forwards the frame.
+    pub fence: u16,
+    pub fence_gen: u16,
+    /// The resource retained while the frame is at the sink.
+    pub resource: u16,
+    pub resource_gen: u16,
+    pub corr: u64,
+    /// Outcome-ring bytes held for the one `OUT_SURFACE_RETIRED` record.
+    pub ring_reserved: u32,
     pub width: u32,
     pub height: u32,
     pub stride: u32,
     pub format: u32,
     pub colour_space: u32,
+    pub sink_generation: u32,
+    pub damage: [u32; 4],
     pub sequence: u32,
-    pub flags: u32,
+    /// `video_scanout::TRANSFER_*` modes the provider can serve this frame by.
+    pub transfer: u32,
+    pub time: u64,
 }
 
 impl SurfaceSlot {
@@ -483,16 +507,26 @@ impl SurfaceSlot {
         generation: 0,
         live: false,
         owner: 0,
+        state: SURFACE_EXPORTING,
+        released: false,
         view: NO_SLOT,
         view_gen: 0,
-        producer_fence: 0,
+        fence: NO_SLOT,
+        fence_gen: 0,
+        resource: NO_SLOT,
+        resource_gen: 0,
+        corr: 0,
+        ring_reserved: 0,
         width: 0,
         height: 0,
         stride: 0,
         format: 0,
         colour_space: 0,
+        sink_generation: 0,
+        damage: [0; 4],
         sequence: 0,
-        flags: 0,
+        transfer: 0,
+        time: 0,
     };
 }
 
@@ -562,6 +596,9 @@ pub struct DeviceLimits {
     pub max_uniform_binding: u64,
     /// The generation of the provider's program catalogue; 0 without one.
     pub catalogue_generation: u32,
+    /// `video_scanout::TRANSFER_*` modes the provider has demonstrated for
+    /// its sink. 0 (`unproven`) until one has been.
+    pub present_transfer: u32,
 }
 
 impl DeviceLimits {
@@ -629,6 +666,7 @@ impl DeviceLimits {
             max_storage_binding: 128 * 1024 * 1024,
             max_uniform_binding: 64 * 1024,
             catalogue_generation: 0,
+            present_transfer: 0,
         }
     }
 
@@ -696,6 +734,9 @@ pub struct DeviceStats {
     pub peak_resources: u16,
     /// Last rejection reason, for the diagnostic path that wants one number.
     pub last_reason: u16,
+    /// Sink outcomes the broker ignored: malformed, or naming a lease that
+    /// is not at the sink — stale, of an ended epoch, or never minted.
+    pub stray_scanout_outcomes: u64,
 }
 
 // ── Work handed back to the backend ─────────────────────────────────────
@@ -945,6 +986,9 @@ pub const RESERVE_TERMINAL: usize = HEADER_LEN + 24;
 pub const RESERVE_BASE: usize = RESERVE_ACCEPTED + RESERVE_HANDLE + RESERVE_TERMINAL;
 /// A rejection must always be affordable, or the caller cannot be told why.
 pub const RESERVE_REJECT: usize = HEADER_LEN + 8;
+/// The one `OUT_SURFACE_RETIRED` record an export may still owe after its
+/// fence has ended. Held by the surface, not the fence.
+pub const RESERVE_RETIRED: usize = HEADER_LEN + SURFACE_RETIRED_LEN;
 
 /// Smallest outcome ring a device can be built over: enough for a capability
 /// record plus one request's full set of answers. A smaller ring could not
@@ -975,7 +1019,37 @@ pub struct DeviceScalars {
     pub stats: DeviceStats,
 }
 
+/// Metrics [`DeviceScalars::metrics`] answers. A GPU provider declares them
+/// in this order as its `[observability].metrics`: `admitted`, `rejected`,
+/// `completed`, `failed`, `cancelled`, `device_losses`, `upload_bytes`,
+/// `readback_bytes`, `output_stalls`, `stray_scanout_outcomes` (cumulative
+/// counters) and `resident_bytes` (a level).
+pub const GPU_METRICS: usize = 11;
+
 impl DeviceScalars {
+    /// The provider's telemetry, as `(kind, value)` by metric id: what was
+    /// admitted and how it ended, the bytes that crossed to and from the CPU
+    /// — which is how a fixture shows intermediate results stayed resident —
+    /// and the memory held now.
+    #[must_use]
+    pub fn metrics(&self) -> [(u8, u64); GPU_METRICS] {
+        use fluxor_abi::contracts::telemetry::{METRIC_COUNTER as C, METRIC_UPDOWN as U};
+        let s = &self.stats;
+        [
+            (C, s.admitted),
+            (C, s.rejected),
+            (C, s.completed),
+            (C, s.failed),
+            (C, s.cancelled),
+            (C, s.device_losses),
+            (C, s.upload_bytes),
+            (C, s.readback_bytes),
+            (C, s.output_stalls),
+            (C, s.stray_scanout_outcomes),
+            (U, self.resident_bytes),
+        ]
+    }
+
     /// The state of a device that has never run: epoch 1 (never 0, so a
     /// zeroed handle cannot look current), nothing committed, nothing owed.
     #[must_use]
@@ -1412,7 +1486,7 @@ impl<'a> GpuDevice<'a> {
         // is not admitted at all, and the caller is told to drain.
         let extra = match hdr.op {
             OP_QUERY_CAPS => HEADER_LEN + CAPS_LEN,
-            OP_EXPORT_SURFACE => HEADER_LEN + SURFACE_LEN,
+            OP_EXPORT_SURFACE => HEADER_LEN + video_scanout::FRAME_LEN + RESERVE_RETIRED,
             OP_QUERY_CATALOGUE => {
                 let cursor = le::u32_at(payload, 4).unwrap_or(0);
                 let max_bytes = le::u32_at(payload, 8).unwrap_or(0);
@@ -2686,8 +2760,13 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        if self.limits.features & (FEATURE_SHARED_SURFACE | FEATURE_PRESENT_HANDOFF) == 0 {
-            return Err((REASON_UNSUPPORTED_FEATURE, FEATURE_SHARED_SURFACE));
+        // Presentation is its own fact. A provider that can share a surface
+        // with another owner has not thereby shown it can present one.
+        if self.limits.features & FEATURE_PRESENT_HANDOFF == 0 {
+            return Err((REASON_UNSUPPORTED_FEATURE, FEATURE_PRESENT_HANDOFF));
+        }
+        if p.len() != EXPORT_SURFACE_LEN {
+            return Err((REASON_MALFORMED, 0));
         }
         let vh = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
         let width = le::u32_at(p, 8).ok_or((REASON_MALFORMED, 0))?;
@@ -2695,8 +2774,20 @@ impl<'a> GpuDevice<'a> {
         let format = le::u32_at(p, 16).ok_or((REASON_MALFORMED, 0))?;
         let colour = le::u32_at(p, 20).ok_or((REASON_MALFORMED, 0))?;
         let producer = le::u64_at(p, 24).ok_or((REASON_MALFORMED, 0))?;
-        if width == 0 || height == 0 {
+        let sink_generation = le::u32_at(p, 32).ok_or((REASON_MALFORMED, 0))?;
+        let reserved = le::u32_at(p, 36).ok_or((REASON_MALFORMED, 0))?;
+        let damage = [
+            le::u32_at(p, 40).ok_or((REASON_MALFORMED, 0))?,
+            le::u32_at(p, 44).ok_or((REASON_MALFORMED, 0))?,
+            le::u32_at(p, 48).ok_or((REASON_MALFORMED, 0))?,
+            le::u32_at(p, 52).ok_or((REASON_MALFORMED, 0))?,
+        ];
+        let time = le::u64_at(p, 56).ok_or((REASON_MALFORMED, 0))?;
+        if reserved != 0 || width == 0 || height == 0 {
             return Err((REASON_MALFORMED, 0));
+        }
+        if !video_scanout::damage_fits(damage, width, height) {
+            return Err((REASON_BAD_RANGE, 0));
         }
         let vidx = self
             .check_handle(vh, KIND_VIEW, owner)
@@ -2725,9 +2816,10 @@ impl<'a> GpuDevice<'a> {
             return Err((REASON_BAD_KIND, format));
         }
         // An uncommitted frame is presentable only behind the fence that
-        // will publish it — which lets export and the sink's wait be
+        // will publish it — which lets export and the sink's hand-off be
         // admitted before the render finishes, without CPU polling.
-        let producer_fence = if producer != HANDLE_NONE {
+        let mut wait: Option<(u16, u16)> = None;
+        if producer != HANDLE_NONE {
             let fidx = self
                 .check_handle(producer, KIND_FENCE, owner)
                 .map_err(|r| (r, 0))?;
@@ -2739,13 +2831,10 @@ impl<'a> GpuDevice<'a> {
             if pending && !self.fence_publishes(fidx, v.resource) {
                 return Err((REASON_NOT_READY, 0));
             }
-            producer
-        } else {
-            if res.usage & USAGE_CANDIDATE != 0 && !res.published {
-                return Err((REASON_NOT_READY, 0));
-            }
-            HANDLE_NONE
-        };
+            wait = Some((fidx, handle_generation(producer)));
+        } else if res.usage & USAGE_CANDIDATE != 0 && !res.published {
+            return Err((REASON_NOT_READY, 0));
+        }
         // The whole span stays in `u64`. Narrowing the stride first would
         // put the overflow in the cast rather than the multiply, where no
         // `checked_` can see it.
@@ -2770,69 +2859,165 @@ impl<'a> GpuDevice<'a> {
                 return Err((REASON_HANDLE_EXHAUSTED, 0));
             }
         };
+        if let Some((w, g)) = wait {
+            let f = &mut self.t.fences[fence as usize];
+            f.waits[0] = w;
+            f.wait_gens[0] = g;
+            f.wait_count = 1;
+        }
         self.surface_sequence = self.surface_sequence.wrapping_add(1);
         let sequence = self.surface_sequence;
+        let fence_gen = self.t.fences[fence as usize].generation;
         {
             let s = &mut self.t.surfaces[slot as usize];
             s.owner = owner;
             s.view = vidx;
             s.view_gen = v.generation;
-            // The fence that publishes the image — never this export's own.
-            s.producer_fence = producer_fence;
+            s.fence = fence;
+            s.fence_gen = fence_gen;
+            s.resource = v.resource;
+            s.resource_gen = v.resource_gen;
+            s.corr = hdr.corr;
             s.width = width;
             s.height = height;
             s.stride = stride_u32;
             s.format = format;
             s.colour_space = colour;
+            s.sink_generation = sink_generation;
+            s.damage = damage;
             s.sequence = sequence;
-            // `unproven` until a sink measures how it consumed the lease.
-            s.flags = SURFACE_UNPROVEN;
+            // What the provider has demonstrated, never what a sink might
+            // later manage: the record is not rewritten once it is sent.
+            s.transfer = self.limits.present_transfer;
+            s.time = time;
         }
         self.retain(fence, v.resource);
         self.accept(fence, reserve);
+        // The retirement record outlives the fence, so its room moves from
+        // the fence's reservation to the surface's.
+        {
+            let f = &mut self.t.fences[fence as usize];
+            f.ring_reserved = f.ring_reserved.saturating_sub(RESERVE_RETIRED as u32);
+        }
+        self.t.surfaces[slot as usize].ring_reserved = RESERVE_RETIRED as u32;
         let handle = self.handle_for(
             KIND_SURFACE,
             slot,
             self.t.surfaces[slot as usize].generation,
         );
         self.emit_handle(fence, handle);
-        let desc = self.encode_surface(slot);
-        self.emit(OUT_SURFACE, hdr.corr, &desc, HEADER_LEN + SURFACE_LEN);
+        let frame = self.encode_frame(slot);
+        let len = HEADER_LEN + video_scanout::FRAME_LEN;
+        self.emit(OUT_SURFACE, hdr.corr, &frame, len);
         let f = &mut self.t.fences[fence as usize];
-        f.ring_reserved = f
-            .ring_reserved
-            .saturating_sub((HEADER_LEN + SURFACE_LEN) as u32);
+        f.ring_reserved = f.ring_reserved.saturating_sub(len as u32);
         Ok(Work::ExportSurface { fence, slot })
     }
 
-    /// Encode a surface lease descriptor.
+    /// The lease token a surface's frame carries: opaque to the sink, and of
+    /// a kind no operation accepts.
     #[must_use]
-    pub fn encode_surface(&self, slot: u16) -> [u8; SURFACE_LEN] {
-        let mut d = [0u8; SURFACE_LEN];
+    pub fn lease_for(&self, slot: u16) -> u64 {
+        let g = self
+            .t
+            .surfaces
+            .get(slot as usize)
+            .map_or(0, |s| s.generation);
+        self.handle_for(KIND_LEASE, slot, g)
+    }
+
+    /// The `video_scanout` frame record for a surface.
+    #[must_use]
+    pub fn encode_frame(&self, slot: u16) -> [u8; video_scanout::FRAME_LEN] {
         let s = self.t.surfaces[slot as usize];
-        le::put_u64(
-            &mut d,
-            SURFACE_HANDLE,
-            self.handle_for(KIND_SURFACE, slot, s.generation),
-        );
-        le::put_u32(&mut d, SURFACE_PROVIDER_EPOCH, self.provider_epoch);
-        le::put_u32(&mut d, SURFACE_DEVICE_EPOCH, self.epoch as u32);
-        le::put_u64(
-            &mut d,
-            SURFACE_RESOURCE,
-            self.handle_for(KIND_VIEW, s.view, s.view_gen),
-        );
-        le::put_u64(&mut d, SURFACE_PRODUCER_FENCE, s.producer_fence);
-        le::put_u32(&mut d, SURFACE_WIDTH, s.width);
-        le::put_u32(&mut d, SURFACE_HEIGHT, s.height);
-        le::put_u32(&mut d, SURFACE_STRIDE, s.stride);
-        le::put_u32(&mut d, SURFACE_FORMAT, s.format);
-        le::put_u32(&mut d, SURFACE_COLOUR_SPACE, s.colour_space);
-        le::put_u32(&mut d, SURFACE_DAMAGE_W, s.width);
-        le::put_u32(&mut d, SURFACE_DAMAGE_H, s.height);
-        le::put_u32(&mut d, SURFACE_SEQUENCE, s.sequence);
-        le::put_u32(&mut d, SURFACE_FLAGS, s.flags);
-        d
+        video_scanout::Frame {
+            lease: self.lease_for(slot),
+            provider_epoch: self.provider_epoch,
+            device_epoch: self.epoch as u32,
+            sink_generation: s.sink_generation,
+            width: s.width,
+            height: s.height,
+            stride: s.stride,
+            format: s.format,
+            colour_space: s.colour_space,
+            damage: s.damage,
+            sequence: s.sequence,
+            transfer: s.transfer,
+            time: s.time,
+        }
+        .encode()
+    }
+
+    /// Hand an exported frame to the sink: the backend calls this once the
+    /// export fence is `READY` — the producer's render has completed — and
+    /// writes the answer to its `VideoScanout` port, then completes the
+    /// fence. The resource stays retained until the sink's outcome arrives.
+    ///
+    /// `None` when `slot` is not an export waiting to be forwarded.
+    pub fn forward_surface(&mut self, slot: u16) -> Option<[u8; video_scanout::FRAME_LEN]> {
+        let s = *self.t.surfaces.get(slot as usize)?;
+        if !s.live || s.state != SURFACE_EXPORTING {
+            return None;
+        }
+        let r = self.t.resources.get_mut(s.resource as usize)?;
+        if !r.live || r.generation != s.resource_gen {
+            return None;
+        }
+        r.in_flight += 1;
+        self.t.surfaces[slot as usize].state = SURFACE_AT_SINK;
+        Some(self.encode_frame(slot))
+    }
+
+    /// The broker: take one `video_scanout` outcome from the sink, resolve
+    /// its lease, return it to the producer as `OUT_SURFACE_RETIRED`, and let
+    /// the storage go.
+    ///
+    /// Answers the surface slot, or `None` for an outcome that names no
+    /// frame now at the sink — malformed, stale, of an ended device epoch, or
+    /// never minted. Those are counted and otherwise ignored: the sink is
+    /// not an owner of this device and cannot be answered on this channel.
+    pub fn scanout_outcome(&mut self, rec: &[u8]) -> Option<u16> {
+        let Some(slot) = self.resolve_outcome(rec) else {
+            self.stats.stray_scanout_outcomes += 1;
+            return None;
+        };
+        let s = self.t.surfaces[slot as usize];
+        let mut p = [0u8; SURFACE_RETIRED_LEN];
+        le::put_u64(&mut p, 0, self.handle_for(KIND_SURFACE, slot, s.generation));
+        p[8..].copy_from_slice(&rec[..video_scanout::OUTCOME_LEN]);
+        // Reserved at export, so the ring has the room.
+        self.emit(OUT_SURFACE_RETIRED, s.corr, &p, RESERVE_RETIRED);
+        self.t.surfaces[slot as usize].ring_reserved = 0;
+        self.t.surfaces[slot as usize].state = SURFACE_RETIRED;
+        self.release_ref(s.resource, s.resource_gen);
+        if s.released {
+            self.t.surfaces[slot as usize].live = false;
+        }
+        Some(slot)
+    }
+
+    fn resolve_outcome(&self, rec: &[u8]) -> Option<u16> {
+        let o = video_scanout::Outcome::decode(rec)?;
+        let h = o.lease;
+        if !handle_reserved_clear(h)
+            || handle_kind(h) != KIND_LEASE
+            || handle_epoch(h) != self.epoch
+        {
+            return None;
+        }
+        let slot = handle_index(h);
+        let s = self.t.surfaces.get(slot as usize)?;
+        let current = s.live && s.generation == handle_generation(h) && s.state == SURFACE_AT_SINK;
+        (current && s.sequence == o.sequence).then_some(slot)
+    }
+
+    /// Free a surface slot and whatever ring room it still held.
+    fn free_surface(&mut self, slot: u16) {
+        let s = &mut self.t.surfaces[slot as usize];
+        let held = s.ring_reserved as usize;
+        s.ring_reserved = 0;
+        s.live = false;
+        self.out_reserved = self.out_reserved.saturating_sub(held);
     }
 
     pub fn op_release_surface(
@@ -2846,10 +3031,31 @@ impl<'a> GpuDevice<'a> {
         let idx = self
             .check_handle(h, KIND_SURFACE, owner)
             .map_err(|r| (r, 0))?;
+        let s = self.t.surfaces[idx as usize];
+        if s.released {
+            return Err((REASON_BAD_HANDLE, 0));
+        }
+        // An export not yet forwarded is the export fence's work in flight;
+        // cancel the fence instead. Once it has ended without forwarding,
+        // nothing is owed and the slot can go.
+        let forwarding = s.state == SURFACE_EXPORTING
+            && self.t.fences.get(s.fence as usize).is_some_and(|f| {
+                f.generation == s.fence_gen
+                    && matches!(f.state, FENCE_WAITING | FENCE_READY | FENCE_RUNNING)
+            });
+        if forwarding {
+            return Err((REASON_IN_FLIGHT, 0));
+        }
         let fence = self
             .alloc_fence(owner, hdr.op, hdr.corr, QUEUE_TRANSFER)
             .ok_or((REASON_FENCE_EXHAUSTED, 0))?;
-        self.t.surfaces[idx as usize].live = false;
+        if s.state == SURFACE_AT_SINK {
+            // The sink still holds the frame: the slot, the storage and the
+            // retirement record wait for its outcome.
+            self.t.surfaces[idx as usize].released = true;
+        } else {
+            self.free_surface(idx);
+        }
         self.accept(fence, reserve);
         self.settle_now(fence);
         Ok(Work::None)
@@ -3322,8 +3528,13 @@ impl<'a> GpuDevice<'a> {
             p.live = false;
             p.ready = false;
         }
-        for s in self.t.surfaces.iter_mut() {
-            s.live = false;
+        // Every lease of the old epoch dies with it. A sink's late outcome
+        // for one names an ended epoch and is ignored, so the retirement
+        // record it would have produced is no longer owed.
+        for slot in 0..self.t.surfaces.len() {
+            if self.t.surfaces[slot].live {
+                self.free_surface(slot as u16);
+            }
         }
         // Retained lists belong to the epoch that admitted them: stale like
         // any other handle, rebuilt rather than replayed on the successor.
@@ -3411,15 +3622,6 @@ impl<'a> GpuDevice<'a> {
     #[must_use]
     pub fn surface(&self, slot: u16) -> Option<&SurfaceSlot> {
         self.t.surfaces.get(slot as usize)
-    }
-
-    /// Record how a surface lease is actually satisfied. Set by the sink once
-    /// it knows, because whether an import was zero-copy is a measurement,
-    /// not a hope.
-    pub fn set_surface_flags(&mut self, slot: u16, flags: u32) {
-        if let Some(s) = self.t.surfaces.get_mut(slot as usize) {
-            s.flags = flags;
-        }
     }
 }
 

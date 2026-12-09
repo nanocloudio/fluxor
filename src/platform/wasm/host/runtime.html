@@ -1034,12 +1034,31 @@
     let bundleModule = null;
     let bundleAssetBank = new Map();
 
+    // The bundle's bytes: a gzip member (`fluxor build` writes
+    // `<bundle>.gz` beside each bundle) is inflated here, so a server that
+    // compresses nothing still sends it compressed; a server that already
+    // decoded it (`Content-Encoding`) hands over plain wasm, taken as is.
+    // Without `DecompressionStream` the plain bundle beside it is fetched.
+    async function fetchBundle(url) {
+      const get = async (u) => {
+        const resp = await fetch(u);
+        if (!resp.ok) throw new Error(`bundle fetch ${resp.status}`);
+        return new Uint8Array(await resp.arrayBuffer());
+      };
+      const bytes = await get(url);
+      if (bytes.length < 2 || bytes[0] !== 0x1f || bytes[1] !== 0x8b) return bytes;
+      if (typeof DecompressionStream !== 'function') {
+        if (!url.endsWith('.gz')) throw new Error('a gzip bundle and no DecompressionStream');
+        return get(url.slice(0, -3));
+      }
+      const plain = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+      return new Uint8Array(await new Response(plain).arrayBuffer());
+    }
+
     async function loadBundleOnce(scenario) {
       if (bundleModule) return;
       setStatus(`fetching ${scenario.bundle}`);
-      const bundleResp = await fetch(scenario.bundle);
-      if (!bundleResp.ok) throw new Error(`bundle fetch ${bundleResp.status}`);
-      const bundleBytes = await bundleResp.arrayBuffer();
+      const bundleBytes = await fetchBundle(scenario.bundle);
       bundleModule = await WebAssembly.compile(bundleBytes);
       // Extract the asset bank, if any. customSections returns an
       // array of ArrayBuffers; we take the first (the appender only

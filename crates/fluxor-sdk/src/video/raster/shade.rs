@@ -16,7 +16,8 @@ use super::source::Texels;
 use fluxor_abi::contracts::picture_pack::Palette;
 use fluxor_abi::contracts::video_draw::{
     Colour, Geometry, PRect, Paint, Stop, Transform, EXTEND_REFLECT, EXTEND_REPEAT,
-    FILTER_BILINEAR, STOP_CURRENT, STOP_PALETTE,
+    FILTER_BILINEAR, OPS_ALL, OP_GRADIENT_LINEAR, OP_GRADIENT_RADIAL, OP_GRADIENT_SWEEP,
+    OP_PATTERN, STOP_CURRENT, STOP_PALETTE,
 };
 
 /// The pixel's offset from a gradient's origin is clamped to this many fx
@@ -75,13 +76,29 @@ impl Inverse {
     /// 16`, each clamped to ±2^31.
     #[inline]
     pub fn at(&self, px: i32, py: i32) -> (i64, i64) {
-        let u = i64::from(px) * 64 + 32 - self.tx;
-        let v = i64::from(py) * 64 + 32 - self.ty;
+        self.at_fx(i64::from(px) * 64 + 32, i64::from(py) * 64 + 32)
+    }
+
+    /// The source point, fx, of the device point `(x, y)`, fx, by the rule
+    /// of [`Self::at`].
+    #[inline]
+    pub fn at_fx(&self, x: i64, y: i64) -> (i64, i64) {
+        let u = x - self.tx;
+        let v = y - self.ty;
         let clamp = |s: i64| s.clamp(-(1 << 31), 1 << 31);
         (
             clamp((self.ia * u + self.ic * v + (1 << 15)) >> 16),
             clamp((self.ib * u + self.id * v + (1 << 15)) >> 16),
         )
+    }
+}
+
+impl Inverse {
+    /// How far the source point moves, 16.16 per device fx, along x and
+    /// along y over a step of the device point in both: `|ia| + |ic|` and
+    /// `|ib| + |id|`, the extents of a device pixel's image.
+    pub fn span(&self) -> (i64, i64) {
+        (self.ia.abs() + self.ic.abs(), self.ib.abs() + self.id.abs())
     }
 }
 
@@ -335,8 +352,12 @@ struct Stops {
 /// recompute (the stops, a linear gradient's reduced line) resolved once,
 /// and the last gradient colour by its `t` (a row of a vertical gradient
 /// has one `t`).
+///
+/// `OPS` is the paint operations it samples (`OP_GRADIENT_*`,
+/// `OP_PATTERN`), every one by default: a geometry outside them samples
+/// transparent, and its code is left out of a consumer that names fewer.
 #[derive(Clone)]
-pub struct Shader<'a> {
+pub struct Shader<'a, const OPS: u64 = OPS_ALL> {
     paint: Paint<'a>,
     inverse: Inverse,
     current: Colour,
@@ -350,14 +371,26 @@ pub struct Shader<'a> {
 impl<'a> Shader<'a> {
     /// `paint` through `chain` (`M · T_record · P`, composed), its
     /// current-colour stops in `current`, a pattern over `texels` (the
-    /// pixmap its `res` names). `None` when the chain is singular: the
-    /// record paints nothing.
+    /// pixmap its `res` names), sampling every paint operation. `None`
+    /// when the chain is singular: the record paints nothing.
     pub fn new(
         paint: Paint<'a>,
         chain: &Transform,
         current: Colour,
         texels: Option<Texels<'a>>,
-    ) -> Option<Shader<'a>> {
+    ) -> Option<Self> {
+        Self::admitting(paint, chain, current, texels)
+    }
+}
+
+impl<'a, const OPS: u64> Shader<'a, OPS> {
+    /// As `Shader::new`, sampling the paint operations in `OPS` alone.
+    pub fn admitting(
+        paint: Paint<'a>,
+        chain: &Transform,
+        current: Colour,
+        texels: Option<Texels<'a>>,
+    ) -> Option<Self> {
         let linear = match paint.geometry {
             Geometry::Linear { x0, y0, x1, y1 } => Some(Linear::of([x0, y0], [x1, y1])),
             _ => None,
@@ -568,10 +601,12 @@ impl<'a> Shader<'a> {
     pub fn at(&self, px: i32, py: i32) -> Option<Sample> {
         let (sx, sy) = self.inverse.at(px, py);
         let t = match self.paint.geometry {
-            Geometry::Linear { x0, y0, x1, y1 } => match &self.linear {
-                Some(l) => l.t(sx, sy),
-                None => linear_t([x0, y0], [x1, y1], sx, sy)?,
-            },
+            Geometry::Linear { x0, y0, x1, y1 } if OPS & OP_GRADIENT_LINEAR != 0 => {
+                match &self.linear {
+                    Some(l) => l.t(sx, sy),
+                    None => linear_t([x0, y0], [x1, y1], sx, sy)?,
+                }
+            }
             Geometry::Radial {
                 cx0,
                 cy0,
@@ -579,14 +614,19 @@ impl<'a> Shader<'a> {
                 cx1,
                 cy1,
                 r1,
-            } => conical_t([cx0, cy0], r0, [cx1, cy1], r1, sx, sy)?,
-            Geometry::Sweep { cx, cy, start, end } => sweep_t([cx, cy], start, end, sx, sy)?,
-            Geometry::Pattern { filter, tile, .. } => {
+            } if OPS & OP_GRADIENT_RADIAL != 0 => {
+                conical_t([cx0, cy0], r0, [cx1, cy1], r1, sx, sy)?
+            }
+            Geometry::Sweep { cx, cy, start, end } if OPS & OP_GRADIENT_SWEEP != 0 => {
+                sweep_t([cx, cy], start, end, sx, sy)?
+            }
+            Geometry::Pattern { filter, tile, .. } if OPS & OP_PATTERN != 0 => {
                 return Some(Sample {
                     v: self.pattern(filter, tile, sx, sy),
                     premultiplied: true,
                 });
             }
+            _ => return None,
         };
         let v = match t {
             Param::At(t) => match self.last.get() {

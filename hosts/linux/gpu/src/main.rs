@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use fluxor_host_lane::control::{metrics, wants};
 use fluxor_host_lane::provider::{self, Call, Handler, Identity, Outbox, Poll, Provider, Wake};
 use fluxor_host_lane::ring::Push;
 use fluxor_provider_gpu::{ch, Args, GpuProvider, COMMAND_PIECE, OUTCOME_PIECE};
@@ -24,6 +25,16 @@ struct Gpu {
 impl Handler for Gpu {
     fn call(&mut self, _call: &Call<'_>, _out: &mut [u8]) -> (i32, usize) {
         (fluxor_abi::answer::UNKNOWN_OP, 0)
+    }
+
+    fn metrics(&mut self, out: &mut Vec<metrics::Reading>) {
+        out.extend(
+            self.device
+                .metrics()
+                .into_iter()
+                .zip(0u16..)
+                .map(|((kind, value), id)| metrics::Reading { id, kind, value }),
+        );
     }
 
     fn takes(&self, i: usize) -> bool {
@@ -100,7 +111,7 @@ fn main() {
         contracts: &[],
         ports: &ports,
         requires: 0,
-        wants: 0,
+        wants: wants::METRICS,
     };
     let mut lane = match Provider::connect(&id) {
         Ok(l) => l,

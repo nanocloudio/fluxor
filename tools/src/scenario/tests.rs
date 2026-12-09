@@ -556,6 +556,10 @@ bindings:
             fs::read_link(root.join("fluxor.wasm")).unwrap(),
             project.join("target/wasm/graph.wasm")
         );
+        assert_eq!(
+            fs::read_link(root.join("fluxor.wasm.gz")).unwrap(),
+            project.join("target/wasm/graph.wasm.gz")
+        );
         let synced = project.join("target/wasm32-unknown-unknown/release");
         for file in ["host_shims.js", "fluxor-worker.js"] {
             assert_eq!(
@@ -566,7 +570,7 @@ bindings:
         }
         let scenario: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(root.join("scenario.json")).unwrap()).unwrap();
-        assert_eq!(scenario["bundle"], "/fluxor.wasm");
+        assert_eq!(scenario["bundle"], "/fluxor.wasm.gz");
         assert_eq!(scenario["playlist"]["source"], "/api/list");
         assert_eq!(scenario["playlist"]["filter"], "image");
         let manifest: serde_json::Value =
@@ -681,7 +685,7 @@ bindings:
         let scenario: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(root.join("viewer/scenario.json")).unwrap())
                 .unwrap();
-        assert_eq!(scenario["bundle"], "/viewer/fluxor.wasm");
+        assert_eq!(scenario["bundle"], "/viewer/fluxor.wasm.gz");
         assert!(root.join("index.html").is_file());
 
         let (_tmp, path) = make_temp_tree("prefixes_same", &yaml("/viewer/"));

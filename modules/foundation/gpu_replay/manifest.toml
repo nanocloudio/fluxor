@@ -47,4 +47,12 @@ content_type = "GpuOutcome"
 required = true
 
 [observability]
-exempt = "conformance and development provider — its facts are the outcome records themselves, which carry every rejection reason, fence disposition and epoch change a consumer needs; a parallel metric stream would restate the contract"
+# The device's own counters (`fluxor_sdk::gpu::DeviceScalars::metrics`), in
+# that order: what was admitted and how it ended, the bytes that crossed to
+# and from the CPU, and the memory held. Every GPU provider reports the same
+# set, so one fixture reads them all.
+metrics = [
+  "admitted", "rejected", "completed", "failed", "cancelled", "device_losses",
+  "upload_bytes", "readback_bytes", "output_stalls", "stray_scanout_outcomes",
+  "resident_bytes",
+]

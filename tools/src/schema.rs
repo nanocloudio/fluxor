@@ -573,6 +573,9 @@ pub const SKIP_KEYS: &[&str] = &[
     // (`graph_assets::ASSET_PARAMS_KEY`): the composer's check, never a
     // wire param.
     "asset_params",
+    // Those of them given a list asset
+    // (`graph_assets::ASSET_LIST_PARAMS_KEY`), likewise.
+    "asset_list_params",
     "wiring",
     "preset",
     "presets",

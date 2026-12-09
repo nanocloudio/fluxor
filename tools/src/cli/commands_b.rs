@@ -1754,11 +1754,19 @@ fn build_one_from(
             asset_bank::append_asset_bank(&mut bundled, &entries)?;
 
             std::fs::write(&output_path, &bundled)?;
+            // Beside it, the same bundle gzipped: a page loads either
+            // (`runtime.html` inflates a bundle that starts with gzip's
+            // magic), so a server that compresses nothing still sends the
+            // bundle compressed.
+            let gzipped = fluxor_tools::deflate::gzip(&bundled);
+            let gz_path = PathBuf::from(format!("{}.gz", output_path.display()));
+            std::fs::write(&gz_path, &gzipped)?;
 
             if verbose {
                 eprintln!(
-                    "wasm bundle: {} bytes (modules={} config={} assets={}/{} bytes)",
+                    "wasm bundle: {} bytes, {} gzipped (modules={} config={} assets={}/{} bytes)",
                     bundled.len(),
+                    gzipped.len(),
                     modules_bin.len(),
                     config_bin.len(),
                     asset_count,

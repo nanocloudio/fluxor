@@ -6,7 +6,14 @@
 //! is the proof that none of these functions carries a panic location or a
 //! table of pointers. Every input comes through `black_box`, so no call is
 //! folded away; every result is folded into one word through `black_box`,
-//! so none is discarded.
+//! so none is discarded. Every function and method is called by its path —
+//! `module::name(` or `Type::name(` — and
+//! `tools/tests/contracts_surface_covers.rs` holds this file to calling every
+//! one the crate exports without `alloc`, but the kernel's and the tools'
+//! own: the name tables (`vocabulary`, the attribute keys, the
+//! `as_str`/`name` of a kind), and
+//! the codecs that validate UTF-8 through `core` (`provision`,
+//! `host_provider`), which a module's link refuses.
 
 #![no_std]
 
@@ -16,7 +23,8 @@ use core::hint::black_box;
 use abi::SyscallTable;
 use fluxor_abi as abi;
 use fluxor_contracts as c;
-use fluxor_contracts::graph::{self, plan};
+use fluxor_contracts::graph::{self, env_bind, plan};
+use fluxor_contracts::host_lane;
 
 use fluxor_rt::*;
 
@@ -56,12 +64,38 @@ fn byte(b: &[u8], at: usize) -> u8 {
     b.get(at).copied().unwrap_or(0)
 }
 
+/// `N` bytes of `b` from `at`, zero past its end.
+fn bytes<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
+    let mut v = [0u8; N];
+    for (d, x) in v.iter_mut().zip(b.iter().skip(at)) {
+        *d = *x;
+    }
+    v
+}
+
+/// The first `n` bytes of `b`, or all of it when it is shorter.
+fn head(b: &[u8], n: usize) -> &[u8] {
+    b.get(..n).unwrap_or(b)
+}
+
+/// `n` bytes of `b` from `at` as text; empty when they run past `b` or are
+/// not ASCII (`core::str::from_utf8` is not linked into a module).
+fn text(b: &[u8], at: usize, n: usize) -> &str {
+    let bytes = b.get(at..at.saturating_add(n)).unwrap_or(&[]);
+    if bytes.iter().all(u8::is_ascii) {
+        // SAFETY: ASCII is UTF-8.
+        unsafe { core::str::from_utf8_unchecked(bytes) }
+    } else {
+        ""
+    }
+}
+
 fn sizes(acc: &mut u32, b: &[u8]) {
     let n = word(b, 0) as usize;
     let m = word(b, 8) as usize;
     let q = word(b, 16) as usize;
     let r = word(b, 24) as u32;
-    use c::{ring_size, state_arena};
+    use c::{ring_size, state_arena, RateClass};
     fold(acc, ring_size::record_bytes(r));
     fold(acc, ring_size::buffer_groups(n) as u64);
     fold(acc, u64::from(ring_size::edge_request(r, r >> 3, r >> 7)));
@@ -73,14 +107,18 @@ fn sizes(acc: &mut u32, b: &[u8]) {
     some(acc, state_arena::iso_carve_bytes(n));
     let seat = [r, r >> 1, r >> 2, r >> 3, r >> 4, r >> 5];
     some(acc, state_arena::heap_seat_bytes(&seat, b));
-    some(acc, c::rate_class_floor(c::RateClass::Audio, n & 1 == 0));
-    let class = if n & 1 == 0 { "audio" } else { "bulk" };
-    some(acc, c::RateClass::from_str_opt(black_box(class)));
-    fold(acc, u64::from(c::RateClass::Bulk.severity()));
-    fold(
-        acc,
-        u64::from(c::RateClass::Video.exceeds(c::RateClass::Control)),
-    );
+    let name = if n & 1 == 0 { "audio" } else { "bulk" };
+    let parsed = RateClass::from_str_opt(black_box(name));
+    some(acc, parsed);
+    let class = parsed.unwrap_or(RateClass::Control);
+    some(acc, c::rate_class_floor(class, n & 2 == 0));
+    fold(acc, RateClass::as_str(&class).len() as u64);
+    fold(acc, u64::from(RateClass::severity(&class)));
+    fold(acc, u64::from(RateClass::exceeds(&class, RateClass::Audio)));
+    // A name the table does not hold fails the build, so a module names a
+    // content type in a constant.
+    const DRAW: u8 = c::content_type_byte("VideoDraw");
+    fold(acc, u64::from(DRAW));
 }
 
 fn cores(acc: &mut u32, b: &[u8]) {
@@ -104,8 +142,16 @@ fn cores(acc: &mut u32, b: &[u8]) {
     );
 }
 
+fn checks(acc: &mut u32, b: &[u8]) {
+    use c::checksum::{self, Crc32};
+    fold(acc, u64::from(checksum::crc32(b)));
+    let mut crc = Crc32::new();
+    Crc32::update(&mut crc, head(b, usize::from(byte(b, 0))));
+    fold(acc, u64::from(Crc32::finish(&crc)));
+}
+
 fn params(acc: &mut u32, b: &[u8], out: &mut [u8]) {
-    use c::params_tlv;
+    use c::params_tlv::{self, Entries};
     let n = usize::from(byte(b, 0));
     some(acc, params_tlv::terminator_at(b, n));
     params_tlv::walk_declared(b, |tag, v| fold(acc, u64::from(tag) + v.len() as u64));
@@ -113,7 +159,7 @@ fn params(acc: &mut u32, b: &[u8], out: &mut [u8]) {
     for (tag, v) in &mut walk {
         fold(acc, u64::from(tag) + v.len() as u64);
     }
-    fold(acc, walk.offset() as u64);
+    fold(acc, Entries::offset(&walk) as u64);
     fold(
         acc,
         params_tlv::merge_room(n, usize::from(byte(b, 1))) as u64,
@@ -129,33 +175,46 @@ fn params(acc: &mut u32, b: &[u8], out: &mut [u8]) {
 }
 
 fn graphs(acc: &mut u32, b: &[u8], out: &mut [u8]) {
+    use graph::{ComposedGraph, DecodeError, Endpoint, Header};
     fold(acc, u64::from(graph::name_hash(b)));
     some(acc, graph::FaultPolicy::from_u8(byte(b, 0)));
-    let end = graph::Endpoint::from_wire(byte(b, 1), word(b, 2) as u16, word(b, 4) as u32);
+    let end = Endpoint::from_wire(byte(b, 1), word(b, 2) as u16, word(b, 4) as u32);
     if let Some(e) = end {
-        let (k, i) = e.to_wire();
+        let (k, i) = Endpoint::to_wire(e);
         fold(acc, u64::from(k) + u64::from(i));
-        some(acc, e.new_index());
-        some(acc, e.lane_target());
+        some(acc, Endpoint::new_index(e));
+        some(acc, Endpoint::lane_target(e));
+        some(acc, Endpoint::lane_key(e));
     }
-    ok(acc, graph::header(b));
-    if let Ok(g) = graph::decode(b) {
-        fold(acc, u64::from(g.header().creator_authority()));
-        fold(acc, u64::from(g.module_count()) + u64::from(g.edge_count()));
-        for o in g.order() {
-            fold(acc, u64::from(o));
+    match graph::header(b) {
+        Ok(h) => fold(acc, u64::from(Header::creator_authority(&h))),
+        Err(e) => fold(acc, DecodeError::detail(&e) as u64),
+    }
+    match graph::decode(b) {
+        Ok(g) => {
+            let h = ComposedGraph::header(&g);
+            fold(acc, u64::from(Header::creator_authority(h)));
+            fold(
+                acc,
+                u64::from(ComposedGraph::module_count(&g))
+                    + u64::from(ComposedGraph::edge_count(&g)),
+            );
+            for o in ComposedGraph::order(&g) {
+                fold(acc, u64::from(o));
+            }
+            for m in ComposedGraph::modules(&g) {
+                fold(acc, u64::from(m.name_hash) + m.params.len() as u64);
+            }
+            for e in ComposedGraph::edges(&g) {
+                fold(acc, u64::from(e.buffer_bytes));
+            }
+            some(acc, ComposedGraph::edge(&g, usize::from(byte(b, 9))));
         }
-        for m in g.modules() {
-            fold(acc, u64::from(m.name_hash) + m.params.len() as u64);
-        }
-        for e in g.edges() {
-            fold(acc, u64::from(e.buffer_bytes));
-        }
-        some(acc, g.edge(usize::from(byte(b, 9))));
+        Err(e) => fold(acc, DecodeError::kind(&e).len() as u64),
     }
     let edge = graph::EdgeRecord {
-        from: graph::Endpoint::New(u16::from(byte(b, 10))),
-        to: graph::Endpoint::New(u16::from(byte(b, 11))),
+        from: Endpoint::New(u16::from(byte(b, 10))),
+        to: Endpoint::New(u16::from(byte(b, 11))),
         buffer_bytes: word(b, 12) as u32,
         ..graph::EdgeRecord::default()
     };
@@ -185,7 +244,20 @@ fn graphs(acc: &mut u32, b: &[u8], out: &mut [u8]) {
     ok(acc, graph::encode_into(&spec, out));
 }
 
+fn binds(acc: &mut u32, b: &[u8], out: &mut [u8]) {
+    some(acc, env_bind::entry(head(b, usize::from(byte(b, 0)))));
+    let bound = env_bind::bind(b, out, move |name: &[u8]| {
+        if name.len() & 1 == 0 {
+            b.get(..name.len())
+        } else {
+            None
+        }
+    });
+    ok(acc, bound);
+}
+
 fn plans(acc: &mut u32, b: &[u8]) {
+    use plan::{Fan, RingPlatform};
     let mailbox = plan::port_mailbox(byte(b, 0), byte(b, 1));
     fold(
         acc,
@@ -222,7 +294,7 @@ fn plans(acc: &mut u32, b: &[u8]) {
         graph::EdgeRecord::default(),
     ];
     let groups = usize::from(byte(b, 25));
-    let mut fans = [plan::Fan {
+    let mut fans = [Fan {
         dir: plan::FanDir::Out,
         of: graph::Endpoint::New(0),
         port: 0,
@@ -235,8 +307,10 @@ fn plans(acc: &mut u32, b: &[u8]) {
     for f in &fans {
         fold(
             acc,
-            u64::from(f.name_hash()) + f.record(b).params.len() as u64,
+            u64::from(Fan::name_hash(f)) + Fan::record(f, b).params.len() as u64,
         );
+        let tee = matches!(Fan::ring_node(f), plan::RingNode::Tee { .. });
+        fold(acc, u64::from(tee));
     }
     ok(acc, plan::record_mailboxes(&modules, &mut edges, groups));
     let mut out = [0u16; 4];
@@ -245,27 +319,42 @@ fn plans(acc: &mut u32, b: &[u8]) {
         acc,
         plan::order(4, &edges, byte(b, 26) & 1 != 0, &mut out, &mut indeg),
     );
-    let platform = plan::RingPlatform {
+    let platform = RingPlatform {
         buffer_groups: groups,
         domain_cores: [byte(b, 27) & 1, byte(b, 28) & 1, 0, 0],
     };
-    fold(acc, u64::from(platform.bridges_cores()));
+    fold(acc, u64::from(RingPlatform::bridges_cores(&platform)));
     fold(
         acc,
-        u64::from(platform.crosses_cores(byte(b, 29), byte(b, 30))),
+        u64::from(RingPlatform::crosses_cores(
+            &platform,
+            byte(b, 29),
+            byte(b, 30),
+        )),
     );
     let rings = plan::rings(&modules, &fans, &edges, 2, platform, |r| {
         fold(acc, core::mem::size_of_val(&r) as u64)
     });
     ok(acc, rings);
+    plan::size_fan_writes(&modules, &fans, &mut edges);
+    for e in &edges {
+        fold(acc, u64::from(e.buffer_bytes));
+    }
 }
 
 fn regions(acc: &mut u32, b: &[u8]) {
-    use c::isolation;
-    some(acc, isolation::Level::from_wire(byte(b, 0)));
-    if let Some(l) = isolation::Level::from_wire(byte(b, 0)) {
-        fold(acc, u64::from(l.is_gated()));
+    use c::isolation::{self, Level, Region, RegionPlan};
+    some(acc, Level::from_wire(byte(b, 0)));
+    if let Some(l) = Level::from_wire(byte(b, 0)) {
+        fold(
+            acc,
+            u64::from(Level::is_gated(l)) + Level::name(l).len() as u64,
+        );
     }
+    some(
+        acc,
+        Level::parse(text(b, 64, usize::from(byte(b, 63) & 15))),
+    );
     let spans = [
         isolation::Span {
             base: word(b, 1),
@@ -288,8 +377,8 @@ fn regions(acc: &mut u32, b: &[u8]) {
         _ => isolation::RegionModel::Pages,
     };
     if let Ok(p) = isolation::region_plan(&spans, model) {
-        for r in p.regions() {
-            fold(acc, u64::from(r.covers(word(b, 40))));
+        for r in RegionPlan::regions(&p) {
+            fold(acc, u64::from(Region::covers(r, word(b, 40))));
         }
     }
     fold(acc, isolation::code_region_len(word(b, 48)));
@@ -303,7 +392,7 @@ fn boot(acc: &mut u32, b: &[u8]) {
         base: word(b, 0) >> 8,
         len: word(b, 8) >> 8,
     };
-    fold(acc, kernel.end());
+    fold(acc, Range::end(&kernel));
     let mut slots = [MemRegion {
         base: 0,
         len: 0,
@@ -311,71 +400,118 @@ fn boot(acc: &mut u32, b: &[u8]) {
         reserved: 0,
     }; 4];
     let mut list = RegionList::new(&mut slots, kernel);
-    list.add(word(b, 16), word(b, 24), MemKind::Usable);
-    list.add(word(b, 32), word(b, 40), MemKind::Reserved);
-    fold(acc, list.regions().len() as u64 + list.dropped() as u64);
+    RegionList::add(&mut list, word(b, 16), word(b, 24), MemKind::Usable);
+    RegionList::add(&mut list, word(b, 32), word(b, 40), MemKind::Reserved);
+    fold(
+        acc,
+        RegionList::regions(&list).len() as u64 + RegionList::dropped(&list) as u64,
+    );
 }
 
 fn configs(acc: &mut u32, b: &[u8]) {
-    use c::boot_config;
-    some(acc, boot_config::ExecMode::from_u8(byte(b, 0)));
-    if let Some(m) = boot_config::ExecMode::from_u8(byte(b, 0)) {
-        fold(acc, u64::from(m.is_interrupt()));
+    use c::boot_config::{
+        self, Assets, BootConfig, DecodeError, ExecMode, Graph, PoolEntries, Workloads,
+    };
+    let mode = ExecMode::from_u8(byte(b, 0));
+    some(acc, mode);
+    if let Some(m) = mode {
+        fold(
+            acc,
+            u64::from(ExecMode::is_interrupt(m)) + ExecMode::name(m).len() as u64,
+        );
     }
+    some(
+        acc,
+        ExecMode::from_name(text(b, 1, usize::from(byte(b, 0) & 7))),
+    );
     fold(
         acc,
         u64::from(u32::from_le_bytes(
             boot_config::tag_bytes(word(b, 1) as u32),
         )),
     );
-    fold(acc, u64::from(c::checksum::crc32(b)));
+    let name = head(b, usize::from(byte(b, 5) & 15));
+    fold(acc, u64::from(boot_config::is_asset_name(name)));
     match boot_config::decode(b) {
         Ok(cfg) => {
-            fold(acc, cfg.total_len() as u64 + u64::from(cfg.checksum()));
-            some(acc, cfg.hardware());
-            if let Some(w) = cfg.workloads() {
-                fold(acc, u64::from(w.count()));
-                for r in w.iter() {
-                    fold(acc, r.blob.len() as u64);
+            fold(
+                acc,
+                BootConfig::total_len(&cfg) as u64 + u64::from(BootConfig::checksum(&cfg)),
+            );
+            some(acc, BootConfig::hardware(&cfg));
+            if let Some(w) = BootConfig::workloads(&cfg) {
+                fold(acc, u64::from(Workloads::count(&w)));
+                for r in Workloads::iter(&w) {
+                    fold(acc, r.blob.len() as u64 + r.endpoints.len() as u64);
                 }
             }
-            for entries in [cfg.envelope(), cfg.demand()].into_iter().flatten() {
-                fold(acc, entries.len() as u64 + u64::from(entries.is_empty()));
-                for e in entries.iter() {
-                    fold(acc, u64::from(e.n));
+            let pools = [BootConfig::envelope(&cfg), BootConfig::demand(&cfg)];
+            for entries in pools.into_iter().flatten() {
+                fold(
+                    acc,
+                    PoolEntries::len(&entries) as u64 + u64::from(PoolEntries::is_empty(&entries)),
+                );
+                for e in PoolEntries::iter(&entries) {
+                    fold(acc, u64::from(e.n) + u64::from(e.pool));
                 }
             }
-            let g = cfg.graph();
-            fold(acc, u64::from(g.domain_count()) + g.params_bytes() as u64);
-            for d in g.domains() {
+            if let Some(a) = BootConfig::assets(&cfg) {
+                fold(
+                    acc,
+                    Assets::len(&a) as u64 + u64::from(Assets::is_empty(&a)),
+                );
+                for f in Assets::iter(&a) {
+                    fold(acc, (f.name.len() + f.path.len()) as u64);
+                }
+                some(acc, Assets::file(&a, name));
+            }
+            let g = BootConfig::graph(&cfg);
+            fold(
+                acc,
+                u64::from(Graph::domain_count(g)) + Graph::params_bytes(g) as u64,
+            );
+            for d in Graph::domains(g) {
                 fold(acc, u64::from(d.tick_us));
             }
-            fold(acc, u64::from(g.composed().module_count()));
+            let composed = Graph::composed(g);
+            fold(
+                acc,
+                u64::from(graph::ComposedGraph::module_count(&composed)),
+            );
         }
         Err(e) => {
-            let (x, y) = e.detail();
-            fold(acc, u64::from(x) + y as u64);
+            let (x, y) = DecodeError::detail(&e);
+            fold(
+                acc,
+                u64::from(x) + y as u64 + DecodeError::kind(&e).len() as u64,
+            );
         }
     }
 }
 
-fn owners(acc: &mut u32, b: &[u8]) {
-    use c::owner_plan;
+fn owners(acc: &mut u32, b: &[u8], out: &mut [u8]) {
+    use c::owner_plan::{self, Plan, PlanError};
     let sha = |bytes: &[u8]| [byte(bytes, 0); 32];
-    if let Ok(p) = owner_plan::decode(b, usize::from(byte(b, 0)), sha) {
-        fold(acc, p.assignments().len() as u64);
-        fold(acc, p.revocations().len() as u64);
-        fold(acc, p.grants().count() as u64);
+    match owner_plan::decode(b, usize::from(byte(b, 0)), sha) {
+        Ok(p) => {
+            fold(acc, Plan::assignments(&p).len() as u64);
+            fold(acc, Plan::revocations(&p).len() as u64);
+            fold(acc, Plan::grants(&p).count() as u64);
+            let need = Plan::owner_grants(&p, word(b, 1) as u16, word(b, 3) as u32, out);
+            fold(acc, need as u64);
+        }
+        Err(e) => fold(acc, PlanError::kind(&e).len() as u64),
     }
 }
 
 fn telemetry(acc: &mut u32, b: &[u8]) {
+    use c::observability::Severity;
     let severity = if byte(b, 0) & 1 == 0 {
-        c::observability::Severity::Info
+        Severity::Info
     } else {
-        c::observability::Severity::Debug
+        Severity::Debug
     };
-    fold(acc, u64::from(black_box(severity).number()));
+    fold(acc, u64::from(Severity::number(black_box(severity))));
 }
 
 fn tables(acc: &mut u32, b: &[u8]) {
@@ -385,8 +521,11 @@ fn tables(acc: &mut u32, b: &[u8]) {
     match channel_table::parse_into(text, word(b, 8) as u32, &mut entries) {
         Ok(n) => {
             for e in entries.iter().take(n) {
-                fold(acc, e.content_type().len() as u64 + e.header_len() as u64);
-                fold(acc, e.record_len(b));
+                fold(
+                    acc,
+                    Entry::content_type(e).len() as u64 + Entry::header_len(e) as u64,
+                );
+                fold(acc, Entry::record_len(e, b));
             }
         }
         Err(e) => fold(acc, e as u64),
@@ -396,21 +535,150 @@ fn tables(acc: &mut u32, b: &[u8]) {
     fold(acc, u64::from(channel_table::content_type_ok(text)));
 }
 
+fn lanes(acc: &mut u32, b: &[u8], out: &mut [u8]) {
+    use host_lane::call::{self, CallHead, Caller, Span};
+    use host_lane::link::{self, OwnerFact};
+    use host_lane::metrics::{self, Reading};
+    use host_lane::ring;
+    use host_lane::spawner::{Exited, Signal, Spawned};
+    use host_lane::{LaneMsg, OwnerEvent};
+    let span = match byte(b, 0) & 3 {
+        0 => Span::None,
+        1 => Span::In,
+        2 => Span::Out,
+        _ => Span::InOut,
+    };
+    fold(
+        acc,
+        u64::from(call::moves_in(span)) + u64::from(call::moves_out(span)),
+    );
+    let caller = Caller {
+        slot: word(b, 1) as u16,
+        generation: word(b, 3) as u32,
+        owner_uid: bytes(b, 8),
+        authority_uid: bytes(b, 24),
+    };
+    fold(acc, u64::from(Caller::acts_for_node(&caller)));
+    some(acc, CallHead::parse(b, span));
+    some(acc, call::parse_answer(b));
+    let peer = link::peer();
+    fold(acc, u64::from(link::is_peer(black_box(&peer))));
+    fold(
+        acc,
+        u64::from(link::is_peer(head(b, usize::from(byte(b, 40) & 3)))),
+    );
+    let fact = OwnerFact {
+        slot: word(b, 41) as u16,
+        generation: word(b, 43) as u32,
+        owner_uid: bytes(b, 47),
+        process: word(b, 63) as u32,
+    };
+    some(acc, OwnerFact::parse(&OwnerFact::encode(&fact)));
+    some(acc, OwnerFact::parse(head(b, OwnerFact::LEN)));
+    let gone = link::owner_gone(fact.slot, fact.generation);
+    some(acc, link::parse_owner_gone(&gone));
+    let event = OwnerEvent {
+        slot: fact.slot,
+        generation: fact.generation,
+        event: byte(b, 67),
+        rc: word(b, 68) as i32,
+    };
+    some(acc, OwnerEvent::parse(&OwnerEvent::encode(&event)));
+    let lane = LaneMsg {
+        op: byte(b, 72),
+        key: byte(b, 73),
+        owner_slot: fact.slot,
+        owner_generation: fact.generation,
+        max_record: word(b, 74) as u32,
+    };
+    some(acc, LaneMsg::parse(&LaneMsg::encode(&lane)));
+    let kind = byte(b, 78);
+    let released = host_lane::slot_gen(kind, fact.slot, fact.generation);
+    some(acc, host_lane::parse_slot_gen(kind, &released));
+    let max_record = word(b, 79) as u16 as u32;
+    let want = usize::from(word(b, 83) as u16);
+    fold(
+        acc,
+        (ring::footprint(want) + ring::capacity_for(max_record)) as u64,
+    );
+    fold(
+        acc,
+        ring::capacity_with(max_record, want) as u64
+            + u64::from(ring::capacity_ok(max_record, want)),
+    );
+    let spawned = Spawned {
+        request: word(b, 85) as u32,
+        child: word(b, 89) as u32,
+        process: word(b, 93) as u32,
+    };
+    some(acc, Spawned::parse(&Spawned::encode(&spawned)));
+    let exited = Exited {
+        child: spawned.child,
+        status: word(b, 97) as i32,
+    };
+    some(acc, Exited::parse(&Exited::encode(&exited)));
+    let signal = Signal {
+        child: spawned.child,
+        signal: byte(b, 101),
+    };
+    some(acc, Signal::parse(&Signal::encode(&signal)));
+    let readings = [Reading {
+        id: word(b, 102) as u16,
+        kind: byte(b, 104),
+        value: word(b, 105),
+    }];
+    some(acc, metrics::encode(&readings, out));
+    if let Some(answer) = metrics::parse(b) {
+        for r in answer {
+            fold(acc, r.value + u64::from(r.id) + u64::from(r.kind));
+        }
+    }
+}
+
+fn facts(acc: &mut u32, b: &[u8]) {
+    use c::node_facts::{bound_endpoints, owner_facts, Writer};
+    let writer = Writer {
+        writer: word(b, 0) as u32,
+        writer_start: word(b, 4),
+    };
+    let mut hdr = [0u8; bound_endpoints::HEAD_LEN];
+    Writer::write_head(&writer, owner_facts::MAGIC, &mut hdr);
+    some(acc, Writer::read_head(owner_facts::MAGIC, &hdr));
+    some(acc, Writer::read_head(bytes(b, 12), b));
+    let record = bound_endpoints::Record {
+        owner_slot: word(b, 16) as u16,
+        owner_generation: word(b, 18) as u32,
+        protocol: byte(b, 22),
+        port: word(b, 23) as u16,
+    };
+    let mut slot = [0u8; bound_endpoints::RECORD_LEN];
+    bound_endpoints::Record::write(&record, &mut slot);
+    some(acc, bound_endpoints::Record::read(&slot));
+    some(acc, bound_endpoints::Record::read(b));
+    bound_endpoints::write_head(&mut hdr, writer, word(b, 30) as u16);
+    some(acc, bound_endpoints::read_head(&hdr));
+    some(acc, bound_endpoints::read_head(b));
+}
+
 fn probe(s: &mut State) {
     let input = black_box(&s.input[..]);
     let out = black_box(&mut s.out[..]);
     let mut acc = 0u32;
     sizes(&mut acc, input);
     cores(&mut acc, input);
+    checks(&mut acc, input);
     params(&mut acc, input, out);
     graphs(&mut acc, input, out);
+    binds(&mut acc, input, out);
     plans(&mut acc, input);
     regions(&mut acc, input);
     boot(&mut acc, input);
     configs(&mut acc, input);
-    owners(&mut acc, input);
+    owners(&mut acc, input, out);
     telemetry(&mut acc, input);
     tables(&mut acc, input);
+    lanes(&mut acc, input, out);
+    facts(&mut acc, input);
     s.acc = black_box(acc);
 }
 

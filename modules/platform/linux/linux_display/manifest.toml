@@ -2,8 +2,10 @@ version = "1.0.0"
 hardware_targets = ["linux"]
 # Host display: a raster sink with frame memory. File mode writes each
 # presented frame to disk, window mode shows it in a host window, null mode
-# drops it, and the mode is chosen by the `mode` param, so the capabilities
-# name both.
+# drops it, and headless mode writes it to disk (when `path` names a file)
+# while an `events` script stands in for the window's input, so a graph that
+# takes input runs with no window system. The mode is chosen by the `mode`
+# param, so the capabilities name both.
 capabilities = ["video.raster", "video.scanout", "display.scanout", "presentation.clock"]
 
 # A host provider serves it, out of the runtime's process: the build realises
@@ -19,7 +21,7 @@ channels = [
   { output = "text", entry = "TextEvents:bytes:1036" },
   { output = "traits", entry = "SurfaceTraits:bytes:24" },
 ]
-args = ["mode", "path", "width", "height", "scale"]
+args = ["mode", "path", "width", "height", "scale", "events"]
 # A frame is never dropped part-way: a full lane holds the rasteriser.
 overload = "block"
 # It may drive the host's display devices directly.
@@ -60,7 +62,8 @@ max_nodes = 1024
 
 # Window mode's input, as the window reports it. Positions and pixel wheel
 # deltas are in surface pixels: the pixels of the raster the window
-# presents. File and null modes send nothing on these.
+# presents. Headless mode sends what its `events` script plays, as the
+# window would; file and null modes send nothing on these.
 #
 # `pointer`: pointer records (`abi::contracts::input::pointer`) for the
 # mouse (pointer 0) and touch contacts, and `KIND_WHEEL` records: a line
@@ -106,7 +109,7 @@ required = false
 name = "mode"
 tag = 10
 type = "enum"
-values = ["file", "null", "window"]
+values = ["file", "null", "window", "headless"]
 default = "file"
 
 [[params]]
@@ -138,6 +141,16 @@ tag = 14
 type = "u32"
 default = 1
 range = [1, 16]
+
+# Headless mode's input: a script of the pointer, key and text input a
+# window would report (`frame N`, `click X Y`, `type TEXT`, `key NAME`,
+# `resize W H`, …; `hosts/linux/window/src/events.rs`), sent on `pointer`,
+# `keys` and `text` as a window's would be. Empty for none.
+[[params]]
+name = "events"
+tag = 15
+type = "str"
+default = ""
 
 # Module-scope observability — exempt.
 [observability]

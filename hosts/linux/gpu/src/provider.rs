@@ -374,6 +374,8 @@ pub struct GpuProvider {
     live: bool,
     /// The adapter could not be opened and never will be in this process.
     unavailable: bool,
+    /// The adapter's name and its driver, once it is open.
+    adapter: Option<(String, String)>,
 
     to_worker: Sender<Job>,
     from_worker: Receiver<Done>,
@@ -2789,6 +2791,7 @@ impl GpuProvider {
         Self {
             live: false,
             unavailable: false,
+            adapter: None,
             to_worker,
             from_worker,
             // Until the adapter answers, these size nothing that runs: no
@@ -2836,10 +2839,26 @@ impl GpuProvider {
         self.unavailable
     }
 
+    /// The adapter's name and its driver (`driver (driver info)`), once it
+    /// is live: which device, hardware or software, the provider runs on.
+    #[must_use]
+    pub fn adapter(&self) -> Option<(&str, &str)> {
+        self.adapter
+            .as_ref()
+            .map(|(name, driver)| (name.as_str(), driver.as_str()))
+    }
+
     /// The adapter's published facts, once it is live.
     #[must_use]
     pub fn limits(&self) -> &gpu_wire::DeviceLimits {
         &self.limits
+    }
+
+    /// The device's telemetry readings, in instrument-id order: what
+    /// [`gpu_wire::DeviceScalars::metrics`] states, as of the last step.
+    #[must_use]
+    pub fn metrics(&self) -> [(u8, u64); gpu_wire::GPU_METRICS] {
+        self.saved.metrics()
     }
 
     /// Room left in the command buffer.
@@ -2943,6 +2962,7 @@ impl GpuProvider {
                         facts.limits.features,
                     );
                     st.limits = facts.limits;
+                    st.adapter = Some((facts.name, facts.driver));
                     st.live = true;
                 }
                 Ok(Done::Unavailable(why)) => {
@@ -3475,10 +3495,12 @@ fn translate(
         }
 
         Work::ExportSurface { fence, .. } => {
+            // No presentation hand-off is advertised: this provider has no
+            // sink wired, so admission refuses an export before it gets here.
             dev.fail(
                 fence,
                 gpu_wire::REASON_UNSUPPORTED_FEATURE,
-                gpu_wire::FEATURE_SHARED_SURFACE,
+                gpu_wire::FEATURE_PRESENT_HANDOFF,
             );
             true
         }

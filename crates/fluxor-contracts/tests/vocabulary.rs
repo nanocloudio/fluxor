@@ -28,7 +28,13 @@ fn the_drawn_ui_content_types_hold_their_bytes() {
         assert_eq!(CONTENT_RATE_CLASS[byte], RateClass::Control, "{name}");
         assert_eq!(CONTENT_FRAMING[byte], Framing::Streamed, "{name}");
     }
-    assert_eq!(CONTENT_TYPES.len(), 0x2B);
+    assert_eq!(position("VideoScanoutOutcome"), 0x2B);
+    assert_eq!(
+        CONTENT_RATE_CLASS[0x2B],
+        RateClass::Control,
+        "a sink's answers"
+    );
+    assert_eq!(CONTENT_TYPES.len(), 0x2C);
     assert_eq!(CONTENT_FRAMING[position("VideoDraw")], Framing::Streamed);
     assert_eq!(CONTENT_FRAMING[position("VideoRaster")], Framing::Streamed);
 }
@@ -50,6 +56,7 @@ fn record_stream_surfaces_are_port_scoped() {
     }
     // Fixed records from one producer: no surface capability.
     assert_eq!(surface_capability("AccessibilityActions"), None);
+    assert_eq!(surface_capability("VideoScanoutOutcome"), None);
     // The text surface carries no facts; the contract fixes its limit.
     assert!(facts_for("input.text").is_none());
 }
@@ -86,7 +93,10 @@ fn positional_tables_hold_their_order() {
             "dash",
             "shadow",
             "mask",
-            "palette"
+            "palette",
+            "filter_area",
+            "arc_band",
+            "filter",
         ]
     );
     assert_eq!(raster_format_byte("rgba8"), Some(1));
@@ -185,7 +195,9 @@ fn the_draw_and_raster_facts_are_declared() {
             "layer_depth",
             "mask_depth",
             "clip_paths",
-            "gradient_stops"
+            "gradient_stops",
+            "filter_reach",
+            "filter_results"
         ]
     );
     assert_eq!(
@@ -266,10 +278,12 @@ fn each_numeric_fact_compares_by_its_rule() {
         ("mask_depth", Ceiling),
         ("clip_paths", Ceiling),
         ("gradient_stops", Ceiling),
+        ("filter_reach", Ceiling),
+        ("filter_results", Ceiling),
     ] {
         assert_eq!(fact_rule(fact, FACT_NUMERIC), rule, "{fact}");
     }
-    assert_eq!(NUMERIC_FACT_RULES.len(), 21);
+    assert_eq!(NUMERIC_FACT_RULES.len(), 23);
     // An enumerated fact is a subset whatever its name.
     assert_eq!(fact_rule("max_payload", &["a", "b"]), FactRule::Subset);
 }

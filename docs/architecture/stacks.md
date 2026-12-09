@@ -358,6 +358,33 @@ assets:
     params: { fonts: "${asset:sans.gpk}" }
 ```
 
+**One asset per file.** A build step whose `from:` is a list builds one
+asset per element, in order, each its own step with its own key: element
+`i` of the entry named `<n>` is the asset `<n>.<i>`. The list is a graph
+param declared `list: true` (one per file the caller gives,
+[workload-packages.md](../guides/workload-packages.md), "The graph and its
+params"), or written out:
+
+```yaml
+params:
+  fonts: { type: file, list: true }
+assets:
+  - name: face.gpk
+    build: "@font_baker"
+    from: ${param:fonts}                  # two fonts: face.gpk.0, face.gpk.1
+    params: { sizes: "16,24" }
+```
+
+An empty list builds nothing. The entry's name names its elements
+together: `${asset:face.gpk}` is each element's value joined by `,`, in
+order, and `""` for an empty list, always as the whole value (inside a
+longer one it is refused). In a later build step's params it is the
+elements' files joined, refused when a path holds a `,`. An element is never
+named on its own (`${asset:face.gpk.0}` is refused): how many there are is
+the run's choice. A list holds at most 16 elements; an asset name holds no
+`,`, and an entry named like an element of a list (`face.gpk.3`) is
+refused.
+
 A module param names an asset with `${asset:<name>}`:
 
 ```yaml
@@ -372,12 +399,18 @@ It resolves by the graph's target family, on the parsed graph, after
 | Family | `${asset:<name>}` is |
 |---|---|
 | `wasm` | `asset://<name>`, served from the wasm bundle's `fluxor.assets` section through the FS contract |
-| a process host's | the absolute path of the asset's file: a path entry's file, or a built asset's `target/assets/<inputs>/<name>` under the graph's project |
-| `rp2`, `bcm`, `uefi` | `program:<slot>`: the asset is a program of the module instance, carried in the node image and read in place |
+| a process host's | `asset://<name>`, which the node's `fs` opens as the asset's file (a path entry's file, or a built asset's `target/assets/<inputs>/<name>` under the graph's project) through the node image's asset table |
+| `rp2`, `bcm`, `uefi` | `program:<slot>`: the asset is a program of the module instance, carried in the node image and read in place; a list's elements are each a program, `program:<a>,program:<b>` |
 | any other | refused, naming the families that give a module an asset |
 
 On `wasm` and a process host the placeholder may also sit inside a longer value
-and anywhere in the graph. On a family whose node image carries programs
+and anywhere in the graph. On a process host the build records each declared
+asset's name and the absolute path of its file in the node image's
+configuration (its `ASST` section), and the runtime's `fs` opens
+`asset://<name>` by that table, read-only; `asset://<name>/<rest>` opens a
+file under an asset that is a directory (a `..` segment is refused). A param
+so carries a few bytes per asset wherever the project lies. A platform
+other than a process host refuses an image with an asset table. On a family whose node image carries programs
 the asset becomes a **program of the instance whose param names it**
 ([module_architecture.md](module_architecture.md), "Programs"): the build
 appends `{ file: <the asset's file>, kind: <its name> }` to the instance's
@@ -410,6 +443,14 @@ gives an asset to a param not marked is refused on every family, naming
 the module, the param and the manifest lines to add. The build records the
 params it resolved under the module entry's `asset_params` key for that
 check; the key is never written in a graph.
+
+A param that takes a list asset is marked `asset = "list"`, and the module
+reads the value with `fluxor_rt::asset::each`, which yields each asset's
+value for `open`, none for an empty list. A list asset given to a param
+marked `asset = true` is refused the same way, naming the manifest line to
+change (the build records such params under `asset_list_params`); a param
+marked `"list"` also takes a single asset, and a required one is satisfied
+by an empty list.
 
 A name `assets:` does not declare is refused, naming the graph. Resolving
 a placeholder never builds anything, so a check (`fluxor build --check`,
@@ -473,9 +514,13 @@ cache, `$XDG_CACHE_HOME/fluxor/assets/` (else `~/.cache/fluxor/assets/`),
 up to 2 GiB with the least recently used dropped first, so project builds
 and applet launches share it. A hit still composes the step's image (the
 key needs it) and copies the cached bytes to the asset's file; the build
-says `from cache` and the key. A step is therefore held to one rule: it
-reads only its `input` and the assets its params name, and writes the same
-bytes for the same inputs. `FLUXOR_ASSET_CACHE` chooses the cache's use:
+says `from cache` and the key. An entry also stands for every file the
+step read: the runtime runs the step with `--depfile`, appending each file
+its `fs` opens for reading, and the cache keeps that list with each file's
+digest beside the entry (`<key>.deps`). A hit needs every one of them
+unchanged, so a file a param names by path, which the key holds only as a
+name, misses when its bytes change. A step is held to one rule: it writes
+the same bytes for the same inputs. `FLUXOR_ASSET_CACHE` chooses the cache's use:
 `use` (the default), `refresh` (run every step and replace its entry) or
 `verify` (run every step and refuse one whose bytes differ from its
 entry). `fluxor ci` runs with `verify`, so a step that is not

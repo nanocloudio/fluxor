@@ -12,7 +12,9 @@
 //!   still the process that wrote it, and `process_start(pid)`, the start
 //!   stamp such a writer records;
 //! * `own_exe()`: a path that execs this process's own image, where the host
-//!   has one beyond `std::env::current_exe`.
+//!   has one beyond `std::env::current_exe`;
+//! * `PLAYWRIGHT_CHROMIUM`: where a Playwright Chromium revision directory
+//!   holds its browser on this host, if Playwright ships one for it.
 
 mod linux;
 mod none;

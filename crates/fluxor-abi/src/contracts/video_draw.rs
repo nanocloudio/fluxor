@@ -137,6 +137,8 @@
 //   0x3A CLIP_PATH   len 28  [path u16][rule u8][0 u8][transform]
 //   0x3B LAYER_BEGIN len 20  [bounds rect][alpha u8][blend u8][kind u8][0 u8]
 //   0x3C LAYER_END   len 0
+//   0x3D FILTER      len 4 + …  [count u8][0 u8][0 u16] then the primitives
+//                            (see FILTERS)
 //
 // The state is a matrix M (initially the identity; see MATRIX), a current
 // colour (initially opaque black), an alpha (initially 255), a paint
@@ -187,12 +189,16 @@
 //                        non-zero path, each sampled through the inverse of
 //                        M; needs `transform`
 //   LAYER_BEGIN          bounds through M, rounded out
-//   FILL_RRECT, BORDER, CLIP_RRECT, SHADOW_RRECT, a1/a8/rgba8 GLYPHS
-//                        fault UnderTransform: the corner, join and shadow
-//                        coverage functions are axis-aligned and bitmap
-//                        glyphs are pixel grids; a producer lowers a rounded
-//                        rectangle to a path, a border to fills and strokes,
-//                        and places bitmap text unrotated
+//   SHADOW_RRECT         each pixel's centre through the inverse of M,
+//                        where the shadow's coverage is read: the blur is
+//                        in current coordinates, as a CSS box-shadow
+//                        under a transform; needs `transform`
+//   FILL_RRECT, BORDER, CLIP_RRECT, FILL_ARC_BAND, a1/a8/rgba8 GLYPHS
+//                        fault UnderTransform: the corner and join coverage
+//                        functions are axis-aligned and bitmap glyphs are
+//                        pixel grids; a producer lowers a rounded rectangle
+//                        or an arc band to a path, a border to fills and
+//                        strokes, and places bitmap text unrotated
 //
 // A rectangle (or LAYER_BEGIN bounds) whose corners go through M as path
 // points is held to the path rule: each corner lies within ±PATH_COORD_MAX
@@ -206,8 +212,8 @@
 // `bounds` with w or h 0, or an empty extent, opens a group that paints
 // nothing (not a fault; its records are still validated). `kind` is
 // LAYER_GROUP (0, needs `layer`), LAYER_MASK_ALPHA (1) or
-// LAYER_MASK_LUMINANCE (2) (need `mask`); values 3 and above are held for
-// filters and are BadValue until one is specified; `blend` is 0 (Reserved
+// LAYER_MASK_LUMINANCE (2) (need `mask`) or LAYER_FILTER (3, needs
+// `filter`; see FILTERS); values 4 and above are BadValue; `blend` is 0 (Reserved
 // otherwise) until a `blend_modes` fact exists. LAYER_BEGIN pushes the
 // whole state as SAVE does (it costs one `max_depth` level) and marks the
 // stack level; inside, the clip is the group's extent alone (one exact
@@ -274,16 +280,17 @@
 // (Reserved). A current-colour stop resolves at each drawing record that
 // takes the paint. Paint space is the operation's geometry space: path
 // coordinates for FILL_PATH, STROKE_PATH, STROKE_PATH_DASHED and a
-// picture's layers; current coordinates for FILL_RECT, FILL_RRECT, BORDER
-// and GLYPHS (one gradient across a run). A paint-space point reaches the
+// picture's layers; current coordinates for FILL_RECT, FILL_RRECT, BORDER,
+// FILL_ARC_BAND and GLYPHS (one gradient across a run). A paint-space point reaches the
 // device through M · T_record · P (T_record the record's transform, the
 // identity for the rect kinds and GLYPHS), composed at the drawing record
 // that takes the paint and held to the bounds (BadGeometry, FxOverflow);
 // a singular chain paints nothing (not a fault). A consumer admitting
 // `pattern` admits `pixmap`.
 //
-// FLAG_PAINT is taken by FILL_RECT, FILL_RRECT, BORDER, GLYPHS, FILL_PATH,
-// STROKE_PATH and STROKE_PATH_DASHED (BadFlags elsewhere, and together
+// FLAG_PAINT is taken by FILL_RECT, FILL_RRECT, BORDER, GLYPHS,
+// FILL_ARC_BAND, FILL_PATH, STROKE_PATH and STROKE_PATH_DASHED (BadFlags
+// elsewhere, and together
 // with FLAG_CURRENT_COLOR). The record paints with the state's paint in
 // place of its colour: the colour field's rgb bytes are zero (Reserved)
 // and its alpha multiplies the paint. BORDER: all four sides take the
@@ -307,8 +314,8 @@
 // order, by div255. Under a non-translation matrix CLIP_RECT is a
 // four-point clip path and takes a slot.
 //
-// CURRENT COLOUR. Flag 0x01 on FILL_RECT, FILL_RRECT, GLYPHS, FILL_PATH,
-// STROKE_PATH, STROKE_PATH_DASHED or PICTURE paints in the current colour instead of the
+// CURRENT COLOUR. Flag 0x01 on FILL_RECT, FILL_RRECT, GLYPHS, FILL_ARC_BAND,
+// FILL_PATH, STROKE_PATH, STROKE_PATH_DASHED or PICTURE paints in the current colour instead of the
 // record's own colour field (on PICTURE, in the layers that take the
 // record's colour); on BORDER it replaces all four side colours. The colour
 // bytes it replaces are zero. The flag on any other kind is a fault. A
@@ -332,6 +339,9 @@
 //                            its text for exporters; its payload is not
 //                            specified, so the kind is a fault (UnknownKind)
 //                            and the op name `text` is admitted in no `ops`
+//   0x49 FILL_ARC_BAND len 44 [cx fx][cy fx][inner rx fx][inner ry fx]
+//                            [outer rx fx][outer ry fx][from x fx][from y fx]
+//                            [to x fx][to y fx][colour]
 //   0x50 FILL_PATH   len 32  [path u16][rule u8][0 u8][colour][transform]
 //   0x51 STROKE_PATH len 40  [path u16][join u8][cap u8][colour][transform]
 //                            [width fx][miter_limit u16][0 u16]
@@ -354,8 +364,123 @@
 // (within about a level of the exact convolution); 0 beyond 4 sigma of
 // the shape's edge. `sigma` is 0..=SHADOW_SIGMA_MAX (256 pixels) and
 // `spread` within ±PATH_COORD_MAX (BadGeometry). sigma = spread = inset
-// = 0 is byte-identical to FILL_RRECT. Faults UnderTransform under a
-// non-translation matrix. Needs `shadow`.
+// = 0 is byte-identical to FILL_RRECT. Under a non-translation matrix each
+// pixel reads `coverage::shadow_at` at its centre mapped through the
+// inverse of M (a singular M paints nothing), with the blur
+// `max(sigma, SHADOW_AA_SIGMA / sqrt|det M|)` fx (SHADOW_AA_SIGMA is 0.4
+// device pixels): a hard edge takes that blur, since one point stands for
+// the pixel; `rect` outset by
+// `|spread| + 4 sigma` lies within ±PATH_COORD_MAX (FxOverflow). Under a
+// translation the shadow is byte-identical to the moved one. Needs
+// `shadow`, and `transform` under a matrix.
+//
+// FILTERS (Amendment D). FILTER carries a filter program and is followed
+// immediately by LAYER_BEGIN of kind LAYER_FILTER, which opens a filter
+// group; any other record after FILTER, or a LAYER_FILTER without FILTER
+// just before it, is FilterUnpaired. A filter group inside a filter group
+// is FilterNested. A filter group is a group as kind 0 is, but for these:
+// its region is `bounds`' device box rounded out to whole pixels within
+// device coordinates 0..=65,535, not cut to the clip rectangle or the
+// band, and its content is drawn over the region as though the surface
+// reached that far (transparent outside it); at LAYER_END the program
+// runs over the region and its last primitive's result is composited as a
+// kind-0 group's buffer is, under the clip and ALPHA in effect at
+// LAYER_BEGIN.
+//
+// A program is `count` primitives, 1..=filter::PRIMITIVES_MAX (BadValue),
+// the whole payload at most filter::PROGRAM_MAX bytes (BadLen), each
+//
+//   [op u8][in u8][in2 u8][result u8][space u8][0 u8][len u16]
+//   [subregion rect] then `len` parameter bytes (BadLen unless the op's)
+//
+// A primitive reads `in`, and `in2` for COMPOSITE and BLEND (zero
+// otherwise, Reserved): SOURCE_GRAPHIC (0xFE) the group's content,
+// SOURCE_ALPHA (0xFF) its alpha alone, or a result slot an earlier
+// primitive wrote (BadValue otherwise). It writes slot `result`, below
+// filter::RESULTS_MAX (BadValue). Pixels are premultiplied RGBA8 in sRGB;
+// `space` 1 (linearRGB) takes each input pixel (and FLOOD's colour) to
+// linear light and the output back: unpremultiplied (c × 255 + a / 2) / a
+// (0 for a = 0, at most 255), through filter::TO_LINEAR or
+// filter::TO_SRGB, premultiplied div255(c × a). 0 (sRGB) leaves them;
+// other values are BadValue. A primitive's output is transparent outside
+// its subregion (device fx, the matrix not applied, w and h >= 0,
+// BadGeometry) rounded out to whole pixels, and outside the region.
+// div255(x) is (x + 127) / 255.
+//
+//   op                  len  parameters
+//    0 BLUR               8  [sigma_x fx][sigma_y fx], 0..=filter::SIGMA_MAX
+//                            (BadGeometry), device pixels
+//    1 OFFSET             8  [dx fx][dy fx] within ±PATH_COORD_MAX
+//                            (BadGeometry), moved by (d + 32) >> 6 pixels
+//    2 FLOOD              8  [colour][current u8][0 × 3]: the subregion
+//                            filled, the current colour at LAYER_BEGIN
+//                            under `current` (colour zero, Reserved)
+//    3 COLOR_MATRIX      80  [m i32 × 20] 16.16, row by row r g b a, each
+//                            row's fifth the offset: on unpremultiplied
+//                            channels, (Σ m_ij c_j + m_i4 × 255 + 2^15) >>
+//                            16 clamped to 0..=255
+//    4 COMPOSITE         20  [operator u8][0 × 3][k1 k2 k3 k4 i32 16.16,
+//                            zero unless ARITHMETIC]: `in` OVER, IN, OUT,
+//                            ATOP or XOR `in2` by the Porter-Duff rules in
+//                            div255, or ARITHMETIC k1 i i2 / 255 + k2 i +
+//                            k3 i2 + 255 k4 per premultiplied channel,
+//                            rounded, clamped to 0..=255 and colour to
+//                            alpha
+//    5 MERGE          4 + n  [n u8][0 × 3][input u8 × n], 1..=MERGE_MAX:
+//                            each input OVER what the ones before made
+//    6 COMPONENT_TRANSFER 1024  a 256-byte table each for r, g, b, a,
+//                            applied to the unpremultiplied channels
+//    7 MORPHOLOGY         8  [operator u8: ERODE, DILATE][0 × 3][rx u16]
+//                            [ry u16] whole pixels <= RADIUS_MAX: each
+//                            premultiplied channel's least or greatest over
+//                            the (2 rx + 1) × (2 ry + 1) window
+//    8 BLEND              4  [mode u8][0 × 3]: `in` blended onto `in2` by
+//                            the W3C compositing modes 0..=15 (normal …
+//                            luminosity), as the reference `filter::blend`
+//    9 TILE               0  `in` (a result slot) repeated across the
+//                            subregion from the subregion of the primitive
+//                            that wrote it, Euclidean modulo its size
+//
+// BLUR blurs x then y. On each axis, k = filter::blur_scale(sigma) (the
+// least with sigma >> k at most 2 pixels) and s = sigma >> k; the axis is
+// cut into cells of 2^k pixels from device 0, each the rounded mean of its
+// pixels' channels; each cell becomes Σ w_j v_(c + j) rounded, j over
+// -n..=n with n = (3 s + 63) >> 6 and w_j = Φ((64 j + 32) / s) − Φ((64 j −
+// 32) / s) in 1/65,536 from `coverage::shadow`'s table, the centre taking
+// what the sum falls short of 65,536; and a pixel x takes the cells either
+// side of its centre linearly, u = 2x + 1 − 2^k, c = u >> (k + 1), f = u −
+// c 2^(k + 1), (v_c (2^(k + 1) − f) + v_(c + 1) f + 2^k) >> (k + 1). Sigma
+// 0 leaves the axis. Pixels past what is computed count as transparent.
+//
+// A program's reach is the sum of its primitives': BLUR filter::blur_reach
+// of its larger sigma, OFFSET its larger whole-pixel distance, MORPHOLOGY
+// its larger radius, TILE the larger side of the box of its subregion and
+// its input's; 0 for the rest. It is at most the consumer's `filter_reach`
+// and its result slots at most `filter_results` (FilterLimit). A consumer
+// draws a filter group over its band widened by the reach on every side,
+// so its pixels are the same in any band; with `filter` admitted, every
+// band-sized buffer is the band widened by `filter_reach`. A banded
+// stream's producer sends a filter group whole in every band its region,
+// widened by its reach, meets. Needs `filter`; a consumer admitting
+// `filter` admits `layer`.
+//
+// FILL_ARC_BAND fills the part of the ring between the inner and the outer
+// ellipse about `(cx, cy)` that lies between the ray `from` and the ray
+// `to`, turning from `from` toward +y (clockwise on the screen): a dash or
+// a dot of a curved border. Radii are 0..=PATH_COORD_MAX (an inner radius
+// of 0 leaves no hole), the directions within ±PATH_COORD_MAX and not zero
+// (BadGeometry); `to` in the direction of `from` is the whole ring. Its
+// coverage is the reference `coverage::ArcBand`, antialiased as a rounded
+// corner is: for the pixel centre's offset p from the centre, `o` is
+// `corner` of the outer ellipse at |p| and `i` 64 less `corner` of the
+// inner one (64 with no hole), the band across the ring max(0, o + i − 64);
+// across the rays, s is the centre's distance from the nearer ray (each
+// direction made 2^14 long, rounded; the distance from a ray is |u × p| >>
+// 14 where u · p > 0 and |p| otherwise), positive inside, and the ramp
+// clamp(s + 32, 0, 64) (64 for the whole ring); the coverage is
+// (band × ramp × 255 + 2048) >> 12. The whole ring of no hole is
+// byte-identical to FILL_RRECT of the outer ellipse's box with its radii:
+// a dot at any sub-pixel centre is that FILL_RRECT. Needs `arc_band`.
 //
 // DASHES. STROKE_PATH_DASHED strokes as STROKE_PATH does, cut into dashes:
 // `count` is even and 2..=DASH_MAX (BadValue; a producer doubles an odd SVG
@@ -377,7 +502,17 @@
 // BORDER: widths and colours run top, right, bottom, left; `rect` is the
 // border box. PIXMAP scales `src` of resource `id` into `dst`; `filter` is
 // FILTER_NEAREST or FILTER_BILINEAR; `src` has w, h >= 1 and lies inside
-// the pixmap; a `dst` with w or h 0 draws nothing. GLYPHS: `(x, y)` is the
+// the pixmap; a `dst` with w or h 0 draws nothing. FILTER_AREA (2, PIXMAP
+// and SURFACE only, needs `filter_area`) is a downscale filter: a pixel is
+// the mean of kx × ky FILTER_BILINEAR samples at the device points, fx,
+// `(64 px + o(i, kx), 64 py + o(j, ky))` with `o(i, k) = ((2i + 1) × 64 +
+// k) / 2k` (the centre for k = 1), where k along an axis is
+// the source texels the pixel's footprint spans along it, rounded up,
+// within 1..=AREA_SAMPLES_MAX (a scale-only matrix: `src`'s extent over
+// `dst`'s device extent on that axis; any other: the larger of both axes'
+// spans of the pixel's image through the inverse, for both). Each channel
+// is the sum over the grid, `(sum + n / 2) / n` with n = kx × ky. At or
+// above one texel a pixel it is FILTER_BILINEAR. GLYPHS: `(x, y)` is the
 // run's origin on the baseline; glyph i's origin is `x + dx_0 + … + dx_i`
 // (the first entry's `dx` is normally 0), and `dy` offsets that glyph alone
 // from the baseline; `res` is a GLYPH_STRIKE or a GLYPH_PACK reference; a
@@ -476,8 +611,21 @@
 // axis for square caps, nothing for butt; a CLOSE counts as a drawing
 // command.
 //
-// The outline's segments are filled as FILL_PATH's are, so every step is
-// the integer arithmetic stated here. The pen's geometry, in the path's
+// The outline's segments are cut and accumulated as FILL_PATH's are, so
+// every step is the integer arithmetic stated here, and the stroke covers
+// their union: where pieces of the outline lie on one another a pixel is
+// covered once. Each row is taken alone. Its height is cut into slabs at
+// every end of a segment reaching the row and every crossing of two of
+// them inside it (the first height, in fx, at which the two are in the
+// other order than at the slab's top; ones that touch do not cross).
+// Within a slab, ordered by x at its middle (ties by their order in the
+// outline), a segment across which the winding goes from zero to not, or
+// back, is accumulated over the slab, down then up; any other is left
+// out. A segment so accumulated over consecutive slabs the same way is
+// accumulated once over them all. A row in which no segment is left out
+// over a slab of some height, and a row more than STROKE_ROW_SEGMENTS
+// segments reach, is accumulated as FILL_PATH's: their coverage adds where
+// they overlap. The pen's geometry, in the path's
 // own coordinates with unit vectors of
 // length 2^14: a segment's direction u is the device segment taken back
 // through the matrix's adjugate (negated when the determinant is negative),
@@ -611,6 +759,7 @@ pub const KIND_PALETTE: u8 = 0x39;
 pub const KIND_CLIP_PATH: u8 = 0x3A;
 pub const KIND_LAYER_BEGIN: u8 = 0x3B;
 pub const KIND_LAYER_END: u8 = 0x3C;
+pub const KIND_FILTER: u8 = 0x3D;
 pub const KIND_FILL_RECT: u8 = 0x40;
 pub const KIND_FILL_RRECT: u8 = 0x41;
 pub const KIND_BORDER: u8 = 0x42;
@@ -623,6 +772,7 @@ pub const KIND_SHADOW_RRECT: u8 = 0x47;
 /// until its payload is specified, and the op name `text` is admitted in no
 /// `ops` fact.
 pub const KIND_TEXT_RESERVED: u8 = 0x48;
+pub const KIND_FILL_ARC_BAND: u8 = 0x49;
 pub const KIND_FILL_PATH: u8 = 0x50;
 pub const KIND_STROKE_PATH: u8 = 0x51;
 pub const KIND_STROKE_PATH_DASHED: u8 = 0x52;
@@ -640,6 +790,7 @@ pub const fn takes_current_color(kind: u8) -> bool {
             | KIND_FILL_RRECT
             | KIND_BORDER
             | KIND_GLYPHS
+            | KIND_FILL_ARC_BAND
             | KIND_FILL_PATH
             | KIND_STROKE_PATH
             | KIND_STROKE_PATH_DASHED
@@ -655,6 +806,7 @@ pub const fn takes_paint(kind: u8) -> bool {
             | KIND_FILL_RRECT
             | KIND_BORDER
             | KIND_GLYPHS
+            | KIND_FILL_ARC_BAND
             | KIND_FILL_PATH
             | KIND_STROKE_PATH
             | KIND_STROKE_PATH_DASHED
@@ -697,6 +849,7 @@ pub const PALETTE_LEN: usize = 4;
 pub const CLIP_PATH_LEN: usize = 28;
 pub const LAYER_BEGIN_LEN: usize = 20;
 pub const SHADOW_RRECT_LEN: usize = 64;
+pub const FILL_ARC_BAND_LEN: usize = 44;
 pub const STROKE_PATH_DASHED_FIXED: usize = 48;
 /// Bytes of one dash length.
 pub const DASH_LENGTH: usize = 4;
@@ -707,6 +860,11 @@ pub const DASH_LENGTH: usize = 4;
 pub const DASH_MAX: usize = 32;
 /// The largest standard deviation of a SHADOW_RRECT's blur, fx (256 pixels).
 pub const SHADOW_SIGMA_MAX: i32 = 1 << 14;
+/// The blur, fx in device space (0.4 px), below which a SHADOW_RRECT under
+/// a non-translation matrix does not go: each pixel reads one mapped point,
+/// so a hard edge takes this blur where area coverage antialiases it
+/// without a matrix.
+pub const SHADOW_AA_SIGMA: i32 = 26;
 
 /// 1.0 in a transform's 16.16 matrix entries.
 pub const MATRIX_ONE: i32 = 1 << 16;
@@ -719,6 +877,9 @@ pub const PATH_COORD_MAX: i32 = 1 << 20;
 pub const PLACE_MAX: i32 = 1 << 26;
 /// The widest stroke, fx in the path's coordinates (1,024 pixels).
 pub const STROKE_WIDTH_MAX: i32 = 1 << 16;
+/// The most outline segments reaching one pixel row that a stroke covers
+/// as their union; a row more reach adds their coverage.
+pub const STROKE_ROW_SEGMENTS: u32 = 32;
 /// Miter limits, 8.8 fixed point: 1.0 to 16.0.
 pub const MITER_MIN: u16 = 1 << 8;
 pub const MITER_MAX: u16 = 16 << 8;
@@ -761,6 +922,7 @@ pub const STOP_PALETTE: u8 = 2;
 pub const LAYER_GROUP: u8 = 0;
 pub const LAYER_MASK_ALPHA: u8 = 1;
 pub const LAYER_MASK_LUMINANCE: u8 = 2;
+pub const LAYER_FILTER: u8 = 3;
 
 /// `sin(k × π / 32) × 2^14`, rounded, for `k` in `0..=16`: a quarter of the
 /// unit circle round joins and caps are drawn from. Point `k` of the
@@ -914,6 +1076,16 @@ pub mod off {
     pub const SHADOW_INSET: usize = 60;
     pub const SHADOW_RESERVED: usize = 61;
 
+    /// FILL_ARC_BAND: the centre, the inner and outer radii (`[rx, ry]`
+    /// each), the two rays' directions (`[x, y]` each), all fx, then the
+    /// colour.
+    pub const ARC_CENTRE: usize = 0;
+    pub const ARC_INNER: usize = 8;
+    pub const ARC_OUTER: usize = 16;
+    pub const ARC_FROM: usize = 24;
+    pub const ARC_TO: usize = 32;
+    pub const ARC_COLOUR: usize = 40;
+
     /// STROKE_PATH_DASHED: the STROKE_PATH fields, then these.
     pub const DASH_OFFSET: usize = 40;
     pub const DASH_COUNT: usize = 44;
@@ -959,6 +1131,11 @@ pub use super::glyph_pack::{
 /// Sampling filters.
 pub const FILTER_NEAREST: u8 = 0;
 pub const FILTER_BILINEAR: u8 = 1;
+/// The mean of a grid of bilinear samples over the pixel's footprint in
+/// the source (PIXMAP and SURFACE; needs `filter_area`).
+pub const FILTER_AREA: u8 = 2;
+/// Most samples a FILTER_AREA pixel takes along one axis.
+pub const AREA_SAMPLES_MAX: u32 = 8;
 
 /// Operation bits, for a consumer's `Limits::ops`: bit positions in
 /// `vocabulary::DRAW_OPS`. SAVE and RESTORE are always admitted.
@@ -997,8 +1174,13 @@ pub const OP_SHADOW: u64 = 1 << 23;
 pub const OP_MASK: u64 = 1 << 24;
 /// PALETTE, and a pack with palette paints.
 pub const OP_PALETTE: u64 = 1 << 25;
+/// PIXMAP and SURFACE with FILTER_AREA.
+pub const OP_FILTER_AREA: u64 = 1 << 26;
+pub const OP_ARC_BAND: u64 = 1 << 27;
+/// FILTER, and LAYER_BEGIN of kind LAYER_FILTER.
+pub const OP_FILTER: u64 = 1 << 28;
 /// Number of allocated operation bits.
-pub const OP_COUNT: u8 = 26;
+pub const OP_COUNT: u8 = 29;
 /// Every allocated operation bit.
 pub const OPS_ALL: u64 = (1 << OP_COUNT) - 1;
 
@@ -1610,6 +1792,32 @@ pub enum Record<'a> {
         colour: Colour,
         inset: bool,
     },
+    FillArcBand(ArcBand),
+    /// A filter program, for the LAYER_BEGIN of kind LAYER_FILTER after it.
+    Filter(filter::Program<'a>),
+}
+
+/// A FILL_ARC_BAND: the part of the ring between two ellipses about one
+/// centre that lies between two rays from it, all fx in current
+/// coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArcBand {
+    pub centre: [i32; 2],
+    /// The inner ellipse's `[rx, ry]`, `0..=PATH_COORD_MAX`; a zero leaves
+    /// no hole.
+    pub inner: [i32; 2],
+    /// The outer ellipse's `[rx, ry]`, `0..=PATH_COORD_MAX`.
+    pub outer: [i32; 2],
+    /// The direction the band starts at, and the one it ends at, turning
+    /// from +x toward +y (clockwise on the screen); each within
+    /// `±PATH_COORD_MAX`, not zero. The same direction for both is the
+    /// whole ring.
+    pub from: [i32; 2],
+    pub to: [i32; 2],
+    /// Zero under `current`; rgb zero under `paint`.
+    pub colour: Colour,
+    pub current: bool,
+    pub paint: bool,
 }
 
 /// Why a stream is refused. Every fault ends the frame in progress; the
@@ -1648,8 +1856,8 @@ pub enum Fault {
     BadStops,
     /// A `FLAG_PAINT` record with no paint in the state.
     NoPaint,
-    /// FILL_RRECT, BORDER, CLIP_RRECT, SHADOW_RRECT or a bitmap GLYPHS run
-    /// under a non-translation matrix.
+    /// FILL_RRECT, BORDER, CLIP_RRECT or a bitmap GLYPHS run under a
+    /// non-translation matrix.
     UnderTransform,
     /// A group opened past `layer_depth`.
     LayerDepth,
@@ -1662,6 +1870,14 @@ pub enum Fault {
     MaskUnused,
     /// A mask opened past `mask_depth`.
     MaskDepth,
+    /// FILTER not followed by a LAYER_BEGIN of kind LAYER_FILTER, or one
+    /// without a FILTER just before it.
+    FilterUnpaired,
+    /// A filter group opened inside a filter group.
+    FilterNested,
+    /// A filter program reaching past the consumer's `filter_reach`, or
+    /// writing more result slots than its `filter_results`.
+    FilterLimit,
     /// More than `clip_paths` live clip paths, counting a CLIP_RECT or
     /// PICTURE under a non-translation matrix and a pack's own clips.
     ClipPathOverflow,
@@ -1818,6 +2034,7 @@ const fn fixed_len(kind: u8) -> Option<usize> {
         KIND_STROKE_PATH => STROKE_PATH_LEN,
         KIND_PICTURE => PICTURE_LEN,
         KIND_SHADOW_RRECT => SHADOW_RRECT_LEN,
+        KIND_FILL_ARC_BAND => FILL_ARC_BAND_LEN,
         _ => return None,
     })
 }
@@ -1826,7 +2043,12 @@ const fn fixed_len(kind: u8) -> Option<usize> {
 const fn variable_len(kind: u8) -> bool {
     matches!(
         kind,
-        KIND_RES_DEF | KIND_RES_DATA | KIND_GLYPHS | KIND_PAINT | KIND_STROKE_PATH_DASHED
+        KIND_RES_DEF
+            | KIND_RES_DATA
+            | KIND_GLYPHS
+            | KIND_PAINT
+            | KIND_STROKE_PATH_DASHED
+            | KIND_FILTER
     )
 }
 
@@ -2035,7 +2257,7 @@ fn transform_at(b: &[u8], at: usize) -> Result<Transform, Fault> {
 }
 
 fn sample_at(p: &[u8], filter: usize, src: usize, dst: usize) -> Result<(u8, PRect, Rect), Fault> {
-    if p[filter] > FILTER_BILINEAR {
+    if p[filter] > FILTER_AREA {
         return Err(Fault::BadValue);
     }
     let s = prect_at(p, src);
@@ -2226,7 +2448,7 @@ fn parse_payload(kind: u8, current: bool, paint: bool, p: &[u8]) -> Result<Recor
                 return Err(Fault::Reserved);
             }
             let kind = p[off::LAYER_KIND];
-            if kind > LAYER_MASK_LUMINANCE {
+            if kind > LAYER_FILTER {
                 return Err(Fault::BadValue);
             }
             Record::LayerBegin {
@@ -2257,6 +2479,24 @@ fn parse_payload(kind: u8, current: bool, paint: bool, p: &[u8]) -> Result<Recor
                 colour: colour_at(p, off::SHADOW_COLOUR),
                 inset: inset == 1,
             }
+        }
+        KIND_FILTER => Record::Filter(filter::Program::parse(p)?),
+        KIND_FILL_ARC_BAND => {
+            let pair = |at: usize| [le::read_i32(p, at), le::read_i32(p, at + 4)];
+            let band = ArcBand {
+                centre: pair(off::ARC_CENTRE),
+                inner: pair(off::ARC_INNER),
+                outer: pair(off::ARC_OUTER),
+                from: pair(off::ARC_FROM),
+                to: pair(off::ARC_TO),
+                colour: paint_at(p, off::ARC_COLOUR, current, paint)?,
+                current,
+                paint,
+            };
+            if !valid_arc_band(&band) {
+                return Err(Fault::BadGeometry);
+            }
+            Record::FillArcBand(band)
         }
         KIND_FILL_RRECT => Record::FillRRect {
             rect: rect_at(p, off::RECT)?,
@@ -2642,6 +2882,8 @@ fn payload_len(record: &Record<'_>) -> usize {
         Record::StrokePathDashed(d) => STROKE_PATH_DASHED_FIXED + d.lengths.len(),
         Record::Picture { .. } => PICTURE_LEN,
         Record::ShadowRRect { .. } => SHADOW_RRECT_LEN,
+        Record::FillArcBand(_) => FILL_ARC_BAND_LEN,
+        Record::Filter(program) => program.bytes().len(),
     }
 }
 
@@ -2739,7 +2981,7 @@ fn valid_transform(t: &Transform) -> bool {
 /// A known filter, a source of some extent, a destination of non-negative
 /// extent: what PIXMAP and SURFACE sample.
 const fn valid_sample(filter: u8, src: &PRect, dst: &Rect) -> bool {
-    filter <= FILTER_BILINEAR && src.w != 0 && src.h != 0 && valid_rect(dst)
+    filter <= FILTER_AREA && src.w != 0 && src.h != 0 && valid_rect(dst)
 }
 
 const fn valid_stream(s: &Stream) -> bool {
@@ -2841,6 +3083,14 @@ fn valid_stroke_path(
         && valid_transform(transform)
 }
 
+/// Radii in `0..=PATH_COORD_MAX` and directions within `±PATH_COORD_MAX`,
+/// neither zero (`Fault::BadGeometry`); the centre is held by placement.
+fn valid_arc_band(b: &ArcBand) -> bool {
+    let radius = |v: i32| (0..=PATH_COORD_MAX).contains(&v);
+    let direction = |d: [i32; 2]| coord_ok(d[0]) && coord_ok(d[1]) && d != [0, 0];
+    b.inner.iter().chain(&b.outer).all(|&v| radius(v)) && direction(b.from) && direction(b.to)
+}
+
 fn valid_shadow(rect: &Rect, radii: &Radii, sigma: i32, spread: i32) -> bool {
     valid_rect(rect)
         && valid_radii(radii)
@@ -2870,9 +3120,7 @@ pub fn valid(record: &Record<'_>) -> bool {
         Record::ClipPath {
             rule, transform, ..
         } => *rule <= RULE_EVENODD && valid_transform(transform),
-        Record::LayerBegin { bounds, kind, .. } => {
-            valid_rect(bounds) && *kind <= LAYER_MASK_LUMINANCE
-        }
+        Record::LayerBegin { bounds, kind, .. } => valid_rect(bounds) && *kind <= LAYER_FILTER,
         Record::FillRect {
             rect,
             colour,
@@ -2954,6 +3202,8 @@ pub fn valid(record: &Record<'_>) -> bool {
             spread,
             ..
         } => valid_shadow(rect, radii, *sigma, *spread),
+        Record::FillArcBand(b) => valid_arc_band(b) && valid_paint(&b.colour, b.current, b.paint),
+        Record::Filter(program) => filter::Program::parse(program.bytes()).is_ok(),
     }
 }
 
@@ -3242,6 +3492,24 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
             put_colour(p, off::SHADOW_COLOUR, colour);
             p[off::SHADOW_INSET] = u8::from(*inset);
         }
+        Record::FillArcBand(b) => {
+            put_flagged(head, KIND_FILL_ARC_BAND, b.current, b.paint, len);
+            for (at, pair) in [
+                (off::ARC_CENTRE, b.centre),
+                (off::ARC_INNER, b.inner),
+                (off::ARC_OUTER, b.outer),
+                (off::ARC_FROM, b.from),
+                (off::ARC_TO, b.to),
+            ] {
+                le::put_u32(p, at, pair[0] as u32);
+                le::put_u32(p, at + 4, pair[1] as u32);
+            }
+            put_colour(p, off::ARC_COLOUR, &b.colour);
+        }
+        Record::Filter(program) => {
+            put_header(head, KIND_FILTER, len);
+            p.copy_from_slice(program.bytes());
+        }
     }
     Some(total)
 }
@@ -3303,6 +3571,12 @@ pub struct Limits {
     /// The most stops of one PAINT or pack gradient; at least 16 when any
     /// gradient op is admitted.
     pub gradient_stops: u8,
+    /// The farthest, in whole pixels, a filter program reads (its reach);
+    /// every band-sized buffer is the band widened by this on every side.
+    pub filter_reach: u16,
+    /// Result slots a filter program writes; at most
+    /// `filter::RESULTS_MAX`.
+    pub filter_results: u8,
 }
 
 /// One resource slot of a `Sequence`.
@@ -3440,6 +3714,8 @@ enum Level {
     },
     /// A LAYER_BEGIN of a mask kind.
     Mask,
+    /// A LAYER_BEGIN of kind LAYER_FILTER.
+    Filter,
 }
 
 /// One saved paint state of a `Sequence`.
@@ -3541,6 +3817,10 @@ pub struct Sequence<'t> {
     masks: u8,
     /// A mask group just ended: the next record is its LAYER_BEGIN.
     mask_pending: bool,
+    /// A FILTER was admitted: the next record is its LAYER_BEGIN.
+    filter_pending: bool,
+    /// A filter group is open.
+    filtering: bool,
 }
 
 const NO_STREAM: Stream = Stream {
@@ -3624,6 +3904,8 @@ impl<'t> Sequence<'t> {
             groups: 0,
             masks: 0,
             mask_pending: false,
+            filter_pending: false,
+            filtering: false,
         }
     }
 
@@ -3850,6 +4132,8 @@ impl<'t> Sequence<'t> {
         self.groups = 0;
         self.masks = 0;
         self.mask_pending = false;
+        self.filter_pending = false;
+        self.filtering = false;
     }
 
     fn op(&self, bit: u64) -> Result<(), Fault> {
@@ -4086,6 +4370,17 @@ impl<'t> Sequence<'t> {
             )
         {
             return Err(Fault::MaskUnused);
+        }
+        // A FILTER is followed by the LAYER_BEGIN of its filter group.
+        let filter_group = matches!(
+            record,
+            Record::LayerBegin {
+                kind: LAYER_FILTER,
+                ..
+            }
+        );
+        if self.filter_pending != filter_group {
+            return Err(Fault::FilterUnpaired);
         }
         match record {
             Record::Stream(_) => {}
@@ -4343,16 +4638,36 @@ impl<'t> Sequence<'t> {
                 self.path(*path, transform)?;
                 self.clip_path_slot()?;
             }
+            Record::Filter(program) => {
+                self.drawing(consumed)?;
+                self.op(OP_FILTER)?;
+                if self.filtering {
+                    return Err(Fault::FilterNested);
+                }
+                if program.reach() > u32::from(self.limits.filter_reach)
+                    || program.results() > self.limits.filter_results
+                {
+                    return Err(Fault::FilterLimit);
+                }
+                self.filter_pending = true;
+            }
             Record::LayerBegin { bounds, kind, .. } => {
                 self.drawing(consumed)?;
-                let level = if *kind == LAYER_GROUP {
-                    self.op(OP_LAYER)?;
-                    Level::Group {
-                        masked: self.mask_pending,
+                let level = match *kind {
+                    LAYER_GROUP => {
+                        self.op(OP_LAYER)?;
+                        Level::Group {
+                            masked: self.mask_pending,
+                        }
                     }
-                } else {
-                    self.op(OP_MASK)?;
-                    Level::Mask
+                    LAYER_FILTER => {
+                        self.op(OP_FILTER)?;
+                        Level::Filter
+                    }
+                    _ => {
+                        self.op(OP_MASK)?;
+                        Level::Mask
+                    }
                 };
                 self.placed(bounds)?;
                 if self.groups >= self.limits.layer_depth {
@@ -4366,6 +4681,8 @@ impl<'t> Sequence<'t> {
                     self.masks += 1;
                 }
                 self.mask_pending = false;
+                self.filter_pending = false;
+                self.filtering |= level == Level::Filter;
                 self.groups += 1;
                 self.alpha = 255;
             }
@@ -4383,6 +4700,7 @@ impl<'t> Sequence<'t> {
                         }
                     }
                     Level::Mask => self.mask_pending = true,
+                    Level::Filter => self.filtering = false,
                 }
                 self.pop();
                 self.groups -= 1;
@@ -4411,6 +4729,21 @@ impl<'t> Sequence<'t> {
                 self.source(*current, *paint, &Transform::IDENTITY)?;
                 self.placed(rect)?;
             }
+            Record::FillArcBand(b) => {
+                self.drawing(consumed)?;
+                self.op(OP_ARC_BAND)?;
+                self.axis_aligned()?;
+                self.source(b.current, b.paint, &Transform::IDENTITY)?;
+                // The outer ellipse's box: every pixel the band reaches.
+                let (rx, ry) = (i64::from(b.outer[0]), i64::from(b.outer[1]));
+                let wide = |v: i64| i32::try_from(v).map_err(|_| Fault::FxOverflow);
+                self.placed(&Rect {
+                    x: wide(i64::from(b.centre[0]) - rx)?,
+                    y: wide(i64::from(b.centre[1]) - ry)?,
+                    w: wide(2 * rx)?,
+                    h: wide(2 * ry)?,
+                })?;
+            }
             Record::Border {
                 rect,
                 current,
@@ -4423,9 +4756,17 @@ impl<'t> Sequence<'t> {
                 self.source(*current, *paint, &Transform::IDENTITY)?;
                 self.placed(rect)?;
             }
-            Record::Pixmap { id, src, dst, .. } => {
+            Record::Pixmap {
+                id,
+                src,
+                dst,
+                filter,
+            } => {
                 self.drawing(consumed)?;
                 self.op(OP_PIXMAP)?;
+                if *filter == FILTER_AREA {
+                    self.op(OP_FILTER_AREA)?;
+                }
                 self.transformed()?;
                 self.placed(dst)?;
                 let r = self.named(*id)?;
@@ -4467,9 +4808,14 @@ impl<'t> Sequence<'t> {
                     }
                 }
             }
-            Record::Surface { input, dst, .. } => {
+            Record::Surface {
+                input, dst, filter, ..
+            } => {
                 self.drawing(consumed)?;
                 self.op(OP_SURFACE)?;
+                if *filter == FILTER_AREA {
+                    self.op(OP_FILTER_AREA)?;
+                }
                 self.transformed()?;
                 self.placed(dst)?;
                 if *input >= self.limits.surfaces {
@@ -4538,11 +4884,28 @@ impl<'t> Sequence<'t> {
                     entry: *entry,
                 });
             }
-            Record::ShadowRRect { rect, .. } => {
+            Record::ShadowRRect {
+                rect,
+                sigma,
+                spread,
+                ..
+            } => {
                 self.drawing(consumed)?;
                 self.op(OP_SHADOW)?;
-                self.axis_aligned()?;
+                self.transformed()?;
                 self.placed(rect)?;
+                if self.under_matrix() {
+                    // Everything the shadow can reach, in current
+                    // coordinates, is a place the matrix maps.
+                    let reach = i64::from(spread.unsigned_abs()) + 4 * i64::from(*sigma);
+                    let wide = |v: i64| i32::try_from(v).map_err(|_| Fault::FxOverflow);
+                    self.placed(&Rect {
+                        x: wide(i64::from(rect.x) - reach)?,
+                        y: wide(i64::from(rect.y) - reach)?,
+                        w: wide(i64::from(rect.w.max(0)) + 2 * reach)?,
+                        h: wide(i64::from(rect.h.max(0)) + 2 * reach)?,
+                    })?;
+                }
             }
         }
         Ok(Admitted::Record)
@@ -4904,6 +5267,550 @@ pub mod path {
     }
 }
 
+/// Filter programs (Amendment D): the FILTER record's payload, its checks
+/// and its reach. The pixels are `fluxor_sdk::video::raster::filter`'s.
+pub mod filter {
+    use super::{Fault, Rect, PATH_COORD_MAX};
+    use crate::wire::le;
+
+    /// Primitive ops.
+    pub const BLUR: u8 = 0;
+    pub const OFFSET: u8 = 1;
+    pub const FLOOD: u8 = 2;
+    pub const COLOR_MATRIX: u8 = 3;
+    pub const COMPOSITE: u8 = 4;
+    pub const MERGE: u8 = 5;
+    pub const COMPONENT_TRANSFER: u8 = 6;
+    pub const MORPHOLOGY: u8 = 7;
+    pub const BLEND: u8 = 8;
+    pub const TILE: u8 = 9;
+    pub const OP_COUNT: u8 = 10;
+
+    /// Inputs besides a result slot: the group's content, and its alpha
+    /// alone.
+    pub const SOURCE_GRAPHIC: u8 = 0xFE;
+    pub const SOURCE_ALPHA: u8 = 0xFF;
+
+    /// A primitive's colour space.
+    pub const SPACE_SRGB: u8 = 0;
+    pub const SPACE_LINEAR: u8 = 1;
+
+    /// COMPOSITE operators.
+    pub const OVER: u8 = 0;
+    pub const IN: u8 = 1;
+    pub const OUT: u8 = 2;
+    pub const ATOP: u8 = 3;
+    pub const XOR: u8 = 4;
+    pub const ARITHMETIC: u8 = 5;
+
+    /// MORPHOLOGY operators.
+    pub const ERODE: u8 = 0;
+    pub const DILATE: u8 = 1;
+
+    /// BLEND modes, the W3C compositing order.
+    pub const BLEND_NORMAL: u8 = 0;
+    pub const BLEND_MULTIPLY: u8 = 1;
+    pub const BLEND_SCREEN: u8 = 2;
+    pub const BLEND_OVERLAY: u8 = 3;
+    pub const BLEND_DARKEN: u8 = 4;
+    pub const BLEND_LIGHTEN: u8 = 5;
+    pub const BLEND_COLOR_DODGE: u8 = 6;
+    pub const BLEND_COLOR_BURN: u8 = 7;
+    pub const BLEND_HARD_LIGHT: u8 = 8;
+    pub const BLEND_SOFT_LIGHT: u8 = 9;
+    pub const BLEND_DIFFERENCE: u8 = 10;
+    pub const BLEND_EXCLUSION: u8 = 11;
+    pub const BLEND_HUE: u8 = 12;
+    pub const BLEND_SATURATION: u8 = 13;
+    pub const BLEND_COLOR: u8 = 14;
+    pub const BLEND_LUMINOSITY: u8 = 15;
+    pub const BLEND_COUNT: u8 = 16;
+
+    /// The payload's head: `[count u8][0 u8][0 u16]`.
+    pub const HEAD: usize = 4;
+    /// A primitive's head: `[op u8][in u8][in2 u8][result u8][space u8][0
+    /// u8][len u16][subregion rect]`, then `len` parameter bytes.
+    pub const PRIMITIVE: usize = 24;
+    /// Bytes of a COMPONENT_TRANSFER's tables: 256 a channel, r g b a.
+    pub const TABLES: usize = 1024;
+
+    /// Primitive head offsets.
+    pub const AT_OP: usize = 0;
+    pub const AT_IN: usize = 1;
+    pub const AT_IN2: usize = 2;
+    pub const AT_RESULT: usize = 3;
+    pub const AT_SPACE: usize = 4;
+    pub const AT_RESERVED: usize = 5;
+    pub const AT_LEN: usize = 6;
+    pub const AT_SUBREGION: usize = 8;
+
+    /// The most primitives a program holds.
+    pub const PRIMITIVES_MAX: u8 = 16;
+    /// The most result slots: a result names `0..RESULTS_MAX`.
+    pub const RESULTS_MAX: u8 = 8;
+    /// The most bytes of a FILTER payload: what a consumer copies and keeps
+    /// from FILTER to LAYER_END.
+    pub const PROGRAM_MAX: usize = 4096;
+    /// The widest blur, fx in device pixels (64 pixels).
+    pub const SIGMA_MAX: i32 = 64 * 64;
+    /// The widest MORPHOLOGY radius, whole pixels.
+    pub const RADIUS_MAX: u16 = 256;
+    /// The most inputs of a MERGE.
+    pub const MERGE_MAX: u8 = 8;
+    /// A blur halves its axis while sigma is above this, fx (2 pixels).
+    pub const BLUR_HALVE_ABOVE: i32 = 128;
+    /// The most halvings of a blur.
+    pub const BLUR_SCALES_MAX: u32 = 6;
+
+    /// An sRGB-encoded channel in linear light, both 0..=255: `round(255 ×
+    /// lin(v / 255))`, the sRGB transfer function's inverse.
+    pub const TO_LINEAR: [u8; 256] = [
+        0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3,
+        3, 3, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 10, 10, 10, 11,
+        11, 12, 12, 12, 13, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 17, 18, 18, 19, 19, 20, 20, 21,
+        22, 22, 23, 23, 24, 24, 25, 25, 26, 27, 27, 28, 29, 29, 30, 30, 31, 32, 32, 33, 34, 35, 35,
+        36, 37, 37, 38, 39, 40, 41, 41, 42, 43, 44, 45, 45, 46, 47, 48, 49, 50, 51, 51, 52, 53, 54,
+        55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 76, 77, 78,
+        79, 80, 81, 82, 84, 85, 86, 87, 88, 90, 91, 92, 93, 95, 96, 97, 99, 100, 101, 103, 104,
+        105, 107, 108, 109, 111, 112, 114, 115, 116, 118, 119, 121, 122, 124, 125, 127, 128, 130,
+        131, 133, 134, 136, 138, 139, 141, 142, 144, 146, 147, 149, 151, 152, 154, 156, 157, 159,
+        161, 163, 164, 166, 168, 170, 171, 173, 175, 177, 179, 181, 183, 184, 186, 188, 190, 192,
+        194, 196, 198, 200, 202, 204, 206, 208, 210, 212, 214, 216, 218, 220, 222, 224, 226, 229,
+        231, 233, 235, 237, 239, 242, 244, 246, 248, 250, 253, 255,
+    ];
+
+    /// A linear-light channel sRGB-encoded, both 0..=255: `round(255 ×
+    /// srgb(v / 255))`.
+    pub const TO_SRGB: [u8; 256] = [
+        0, 13, 22, 28, 34, 38, 42, 46, 50, 53, 56, 59, 61, 64, 66, 69, 71, 73, 75, 77, 79, 81, 83,
+        85, 86, 88, 90, 92, 93, 95, 96, 98, 99, 101, 102, 104, 105, 106, 108, 109, 110, 112, 113,
+        114, 115, 117, 118, 119, 120, 121, 122, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133,
+        134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 148, 149, 150,
+        151, 152, 153, 154, 155, 155, 156, 157, 158, 159, 159, 160, 161, 162, 163, 163, 164, 165,
+        166, 167, 167, 168, 169, 170, 170, 171, 172, 173, 173, 174, 175, 175, 176, 177, 178, 178,
+        179, 180, 180, 181, 182, 182, 183, 184, 185, 185, 186, 187, 187, 188, 189, 189, 190, 190,
+        191, 192, 192, 193, 194, 194, 195, 196, 196, 197, 197, 198, 199, 199, 200, 200, 201, 202,
+        202, 203, 203, 204, 205, 205, 206, 206, 207, 208, 208, 209, 209, 210, 210, 211, 212, 212,
+        213, 213, 214, 214, 215, 215, 216, 216, 217, 218, 218, 219, 219, 220, 220, 221, 221, 222,
+        222, 223, 223, 224, 224, 225, 226, 226, 227, 227, 228, 228, 229, 229, 230, 230, 231, 231,
+        232, 232, 233, 233, 234, 234, 235, 235, 236, 236, 237, 237, 238, 238, 238, 239, 239, 240,
+        240, 241, 241, 242, 242, 243, 243, 244, 244, 245, 245, 246, 246, 246, 247, 247, 248, 248,
+        249, 249, 250, 250, 251, 251, 251, 252, 252, 253, 253, 254, 254, 255, 255,
+    ];
+
+    /// The parameter bytes `op` takes; `None` for MERGE, whose length is
+    /// its count's.
+    pub const fn params_len(op: u8) -> Option<usize> {
+        Some(match op {
+            BLUR | OFFSET | FLOOD | MORPHOLOGY => 8,
+            COLOR_MATRIX => 80,
+            COMPOSITE => 20,
+            COMPONENT_TRANSFER => TABLES,
+            BLEND => 4,
+            TILE => 0,
+            _ => return None,
+        })
+    }
+
+    /// The halvings a blur of `sigma` (fx) takes: the least `k` with
+    /// `sigma >> k` at most `BLUR_HALVE_ABOVE`, at most `BLUR_SCALES_MAX`.
+    pub const fn blur_scale(sigma: i32) -> u32 {
+        let mut k = 0;
+        while k < BLUR_SCALES_MAX && (sigma >> k) > BLUR_HALVE_ABOVE {
+            k += 1;
+        }
+        k
+    }
+
+    /// The kernel radius, in cells of `2^blur_scale(sigma)` pixels, of a
+    /// blur of `sigma`: `(3 s + 63) >> 6` with `s = sigma >> k`.
+    pub const fn blur_cells(sigma: i32) -> u32 {
+        let s = (sigma >> blur_scale(sigma)) as u32;
+        (3 * s + 63) >> 6
+    }
+
+    /// How far, in whole pixels, a blur of `sigma` reads: `(n + 2) << k`,
+    /// 0 for no blur.
+    pub const fn blur_reach(sigma: i32) -> u32 {
+        if sigma <= 0 {
+            return 0;
+        }
+        (blur_cells(sigma) + 2) << blur_scale(sigma)
+    }
+
+    /// `d` fx as whole pixels: `(d + 32) >> 6`.
+    pub const fn whole(d: i32) -> i32 {
+        ((d as i64 + 32) >> 6) as i32
+    }
+
+    /// One primitive of a program.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Primitive<'a> {
+        pub op: u8,
+        pub input: u8,
+        pub input2: u8,
+        pub result: u8,
+        /// `SPACE_LINEAR`.
+        pub linear: bool,
+        /// Device fx.
+        pub subregion: Rect,
+        params: &'a [u8],
+    }
+
+    impl<'a> Primitive<'a> {
+        /// Parameter `i32` number `n`.
+        pub fn i32_at(&self, n: usize) -> i32 {
+            self.params
+                .get(4 * n..4 * n + 4)
+                .map_or(0, |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        }
+
+        /// Parameter byte `n`.
+        pub fn byte(&self, n: usize) -> u8 {
+            self.params.get(n).copied().unwrap_or(0)
+        }
+
+        /// The `u16` at parameter byte `n`.
+        pub fn u16_at(&self, n: usize) -> u16 {
+            self.params
+                .get(n..n + 2)
+                .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]))
+        }
+
+        /// A COMPONENT_TRANSFER's table for channel `c` (r, g, b, a).
+        pub fn table(&self, c: usize) -> &'a [u8] {
+            self.params.get(256 * c..256 * c + 256).unwrap_or(&[])
+        }
+
+        /// A MERGE's inputs.
+        pub fn merged(&self) -> &'a [u8] {
+            let n = usize::from(self.byte(0));
+            self.params.get(4..4 + n).unwrap_or(&[])
+        }
+
+        /// The parameter bytes.
+        pub fn params(&self) -> &'a [u8] {
+            self.params
+        }
+    }
+
+    /// A FILTER payload: a checked program.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Program<'a> {
+        bytes: &'a [u8],
+    }
+
+    /// Whether `input` names a source or a slot `written` holds.
+    fn readable(input: u8, written: u8) -> bool {
+        input == SOURCE_GRAPHIC
+            || input == SOURCE_ALPHA
+            || (input < RESULTS_MAX && written & (1 << input) != 0)
+    }
+
+    /// A subregion's whole pixels, rounded out: `[x0, y0, x1, y1]`.
+    pub fn pixels(r: &Rect) -> [i64; 4] {
+        let x0 = i64::from(r.x);
+        let y0 = i64::from(r.y);
+        let x1 = x0 + i64::from(r.w);
+        let y1 = y0 + i64::from(r.h);
+        [x0 >> 6, y0 >> 6, (x1 + 63) >> 6, (y1 + 63) >> 6]
+    }
+
+    impl<'a> Program<'a> {
+        /// The program in `bytes`, a FILTER payload, every check of the
+        /// FILTERS rule applied.
+        pub fn parse(bytes: &'a [u8]) -> Result<Self, Fault> {
+            if bytes.len() < HEAD || bytes.len() > PROGRAM_MAX {
+                return Err(Fault::BadLen);
+            }
+            if bytes[1] != 0 || le::read_u16(bytes, 2) != 0 {
+                return Err(Fault::Reserved);
+            }
+            let count = bytes[0];
+            if count == 0 || count > PRIMITIVES_MAX {
+                return Err(Fault::BadValue);
+            }
+            let program = Program { bytes };
+            let mut written = 0u8;
+            let mut at = HEAD;
+            for _ in 0..count {
+                let head = bytes.get(at..at + PRIMITIVE).ok_or(Fault::BadLen)?;
+                let op = head[AT_OP];
+                if op >= OP_COUNT || head[AT_SPACE] > SPACE_LINEAR {
+                    return Err(Fault::BadValue);
+                }
+                if head[AT_RESERVED] != 0 {
+                    return Err(Fault::Reserved);
+                }
+                let len = usize::from(le::read_u16(head, AT_LEN));
+                let params = bytes
+                    .get(at + PRIMITIVE..at + PRIMITIVE + len)
+                    .ok_or(Fault::BadLen)?;
+                let want = match params_len(op) {
+                    Some(n) => n,
+                    None => HEAD + usize::from(params.first().copied().unwrap_or(0)),
+                };
+                if len != want {
+                    return Err(Fault::BadLen);
+                }
+                let r = Rect {
+                    x: le::read_i32(head, AT_SUBREGION),
+                    y: le::read_i32(head, AT_SUBREGION + 4),
+                    w: le::read_i32(head, AT_SUBREGION + 8),
+                    h: le::read_i32(head, AT_SUBREGION + 12),
+                };
+                let fits = |a: i32, b: i32| a.checked_add(b).is_some();
+                if r.w < 0 || r.h < 0 || !fits(r.x, r.w) || !fits(r.y, r.h) {
+                    return Err(Fault::BadGeometry);
+                }
+                let p = Primitive {
+                    op,
+                    input: head[AT_IN],
+                    input2: head[AT_IN2],
+                    result: head[AT_RESULT],
+                    linear: head[AT_SPACE] == SPACE_LINEAR,
+                    subregion: r,
+                    params,
+                };
+                check(&p, written)?;
+                written |= 1 << p.result;
+                at += PRIMITIVE + len;
+            }
+            if at != bytes.len() {
+                return Err(Fault::BadLen);
+            }
+            Ok(program)
+        }
+
+        /// The payload.
+        pub fn bytes(&self) -> &'a [u8] {
+            self.bytes
+        }
+
+        /// Its primitives, in order.
+        pub fn primitives(&self) -> Primitives<'a> {
+            Primitives {
+                bytes: self.bytes,
+                at: HEAD,
+                left: self.bytes.first().copied().unwrap_or(0),
+            }
+        }
+
+        /// The result slots it writes: one past the highest.
+        pub fn results(&self) -> u8 {
+            self.primitives().map(|p| p.result + 1).max().unwrap_or(0)
+        }
+
+        /// How far, in whole pixels, any output pixel reads, the sum of its
+        /// primitives': BLUR `blur_reach` of the larger sigma, OFFSET the
+        /// larger distance, MORPHOLOGY the larger radius, TILE the larger
+        /// side of the box of its subregion and its input's; 0 otherwise.
+        pub fn reach(&self) -> u32 {
+            let mut boxes = [[0i64; 4]; RESULTS_MAX as usize];
+            let mut total = 0u32;
+            for p in self.primitives() {
+                let own = match p.op {
+                    BLUR => blur_reach(p.i32_at(0).max(p.i32_at(1))),
+                    OFFSET => whole(p.i32_at(0))
+                        .unsigned_abs()
+                        .max(whole(p.i32_at(1)).unsigned_abs()),
+                    MORPHOLOGY => u32::from(p.u16_at(4).max(p.u16_at(6))),
+                    TILE => {
+                        let a = pixels(&p.subregion);
+                        let b = boxes[usize::from(p.input) % boxes.len()];
+                        let w = a[2].max(b[2]) - a[0].min(b[0]);
+                        let h = a[3].max(b[3]) - a[1].min(b[1]);
+                        u32::try_from(w.max(h)).unwrap_or(u32::MAX)
+                    }
+                    _ => 0,
+                };
+                if let Some(slot) = boxes.get_mut(usize::from(p.result)) {
+                    *slot = pixels(&p.subregion);
+                }
+                total = total.saturating_add(own);
+            }
+            total
+        }
+    }
+
+    /// The checks of one primitive, `written` the slots before it.
+    fn check(p: &Primitive<'_>, written: u8) -> Result<(), Fault> {
+        if p.result >= RESULTS_MAX {
+            return Err(Fault::BadValue);
+        }
+        let reads = matches!(
+            p.op,
+            BLUR | OFFSET
+                | COLOR_MATRIX
+                | COMPOSITE
+                | COMPONENT_TRANSFER
+                | MORPHOLOGY
+                | BLEND
+                | TILE
+        );
+        let reads2 = matches!(p.op, COMPOSITE | BLEND);
+        if reads && !readable(p.input, written) {
+            return Err(Fault::BadValue);
+        }
+        if !reads && p.input != 0 {
+            return Err(Fault::Reserved);
+        }
+        if reads2 && !readable(p.input2, written) {
+            return Err(Fault::BadValue);
+        }
+        if !reads2 && p.input2 != 0 {
+            return Err(Fault::Reserved);
+        }
+        let zero = |from: usize, to: usize| p.params[from..to].iter().all(|&b| b == 0);
+        match p.op {
+            BLUR => {
+                let sigma = |v: i32| (0..=SIGMA_MAX).contains(&v);
+                if !sigma(p.i32_at(0)) || !sigma(p.i32_at(1)) {
+                    return Err(Fault::BadGeometry);
+                }
+            }
+            OFFSET => {
+                let near = |v: i32| v.unsigned_abs() <= PATH_COORD_MAX as u32;
+                if !near(p.i32_at(0)) || !near(p.i32_at(1)) {
+                    return Err(Fault::BadGeometry);
+                }
+            }
+            FLOOD => {
+                let current = p.byte(4);
+                if current > 1 {
+                    return Err(Fault::BadValue);
+                }
+                if !zero(5, 8) || (current == 1 && !zero(0, 4)) {
+                    return Err(Fault::Reserved);
+                }
+            }
+            COMPOSITE => {
+                if p.byte(0) > ARITHMETIC {
+                    return Err(Fault::BadValue);
+                }
+                if !zero(1, 4) || (p.byte(0) != ARITHMETIC && !zero(4, 20)) {
+                    return Err(Fault::Reserved);
+                }
+            }
+            MERGE => {
+                let n = p.byte(0);
+                if n == 0 || n > MERGE_MAX {
+                    return Err(Fault::BadValue);
+                }
+                if !zero(1, 4) {
+                    return Err(Fault::Reserved);
+                }
+                if !p.merged().iter().all(|&i| readable(i, written)) {
+                    return Err(Fault::BadValue);
+                }
+            }
+            MORPHOLOGY => {
+                if p.byte(0) > DILATE {
+                    return Err(Fault::BadValue);
+                }
+                if !zero(1, 4) {
+                    return Err(Fault::Reserved);
+                }
+                if p.u16_at(4) > RADIUS_MAX || p.u16_at(6) > RADIUS_MAX {
+                    return Err(Fault::BadGeometry);
+                }
+            }
+            BLEND => {
+                if p.byte(0) >= BLEND_COUNT {
+                    return Err(Fault::BadValue);
+                }
+                if !zero(1, 4) {
+                    return Err(Fault::Reserved);
+                }
+            }
+            TILE => {
+                if p.input >= RESULTS_MAX {
+                    return Err(Fault::BadValue);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// A program's primitives, in order.
+    pub struct Primitives<'a> {
+        bytes: &'a [u8],
+        at: usize,
+        left: u8,
+    }
+
+    impl<'a> Iterator for Primitives<'a> {
+        type Item = Primitive<'a>;
+
+        fn next(&mut self) -> Option<Primitive<'a>> {
+            if self.left == 0 {
+                return None;
+            }
+            let head = self.bytes.get(self.at..self.at + PRIMITIVE)?;
+            let len = usize::from(le::read_u16(head, AT_LEN));
+            let params = self
+                .bytes
+                .get(self.at + PRIMITIVE..self.at + PRIMITIVE + len)?;
+            let p = Primitive {
+                op: head[AT_OP],
+                input: head[AT_IN],
+                input2: head[AT_IN2],
+                result: head[AT_RESULT],
+                linear: head[AT_SPACE] == SPACE_LINEAR,
+                subregion: Rect {
+                    x: le::read_i32(head, AT_SUBREGION),
+                    y: le::read_i32(head, AT_SUBREGION + 4),
+                    w: le::read_i32(head, AT_SUBREGION + 8),
+                    h: le::read_i32(head, AT_SUBREGION + 12),
+                },
+                params,
+            };
+            self.at += PRIMITIVE + len;
+            self.left -= 1;
+            Some(p)
+        }
+    }
+
+    /// Write a program's head for `count` primitives at the front of `out`:
+    /// `HEAD` bytes, `None` when `out` is shorter.
+    pub fn put_head(out: &mut [u8], count: u8) -> Option<usize> {
+        let head = out.get_mut(..HEAD)?;
+        head.copy_from_slice(&[count, 0, 0, 0]);
+        Some(HEAD)
+    }
+
+    /// Write one primitive at the front of `out`: its head then `params`,
+    /// `None` when `out` is shorter or `params` longer than a `u16`.
+    pub fn put_primitive(
+        out: &mut [u8],
+        (op, input, input2, result): (u8, u8, u8, u8),
+        linear: bool,
+        subregion: &Rect,
+        params: &[u8],
+    ) -> Option<usize> {
+        let len = u16::try_from(params.len()).ok()?;
+        let total = PRIMITIVE + params.len();
+        let out = out.get_mut(..total)?;
+        out[AT_OP] = op;
+        out[AT_IN] = input;
+        out[AT_IN2] = input2;
+        out[AT_RESULT] = result;
+        out[AT_SPACE] = if linear { SPACE_LINEAR } else { SPACE_SRGB };
+        out[AT_RESERVED] = 0;
+        out[AT_LEN..AT_LEN + 2].copy_from_slice(&len.to_le_bytes());
+        for (i, v) in [subregion.x, subregion.y, subregion.w, subregion.h]
+            .into_iter()
+            .enumerate()
+        {
+            let at = AT_SUBREGION + 4 * i;
+            out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out[PRIMITIVE..].copy_from_slice(params);
+        Some(total)
+    }
+}
+
 /// The conformance vector file: one stream, what it draws with, and the
 /// SHA-256 of what a conforming rasteriser produces from it.
 ///
@@ -5187,6 +6094,12 @@ const _: () = assert!(off::SHADOW_SPREAD + 4 == off::SHADOW_COLOUR);
 const _: () = assert!(off::SHADOW_COLOUR + 4 == off::SHADOW_INSET);
 const _: () = assert!(off::SHADOW_INSET + 1 == off::SHADOW_RESERVED);
 const _: () = assert!(off::SHADOW_RESERVED + 3 == SHADOW_RRECT_LEN);
+const _: () = assert!(off::ARC_CENTRE + 8 == off::ARC_INNER);
+const _: () = assert!(off::ARC_INNER + 8 == off::ARC_OUTER);
+const _: () = assert!(off::ARC_OUTER + 8 == off::ARC_FROM);
+const _: () = assert!(off::ARC_FROM + 8 == off::ARC_TO);
+const _: () = assert!(off::ARC_TO + 8 == off::ARC_COLOUR);
+const _: () = assert!(off::ARC_COLOUR + 4 == FILL_ARC_BAND_LEN);
 const _: () = assert!(STROKE_PATH_LEN == off::DASH_OFFSET);
 const _: () = assert!(off::DASH_OFFSET + 4 == off::DASH_COUNT);
 const _: () = assert!(off::DASH_COUNT + 2 == off::DASH_RESERVED);

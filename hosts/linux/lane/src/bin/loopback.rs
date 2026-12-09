@@ -9,16 +9,20 @@
 //! without; `no-lanes` takes no dynamic lanes; `ends` takes ends: an
 //! input's end is echoed as the end of that port's output (after its
 //! records), a record `settle` asks to settle and a record `exit:<n>` ends
-//! the run with status `n`. Given a provider-to-provider link, it takes the
-//! owner facts its peer sends on it.
+//! the run with status `n`; `metrics` reports telemetry readings: twelve,
+//! instrument `i` reading `i` plus the port records it has echoed, its kind
+//! a counter for even `i` and an up-down for odd. Given a
+//! provider-to-provider link, it takes the owner facts its peer sends on
+//! it.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 
+use fluxor_abi::contracts::telemetry as tlm;
 use fluxor_abi::wire::hex::Hex;
-use fluxor_host_lane::control::{lane, wants, OwnerFact};
+use fluxor_host_lane::control::{lane, metrics, wants, OwnerFact};
 use fluxor_host_lane::link;
 use fluxor_host_lane::privilege::{self, named};
 use fluxor_host_lane::provider::{args, Call, Handler, Identity, Outbox, Poll, Provider, Reply};
@@ -40,6 +44,8 @@ struct Loopback {
     incarnation: [u8; 16],
     /// Ports whose input has ended, their output's end owed.
     ends_owed: Vec<usize>,
+    /// Port records echoed.
+    echoed: u64,
 }
 
 /// `CapEff`, `CapBnd`, `CapAmb` and `NoNewPrivs` of this process.
@@ -56,6 +62,18 @@ fn status_facts(out: &mut String) {
 }
 
 impl Handler for Loopback {
+    fn metrics(&mut self, out: &mut Vec<metrics::Reading>) {
+        out.extend((0..12u16).map(|id| metrics::Reading {
+            id,
+            kind: if id.is_multiple_of(2) {
+                tlm::METRIC_COUNTER
+            } else {
+                tlm::METRIC_UPDOWN
+            },
+            value: u64::from(id) + self.echoed,
+        }));
+    }
+
     fn call(&mut self, call: &Call<'_>, out: &mut [u8]) -> (i32, usize) {
         match call.opcode {
             loopback::ECHO => (call.arg.len() as i32, call.arg.len()),
@@ -164,6 +182,7 @@ impl Handler for Loopback {
     }
 
     fn record(&mut self, i: usize, rec: &[u8], out: &mut Outbox<'_>) {
+        self.echoed += 1;
         if rec == b"settle" {
             out.settle();
         } else if let Some(n) = rec
@@ -278,6 +297,9 @@ fn main() {
     };
     if words.contains(&"ends") {
         takes |= wants::ENDS;
+    }
+    if words.contains(&"metrics") {
+        takes |= wants::METRICS;
     }
     let id = Identity {
         contracts: &[loopback::CONTRACT],

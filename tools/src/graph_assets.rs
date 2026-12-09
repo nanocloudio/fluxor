@@ -14,8 +14,18 @@
 //! From there a built asset is a file like any other: a wasm bundle bakes it
 //! into its `fluxor.assets` section.
 //!
+//! A build step whose `from:` is a list (a list param, `from:
+//! ${param:fonts}`, or a literal sequence) builds one asset per element, in
+//! order, each its own step: element `i` of list `<n>` is the asset
+//! `<n>.<i>`. The list's name names them all: `${asset:<n>}` resolves to
+//! each element's value joined by `,`, and to `""` when the list is empty.
+//! A module reads such a value with `fluxor_rt::asset::each`. An element is
+//! named through its list, never on its own: how many there are is the
+//! run's choice.
+//!
 //! `${asset:<name>}` resolves by the graph's target family: `asset://<name>`
-//! on wasm, the asset file's absolute path on a process host, and on a family whose
+//! on wasm (out of the bundle) and on a process host (the file the node
+//! image's asset table names, [`ASSET_FILES_KEY`]), and on a family whose
 //! node image carries programs (rp2, bcm, uefi) a program of the module
 //! instance whose param names it, `program:<slot>`. Resolving it never runs
 //! a build step, so a check renders the path a build would write.
@@ -62,11 +72,81 @@ pub enum Source {
 /// its stack states one, seconds.
 pub const DEFAULT_STEP_TIMEOUT_S: u32 = 600;
 
-/// One `assets:` entry.
+/// One asset: an `assets:` entry, or one element of a list entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Asset {
     pub name: String,
     pub source: Source,
+    /// The list entry this asset is an element of, by the list's name.
+    pub list: Option<String>,
+}
+
+/// Most elements one list entry builds: a list param's own ceiling.
+const MAX_LIST_ELEMENTS: usize = fluxor_tools::params::MAX_LIST_ITEMS;
+
+/// The assets a graph declares, and the names of its list entries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Declared {
+    /// Every asset, a list's elements in place of the list, in order.
+    pub assets: Vec<Asset>,
+    /// Every list entry's name, an empty list's included.
+    pub lists: BTreeSet<String>,
+}
+
+/// Why a name finds no asset.
+enum Missing {
+    /// No asset and no list has the name.
+    Undeclared,
+    /// It is an element of the list named.
+    Element(String),
+}
+
+impl Declared {
+    /// The assets `name` stands for, by index: a list's elements in order
+    /// (none for an empty list), or the one asset.
+    fn lookup(&self, name: &str) -> std::result::Result<Vec<usize>, Missing> {
+        if self.lists.contains(name) {
+            return Ok(self
+                .assets
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.list.as_deref() == Some(name))
+                .map(|(i, _)| i)
+                .collect());
+        }
+        match self.assets.iter().position(|a| a.name == name) {
+            Some(i) => match &self.assets[i].list {
+                Some(list) => Err(Missing::Element(list.clone())),
+                None => Ok(vec![i]),
+            },
+            None => Err(Missing::Undeclared),
+        }
+    }
+
+    /// Whether `name` names a list entry.
+    fn is_list(&self, name: &str) -> bool {
+        self.lists.contains(name)
+    }
+}
+
+/// A refusal for a `${asset:<name>}` that names an element of a list.
+fn element_refusal(name: &str, list: &str) -> String {
+    format!(
+        "`{PLACEHOLDER}{name}}}` names one element of list '{list}'; how many elements a list \
+         has is the run's choice, so its elements are named together, `{PLACEHOLDER}{list}}}`"
+    )
+}
+
+/// `items` joined by `,` for a list's value, refused when one holds a `,`,
+/// which would split it in two.
+fn join_list(list: &str, items: &[String]) -> std::result::Result<String, String> {
+    if let Some(bad) = items.iter().find(|i| i.contains(',')) {
+        return Err(format!(
+            "list asset '{list}': {bad:?} holds a `,`, and a list's value is its elements \
+             joined by `,`"
+        ));
+    }
+    Ok(items.join(","))
 }
 
 /// What builds an asset, as a key: a digest of the bound stack, `from:`, and
@@ -133,7 +213,11 @@ pub fn work_dir(project_root: &Path, key: &str, name: &str) -> PathBuf {
 /// stack as resolved, its modules and pins, and every param), the runtime
 /// that runs it, the content of its `from`, and the keys of the assets its
 /// params name. The cache holds one file per key under
-/// `$XDG_CACHE_HOME/fluxor/assets/` (else `~/.cache/fluxor/assets/`).
+/// `$XDG_CACHE_HOME/fluxor/assets/` (else `~/.cache/fluxor/assets/`), and
+/// beside it `<key>.deps`: every file the step read (the runtime's
+/// `--depfile`) with its digest, so a file a param names by path is part of
+/// what the entry stands for. An entry is used only while each of those
+/// files still has its digest; one without its `.deps` is not used.
 pub mod cache {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -313,9 +397,66 @@ pub mod cache {
         dir.join(hex(key))
     }
 
-    /// The cached bytes for `key`, marking the entry used.
+    /// The suffix of an entry's list of the files its step read.
+    pub const DEPS_SUFFIX: &str = ".deps";
+
+    fn deps_of(entry: &Path) -> PathBuf {
+        let mut p = entry.as_os_str().to_owned();
+        p.push(DEPS_SUFFIX);
+        PathBuf::from(p)
+    }
+
+    /// The files a step read, each with its digest now, from a depfile
+    /// (absolute paths, each ended by a NUL), in byte order and once each.
+    /// A file gone since is refused: the step read something it no longer
+    /// can.
+    pub fn read_deps(depfile: &Path) -> Result<Vec<(PathBuf, [u8; 32])>, String> {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = match std::fs::read(depfile) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(format!("{}: {e}", depfile.display())),
+        };
+        let paths: std::collections::BTreeSet<&[u8]> =
+            raw.split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
+        paths
+            .into_iter()
+            .map(|p| {
+                let path = PathBuf::from(std::ffi::OsStr::from_bytes(p));
+                let d = file_digest(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                Ok((path, d))
+            })
+            .collect()
+    }
+
+    /// Whether every file of an entry's `.deps` still has its digest.
+    fn deps_hold(entry: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(raw) = std::fs::read(deps_of(entry)) else {
+            return false;
+        };
+        let mut fields = raw.split(|&b| b == 0);
+        loop {
+            let Some(digest) = fields.next().filter(|d| !d.is_empty()) else {
+                return true;
+            };
+            let Some(path) = fields.next() else {
+                return false;
+            };
+            let now = file_digest(Path::new(std::ffi::OsStr::from_bytes(path)));
+            if now.map(|d| hex(&d).into_bytes()).ok().as_deref() != Some(digest) {
+                return false;
+            }
+        }
+    }
+
+    /// The cached bytes for `key`, marking the entry used; `None` when there
+    /// is none or a file its step read has changed.
     pub fn get(dir: &Path, key: &[u8; 32]) -> Option<Vec<u8>> {
         let p = entry(dir, key);
+        if !deps_hold(&p) {
+            return None;
+        }
         let bytes = std::fs::read(&p).ok()?;
         if let Ok(f) = std::fs::File::options().write(true).open(&p) {
             let _ = f.set_modified(std::time::SystemTime::now());
@@ -323,12 +464,29 @@ pub mod cache {
         Some(bytes)
     }
 
-    /// Keep `bytes` as the entry for `key`, written whole by rename, then
-    /// drop the least recently used entries past `limit` bytes.
-    pub fn put(dir: &Path, key: &[u8; 32], bytes: &[u8], limit: u64) -> Result<(), String> {
+    /// Keep `bytes` as the entry for `key`, with `deps` (the files its step
+    /// read and their digests), each written whole by rename, the list
+    /// first; then drop the least recently used entries past `limit` bytes.
+    pub fn put(
+        dir: &Path,
+        key: &[u8; 32],
+        bytes: &[u8],
+        deps: &[(PathBuf, [u8; 32])],
+        limit: u64,
+    ) -> Result<(), String> {
+        use std::os::unix::ffi::OsStrExt;
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        crate::store_sync::write_file_atomic(&entry(dir, key), bytes, false)
+        let mut list = Vec::new();
+        for (path, d) in deps {
+            list.extend_from_slice(hex(d).as_bytes());
+            list.push(0);
+            list.extend_from_slice(path.as_os_str().as_bytes());
+            list.push(0);
+        }
+        let at = entry(dir, key);
+        crate::store_sync::write_file_atomic(&deps_of(&at), &list, false)
             .map_err(|e| e.to_string())?;
+        crate::store_sync::write_file_atomic(&at, bytes, false).map_err(|e| e.to_string())?;
         evict(dir, limit).map_err(|e| format!("{}: {e}", dir.display()))
     }
 
@@ -336,8 +494,10 @@ pub mod cache {
         let mut entries: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
         for e in std::fs::read_dir(dir)?.flatten() {
             let Ok(m) = e.metadata() else { continue };
-            // Only entries: a write in progress is a dot-file.
-            if !m.is_file() || e.file_name().to_string_lossy().starts_with('.') {
+            // Only entries: a write in progress is a dot-file, and an
+            // entry's `.deps` goes with it.
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !m.is_file() || name.starts_with('.') || name.ends_with(DEPS_SUFFIX) {
                 continue;
             }
             entries.push((m.modified()?, m.len(), e.path()));
@@ -349,6 +509,7 @@ pub mod cache {
                 break;
             }
             if std::fs::remove_file(&path).is_ok() {
+                let _ = std::fs::remove_file(deps_of(&path));
                 total -= len;
             }
         }
@@ -360,21 +521,51 @@ pub mod cache {
 /// `file`.
 fn step_params(
     params: &BTreeMap<String, Value>,
-    file: &dyn Fn(&str) -> Option<PathBuf>,
-) -> BTreeMap<String, Value> {
+    file: &dyn Fn(&str) -> std::result::Result<String, String>,
+) -> std::result::Result<BTreeMap<String, Value>, String> {
     params
         .iter()
-        .map(|(k, v)| (k.clone(), substitute(v, file)))
+        .map(|(k, v)| Ok((k.clone(), substitute(v, file)?)))
         .collect()
+}
+
+/// What `${asset:<name>}` in a build step's params resolves to: the file of
+/// the asset declared earlier, or a list's element files joined by `,`.
+/// `files` holds the files of the assets before the step.
+fn file_value(
+    declared: &Declared,
+    files: &[PathBuf],
+    name: &str,
+) -> std::result::Result<String, String> {
+    let earlier = Declared {
+        assets: declared.assets[..files.len()].to_vec(),
+        lists: declared.lists.clone(),
+    };
+    match earlier.lookup(name) {
+        Ok(at) if declared.is_list(name) => join_list(
+            name,
+            &at.iter()
+                .map(|&i| files[i].display().to_string())
+                .collect::<Vec<_>>(),
+        ),
+        Ok(at) => Ok(at
+            .first()
+            .map(|&i| files[i].display().to_string())
+            .unwrap_or_default()),
+        Err(Missing::Element(list)) => Err(element_refusal(name, &list)),
+        Err(Missing::Undeclared) => Err(format!(
+            "`{PLACEHOLDER}{name}}}` names no asset declared before the step"
+        )),
+    }
 }
 
 /// The file that holds each asset's bytes, in declaration order: a path
 /// entry's own file, a built one's [`output_path`]. A build step's params
 /// name only assets declared before it ([`parse`] holds them to that), so
 /// their files are known when its key is taken.
-pub fn asset_files(assets: &[Asset], project_root: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = Vec::with_capacity(assets.len());
-    for asset in assets {
+pub fn asset_files(declared: &Declared, project_root: &Path) -> Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = Vec::with_capacity(declared.assets.len());
+    for asset in &declared.assets {
         let file = match &asset.source {
             Source::File(p) => p.clone(),
             Source::Build {
@@ -383,14 +574,10 @@ pub fn asset_files(assets: &[Asset], project_root: &Path) -> Vec<PathBuf> {
                 params,
                 ..
             } => {
-                let earlier = |name: &str| {
-                    assets
-                        .iter()
-                        .zip(&files)
-                        .find(|(a, _)| a.name == name)
-                        .map(|(_, f)| f.clone())
-                };
-                let params = step_params(params, &earlier);
+                let earlier = |name: &str| file_value(declared, &files, name);
+                let params = step_params(params, &earlier).map_err(|e| {
+                    Error::Config(format!("asset '{}': `params:`: {e}", asset.name))
+                })?;
                 output_path(
                     project_root,
                     &inputs_key(binding, from, &params),
@@ -400,7 +587,7 @@ pub fn asset_files(assets: &[Asset], project_root: &Path) -> Vec<PathBuf> {
         };
         files.push(file);
     }
-    files
+    Ok(files)
 }
 
 /// `p` made absolute against the working directory, `.` and `..` removed
@@ -424,28 +611,50 @@ fn absolute(p: &Path) -> PathBuf {
     out
 }
 
+/// Longest asset name, in bytes: a node image's asset table carries a
+/// name's length in a byte.
+const MAX_ASSET_NAME_BYTES: usize = 255;
+
 /// An asset name is one path segment: it is a file under `target/assets/`
-/// and the key a bundle serves it at.
+/// and the key a bundle serves it at. It holds no `,`, which joins a list's
+/// elements.
 fn check_name(name: &str) -> std::result::Result<(), String> {
     if name.is_empty()
         || name == "."
         || name == ".."
         || name.starts_with('.')
-        || name.contains(['/', '\\', '}', '\0'])
+        || name.contains(['/', '\\', '}', '\0', ','])
+        || name.len() > MAX_ASSET_NAME_BYTES
     {
         return Err(format!(
-            "'{name}' is not an asset name — one path segment, not starting with `.`, with no \
-             `/`, `\\` or `}}`"
+            "'{name}' is not an asset name — one path segment of at most \
+             {MAX_ASSET_NAME_BYTES} bytes, not starting with `.`, with no `/`, `\\`, `}}` \
+             or `,`"
         ));
     }
     Ok(())
 }
 
-/// The assets `config` (the graph read from `graph`) declares. A relative
-/// `path:` or `from:` is relative to the graph's directory.
+/// Whether `name` is the name element `<list>.<i>` of list `list` would
+/// take, for some `i`.
+fn is_element_name(name: &str, list: &str) -> bool {
+    name.strip_prefix(list)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The assets `config` (the graph read from `graph`) declares, a list
+/// entry's elements in its place. A relative `path:` or `from:` is relative
+/// to the graph's directory.
 pub fn parse(config: &Value, graph: &Path) -> Result<Vec<Asset>> {
+    Ok(declared(config, graph)?.assets)
+}
+
+/// The assets `config` (the graph read from `graph`) declares, and its list
+/// entries' names.
+pub fn declared(config: &Value, graph: &Path) -> Result<Declared> {
     let Some(entries) = config.get(ASSETS_KEY) else {
-        return Ok(Vec::new());
+        return Ok(Declared::default());
     };
     let entries = entries.as_array().ok_or_else(|| {
         Error::Config(format!(
@@ -454,30 +663,63 @@ pub fn parse(config: &Value, graph: &Path) -> Result<Vec<Asset>> {
         ))
     })?;
     let base = absolute(crate::stack::graph_dir(graph));
-    let mut out: Vec<Asset> = Vec::with_capacity(entries.len());
+    let mut out = Declared::default();
+    // Each entry's name, for the refusals that span entries.
+    let mut names: Vec<(usize, String, bool)> = Vec::with_capacity(entries.len());
     for (i, entry) in entries.iter().enumerate() {
         let at =
             |why: String| Error::Config(format!("graph `{}`: assets[{i}]: {why}", graph.display()));
-        let asset = parse_entry(entry, &base).map_err(at)?;
-        check_name(&asset.name).map_err(at)?;
-        if out.iter().any(|a| a.name == asset.name) {
-            return Err(at(format!("asset '{}' is declared twice", asset.name)));
+        let (name, list, assets) = parse_entry(entry, &base).map_err(at)?;
+        check_name(&name).map_err(at)?;
+        if names.iter().any(|(_, n, _)| *n == name) {
+            return Err(at(format!("asset '{name}' is declared twice")));
         }
-        if let Source::Build { params, .. } = &asset.source {
-            for value in params.values() {
-                for name in placeholders(value).map_err(at)? {
-                    if !out.iter().any(|a| a.name == name) {
-                        return Err(at(format!(
-                            "`params:` names `{PLACEHOLDER}{name}}}`, which is not an asset \
-                             declared before '{}' — a build step's params name assets \
-                             declared earlier in `assets:`, which build first",
-                            asset.name
-                        )));
+        for asset in &assets {
+            check_name(&asset.name).map_err(at)?;
+            let Source::Build { params, .. } = &asset.source else {
+                continue;
+            };
+            for (key, value) in params {
+                if let Some(list) = list_in_text(value, &|n| out.is_list(n)) {
+                    return Err(at(list_in_text_refusal(&format!("`params: {key}`"), &list)));
+                }
+                for named in placeholders(value).map_err(at)? {
+                    match out.lookup(&named) {
+                        Ok(_) => {}
+                        Err(Missing::Element(list)) => {
+                            return Err(at(format!(
+                                "`params:`: {}",
+                                element_refusal(&named, &list)
+                            )))
+                        }
+                        Err(Missing::Undeclared) => {
+                            return Err(at(format!(
+                                "`params:` names `{PLACEHOLDER}{named}}}`, which is not an \
+                                 asset declared before '{name}' — a build step's params name \
+                                 assets declared earlier in `assets:`, which build first"
+                            )))
+                        }
                     }
                 }
             }
         }
-        out.push(asset);
+        if list {
+            out.lists.insert(name.clone());
+        }
+        names.push((i, name, list));
+        out.assets.extend(assets);
+    }
+    for (i, name, _) in &names {
+        if let Some((_, list, _)) = names
+            .iter()
+            .find(|(_, l, is_list)| *is_list && is_element_name(name, l))
+        {
+            return Err(Error::Config(format!(
+                "graph `{}`: assets[{i}]: '{name}' is the name an element of list '{list}' \
+                 takes; name it otherwise",
+                graph.display()
+            )));
+        }
     }
     Ok(out)
 }
@@ -491,13 +733,19 @@ fn basename(path: &str) -> String {
         .to_string()
 }
 
-/// One `assets:` entry, its paths made absolute against `base`.
-fn parse_entry(entry: &Value, base: &Path) -> std::result::Result<Asset, String> {
+/// One `assets:` entry, its paths made absolute against `base`: its name,
+/// whether it is a list, and its assets (a list's elements, or the one).
+fn parse_entry(
+    entry: &Value,
+    base: &Path,
+) -> std::result::Result<(String, bool, Vec<Asset>), String> {
+    let one = |asset: Asset| Ok((asset.name.clone(), false, vec![asset]));
     let m = match entry {
         Value::String(path) => {
-            return Ok(Asset {
+            return one(Asset {
                 name: basename(path),
                 source: Source::File(absolute(&base.join(path))),
+                list: None,
             })
         }
         Value::Object(m) => m,
@@ -562,16 +810,40 @@ fn parse_entry(entry: &Value, base: &Path) -> std::result::Result<Asset, String>
         Some(_) => Err(format!("`{key}:` must be a string")),
     };
     let name = text("name")?;
-    match (text("path")?, text("build")?, text("from")?) {
+    // `from:` is one path, or a list of them: one build per element.
+    let from: Option<Vec<&str>> = match m.get("from") {
+        None => None,
+        Some(Value::String(s)) => Some(vec![s.as_str()]),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::String(s) => out.push(s.as_str()),
+                    _ => return Err("`from:` is a path, or a list of paths".into()),
+                }
+            }
+            if out.len() > MAX_LIST_ELEMENTS {
+                return Err(format!(
+                    "`from:` lists {} paths; a list entry builds at most {MAX_LIST_ELEMENTS}",
+                    out.len()
+                ));
+            }
+            Some(out)
+        }
+        Some(_) => return Err("`from:` is a path, or a list of paths".into()),
+    };
+    let is_list = matches!(m.get("from"), Some(Value::Array(_)));
+    match (text("path")?, text("build")?, from) {
         (Some(_), Some(_), _) => Err(
             "takes `path:` or `build:`, not both — a path names a file; a build makes one".into(),
         ),
         (Some(_), None, Some(_)) => Err("`from:` belongs to a build step (`build: \"@<name>\"`); \
                                          a path entry names its file with `path:`"
             .into()),
-        (Some(path), None, None) => Ok(Asset {
+        (Some(path), None, None) => one(Asset {
             name: name.map_or_else(|| basename(path), str::to_string),
             source: Source::File(absolute(&base.join(path))),
+            list: None,
         }),
         (None, Some(build), from) => {
             let binding = crate::stack::bound_name(build).ok_or_else(|| {
@@ -588,15 +860,25 @@ fn parse_entry(entry: &Value, base: &Path) -> std::result::Result<Asset, String>
                      builds from, relative to the graph"
                 )
             })?;
-            Ok(Asset {
-                name: name.to_string(),
+            let build = |name: String, from: &str, list: Option<String>| Asset {
+                name,
                 source: Source::Build {
                     binding: binding.to_string(),
                     from: absolute(&base.join(from)),
-                    params,
+                    params: params.clone(),
                     timeout_s,
                 },
-            })
+                list,
+            };
+            if !is_list {
+                return one(build(name.to_string(), from[0], None));
+            }
+            let assets = from
+                .iter()
+                .enumerate()
+                .map(|(i, f)| build(format!("{name}.{i}"), f, Some(name.to_string())))
+                .collect();
+            Ok((name.to_string(), true, assets))
         }
         (None, None, _) => {
             Err("names no file: give `path:`, or `build: \"@<name>\"` with `from:`".into())
@@ -604,11 +886,17 @@ fn parse_entry(entry: &Value, base: &Path) -> std::result::Result<Asset, String>
     }
 }
 
-/// `(name, file)` for every asset, as a bundle bakes them.
+/// `(name, file)` for every asset, as a bundle bakes them: a list's
+/// elements each under its own name.
 pub fn files(config: &Value, graph: &Path, project_root: &Path) -> Result<Vec<(String, PathBuf)>> {
-    let assets = parse(config, graph)?;
-    let files = asset_files(&assets, project_root);
-    Ok(assets.into_iter().map(|a| a.name).zip(files).collect())
+    let declared = declared(config, graph)?;
+    let files = asset_files(&declared, project_root)?;
+    Ok(declared
+        .assets
+        .into_iter()
+        .map(|a| a.name)
+        .zip(files)
+        .collect())
 }
 
 // ============================================================================
@@ -634,9 +922,12 @@ fn placeholders(v: &Value) -> std::result::Result<Vec<String>, String> {
 }
 
 /// `v` with each `${asset:<name>}` replaced by `file(name)`.
-fn substitute(v: &Value, file: &dyn Fn(&str) -> Option<PathBuf>) -> Value {
+fn substitute(
+    v: &Value,
+    file: &dyn Fn(&str) -> std::result::Result<String, String>,
+) -> std::result::Result<Value, String> {
     let Value::String(s) = v else {
-        return v.clone();
+        return Ok(v.clone());
     };
     let mut text = String::with_capacity(s.len());
     let mut rest = s.as_str();
@@ -646,14 +937,11 @@ fn substitute(v: &Value, file: &dyn Fn(&str) -> Option<PathBuf>) -> Value {
         let Some(end) = after.find('}') else {
             break;
         };
-        match file(&after[..end]) {
-            Some(p) => text.push_str(&p.display().to_string()),
-            None => text.push_str(&rest[pos..pos + PLACEHOLDER.len() + end + 1]),
-        }
+        text.push_str(&file(&after[..end])?);
         rest = &after[end + 1..];
     }
     text.push_str(rest);
-    Value::String(text)
+    Ok(Value::String(text))
 }
 
 /// Does any value of the graph `config`, outside its `assets:` declarations,
@@ -679,6 +967,36 @@ pub fn names_an_asset(config: &Value) -> bool {
 /// param.
 pub const ASSET_PARAMS_KEY: &str = "asset_params";
 
+/// The module-entry key the resolver records, beside [`ASSET_PARAMS_KEY`],
+/// the params whose value is a list asset (`${asset:<list>}`), for the
+/// composer to hold against the module's manifest (`[[params]] asset =
+/// "list"`). Never written by hand and never a wire param.
+pub const ASSET_LIST_PARAMS_KEY: &str = "asset_list_params";
+
+/// The graph key the resolver records a process host's asset table under:
+/// each declared asset's name and the absolute path of its file, which the
+/// composer writes into the node image (`ASST`) for the host's `fs` to open
+/// `asset://<name>` by. A param carries the name, never the path, so a
+/// deep checkout makes no value longer. Never written by hand.
+pub const ASSET_FILES_KEY: &str = "asset_files";
+
+/// The asset table [`resolve_placeholders`] recorded in `config`, in
+/// declaration order; empty when it recorded none.
+pub fn recorded_files(config: &Value) -> Vec<(String, String)> {
+    config
+        .get(ASSET_FILES_KEY)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            Some((
+                e.get("name")?.as_str()?.to_string(),
+                e.get("file")?.as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
 /// Programs one node image holds (`modules::build_program_section`).
 const MAX_GRAPH_PROGRAMS: usize = 255;
 
@@ -690,7 +1008,7 @@ const MAX_INSTANCE_PROGRAMS: usize = 256;
 enum Mechanism {
     /// `asset://<name>`, out of the bundle's asset section.
     BundleUrl,
-    /// The asset file's absolute path.
+    /// `asset://<name>`, the file the node image's asset table names.
     File,
     /// A program of the module instance, named `program:<slot>`.
     Program,
@@ -709,11 +1027,21 @@ fn mechanism(family: &str) -> Option<Mechanism> {
 /// written: the key is the resolver's record, and one written by hand would
 /// claim a param names an asset the resolver never saw.
 pub fn refuse_written_asset_params(config: &Value, graph: &Path) -> Result<()> {
+    if config.get(ASSET_FILES_KEY).is_some() {
+        return Err(Error::Config(format!(
+            "graph `{}`: `{ASSET_FILES_KEY}` is recorded by the build from `assets:` on a \
+             process host; it is not written in a graph",
+            graph.display()
+        )));
+    }
     for entry in module_entries(config) {
-        if entry.get(ASSET_PARAMS_KEY).is_some() {
+        if let Some(key) = [ASSET_PARAMS_KEY, ASSET_LIST_PARAMS_KEY]
+            .into_iter()
+            .find(|k| entry.get(k).is_some())
+        {
             let name = entry.get("name").and_then(Value::as_str).unwrap_or("?");
             return Err(Error::Config(format!(
-                "graph `{}`: module '{name}': `{ASSET_PARAMS_KEY}` is recorded by the build \
+                "graph `{}`: module '{name}': `{key}` is recorded by the build \
                  for each param that names an asset (`{PLACEHOLDER}<name>}}`); it is not \
                  written in a graph",
                 graph.display()
@@ -743,6 +1071,33 @@ fn whole_placeholder(v: &Value) -> Option<&str> {
     let s = v.as_str()?;
     let name = s.strip_prefix(PLACEHOLDER)?.strip_suffix('}')?;
     (!name.contains('}') && !name.contains(PLACEHOLDER)).then_some(name)
+}
+
+/// The first list `v` names anywhere but as its whole value: inside a
+/// longer string, or in a sequence or mapping. A list's value is its
+/// elements joined by `,`, and only a param whose whole value it is records
+/// that it takes one ([`ASSET_LIST_PARAMS_KEY`]).
+fn list_in_text(v: &Value, is_list: &dyn Fn(&str) -> bool) -> Option<String> {
+    fn any(v: &Value, is_list: &dyn Fn(&str) -> bool) -> Option<String> {
+        match v {
+            Value::String(_) => placeholders(v).ok()?.into_iter().find(|n| is_list(n)),
+            Value::Array(a) => a.iter().find_map(|x| any(x, is_list)),
+            Value::Object(m) => m.values().find_map(|x| any(x, is_list)),
+            _ => None,
+        }
+    }
+    if whole_placeholder(v).is_some() {
+        return None;
+    }
+    any(v, is_list)
+}
+
+/// The refusal for list `name` named at `at` other than as its whole value.
+fn list_in_text_refusal(at: &str, name: &str) -> String {
+    format!(
+        "{at}: `{PLACEHOLDER}{name}}}` is a list asset inside a longer or nested value; a \
+         list's value is its elements joined by `,`, so it is the whole value"
+    )
 }
 
 /// Whether `v` holds a placeholder at any depth.
@@ -805,8 +1160,10 @@ fn program_count(entry: &Value) -> usize {
 /// target `family`, and record on each module entry the params that named
 /// one ([`ASSET_PARAMS_KEY`]).
 ///
-/// On `wasm` a placeholder becomes `asset://<name>` and on a process host's
-/// family the asset file's absolute path, as a whole value or inside a longer one. On a
+/// On `wasm` and on a process host's family a placeholder becomes
+/// `asset://<name>`, as a whole value or inside a longer one; on a process
+/// host the declared assets' files are recorded under [`ASSET_FILES_KEY`]
+/// for the node image's asset table. On a
 /// family whose node image carries programs (`rp2`, `bcm`, `uefi`) a module
 /// param whose whole value is the placeholder makes the asset a program of
 /// that instance: an entry `{ file, kind: <name> }` appended to the entry's
@@ -827,18 +1184,40 @@ pub fn resolve_placeholders(
     if !names_an_asset(config) {
         return Ok(());
     }
-    let assets: BTreeMap<String, PathBuf> =
-        files(config, graph, project_root)?.into_iter().collect();
-    let file_of = |name: &str| -> std::result::Result<PathBuf, String> {
-        assets.get(name).cloned().ok_or_else(|| {
-            let declared = if assets.is_empty() {
-                "none".to_string()
-            } else {
-                assets.keys().cloned().collect::<Vec<_>>().join(", ")
-            };
-            format!("`{PLACEHOLDER}{name}}}` names no asset — `assets:` declares: {declared}")
-        })
+    let listed = declared(config, graph)?;
+    let files = asset_files(&listed, project_root)?;
+    let declared: Vec<(String, PathBuf)> = listed
+        .assets
+        .iter()
+        .map(|a| a.name.clone())
+        .zip(files.iter().cloned())
+        .collect();
+    // The assets a name stands for: `(name, file)` of each, a list's
+    // elements in order.
+    let file_of = |name: &str| -> Members {
+        match listed.lookup(name) {
+            Ok(at) => Ok(at.into_iter().map(|i| declared[i].clone()).collect()),
+            Err(Missing::Element(list)) => Err(element_refusal(name, &list)),
+            Err(Missing::Undeclared) => {
+                let names: Vec<&str> = listed
+                    .assets
+                    .iter()
+                    .filter(|a| a.list.is_none())
+                    .map(|a| a.name.as_str())
+                    .chain(listed.lists.iter().map(String::as_str))
+                    .collect();
+                let names = if names.is_empty() {
+                    "none".to_string()
+                } else {
+                    names.join(", ")
+                };
+                Err(format!(
+                    "`{PLACEHOLDER}{name}}}` names no asset — `assets:` declares: {names}"
+                ))
+            }
+        }
     };
+    let is_list = |name: &str| listed.is_list(name);
     let fail = |e: String| Error::Config(format!("graph `{}`: {e}", graph.display()));
     let first = || {
         fn find(v: &Value) -> Option<String> {
@@ -861,18 +1240,24 @@ pub fn resolve_placeholders(
     let Some(mechanism) = mechanism(family) else {
         return Err(fail(format!(
             "`{PLACEHOLDER}{}}}`: target family '{family}' gives a module no asset — \
-             `${{asset:}}` resolves on wasm (to `asset://<name>`), on a process host (to the \
-             asset file's absolute path) and on rp2, bcm and uefi (to a program of the module \
-             instance, `program:<slot>`)",
+             `${{asset:}}` resolves on wasm and on a process host (to `asset://<name>`) and \
+             on rp2, bcm and uefi (to a program of the module instance, `program:<slot>`)",
             first()
         )));
     };
     let value_of = |name: &str| -> std::result::Result<String, String> {
-        let file = file_of(name)?;
-        Ok(match mechanism {
-            Mechanism::BundleUrl => format!("asset://{name}"),
-            Mechanism::File | Mechanism::Program => file.display().to_string(),
-        })
+        let items: Vec<String> = file_of(name)?
+            .into_iter()
+            .map(|(asset, file)| match mechanism {
+                Mechanism::BundleUrl | Mechanism::File => format!("asset://{asset}"),
+                Mechanism::Program => file.display().to_string(),
+            })
+            .collect();
+        if is_list(name) {
+            join_list(name, &items)
+        } else {
+            Ok(items.into_iter().next().unwrap_or_default())
+        }
     };
     // Outside a module's params a placeholder is text to substitute, or on a
     // program family nothing a module could read.
@@ -886,6 +1271,9 @@ pub fn resolve_placeholders(
                  instance whose param names it: write `{PLACEHOLDER}<name>}}` as the whole \
                  value of a module param"
             ));
+        }
+        if let Some(list) = list_in_text(v, &is_list) {
+            return Err(list_in_text_refusal(at, &list));
         }
         substitute_all(v, &value_of)
     };
@@ -909,6 +1297,7 @@ pub fn resolve_placeholders(
                         mechanism,
                         &file_of,
                         &value_of,
+                        &is_list,
                         &mut graph_programs,
                     )
                     .map_err(&fail)?;
@@ -930,6 +1319,7 @@ pub fn resolve_placeholders(
                                     mechanism,
                                     &file_of,
                                     &value_of,
+                                    &is_list,
                                     &mut graph_programs,
                                 )
                                 .map_err(&fail)?;
@@ -943,19 +1333,35 @@ pub fn resolve_placeholders(
             other => elsewhere(value, &format!("`{other}`")).map_err(&fail)?,
         }
     }
+    if mechanism == Mechanism::File {
+        let table = declared
+            .iter()
+            .map(|(name, file)| json!({ "name": name, "file": file.display().to_string() }))
+            .collect();
+        top.insert(ASSET_FILES_KEY.to_string(), Value::Array(table));
+    }
     Ok(())
 }
 
+/// The assets a `${asset:<name>}` stands for, `(name, file)` of each, or why
+/// it names none.
+type Members = std::result::Result<Vec<(String, PathBuf)>, String>;
+
 /// Resolve the placeholders of one module entry and record the params that
-/// held one. `node` is a module of the node graph, which owns programs; a
-/// workload's module does not.
+/// held one, and those whose value is a list. `node` is a module of the
+/// node graph, which owns programs; a workload's module does not.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the resolver's per-graph context, passed through one call per module entry"
+)]
 fn resolve_module(
     entry: &mut Value,
     node: bool,
     family: &str,
     mechanism: Mechanism,
-    file_of: &dyn Fn(&str) -> std::result::Result<PathBuf, String>,
+    file_of: &dyn Fn(&str) -> Members,
     value_of: &dyn Fn(&str) -> std::result::Result<String, String>,
+    is_list: &dyn Fn(&str) -> bool,
     graph_programs: &mut usize,
 ) -> std::result::Result<(), String> {
     if !holds_placeholder(entry) {
@@ -992,6 +1398,8 @@ fn resolve_module(
     // Programs this entry gains, by asset name.
     let mut slots: BTreeMap<String, usize> = BTreeMap::new();
     let mut appended: Vec<Value> = Vec::new();
+    // The params whose value is a list asset.
+    let mut lists: BTreeSet<String> = BTreeSet::new();
     for (param, wrapped) in &params {
         let value = if *wrapped {
             map.get_mut("params").and_then(|p| p.get_mut(param))
@@ -1001,6 +1409,12 @@ fn resolve_module(
         let Some(value) = value else {
             continue;
         };
+        if let Some(list) = list_in_text(value, is_list) {
+            return Err(list_in_text_refusal(&at(param), &list));
+        }
+        if whole_placeholder(value).is_some_and(is_list) {
+            lists.insert(param.clone());
+        }
         if mechanism != Mechanism::Program {
             substitute_all(value, value_of).map_err(|e| format!("{}: {e}", at(param)))?;
             continue;
@@ -1028,33 +1442,39 @@ fn resolve_module(
                 at(param)
             ));
         };
-        let slot = match slots.get(&asset) {
-            Some(&slot) => slot,
-            None => {
-                let file = file_of(&asset).map_err(|e| format!("{}: {e}", at(param)))?;
-                let slot = own_programs + appended.len();
-                if slot >= MAX_INSTANCE_PROGRAMS {
-                    return Err(format!(
-                        "{}: asset '{asset}' would be program {slot} of the instance; an \
-                         instance owns at most {MAX_INSTANCE_PROGRAMS}",
-                        at(param)
-                    ));
+        // Each asset the placeholder stands for, a list's elements in
+        // order, is a program of the instance.
+        let members = file_of(&asset).map_err(|e| format!("{}: {e}", at(param)))?;
+        let mut refs: Vec<String> = Vec::with_capacity(members.len());
+        for (member, file) in members {
+            let slot = match slots.get(&member) {
+                Some(&slot) => slot,
+                None => {
+                    let slot = own_programs + appended.len();
+                    if slot >= MAX_INSTANCE_PROGRAMS {
+                        return Err(format!(
+                            "{}: asset '{member}' would be program {slot} of the instance; an \
+                             instance owns at most {MAX_INSTANCE_PROGRAMS}",
+                            at(param)
+                        ));
+                    }
+                    *graph_programs += 1;
+                    if *graph_programs > MAX_GRAPH_PROGRAMS {
+                        return Err(format!(
+                            "{}: asset '{member}' is program {} of the graph; a node image \
+                             holds at most {MAX_GRAPH_PROGRAMS}",
+                            at(param),
+                            *graph_programs
+                        ));
+                    }
+                    appended.push(json!({ "file": file.display().to_string(), "kind": member }));
+                    slots.insert(member, slot);
+                    slot
                 }
-                *graph_programs += 1;
-                if *graph_programs > MAX_GRAPH_PROGRAMS {
-                    return Err(format!(
-                        "{}: asset '{asset}' is program {} of the graph; a node image holds \
-                         at most {MAX_GRAPH_PROGRAMS}",
-                        at(param),
-                        *graph_programs
-                    ));
-                }
-                appended.push(json!({ "file": file.display().to_string(), "kind": asset }));
-                slots.insert(asset, slot);
-                slot
-            }
-        };
-        *value = Value::String(format!("program:{slot}"));
+            };
+            refs.push(format!("program:{slot}"));
+        }
+        *value = Value::String(refs.join(","));
     }
     if !appended.is_empty() {
         let mut list = match (map.remove("program"), map.remove("programs")) {
@@ -1083,6 +1503,12 @@ fn resolve_module(
                 .collect(),
         ),
     );
+    if !lists.is_empty() {
+        map.insert(
+            ASSET_LIST_PARAMS_KEY.to_string(),
+            Value::Array(lists.into_iter().map(Value::String).collect()),
+        );
+    }
     Ok(())
 }
 
@@ -1106,8 +1532,10 @@ pub fn anchor(config: &mut Value, base: &Path) {
             Value::String(_) => fix(entry),
             Value::Object(m) => {
                 for key in ["path", "from"] {
-                    if let Some(v) = m.get_mut(key) {
-                        fix(v);
+                    match m.get_mut(key) {
+                        Some(Value::Array(items)) => items.iter_mut().for_each(fix),
+                        Some(v) => fix(v),
+                        None => {}
                     }
                 }
             }
@@ -1244,7 +1672,8 @@ fn build_steps(
     cache: &CacheUse,
     compose: &Compose,
 ) -> Result<()> {
-    let assets = parse(config, graph)?;
+    let listed = declared(config, graph)?;
+    let assets = &listed.assets;
     if !assets
         .iter()
         .any(|a| matches!(a.source, Source::Build { .. }))
@@ -1253,17 +1682,17 @@ fn build_steps(
     }
     let project_root = crate::project::root_for_config(graph);
     // Every step's binding names a stack before any step builds.
-    for asset in &assets {
+    for asset in assets {
         if let Source::Build { binding, .. } = &asset.source {
             crate::stack::resolve_binding(binding, &project_root).map_err(|e| {
                 Error::Config(format!("{}: {e}", step_label(graph, &asset.name, binding)))
             })?;
         }
     }
-    let files = asset_files(&assets, &project_root);
+    let files = asset_files(&listed, &project_root)?;
     // Each built asset's content key, for the steps whose params name it.
     let mut keys: BTreeMap<String, [u8; 32]> = BTreeMap::new();
-    for asset in &assets {
+    for (index, asset) in assets.iter().enumerate() {
         let Source::Build {
             binding,
             from,
@@ -1275,44 +1704,37 @@ fn build_steps(
         };
         // The assets this step names, in the order its params name them: a
         // built one by its key, a declared file by its content.
+        let label = || step_label(graph, &asset.name, binding);
         let mut named: Vec<[u8; 32]> = Vec::new();
         for v in params.values() {
             for name in placeholders(v).map_err(Error::Config)? {
-                let key = match keys.get(&name) {
-                    Some(k) => *k,
-                    None => {
-                        let file = assets
-                            .iter()
-                            .zip(&files)
-                            .find(|(a, _)| a.name == name)
-                            .map(|(_, f)| f.clone())
-                            .ok_or_else(|| {
-                                Error::Config(format!(
-                                    "{}: names asset '{name}', which is not declared before it",
-                                    step_label(graph, &asset.name, binding)
-                                ))
-                            })?;
-                        cache::source_digest(&file).map_err(|e| {
-                            Error::Config(format!(
-                                "{}: {e}",
-                                step_label(graph, &asset.name, binding)
-                            ))
-                        })?
-                    }
-                };
-                named.push(key);
+                let members = listed
+                    .lookup(&name)
+                    .ok()
+                    .filter(|at| at.iter().all(|&i| i < index))
+                    .ok_or_else(|| {
+                        Error::Config(format!(
+                            "{}: names asset '{name}', which is not declared before it",
+                            label()
+                        ))
+                    })?;
+                for i in members {
+                    let member = &assets[i];
+                    let key = match keys.get(&member.name) {
+                        Some(k) => *k,
+                        None => cache::source_digest(&files[i])
+                            .map_err(|e| Error::Config(format!("{}: {e}", label())))?,
+                    };
+                    named.push(key);
+                }
             }
         }
-        // `parse` held every placeholder to an asset declared earlier, which
-        // has built by now; it resolves to that asset's file.
-        let file = |name: &str| {
-            assets
-                .iter()
-                .zip(&files)
-                .find(|(a, _)| a.name == name)
-                .map(|(_, f)| f.clone())
-        };
-        let params = step_params(params, &file);
+        // `declared` held every placeholder to an asset declared earlier,
+        // which has built by now; it resolves to that asset's file, a list
+        // to its elements' files joined.
+        let file = |name: &str| file_value(&listed, &files[..index], name);
+        let params =
+            step_params(params, &file).map_err(|e| Error::Config(format!("{}: {e}", label())))?;
         let key = inputs_key(binding, from, &params);
         let content_key = build_one_asset(
             &BuildStep {
@@ -1593,8 +2015,14 @@ fn build_one_asset(
         );
         return Ok(key);
     }
+    // What the step reads, as the runtime opens it.
+    let depfile = dir.join(format!("{name}.deps"));
+    let _ = std::fs::remove_file(&depfile);
     let mut cmd = std::process::Command::new(&runtime);
-    cmd.arg("--image").arg(&image_path);
+    cmd.arg("--image")
+        .arg(&image_path)
+        .arg("--depfile")
+        .arg(&depfile);
     let output = match run_step(cmd, timeout) {
         Ok(o) => o,
         Err(StepFailure::Spawn(e)) => {
@@ -1651,8 +2079,8 @@ fn build_one_asset(
             let _ = std::fs::remove_file(target);
             return Err(Error::Config(format!(
                 "{what}: the step is not deterministic — the same inputs (key {short}) built \
-                 {} bytes before and {} different bytes now; a build step reads only its \
-                 `input` and the assets its params name, and writes the same bytes for them",
+                 {} bytes before and {} different bytes now, though every file it read was \
+                 unchanged; a build step writes the same bytes for the same inputs",
                 was.len(),
                 output.stdout.len()
             )));
@@ -1661,7 +2089,9 @@ fn build_one_asset(
     crate::store_sync::write_file_atomic(target, &output.stdout, false)
         .map_err(|e| Error::Config(format!("{what}: {e}")))?;
     if let Some(d) = cache_dir {
-        cache::put(d, &key, &output.stdout, cache::LIMIT_BYTES)
+        let deps = cache::read_deps(&depfile)
+            .map_err(|e| Error::Config(format!("{what}: what the step read: {e}")))?;
+        cache::put(d, &key, &output.stdout, &deps, cache::LIMIT_BYTES)
             .map_err(|e| Error::Config(format!("{what}: the asset cache: {e}")))?;
     }
     eprintln!(
@@ -1682,6 +2112,20 @@ fn build_one_asset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each asset's file under project root `/p`.
+    fn files_of(assets: &[Asset]) -> Vec<PathBuf> {
+        files_under(assets, Path::new("/p"))
+    }
+
+    /// Each asset's file under project root `root`.
+    fn files_under(assets: &[Asset], root: &Path) -> Vec<PathBuf> {
+        let declared = Declared {
+            assets: assets.to_vec(),
+            lists: BTreeSet::new(),
+        };
+        asset_files(&declared, root).unwrap()
+    }
 
     /// A graph from YAML naming the fixture process host as `$HOST`.
     fn graph(yaml: &str) -> Value {
@@ -1709,14 +2153,17 @@ mod tests {
                         params: BTreeMap::new(),
                         timeout_s: None,
                     },
+                    list: None,
                 },
                 Asset {
                     name: "logo".into(),
                     source: Source::File("/p/examples/probe/art/logo.png".into()),
+                    list: None,
                 },
                 Asset {
                     name: "font.bin".into(),
                     source: Source::File("/p/examples/probe/art/font.bin".into()),
+                    list: None,
                 },
             ]
         );
@@ -1726,7 +2173,14 @@ mod tests {
             &BTreeMap::new(),
         );
         assert_eq!(
-            asset_files(&assets, Path::new("/p")),
+            asset_files(
+                &Declared {
+                    assets: assets.clone(),
+                    lists: BTreeSet::new()
+                },
+                Path::new("/p")
+            )
+            .unwrap(),
             [
                 PathBuf::from(format!("/p/target/assets/{key}/page.doc")),
                 PathBuf::from("/p/examples/probe/art/logo.png"),
@@ -1816,7 +2270,7 @@ mod tests {
     }
 
     #[test]
-    fn a_placeholder_is_the_file_on_a_process_host_built_or_not() {
+    fn a_placeholder_is_an_asset_url_on_a_process_host_and_the_image_names_its_file() {
         let mut g = graph(DECLARED);
         resolve_placeholders(
             &mut g,
@@ -1831,9 +2285,55 @@ mod tests {
             Path::new("/p/examples/docs/page.html"),
             &BTreeMap::new(),
         );
-        assert_eq!(m["document"], format!("/p/target/assets/{key}/page.doc"));
-        assert_eq!(m["logo"], "logo at /p/examples/probe/art/logo.png");
-        assert_eq!(m["font"], "/p/examples/probe/art/font.bin");
+        assert_eq!(m["document"], "asset://page.doc");
+        assert_eq!(m["logo"], "logo at asset://logo");
+        assert_eq!(m["font"], "asset://font.bin");
+        // The table the node image carries: every declared asset's file, in
+        // declaration order, built or not.
+        let files = recorded_files(&g);
+        assert!(
+            files.contains(&(
+                "page.doc".into(),
+                format!("/p/target/assets/{key}/page.doc")
+            )),
+            "{files:?}"
+        );
+        assert!(files.contains(&("logo".into(), "/p/examples/probe/art/logo.png".into())));
+        assert!(files.contains(&("font.bin".into(), "/p/examples/probe/art/font.bin".into())));
+        let names: Vec<String> = parse(&graph(DECLARED), Path::new("/p/examples/probe/g.yaml"))
+            .unwrap()
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(
+            files.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+            names
+        );
+        // A long checkout makes no param longer.
+        let mut deep = graph(DECLARED);
+        let root = format!("/{}", "d".repeat(900));
+        resolve_placeholders(
+            &mut deep,
+            &Path::new(&root).join("examples/probe/g.yaml"),
+            crate::test_host::family(),
+            Path::new(&root),
+        )
+        .unwrap();
+        assert_eq!(deep["modules"][0]["font"], "asset://font.bin");
+        // Neither wasm nor a program family records a table.
+        assert!(recorded_files(&resolved(DECLARED, "wasm")).is_empty());
+    }
+
+    #[test]
+    fn a_written_asset_table_is_refused() {
+        let g: Value = serde_yaml::from_str(
+            "modules: [{ name: m }]\nasset_files: [{ name: a, file: /etc/passwd }]\n",
+        )
+        .unwrap();
+        let e = refuse_written_asset_params(&g, Path::new("g.yaml"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`asset_files` is recorded by the build"), "{e}");
     }
 
     #[test]
@@ -1934,6 +2434,202 @@ mod tests {
             // A module that names no asset is left as written.
             assert_eq!(g["modules"][2], graph(PROGRAMS)["modules"][2]);
         }
+    }
+
+    /// A graph whose build step's `from:` is a list of two fonts, with an
+    /// empty list beside it.
+    const LISTED: &str = "target: $HOST\nassets:\n  - { name: f.gpk, build: \"@bake\", \
+                          from: [a.ttf, /fonts/b.otf], params: { size: 16 } }\n  - { name: none, \
+                          build: \"@bake\", from: [] }\n  - doc.html\nmodules:\n  - name: m\n    \
+                          fonts: ${asset:f.gpk}\n    extra: ${asset:none}\n    doc: \
+                          ${asset:doc.html}\n";
+
+    /// A list entry is one build step per element, named `<list>.<i>`; an
+    /// empty one builds nothing and is still a list.
+    #[test]
+    fn a_list_from_builds_one_asset_per_element() {
+        let g = Path::new("/p/examples/probe/g.yaml");
+        let d = declared(&graph(LISTED), g).unwrap();
+        let names: Vec<&str> = d.assets.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["f.gpk.0", "f.gpk.1", "doc.html"]);
+        assert_eq!(d.lists, BTreeSet::from(["f.gpk".into(), "none".into()]));
+        let froms: Vec<PathBuf> = d
+            .assets
+            .iter()
+            .filter_map(|a| match &a.source {
+                Source::Build { from, params, .. } => {
+                    assert_eq!(params["size"], json!(16));
+                    Some(from.clone())
+                }
+                Source::File(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            froms,
+            [
+                PathBuf::from("/p/examples/probe/a.ttf"),
+                PathBuf::from("/fonts/b.otf")
+            ]
+        );
+        assert_eq!(d.assets[0].list.as_deref(), Some("f.gpk"));
+        assert_eq!(d.assets[2].list, None);
+        let files = asset_files(&d, Path::new("/p")).unwrap();
+        assert_ne!(files[0], files[1], "each element is its own step");
+        assert!(files[0].ends_with("f.gpk.0") && files[1].ends_with("f.gpk.1"));
+    }
+
+    #[test]
+    fn a_list_entry_is_refused_where_its_elements_would_be_ambiguous() {
+        let g = Path::new("/p/g.yaml");
+        let refuse = |assets: &str| {
+            declared(&graph(&format!("target: $HOST\nassets:\n{assets}")), g)
+                .unwrap_err()
+                .to_string()
+        };
+        for (assets, want) in [
+            (
+                "  - { name: f, build: \"@b\", from: [a] }\n  - { path: x, name: f.0 }\n",
+                "'f.0' is the name an element of list 'f' takes",
+            ),
+            (
+                "  - { path: x, name: f.12 }\n  - { name: f, build: \"@b\", from: [a] }\n",
+                "'f.12' is the name an element of list 'f' takes",
+            ),
+            (
+                "  - { name: \"a,b\", build: \"@b\", from: [a] }\n",
+                "is not an asset name",
+            ),
+            (
+                "  - { name: f, build: \"@b\", from: [a] }\n  - { name: g, build: \"@b\", from: \
+                 x, params: { p: \"${asset:f.0}\" } }\n",
+                "names one element of list 'f'",
+            ),
+            (
+                "  - { name: f, build: \"@b\", from: [a] }\n  - { name: g, build: \"@b\", from: \
+                 x, params: { p: \"${asset:f}/x\" } }\n",
+                "`params: p`: `${asset:f}` is a list asset inside a longer or nested value",
+            ),
+            (
+                "  - { name: f, build: \"@b\", from: [a, 3] }\n",
+                "`from:` is a path, or a list of paths",
+            ),
+            (
+                "  - { name: f, path: x, from: [a] }\n",
+                "belongs to a build step",
+            ),
+        ] {
+            let e = refuse(assets);
+            assert!(e.contains(want), "{assets}\n→ {e}\n(wanted {want:?})");
+        }
+        let many = format!(
+            "  - {{ name: f, build: \"@b\", from: [{}] }}\n",
+            vec!["a"; MAX_LIST_ELEMENTS + 1].join(", ")
+        );
+        assert!(refuse(&many).contains("builds at most"));
+        // A name with the list's prefix but no index is another asset.
+        assert!(declared(
+            &graph("target: $HOST\nassets:\n  - { name: f, build: \"@b\", from: [a] }\n  - { path: x, name: f.x }\n"),
+            g
+        )
+        .is_ok());
+    }
+
+    /// A list names its elements joined by `,`, on every family, and an
+    /// empty one names none.
+    #[test]
+    fn a_list_asset_resolves_to_its_elements_joined() {
+        let g = resolved(LISTED, crate::test_host::family());
+        let m = &g["modules"][0];
+        assert_eq!(m["fonts"], "asset://f.gpk.0,asset://f.gpk.1");
+        assert_eq!(m["extra"], "");
+        assert_eq!(m["doc"], "asset://doc.html");
+        assert_eq!(m[ASSET_PARAMS_KEY], json!(["doc", "extra", "fonts"]));
+        assert_eq!(m[ASSET_LIST_PARAMS_KEY], json!(["extra", "fonts"]));
+        let table: Vec<String> = recorded_files(&g).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(table, ["f.gpk.0", "f.gpk.1", "doc.html"]);
+
+        let wasm = resolved(&LISTED.replace("$HOST", "wasm"), "wasm");
+        assert_eq!(
+            wasm["modules"][0]["fonts"],
+            "asset://f.gpk.0,asset://f.gpk.1"
+        );
+
+        for family in ["rp2", "bcm", "uefi"] {
+            let g = resolved(LISTED, family);
+            let m = &g["modules"][0];
+            // Params sorted: doc, extra, fonts.
+            assert_eq!(m["doc"], "program:0", "{family}");
+            assert_eq!(m["extra"], "");
+            assert_eq!(m["fonts"], "program:1,program:2");
+            let kinds: Vec<&str> = m["programs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["kind"].as_str().unwrap())
+                .collect();
+            assert_eq!(kinds, ["doc.html", "f.gpk.0", "f.gpk.1"]);
+            assert_eq!(m[ASSET_LIST_PARAMS_KEY], json!(["extra", "fonts"]));
+        }
+    }
+
+    #[test]
+    fn a_list_asset_is_a_whole_value_and_named_through_its_list() {
+        let with = |module: &str| {
+            format!(
+                "target: $HOST\nassets:\n  - {{ name: f, build: \"@b\", from: [a, b] }}\n\
+                 modules:\n  - name: m\n{module}"
+            )
+        };
+        for family in [crate::test_host::family(), "rp2"] {
+            let e = refused(&with("    fonts: \"x,${asset:f}\"\n"), family);
+            assert!(
+                e.contains("is a list asset inside a longer or nested value"),
+                "{family}: {e}"
+            );
+            for nested in [
+                "    fonts: [\"${asset:f}\"]\n",
+                "    opts: { faces: \"${asset:f}\" }\n",
+            ] {
+                let e = refused(&with(nested), family);
+                assert!(
+                    e.contains("is a list asset inside a longer or nested value"),
+                    "{family}: {nested}: {e}"
+                );
+            }
+            let e = refused(&with("    fonts: ${asset:f.1}\n"), family);
+            assert!(e.contains("names one element of list 'f'"), "{family}: {e}");
+        }
+        let e = refused(
+            &with("    a: 1\nother: \"${asset:f}/x\"\n"),
+            crate::test_host::family(),
+        );
+        assert!(
+            e.contains("is a list asset inside a longer or nested value"),
+            "{e}"
+        );
+    }
+
+    /// A build step's params name a list declared before it: its element
+    /// files, joined; a file holding `,` is refused.
+    #[test]
+    fn a_build_param_names_a_list_by_its_files_joined() {
+        let g = Path::new("/p/g.yaml");
+        let config = graph(
+            "target: $HOST\nassets:\n  - { name: f, build: \"@b\", from: [a, b] }\n  - { name: \
+             d, build: \"@c\", from: d.html, params: { fonts: \"${asset:f}\" } }\n",
+        );
+        let d = declared(&config, g).unwrap();
+        let files = asset_files(&d, Path::new("/p")).unwrap();
+        let Source::Build { params, .. } = &d.assets[2].source else {
+            panic!("a build step");
+        };
+        let resolved = step_params(params, &|n: &str| file_value(&d, &files[..2], n)).unwrap();
+        assert_eq!(
+            resolved["fonts"],
+            json!(format!("{},{}", files[0].display(), files[1].display()))
+        );
+        let e = asset_files(&d, Path::new("/p,q")).unwrap_err().to_string();
+        assert!(e.contains("holds a `,`"), "{e}");
     }
 
     /// The instance's own programs keep their slots; assets follow them. A
@@ -2074,7 +2770,7 @@ mod tests {
                       list: [x, \"${asset:a.bin}\"]\nworkloads:\n  - name: w\n    modules:\n      - { name: wm, g: \"${asset:a.bin}\" }\n\
                       data:\n  note: { content: \"${asset:a.bin}\" }\n";
         let g = resolved(nested, crate::test_host::family());
-        let file = "/p/examples/probe/a.bin";
+        let file = "asset://a.bin";
         assert_eq!(g["modules"][0]["params"]["f"], file);
         assert_eq!(g["modules"][0]["list"][1], file);
         assert_eq!(g["modules"][0][ASSET_PARAMS_KEY], json!(["f", "list"]));
@@ -2122,10 +2818,12 @@ mod tests {
                 && e.contains("node image"),
             "{e}"
         );
-        // The same graph on a process host reads the file.
+        // The same graph on a process host reads the file by name.
+        let hosted = resolved(w, crate::test_host::family());
+        assert_eq!(hosted["workloads"][0]["modules"][0]["rom"], "asset://a.bin");
         assert_eq!(
-            resolved(w, crate::test_host::family())["workloads"][0]["modules"][0]["rom"],
-            "/p/examples/probe/a.bin"
+            recorded_files(&hosted),
+            [("a.bin".to_string(), "/p/examples/probe/a.bin".to_string())]
         );
     }
 
@@ -2241,25 +2939,19 @@ mod tests {
              \"16,24\" } }\n  - { name: d, build: \"@c\", from: ../d.html, params: { fonts: \
              \"${asset:a.gpk},${asset:a.gpk}\" } }\n",
         );
-        let assets = parse(&config, g).unwrap();
-        let Source::Build { params, .. } = &assets[1].source else {
+        let listed = declared(&config, g).unwrap();
+        let Source::Build { params, .. } = &listed.assets[1].source else {
             panic!("a build step");
         };
-        let files = asset_files(&assets, Path::new("/p"));
-        let file = |name: &str| {
-            assets
-                .iter()
-                .zip(&files)
-                .find(|(a, _)| a.name == name)
-                .map(|(_, f)| f.clone())
-        };
+        let files = asset_files(&listed, Path::new("/p")).unwrap();
+        let file = |name: &str| file_value(&listed, &files[..1], name);
         let a = files[0].display().to_string();
         assert_eq!(
-            substitute(&params["fonts"], &file),
+            substitute(&params["fonts"], &file).unwrap(),
             json!(format!("{a},{a}"))
         );
         // The second step's key covers the file the first resolves to.
-        let resolved = step_params(params, &file);
+        let resolved = step_params(params, &file).unwrap();
         assert_eq!(
             files[1],
             output_path(
@@ -2287,7 +2979,7 @@ mod tests {
                 "assets:\n  - {{ name: mono.gpk, build: \"@baker\", from: ../f.ttf, params: \
                  {{ sizes: \"{sizes}\" }} }}\n"
             ));
-            asset_files(&parse(&config, g).unwrap(), Path::new("/p")).remove(0)
+            files_of(&parse(&config, g).unwrap()).remove(0)
         };
         let (a, b) = (bake("16"), bake("24"));
         assert_ne!(a, b, "different params, different files");
@@ -2301,10 +2993,7 @@ mod tests {
             "assets:\n  - { name: mono.gpk, build: \"@baker\", from: ../g.ttf, params: { sizes: \
              \"16\" } }\n",
         );
-        assert_ne!(
-            asset_files(&parse(&other, g).unwrap(), Path::new("/p"))[0],
-            a
-        );
+        assert_ne!(files_of(&parse(&other, g).unwrap())[0], a);
     }
 
     #[test]
@@ -2408,14 +3097,14 @@ mod tests {
         let d = dir.path();
         let (k1, k2, k3) = ([1u8; 32], [2u8; 32], [3u8; 32]);
         assert_eq!(cache::get(d, &k1), None);
-        cache::put(d, &k1, &[1; 100], 1000).unwrap();
+        cache::put(d, &k1, &[1; 100], &[], 1000).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        cache::put(d, &k2, &[2; 100], 1000).unwrap();
+        cache::put(d, &k2, &[2; 100], &[], 1000).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         // k1 read: now k2 is the least recently used.
         assert_eq!(cache::get(d, &k1), Some(vec![1; 100]));
         std::thread::sleep(std::time::Duration::from_millis(20));
-        cache::put(d, &k3, &[3; 100], 250).unwrap();
+        cache::put(d, &k3, &[3; 100], &[], 250).unwrap();
         assert_eq!(cache::get(d, &k2), None, "evicted");
         assert_eq!(cache::get(d, &k1), Some(vec![1; 100]));
         assert_eq!(cache::get(d, &k3), Some(vec![3; 100]));
@@ -2423,6 +3112,59 @@ mod tests {
             .unwrap()
             .flatten()
             .all(|e| !e.file_name().to_string_lossy().starts_with(".tmp")));
+        // An evicted entry's list of what its step read goes with it.
+        assert!(!PathBuf::from(format!("{}.deps", cache::entry(d, &k2).display())).exists());
+    }
+
+    /// An entry stands for the files its step read: it is used while each
+    /// still has the digest it had, and not once one changes or goes. An
+    /// entry with no list of what its step read is not used.
+    #[test]
+    fn a_cache_entry_is_used_only_while_the_files_its_step_read_are_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("cache");
+        let read = dir.path().join("font.ttf");
+        let other = dir.path().join("sizes.txt");
+        std::fs::write(&read, b"glyphs v1").unwrap();
+        std::fs::write(&other, b"16").unwrap();
+        // The runtime's depfile: absolute paths, NUL-ended, repeats and all.
+        let depfile = dir.path().join("step.deps");
+        let mut raw = Vec::new();
+        for p in [&read, &other, &read] {
+            raw.extend_from_slice(p.as_os_str().as_encoded_bytes());
+            raw.push(0);
+        }
+        std::fs::write(&depfile, &raw).unwrap();
+        let deps = cache::read_deps(&depfile).unwrap();
+        assert_eq!(
+            deps.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+            [read.clone(), other.clone()],
+            "each file once, in order"
+        );
+        let key = [9u8; 32];
+        cache::put(&d, &key, b"pack", &deps, 1 << 20).unwrap();
+        assert_eq!(cache::get(&d, &key), Some(b"pack".to_vec()));
+        std::fs::write(&read, b"glyphs v2").unwrap();
+        assert_eq!(cache::get(&d, &key), None, "a file the step read changed");
+        std::fs::write(&read, b"glyphs v1").unwrap();
+        assert_eq!(
+            cache::get(&d, &key),
+            Some(b"pack".to_vec()),
+            "and changed back"
+        );
+        std::fs::remove_file(&other).unwrap();
+        assert_eq!(cache::get(&d, &key), None, "a file the step read is gone");
+        // A step that read nothing it was not told of keeps an empty list;
+        // an entry without one is not used.
+        let none = [8u8; 32];
+        cache::put(&d, &none, b"x", &[], 1 << 20).unwrap();
+        assert_eq!(cache::get(&d, &none), Some(b"x".to_vec()));
+        std::fs::remove_file(format!("{}.deps", cache::entry(&d, &none).display())).unwrap();
+        assert_eq!(cache::get(&d, &none), None);
+        // A missing depfile is a step that read nothing.
+        assert!(cache::read_deps(&dir.path().join("absent"))
+            .unwrap()
+            .is_empty());
     }
 
     /// A build step through a name the project does not bind is refused
@@ -2474,10 +3216,7 @@ mod tests {
             g,
         )
         .unwrap();
-        assert_eq!(
-            asset_files(&one, Path::new("/p")),
-            asset_files(&none, Path::new("/p"))
-        );
+        assert_eq!(files_of(&one), files_of(&none));
         assert!(params.is_empty());
         assert_eq!(step_timeout(Some(5), Some(9)).as_secs(), 5);
         assert_eq!(step_timeout(None, Some(9)).as_secs(), 9);
@@ -2796,7 +3535,10 @@ mod tests {
             std::fs::read_dir(&self.cache)
                 .map(|d| {
                     d.flatten()
-                        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                        .filter(|e| {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            !name.starts_with('.') && !name.ends_with(cache::DEPS_SUFFIX)
+                        })
                         .count()
                 })
                 .unwrap_or(0)
@@ -2838,7 +3580,7 @@ mod tests {
         /// The bytes asset `name` of `yaml` holds.
         fn asset(&self, yaml: &str, name: &str) -> Vec<u8> {
             let assets = parse(&graph(yaml), &self.graph).unwrap();
-            let files = asset_files(&assets, &self.root);
+            let files = files_under(&assets, &self.root);
             let (_, file) = assets
                 .iter()
                 .zip(&files)
@@ -2865,7 +3607,7 @@ mod tests {
         assert_eq!(b.entries(), 1);
         // The output removed: only the cache can give it back.
         let assets = parse(&graph(ONE), &b.graph).unwrap();
-        std::fs::remove_file(&asset_files(&assets, &b.root)[0]).unwrap();
+        std::fs::remove_file(&files_under(&assets, &b.root)[0]).unwrap();
         b.build(ONE, cache::Mode::Use).unwrap();
         assert_eq!(b.runs(), 1, "a hit runs no step");
         assert_eq!(b.asset(ONE, "a"), b"one\n");
@@ -2877,6 +3619,31 @@ mod tests {
         assert_eq!(b.runs(), 2, "other bytes miss");
         assert_eq!(b.asset(ONE, "a"), b"two\n");
         assert_eq!(b.entries(), 2);
+    }
+
+    /// A file a step reads that no key names (here a param's path) is part
+    /// of its entry through the runtime's depfile: unchanged it is a hit,
+    /// changed the step runs again.
+    #[test]
+    fn a_file_a_step_reads_by_a_params_path_misses_when_it_changes() {
+        // The runtime appends each file it opens, NUL-ended, to `--depfile`.
+        let b = Bench::new("cat \"$INPUT\"\ncat \"$P_with\"\nprintf '%s\\0' \"$P_with\" >> \"$4\"");
+        b.write("x.txt", "x\n");
+        b.write("z.txt", "z1\n");
+        let with = b.root.join("z.txt");
+        let g = format!(
+            "assets:\n  - {{ name: a, build: \"@copy\", from: ../x.txt, params: {{ with: \"{}\" }} }}\n",
+            with.display()
+        );
+        b.build(&g, cache::Mode::Use).unwrap();
+        assert_eq!(b.asset(&g, "a"), b"x\nz1\n");
+        b.build(&g, cache::Mode::Use).unwrap();
+        assert_eq!(b.runs(), 1, "unchanged: a hit");
+        b.write("z.txt", "z2\n");
+        b.build(&g, cache::Mode::Use).unwrap();
+        assert_eq!(b.runs(), 2, "the file the step read changed: it runs again");
+        assert_eq!(b.asset(&g, "a"), b"x\nz2\n");
+        assert_eq!(b.entries(), 1, "the entry is replaced, its key unchanged");
     }
 
     /// A step whose params name an earlier built asset is keyed by that
@@ -2932,7 +3699,7 @@ mod tests {
         assert!(e.contains("build step a exceeded 1 s"), "{e}");
         assert_eq!(slow.entries(), 0);
         let assets = parse(&graph(bounded), &slow.graph).unwrap();
-        assert!(!asset_files(&assets, &slow.root)[0].exists());
+        assert!(!files_under(&assets, &slow.root)[0].exists());
     }
 
     /// `verify` (what `fluxor ci` runs with) reruns every step and refuses
@@ -2956,7 +3723,7 @@ mod tests {
         assert_eq!(clock.runs(), 2);
         let assets = parse(&graph(ONE), &clock.graph).unwrap();
         assert!(
-            !asset_files(&assets, &clock.root)[0].exists(),
+            !files_under(&assets, &clock.root)[0].exists(),
             "a refused step leaves no asset"
         );
 

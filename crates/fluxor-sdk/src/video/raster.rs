@@ -37,6 +37,7 @@
 pub mod band;
 pub mod band_cache;
 pub mod coverage;
+pub mod filter;
 pub mod ingest;
 pub mod input;
 pub mod paint;

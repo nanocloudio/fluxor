@@ -121,6 +121,9 @@ struct BusInfo {
     /// with the bounce buffer lent on it.
     tx_ch: i32,
     rx_ch: i32,
+    /// The bus's raw claim, taken once in `module_new` and held for the
+    /// module's life; negative when the bus could not be claimed.
+    claim: i32,
     bounce: [u8; BOUNCE],
 }
 
@@ -150,7 +153,7 @@ use abi::platform::rp::spi_raw::{
     BUS_INFO as SPI_BUS_INFO, REG_WRITE as SPI_REG_WRITE, SET_ENABLE as SPI_SET_ENABLE,
 };
 
-unsafe fn spi_reg_write(sys: &SyscallTable, bus: u8, offset: u8, val: u32) {
+unsafe fn spi_reg_write(sys: &SyscallTable, claim: i32, offset: u8, val: u32) {
     let mut buf = [0u8; 5];
     let bp = buf.as_mut_ptr();
     *bp = offset;
@@ -159,22 +162,19 @@ unsafe fn spi_reg_write(sys: &SyscallTable, bus: u8, offset: u8, val: u32) {
     *bp.add(2) = v[1];
     *bp.add(3) = v[2];
     *bp.add(4) = v[3];
-    (sys.provider_call)(
-        dev_raw_claim(sys, abi::platform::rp::raw_claim::family::SPI, bus),
-        SPI_REG_WRITE,
-        bp,
-        5,
-        core::ptr::null_mut(),
-        0,
-    );
+    (sys.provider_call)(claim, SPI_REG_WRITE, bp, 5, core::ptr::null_mut(), 0);
 }
 
-/// The bus's DMA pacing; false when the bus cannot be claimed or the die
-/// lacks it.
+/// Claim `bus` into `info.claim` and read its DMA pacing; false when the
+/// bus cannot be claimed or the die lacks it.
 unsafe fn spi_bus_info(sys: &SyscallTable, bus: u8, info: &mut BusInfo) -> bool {
+    info.claim = dev_raw_claim(sys, abi::platform::rp::raw_claim::family::SPI, bus);
+    if info.claim < 0 {
+        return false;
+    }
     let mut buf = [0u8; 8];
     let rc = (sys.provider_call)(
-        dev_raw_claim(sys, abi::platform::rp::raw_claim::family::SPI, bus),
+        info.claim,
         SPI_BUS_INFO,
         buf.as_mut_ptr(),
         buf.len(),
@@ -190,10 +190,10 @@ unsafe fn spi_bus_info(sys: &SyscallTable, bus: u8, info: &mut BusInfo) -> bool 
     true
 }
 
-unsafe fn spi_set_enable(sys: &SyscallTable, bus: u8, enable: bool) {
+unsafe fn spi_set_enable(sys: &SyscallTable, claim: i32, enable: bool) {
     let mut buf = [if enable { 1u8 } else { 0u8 }];
     (sys.provider_call)(
-        dev_raw_claim(sys, abi::platform::rp::raw_claim::family::SPI, bus),
+        claim,
         SPI_SET_ENABLE,
         buf.as_mut_ptr(),
         1,
@@ -256,9 +256,9 @@ unsafe fn dma_busy(sys: &SyscallTable, ch: i32) -> bool {
 // SPI configuration
 // ============================================================================
 
-unsafe fn configure_bus(sys: &SyscallTable, bus: u8, freq_hz: u32, mode: u8) {
+unsafe fn configure_bus(sys: &SyscallTable, claim: i32, freq_hz: u32, mode: u8) {
     // Disable SPI while configuring
-    spi_set_enable(sys, bus, false);
+    spi_set_enable(sys, claim, false);
 
     // Clock: prescaler * (1 + SCR) = Fsys / freq
     // Prescaler must be even, 2..254. SCR is 0..255.
@@ -282,19 +282,19 @@ unsafe fn configure_bus(sys: &SyscallTable, bus: u8, freq_hz: u32, mode: u8) {
     }
 
     // SSPCPSR = prescaler (even, 2..254)
-    spi_reg_write(sys, bus, SSPCPSR, prescaler);
+    spi_reg_write(sys, claim, SSPCPSR, prescaler);
 
     // SSPCR0: SCR[15:8] | SPH[7] | SPO[6] | FRF=Motorola[5:4] | DSS=8bit[3:0]
     let cpol = ((mode >> 1) & 1) as u32;
     let cpha = (mode & 1) as u32;
     let cr0 = (scr << 8) | (cpha << 7) | (cpol << 6) | 0x07; // 8-bit, Motorola
-    spi_reg_write(sys, bus, SSPCR0, cr0);
+    spi_reg_write(sys, claim, SSPCR0, cr0);
 
     // Enable DMA (TX + RX)
-    spi_reg_write(sys, bus, SSPDMACR, 0x03);
+    spi_reg_write(sys, claim, SSPDMACR, 0x03);
 
     // SSPCR1: SSE=1 (enable), MS=0 (master)
-    spi_set_enable(sys, bus, true);
+    spi_set_enable(sys, claim, true);
 }
 
 // ============================================================================
@@ -392,7 +392,7 @@ unsafe fn start_transfer(s: &mut SpiState, handle_idx: usize) {
 
     // Configure bus for this handle's settings if changed
     if (*hp).freq_hz != bi.current_freq || (*hp).mode != bi.current_mode {
-        configure_bus(sys, bus_id, (*hp).freq_hz, (*hp).mode);
+        configure_bus(sys, bi.claim, (*hp).freq_hz, (*hp).mode);
         bi.current_freq = (*hp).freq_hz;
         bi.current_mode = (*hp).mode;
     }
@@ -832,6 +832,7 @@ pub unsafe extern "C" fn module_new(
             (*bi).busy = -1;
             (*bi).tx_ch = -1;
             (*bi).rx_ch = -1;
+            (*bi).claim = -1;
             if spi_bus_info(sys, bus, &mut *bi) {
                 (*bi).initialized = 1;
             }

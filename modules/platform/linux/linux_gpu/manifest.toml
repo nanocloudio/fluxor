@@ -85,4 +85,12 @@ default = 16384
 range = [64, 1048576]
 
 [observability]
-exempt = "the provider's facts are its outcome records — every rejection reason, fence disposition, transfer byte count and epoch change a consumer needs is already on the wire; a parallel metric stream would restate the contract"
+# The device's own counters (`fluxor_sdk::gpu::DeviceScalars::metrics`), in
+# that order — the same set every GPU provider reports. The provider process
+# answers the lane's `METRICS` ask with them, and the runtime emits them as
+# this instance's records.
+metrics = [
+  "admitted", "rejected", "completed", "failed", "cancelled", "device_losses",
+  "upload_bytes", "readback_bytes", "output_stalls", "stray_scanout_outcomes",
+  "resident_bytes",
+]

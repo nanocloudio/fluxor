@@ -385,7 +385,7 @@ pub fn ensure(
                     asm.display()
                 ))
                 .arg(src.join("src/lib.rs"));
-            let built = run_step(cmd, "rustc");
+            let built = run_step(cmd, "rustc", &dir.join(format!("{name}.log")), verbose);
             let _ = std::fs::remove_dir_all(&scratch);
             built.map_err(|e| Error::Module(format!("{name}: {e}")))?;
             if spec.linker.is_some() && c.pic == PicCheck::Whole {

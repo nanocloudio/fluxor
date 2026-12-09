@@ -8,7 +8,9 @@
 //! `update` and `sync`, the verbs that move pins, run the store's
 //! `fluxor/run/fluxor-<triple>:latest`,
 //! as does any launch outside a project or in one that pins no CLI for
-//! this host; `FLUXOR_PINNED_CLI=0` runs `:latest` inside a project too.
+//! this host. An applet launch (a link, or `fluxor exec <NAME>`) runs the
+//! CLI its installing project pins, from any directory.
+//! `FLUXOR_PINNED_CLI=0` runs `:latest` inside a project too.
 //! A pinned CLI missing from the store is an error, never a silent
 //! fallback to another surface.
 //!
@@ -36,9 +38,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use fluxor_launcher::{
-    cli_tree_root, digest_hex, executable_file, host_triple_from, pinned_cli, project_root,
-    runs_latest, store_root_from, subcommand, tree_cli_path, ENV_PINNED_CLI, ENV_PROJECT_ROOT,
-    ENV_TREE_CLI, ENV_TREE_CLI_HANDOFF,
+    applet_name, applet_project, applet_registry_path, cli_tree_root, digest_hex, executable_file,
+    host_triple_from, pinned_cli, project_root, runs_latest, store_root_from, subcommand,
+    tree_cli_path, ENV_PINNED_CLI, ENV_PROJECT_ROOT, ENV_TREE_CLI, ENV_TREE_CLI_HANDOFF,
 };
 
 const TRIPLE: &str = env!("FLUXOR_HOST_TRIPLE");
@@ -161,25 +163,40 @@ fn host_triple(root: &Path) -> String {
     std::process::exit(127);
 }
 
-/// The manifest digest of the CLI the working directory's project pins for
-/// this host, with the lock it came from: `None` outside a project, in one
-/// whose lock pins no CLI for this host, for `update` and `sync` ([`runs_latest`]), for
-/// an applet link, and with `FLUXOR_PINNED_CLI=0`.
+/// The manifest digest of the CLI a project pins for this host, with the
+/// lock it came from. The project is the working directory's, or for an
+/// applet launch ([`applet_name`]: a link, or `fluxor exec <NAME>`) the one
+/// the applet was installed from ([`applet_project`]), wherever it is
+/// launched: its launch composes for that project, so it runs on the
+/// surface that project pins. `None` with
+/// no such project, in one whose lock pins no CLI for this host, for
+/// `update` and `sync` ([`runs_latest`]), and with `FLUXOR_PINNED_CLI=0`.
 fn project_pin() -> Option<(PathBuf, String)> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let is_cli = args
-        .first()
-        .map(PathBuf::from)
-        .and_then(|p| p.file_stem().map(|s| s == "fluxor"))
-        .unwrap_or(true);
-    if !is_cli
-        || std::env::var_os(ENV_PINNED_CLI).is_some_and(|v| v == "0")
-        || runs_latest(subcommand(&args))
-    {
+    if std::env::var_os(ENV_PINNED_CLI).is_some_and(|v| v == "0") {
         return None;
     }
-    let cwd = std::env::current_dir().ok()?;
-    let root = project_root(&cwd, std::env::var_os(ENV_PROJECT_ROOT))?;
+    let applet = applet_name(&args);
+    // An applet the registry does not hold is one `exec` finds in the
+    // working directory's project, so that project's pin is the one.
+    let installed = applet.and_then(|name| {
+        let registry = applet_registry_path(
+            std::env::var_os("FLUXOR_APPLETS"),
+            std::env::var_os("XDG_DATA_HOME"),
+            std::env::var_os("HOME"),
+        );
+        applet_project(&std::fs::read_to_string(registry).ok()?, name.to_str()?)
+    });
+    let root = match installed {
+        Some(root) => root,
+        None => {
+            if runs_latest(subcommand(&args)) {
+                return None;
+            }
+            let cwd = std::env::current_dir().ok()?;
+            project_root(&cwd, std::env::var_os(ENV_PROJECT_ROOT))?
+        }
+    };
     let lock = root.join("fluxor.lock");
     let text = std::fs::read_to_string(&lock).ok()?;
     pinned_cli(&text, TRIPLE).map(|d| (lock, d))

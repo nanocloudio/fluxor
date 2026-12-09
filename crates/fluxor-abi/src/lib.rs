@@ -214,6 +214,10 @@ pub mod contracts {
     /// The region header every `VideoRaster` record carries, and the frame
     /// rules over a sequence of regions.
     pub mod video_raster;
+    /// A device-resident frame handed to a paced `display.scanout` sink
+    /// under an exporter-minted lease, and the sink's outcome for it. Shared
+    /// by the GPU contract (`OUT_SURFACE`) and the AV surface.
+    pub mod video_scanout;
     /// Platform-neutral isolated-workload surface (contract class `0x1A`).
     pub mod workload;
     pub mod input {

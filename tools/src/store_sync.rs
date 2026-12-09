@@ -1409,6 +1409,7 @@ fn build_member(name: &str, path: &Path, current_root: &Path) -> Result<()> {
             out_root: path.join("target/fluxor"),
             strict: false,
             verbose: false,
+            modules: Vec::new(),
         })?;
         if !report.ok() {
             return Err(Error::Config(format!(

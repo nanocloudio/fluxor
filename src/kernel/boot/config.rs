@@ -685,6 +685,7 @@ enum Refusal {
     },
     Graph(&'static str),
     Hardware(&'static str),
+    Assets,
 }
 
 impl core::fmt::Display for Refusal {
@@ -701,6 +702,10 @@ impl core::fmt::Display for Refusal {
                 max,
             } => write!(f, "{what}={count} exceeds {limit}={max}"),
             Self::Graph(why) => write!(f, "node graph: {why}"),
+            Self::Assets => write!(
+                f,
+                "an asset table (ASST) is a process host's, and this platform is not one"
+            ),
             Self::Hardware(why) => write!(f, "hardware section: {why}"),
         }
     }
@@ -787,6 +792,7 @@ fn fill(blob: &'static [u8], config: &mut Config) -> Result<(), Refusal> {
         )?;
     }
     check_hardware(&bc)?;
+    check_assets(&bc)?;
     crate::kernel::exec::scheduler::splice::check_boot(
         &composed,
         usize::from(graph.domain_count()),
@@ -875,6 +881,16 @@ fn fill(blob: &'static [u8], config: &mut Config) -> Result<(), Refusal> {
     CONFIG_PARAMS_BYTES.store(graph.params_bytes(), crate::arch::atomic::Ordering::Relaxed);
     CONFIG_BLOB_LEN.store(bc.total_len(), crate::arch::atomic::Ordering::Relaxed);
     Ok(())
+}
+
+/// The asset table: a process host opens each asset's file by name (the
+/// `fs` provider's `asset://<name>`); every other platform refuses a blob
+/// that carries one, its assets being programs of the image.
+fn check_assets(bc: &BootConfig<'_>) -> Result<(), Refusal> {
+    if cfg!(fluxor_process) || bc.assets().is_none() {
+        return Ok(());
+    }
+    Err(Refusal::Assets)
 }
 
 /// The platform's hardware section: a platform that declares one (RP) decodes

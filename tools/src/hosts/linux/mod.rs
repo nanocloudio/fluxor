@@ -7,6 +7,9 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+/// Where a Playwright Chromium revision directory holds its browser.
+pub const PLAYWRIGHT_CHROMIUM: Option<&str> = Some("chrome-linux/chrome");
+
 /// Deliver `signal` to the child spawned from `cmd` the moment this process
 /// dies (`PR_SET_PDEATHSIG`). Without it, a caller that kills (or
 /// `timeout`s) the CLI orphans the runtime, which then runs its scheduler

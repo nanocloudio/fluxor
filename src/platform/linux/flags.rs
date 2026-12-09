@@ -91,6 +91,10 @@ pub struct RuntimeFlags {
     pub provision: Option<PathBuf>,
     /// `--drain-ms`: how long a stop signal's drain waits.
     pub drain_ms: Option<u64>,
+    /// `--depfile`: where the runtime appends the absolute path of every
+    /// file its `fs` opens for reading, each ended by a NUL: what a build
+    /// step read, for the asset cache to key on (`depfile`).
+    pub depfile: Option<PathBuf>,
     /// `--proc-root`: the directory the node's commands run in.
     pub proc_root: Option<PathBuf>,
     /// `--proc-allow`: the commands the node may run, comma-separated.
@@ -198,6 +202,7 @@ Usage: fluxor-linux --image <node.img> [options] [-- <app args>]
       --provision <path>      The provisioning record the graph's provisioned
                               params resolve from
       --drain-ms <ms>         How long a stop signal's drain waits
+      --depfile <path>        Append each file `fs` opens for reading, NUL-ended
       --proc-root <dir>       The directory node commands run in
       --proc-allow <a,b,..>   The commands the node may run
       --proc-env <A,B,..>     The environment a node command inherits
@@ -271,6 +276,7 @@ pub fn parse(args: &[String]) -> Result<Option<RuntimeFlags>, String> {
             "--param-store" => f.param_store = Some(value(name)?.into()),
             "--provision" => f.provision = Some(value(name)?.into()),
             "--drain-ms" => f.drain_ms = Some(ms(value(name)?, name)?),
+            "--depfile" => f.depfile = Some(value(name)?.into()),
             "--proc-root" => f.proc_root = Some(value(name)?.into()),
             "--proc-allow" => f.proc_allow = list(&value(name)?),
             "--proc-env" => f.proc_env = Some(list(&value(name)?)),

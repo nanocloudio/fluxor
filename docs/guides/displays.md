@@ -53,8 +53,26 @@ module entry's `variant:` (`variant: full`), else it gets the default:
 
 | Variant | Draws | Memory beyond the plain driver |
 |---|---|---|
-| `panel` (default) | every `video_draw` operation that needs no buffer of the band: rectangles, borders, pixmaps, glyphs, paths and strokes, pictures, `TRANSFORM`, `ALPHA`, linear, radial and sweep gradients and patterns of up to 16 stops, `PALETTE`, dashed strokes and shadows | the PAINT slots, in the instance state |
-| `full` | all of that, and groups (`LAYER_BEGIN`/`LAYER_END`), masks and clip paths | `layer_depth` group buffers of 30,720 bytes, `mask_depth` mask buffers and `clip_paths` clip-path masks of 7,680 bytes each (one level is 16 rows of 480); the defaults (1, 1, 1) add 46,080 bytes of heap |
+| `panel` (default) | every `video_draw` operation that needs no buffer of the band: rectangles, borders, pixmaps, glyphs, paths and strokes, pictures, `TRANSFORM`, `ALPHA`, linear, radial and sweep gradients and patterns of up to 16 stops, `PALETTE`, dashed strokes, shadows and arc bands (`FILL_ARC_BAND`) | the PAINT slots, in the instance state |
+| `full` | all of that, groups (`LAYER_BEGIN`/`LAYER_END`), masks and clip paths, and filter groups (`FILTER`) once `filter_results` is above 0 | `layer_depth` group buffers of 30,720 bytes, `mask_depth` mask buffers and `clip_paths` clip-path masks of 7,680 bytes each (one level is 16 rows of 480); the defaults (1, 1, 1) add 46,080 bytes of heap; filters add `filter_bytes` |
+| `basic` | the operations of the first contract alone: rectangles, borders, pixmaps, glyphs, paths and strokes, pictures | none |
+
+Each `video_draw` operation past the first contract is a build feature of
+its own, and a build carries code for its features' operations alone, so
+a panel whose producer sends only first-contract records takes `basic`,
+the smallest image (on the RP2350 about 45 KB less than `panel`).
+`draw_raster` has the same three builds, its default `full`. Both `full`
+builds draw filter groups (`FILTER`) once `filter_results` is above 0 (a
+filter needs a `layer_depth`): a filter program reads up to
+`filter_reach` pixels past a band, so each group, mask and clip-path
+level then holds the band widened by `filter_reach` on every side, and
+`filter_bytes` pays for the widening, the 4,096-byte program and
+`filter_results + 2` images of the widened band. For `st7701s` the band
+is `band_rows × width`: at the defaults with a `filter_reach` of 16 that
+is 512 × 48, and one result slot needs 400,384 bytes of `filter_bytes`.
+In `draw_raster` the band is at most the rows of the widest stream
+`band_bytes` holds. An instance short of `filter_bytes` refuses to
+construct and names the bytes it needs.
 
 Each variant's manifest states exactly what it draws, so the composer
 refuses a producer that may send a group to the `panel` build. The `full`
@@ -139,42 +157,41 @@ Two things blank bands that the driver drew in time:
 ### Heavy frames
 
 What a frame costs depends on what it draws. Counted on a Cortex-M33 model
-for a 480 × 480 surface, drawing and conversion together, in instructions
-per surface pixel:
+for a 480 × 480 surface drawn in bands of 16 rows, drawing and conversion
+together, in instructions per surface pixel:
 
 | Frame | Instructions a pixel |
 |---|---|
-| Black, or one opaque background | 4.4 to 4.8 |
-| A background, a rounded rectangle and a line of glyphs | 6.6 |
-| 32 opaque rounded rectangles | 12.7 |
-| A translucent fill of the whole surface | 17.8 |
-| A background and 20 filled 48-pixel icons (path resources) | 20.7 |
-| A background and a filled disc across the surface (a path) | 22.9 |
-| A background and an 8-pixel stroke of that disc | 39.2 |
-| A background and the 20 icons stroked a pixel wide | 63.3 |
-| A background, 32 rounded rectangles, 32 borders and 400 glyphs | 30.6 |
-| 1,800 a8 glyphs | 32.7 |
-| A document of 721 records | 41.4 |
+| Black, or one opaque background | 7.7 to 8.2 |
+| A background, a rounded rectangle and a line of glyphs | 9.0 |
+| A translucent fill of the whole surface | 21.1 |
+| 32 opaque rounded rectangles | 22.2 |
+| A background and a filled disc across the surface (a path) | 28.6 |
+| A background and 20 filled 48-pixel icons (path resources) | 30.8 |
+| A background, 32 rounded rectangles, 32 borders and 400 glyphs | 42.6 |
+| A background and 1,800 a8 glyphs | 52.6 |
+| A background and an 8-pixel stroke of the disc | 101.6 |
+| A background and the 20 icons stroked a pixel wide | 308.4 |
 
-Paths cost by their edges more than by their area. On the same model,
-with the default `path_bytes`:
+Paths cost by their edges more than by their area, and a stroke costs
+more again: it covers the union of its outline, so where the pieces of
+its outline cross or lie on one another a pixel is covered once, and
+finding that is a sweep of every row the outline reaches. On the same
+model, with the default `path_bytes`, per pixel the path covers:
 
-| Path | Instructions |
+| Path | Instructions a covered pixel |
 |---|---|
-| A covered pixel of a large fill (the disc) | 25 (17 with a whole band of cells) |
-| A covered pixel of a 48-pixel filled icon | about 230 |
-| A covered pixel of a large stroke (the 8-pixel ring) | about 600 (390 with a whole band of cells) |
-| A covered pixel of a hairline-thin stroked icon | about 1,200 |
-| Flattening a 256-segment circle again for a band it crosses | about 29,000 |
-| Flattening a 48-pixel icon again for a band it crosses, and its edges | about 40,000 |
-| Stroking a 48-pixel icon's outline again for a band it crosses | about 150,000 |
+| A large fill (the disc) | 29 (19 with a whole band of cells) |
+| A 48-pixel filled icon | about 210 |
+| A large stroke (the 8-pixel ring) | about 1,650 (1,100 with a whole band of cells) |
+| A 48-pixel icon stroked a pixel wide | about 5,200 |
 
 A path is flattened again in every band, and every strip of `path_bytes`,
-it crosses; a curve whose control points all miss the strip is not.
-For a small icon that is about a quarter of what it costs; the rest is
-its edges, row by row. So on one core of the RP2350 a frame of 20 filled
-icons over a background, about 4.8 million instructions, draws at about
-20 refreshes a second, and the same icons stroked at about 7: give a
+it crosses; a curve whose control points all miss the strip is not. So on
+one core of the RP2350 a frame of 20 filled icons over a background,
+about 7.1 million instructions, draws at about 14 refreshes a second, and
+the same icons stroked, about 71 million, at about 1.4 (at one and a half
+cycles an instruction, below): give a
 picture of icons the band cache, which brings a refresh that shows it
 again back to a few instructions a pixel. A shape as wide as the panel
 draws faster with `path_bytes` holding a whole band (30,720 at 480
@@ -197,7 +214,7 @@ picture's first refresh is always drawn, and a stream that commits a frame
 every refresh keeps nothing and costs what it costs without a cache.
 
 On the same Cortex-M33 model, the 480 × 480 panel of cards and text above
-(30 instructions a pixel to draw) costs 3.9 a pixel from the cache, and
+(43 instructions a pixel to draw) costs 3.9 a pixel from the cache, and
 encoding it, once, 17.6. It keeps in 69,408 bytes of its 460,800 bytes of
 RGB565; its largest band takes 3,112 bytes. `cache_bytes` holds a table of
 four bytes a band and then the bands: one that does not hold a picture's
@@ -263,8 +280,14 @@ one `i32` a pixel of the rows a path is drawn through at a time. A path
 is drawn as many rows at a time as `path_bytes` holds at the columns it
 reaches, flattened again for each such strip, so the default's four rows
 of a full-width path, or 40 rows of a 48-pixel icon, cost nothing in
-memory whatever the path's size or its number of segments. `path_bytes`
-must hold one row of `width`.
+memory whatever the path's size or its number of segments. A stroke
+also keeps the outline segments that reach its strip, four `i32` each,
+beside the rows, so it covers their union: where its outline overlaps
+itself, at a sharp turn or where the path crosses itself, a pixel is
+covered once. It takes as many columns at a time as leave room for 32
+segments, which is as many as one row of it may meet; a row met by more
+adds their coverage. `path_bytes` must hold one row of `width` and 129
+cells (516 bytes).
 
 A frame larger than `frame_bytes`, more defined resource bytes than
 `resource_bytes`, or a record larger than `record_bytes` is a stream fault:

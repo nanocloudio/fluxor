@@ -129,7 +129,12 @@ impl<'m> Index<'m> {
 
     /// Index `frame` (one frame's records, FRAME first), drawn with
     /// `resources`. One walk over the records.
-    pub fn build<R: Resources>(&mut self, frame: &[u8], painter: &mut Painter<'_>, resources: &R) {
+    pub fn build<R: Resources, const OPS: u64>(
+        &mut self,
+        frame: &[u8],
+        painter: &mut Painter<'_, OPS>,
+        resources: &R,
+    ) {
         self.clear();
         let cap = self.entries.len().min(usize::from(u16::MAX));
         let mut open = [0u16; OPEN_GROUPS];
@@ -216,7 +221,14 @@ impl<'m> Index<'m> {
                             self.backdrop = damage.filter(|d| painter.covers(&record, *d));
                         }
                         let (first, end) = painter.rows_of(&record, resources).unwrap_or((0, 0));
-                        let own = row_pair(first, end);
+                        // Inside a filter group a record reaches every band
+                        // within the program's reach of its rows.
+                        let reach = i32::try_from(painter.filter_reach()).unwrap_or(i32::MAX);
+                        let own = if first < end {
+                            row_pair(first.saturating_sub(reach), end.saturating_add(reach))
+                        } else {
+                            (0, 0)
+                        };
                         rows = Some(own);
                         // Every open group reaches what this record does.
                         if own.0 < own.1 {
@@ -281,10 +293,10 @@ struct Walk {
 
 impl Walk {
     /// Take one record: whether the walk goes on.
-    fn take<R: Resources, S: Surfaces>(
+    fn take<R: Resources, S: Surfaces, const OPS: u64>(
         &mut self,
         record: &Record<'_>,
-        painter: &mut Painter<'_>,
+        painter: &mut Painter<'_, OPS>,
         band: &mut Band<'_>,
         resources: &R,
         surfaces: &S,
@@ -328,10 +340,10 @@ impl Walk {
 ///
 /// The walk stops at COMMIT, at the end of `frame`, or at a record that
 /// does not parse.
-pub fn replay<R: Resources, S: Surfaces>(
+pub fn replay<R: Resources, S: Surfaces, const OPS: u64>(
     frame: &[u8],
     index: &Index<'_>,
-    painter: &mut Painter<'_>,
+    painter: &mut Painter<'_, OPS>,
     band: &mut Band<'_>,
     resources: &R,
     surfaces: &S,
@@ -378,7 +390,7 @@ pub fn replay<R: Resources, S: Surfaces>(
 }
 
 /// Reset `painter` to `clip`; whether anything of it lies in `region`.
-fn begin(painter: &mut Painter<'_>, clip: PRect, region: PRect) -> bool {
+fn begin<const OPS: u64>(painter: &mut Painter<'_, OPS>, clip: PRect, region: PRect) -> bool {
     painter.begin(clip);
     intersect(clip, region).is_some()
 }
@@ -389,9 +401,9 @@ fn begin(painter: &mut Painter<'_>, clip: PRect, region: PRect) -> bool {
 /// surface. `None` when no record names one, or none reaches the surface.
 /// This is what a consumer repaints when one of those inputs commits a
 /// frame.
-pub fn surface_reach(
+pub fn surface_reach<const OPS: u64>(
     frame: &[u8],
-    painter: &mut Painter<'_>,
+    painter: &mut Painter<'_, OPS>,
     inputs: u32,
     width: u16,
     height: u16,

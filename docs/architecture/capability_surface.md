@@ -201,6 +201,7 @@ Source: `crates/fluxor-contracts/src/lib.rs`.
 | 40 | `TextEvents` | What a platform's text machinery did, for an application that draws its own text fields: text committed, a composition in progress, a deletion, a moved selection, each naming the accessibility node being edited; offsets count Unicode scalar values (`crates/fluxor-abi/src/contracts/input/text.rs`) |
 | 41 | `AccessibilityTree` | The tree an application that draws its own controls publishes so assistive technology can reach them: nodes with a role, states, bounds in surface pixels, name, value and description, in batches applied whole (`crates/fluxor-abi/src/contracts/accessibility.rs`) |
 | 42 | `AccessibilityActions` | What a platform mirror of that tree sends back, fixed 12-byte records: a press, a focus move, a value set by assistive technology, and a request for the whole tree |
+| 43 | `VideoScanoutOutcome` | What a `display.scanout` sink did with one `VideoScanout` frame, fixed 48-byte records back to the exporter: presented (queued, composited or displayed), stale, dropped or refused, the transfer mode used and the sink's current generation and extent (`crates/fluxor-abi/src/contracts/video_scanout.rs`) |
 
 Codec identity is deliberately not part of this table. Encoded surfaces are
 generic (`AudioEncoded` / `VideoEncoded`): a content type names a

@@ -10,7 +10,7 @@
 //! centre is at `64p + 32`.
 
 use super::round::{quantise, Euclid};
-use fluxor_abi::contracts::video_draw::{Radii, Rect};
+use fluxor_abi::contracts::video_draw::{ArcBand as ArcBandRecord, Radii, Rect};
 
 /// One pixel, in fx.
 pub const PIXEL: i64 = 64;
@@ -702,6 +702,199 @@ impl Shape {
     }
 }
 
+/// A FILL_ARC_BAND placed on the device: the reference of its coverage.
+///
+/// For a pixel centre at `p` from the centre, the band across the ring is
+/// `max(0, o + i − 64)`, `o` the outer ellipse's `corner` at `|p|` and `i`
+/// 64 less the inner one's (64 with no hole): two rounded-corner ramps
+/// meeting as the two sides of a thin rectangle do. Across the rays the
+/// ramp is `clamp(s + 32, 0, 64)`, `s` the centre's distance from the
+/// nearer ray, positive inside; a ray's direction is made `2^14` long,
+/// rounded, and the distance from it is `|u × p| >> 14` where `u · p > 0`
+/// and `|p|` otherwise. The coverage is the product as an area in 1/4096.
+#[derive(Clone, Copy)]
+pub struct ArcBand {
+    centre: [i64; 2],
+    inner: [i32; 2],
+    outer: [i32; 2],
+    /// The rays' directions as sent, for which side a point lies on.
+    from: [i64; 2],
+    to: [i64; 2],
+    /// The same, `2^14` long, for distances.
+    from_unit: [i64; 2],
+    to_unit: [i64; 2],
+    /// `to` turns less than half a turn from `from`.
+    convex: bool,
+    /// `to` is `from`'s direction: the whole ring.
+    whole: bool,
+    /// The box every pixel the band reaches lies in, fx: `x0, y0, x1, y1`.
+    bounds: [i64; 4],
+}
+
+/// The pixel holding `v` fx, within `i32`.
+fn pixel(v: i64) -> i32 {
+    (v >> 6).max(i64::from(i32::MIN)).min(i64::from(i32::MAX)) as i32
+}
+
+/// The unit a ray's direction is made long: 2^14.
+const ARC_UNIT: i64 = 1 << 14;
+
+/// `d` made `ARC_UNIT` long, each part rounded: `floor(d × 2^14 / |d| +
+/// 1/2)`, `|d|` rounded down.
+fn arc_unit(d: [i64; 2]) -> [i64; 2] {
+    let len = i64::from(isqrt((d[0] * d[0] + d[1] * d[1]) as u64)).max(1);
+    d.map(|v| (2 * v * ARC_UNIT + len).div_by(2 * len))
+}
+
+impl ArcBand {
+    /// `band` moved by `(tx, ty)`.
+    pub fn new(band: &ArcBandRecord, tx: i32, ty: i32) -> ArcBand {
+        let centre = [
+            i64::from(band.centre[0]) + i64::from(tx),
+            i64::from(band.centre[1]) + i64::from(ty),
+        ];
+        let from = band.from.map(i64::from);
+        let to = band.to.map(i64::from);
+        let cross = from[0] * to[1] - from[1] * to[0];
+        let dot = from[0] * to[0] + from[1] * to[1];
+        let mut a = ArcBand {
+            centre,
+            inner: band.inner,
+            outer: band.outer,
+            from,
+            to,
+            from_unit: arc_unit(from),
+            to_unit: arc_unit(to),
+            convex: cross > 0,
+            whole: cross == 0 && dot > 0,
+            bounds: [0; 4],
+        };
+        a.bounds = a.reach_box();
+        a
+    }
+
+    /// No pixel is covered: an outer radius of 0.
+    pub fn is_empty(&self) -> bool {
+        self.outer[0] <= 0 || self.outer[1] <= 0
+    }
+
+    /// Whether `p` lies between the rays, on them included.
+    fn between(&self, p: [i64; 2]) -> bool {
+        if self.whole {
+            return true;
+        }
+        let after_from = self.from[0] * p[1] - self.from[1] * p[0] >= 0;
+        let before_to = p[0] * self.to[1] - p[1] * self.to[0] >= 0;
+        if self.convex {
+            after_from && before_to
+        } else {
+            after_from || before_to
+        }
+    }
+
+    /// The box the band and its ramps reach: the sector of the circle as
+    /// wide as the outer ellipse (its centre, the rays' ends and the axis
+    /// points between them), within the ellipse's box, widened past the
+    /// ramps and the rays' rounding.
+    fn reach_box(&self) -> [i64; 4] {
+        let (rx, ry) = (i64::from(self.outer[0]), i64::from(self.outer[1]));
+        let r = rx.max(ry);
+        let margin = 96 + (r >> 13);
+        let mut b = [0i64, 0, 0, 0];
+        let mut take = |q: [i64; 2]| {
+            b[0] = b[0].min(q[0]);
+            b[1] = b[1].min(q[1]);
+            b[2] = b[2].max(q[0]);
+            b[3] = b[3].max(q[1]);
+        };
+        if !self.whole {
+            for u in [self.from_unit, self.to_unit] {
+                take([(u[0] * r) >> 14, (u[1] * r) >> 14]);
+            }
+        }
+        for q in [[r, 0], [0, r], [-r, 0], [0, -r]] {
+            if self.between(q) {
+                take(q);
+            }
+        }
+        let [cx, cy] = self.centre;
+        [
+            cx + (b[0].max(-rx)) - margin,
+            cy + (b[1].max(-ry)) - margin,
+            cx + (b[2].min(rx)) + margin,
+            cy + (b[3].min(ry)) + margin,
+        ]
+    }
+
+    /// The pixel rows the band can paint: `first..end`.
+    pub fn rows(&self) -> (i32, i32) {
+        if self.is_empty() {
+            return (0, 0);
+        }
+        (
+            pixel(self.bounds[1]),
+            pixel(self.bounds[3]).saturating_add(1),
+        )
+    }
+
+    /// The columns of any row the band can paint; none covered whole.
+    pub fn reach(&self) -> Reach {
+        if self.is_empty() {
+            return Reach::NONE;
+        }
+        let lo = pixel(self.bounds[0]);
+        let hi = pixel(self.bounds[2]).saturating_add(1);
+        Reach {
+            lo,
+            hi,
+            full_lo: lo,
+            full_hi: lo,
+        }
+    }
+
+    /// The coverage of pixel `(px, py)`: `0..=255`.
+    pub fn at(&self, px: i32, py: i32) -> u32 {
+        if self.is_empty() {
+            return 0;
+        }
+        let p = [
+            i64::from(px) * PIXEL + PIXEL / 2 - self.centre[0],
+            i64::from(py) * PIXEL + PIXEL / 2 - self.centre[1],
+        ];
+        let narrow = |v: i64| v.unsigned_abs().min(i32::MAX as u64) as i32;
+        let (ax, ay) = (narrow(p[0]), narrow(p[1]));
+        let outer = corner(self.outer[0], self.outer[1], ax, ay);
+        if outer == 0 {
+            return 0;
+        }
+        let inner = if self.inner[0] <= 0 || self.inner[1] <= 0 {
+            WHOLE
+        } else {
+            WHOLE - corner(self.inner[0], self.inner[1], ax, ay)
+        };
+        let ring = (outer + inner).saturating_sub(WHOLE);
+        if ring == 0 {
+            return 0;
+        }
+        let ramp = if self.whole {
+            WHOLE
+        } else {
+            let length = || i64::from(isqrt((p[0] * p[0] + p[1] * p[1]) as u64));
+            let from_ray = |u: [i64; 2]| {
+                if u[0] * p[0] + u[1] * p[1] > 0 {
+                    (u[0] * p[1] - u[1] * p[0]).abs() >> 14
+                } else {
+                    length()
+                }
+            };
+            let s = from_ray(self.from_unit).min(from_ray(self.to_unit));
+            let s = if self.between(p) { s } else { -s };
+            (s + 32).max(0).min(i64::from(WHOLE)) as u32
+        };
+        quantise(ring * ramp)
+    }
+}
+
 /// `Φ(x)`, the Gaussian's cumulative distribution, for `x = 0, 1/16, …, 4`
 /// in 1/65,536, then `T[65] = T[64] = 65536`: the table `shadow`
 /// interpolates. `T[64]` is pinned at 65,536 so the blur ends exactly 4σ
@@ -724,7 +917,7 @@ const _: () = assert!(SHADOW_STRIPS == 1 << 4);
 /// (both fx, `sigma > 0`): `u = (|z| << 12) / sigma` (1/256 of a table
 /// step, at most 2^14), `Φ = (T[u >> 8] (256 − f) + T[(u >> 8) + 1] f +
 /// 128) >> 8` with `f = u & 255`, and `65536 − Φ` for `z < 0`.
-fn cdf(z: i64, sigma: i64) -> i64 {
+pub(super) fn cdf(z: i64, sigma: i64) -> i64 {
     let u = ((z.unsigned_abs() << 12) / sigma.max(1) as u64).min(1 << 14) as usize;
     let (i, f) = (u >> 8, (u & 255) as u32);
     let phi = (GAUSS_CDF[i] * (256 - f) + GAUSS_CDF[(i + 1).min(65)] * f + 128) >> 8;
@@ -875,18 +1068,37 @@ pub fn shadow(s: &Shape, sigma: i32, px: i32, py: i32) -> u32 {
     if sigma <= 0 {
         return s.at(px, py);
     }
+    shadow_at(
+        s,
+        sigma,
+        i64::from(px) * PIXEL + PIXEL / 2,
+        i64::from(py) * PIXEL + PIXEL / 2,
+    )
+}
+
+/// [`shadow`]'s blurred coverage at the point `(xc, yc)`, fx, for a
+/// `sigma` above 0: the same evaluation read at any point rather than a
+/// pixel centre, which a shadow under a matrix maps each pixel centre to.
+/// A `sigma` of 0 or less answers whether the point lies inside the
+/// shape's box (255) or not (0).
+pub fn shadow_at(s: &Shape, sigma: i32, xc: i64, yc: i64) -> u32 {
     if s.is_empty() {
         return 0;
     }
-    let sigma = i64::from(sigma);
     let (x0, y0, x1, y1) = (
         i64::from(s.x0),
         i64::from(s.y0),
         i64::from(s.x1),
         i64::from(s.y1),
     );
-    let xc = i64::from(px) * PIXEL + PIXEL / 2;
-    let yc = i64::from(py) * PIXEL + PIXEL / 2;
+    if sigma <= 0 {
+        return if (x0..x1).contains(&xc) && (y0..y1).contains(&yc) {
+            255
+        } else {
+            0
+        };
+    }
+    let sigma = i64::from(sigma);
     let reach = 4 * sigma;
     if xc <= x0 - reach || xc >= x1 + reach || yc <= y0 - reach || yc >= y1 + reach {
         return 0;

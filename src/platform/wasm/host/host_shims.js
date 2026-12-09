@@ -4571,7 +4571,14 @@ registerProcessor('pcm-ring', PcmRing);
               console.error('[gpu] uncaptured:', e.error.message);
             };
             this.status = GPU_INIT_READY;
-            console.log('[gpu] device ready (shared by every GPU surface on the page)');
+            // The adapter's identity, software or not, for whoever compares
+            // this page's images with another provider's.
+            const ai = this.adapter.info || {};
+            const who = [ai.vendor, ai.architecture, ai.device, ai.description]
+              .filter((v) => v).join(' / ') || 'unnamed';
+            const fallback = !!(ai.isFallbackAdapter ?? this.adapter.isFallbackAdapter);
+            console.log('[gpu] device ready (shared by every GPU surface on the page): adapter '
+              + who + (fallback ? ' (fallback)' : ''));
           } catch (e) {
             console.error('[gpu] init failed:', e.message);
             this.status = ANSWER.IO_FAILED;
@@ -5269,6 +5276,12 @@ registerProcessor('pcm-ring', PcmRing);
     const svcPipelines = new Map(); // slot -> { pipeline | null, state, raster, stencilRef }
     const svcTickets = new Map();   // ticket -> { state, error }
     const svcReads = new Map();     // ticket -> { staging, span, lead, len, state, levels }
+    // Frames forwarded to the page's display sink, by lease ("lo:hi" of the
+    // video_scanout lease token): the resource slot and byte offset the
+    // lease stands for. Lodged by the provider when it forwards a frame and
+    // removed when the sink's outcome has come back, so a sink resolves a
+    // lease only while the provider is holding the storage for it.
+    const svcLeases = new Map();    // "lo:hi" -> { slot, offset }
     // 0 pending, 1 done, <0 failed — the same three answers everywhere here,
     // so a poller has one thing to understand.
     //
@@ -5491,6 +5504,7 @@ registerProcessor('pcm-ring', PcmRing);
       svcPipelines.clear();
       svcTickets.clear();
       svcReads.clear();
+      svcLeases.clear();
     }
 
     // A staging buffer that will never be read is released now rather than
@@ -6293,6 +6307,107 @@ registerProcessor('pcm-ring', PcmRing);
       // the provider watches this so a loss is reported rather than silently
       // producing work against objects that no longer exist.
       host_gpu_service_epoch: () => gpuService.epoch >>> 0,
+
+      // A forwarded frame's lease, lodged for the display sink to resolve.
+      host_gpu_service_lease: (lo, hi, slot, offset) => {
+        if (!gpuService.device) return ANSWER.NO_DEVICE;
+        svcLeases.set((lo >>> 0) + ':' + (hi >>> 0), { slot: slot >>> 0, offset: offset >>> 0 });
+        return 0;
+      },
+      host_gpu_service_lease_end: (lo, hi) => {
+        svcLeases.delete((lo >>> 0) + ':' + (hi >>> 0));
+        return 0;
+      },
+    };
+
+    // ── GPU-resident display sink (wasm_browser_present) ─────────────
+    //
+    // The `display.scanout` end of the presentation hand-off. A frame names a
+    // lease the provider lodged above; the frame's pixels are copied on the
+    // shared page device from the leased texture (or a row-aligned buffer)
+    // into the canvas's current texture. No pixel reaches CPU-visible memory:
+    // the transfer is `device_copy`, and completion means queued — the
+    // browser composites it at its next frame, which this cannot observe.
+    //
+    // The sink module owns generations; `host_present_epoch` counts what
+    // ends the endpoint's configuration (the page device lost or replaced),
+    // so the module can advance its generation when it changes.
+    const PRESENT_PRESENTED = 1, PRESENT_DROPPED = 3, PRESENT_REFUSED = 4;
+    let presentCanvas = null, presentCtx = null, presentDevice = null, presentFmt = null;
+    let presentEpoch = 0, presentHooked = false;
+    function presentConfigure(d, w, h, fmt) {
+      if (!presentHooked) {
+        presentHooked = true;
+        gpuService.onLost.push(() => { presentDevice = null; presentEpoch++; });
+      }
+      if (!presentCanvas) {
+        if (offscreenSurface) {
+          presentCanvas = offscreenSurface;
+        } else {
+          presentCanvas = document.createElement('canvas');
+          presentCanvas.style.maxWidth = '100%';
+          presentCanvas.style.height = 'auto';
+          if (canvasContainer) canvasContainer.insertBefore(presentCanvas, canvasContainer.firstChild || null);
+          else document.body.appendChild(presentCanvas);
+        }
+      }
+      if (presentCanvas.width !== w) presentCanvas.width = w;
+      if (presentCanvas.height !== h) presentCanvas.height = h;
+      if (!presentCtx) presentCtx = presentCanvas.getContext('webgpu');
+      if (!presentCtx) return false;
+      if (presentDevice !== d || presentFmt !== fmt) {
+        presentCtx.configure({
+          device: d, format: fmt, alphaMode: 'opaque',
+          usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+        });
+        presentDevice = d;
+        presentFmt = fmt;
+      }
+      return true;
+    }
+    const presentShim = {
+      // `framePtr` is one video_scanout frame record, already checked by the
+      // module against its generation and extent; `width` x `height` is the
+      // sink's extent. Answers PRESENTED, DROPPED (no lease, no device) or
+      // REFUSED (a format or source the canvas cannot take by a device copy).
+      host_present_frame: (framePtr, frameLen, width, height) => {
+        if (frameLen < 80) return PRESENT_REFUSED;
+        const b = cview(framePtr, frameLen);
+        const dv = new DataView(b.buffer, b.byteOffset, frameLen);
+        const key = (dv.getUint32(8, true) >>> 0) + ':' + (dv.getUint32(12, true) >>> 0);
+        const stride = dv.getUint32(36, true), format = dv.getUint32(40, true);
+        const d = gpuService.device;
+        const lease = svcLeases.get(key);
+        if (!d || !lease) return PRESENT_DROPPED;
+        const f = SVC_FORMATS[format];
+        // A canvas holds rgba8unorm or bgra8unorm, and a texture copy keeps
+        // its format: anything else would need a conversion pass this sink
+        // does not claim.
+        if (!f || (f[0] !== 'rgba8unorm' && f[0] !== 'bgra8unorm')) return PRESENT_REFUSED;
+        try {
+          if (!presentConfigure(d, width, height, f[0])) return PRESENT_DROPPED;
+          const dst = { texture: presentCtx.getCurrentTexture() };
+          const size = { width, height, depthOrArrayLayers: 1 };
+          const enc = d.createCommandEncoder();
+          const tex = svcTextures.get(lease.slot);
+          if (tex) {
+            if (tex.format !== f[0] || tex.width < width || tex.height < height) return PRESENT_REFUSED;
+            enc.copyTextureToTexture({ texture: tex.texture }, dst, size);
+          } else {
+            const buf = svcBuffers.get(lease.slot);
+            // WebGPU copies buffer rows at a 256-byte pitch.
+            if (!buf || stride % 256 !== 0) return PRESENT_REFUSED;
+            enc.copyBufferToTexture(
+              { buffer: buf, offset: lease.offset, bytesPerRow: stride, rowsPerImage: height }, dst, size);
+          }
+          d.queue.submit([enc.finish()]);
+          return PRESENT_PRESENTED;
+        } catch (e) {
+          console.error('[present]', e && e.message);
+          return PRESENT_DROPPED;
+        }
+      },
+      host_present_epoch: () => presentEpoch >>> 0,
     };
 
     // The host binding of each module the page carries, keyed by the module's
@@ -6325,6 +6440,7 @@ registerProcessor('pcm-ring', PcmRing);
         'host_image_decode_recv', 'host_image_decode_close']),
       'wasm_browser_gpu': webgpuShim,
       'wasm_browser_compute': gpuServiceShim,
+      'wasm_browser_present': presentShim,
     };
     function pick(shim, names) {
       const out = {};

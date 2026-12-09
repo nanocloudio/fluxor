@@ -1044,7 +1044,7 @@ fn write_colr_strike(
     let scale = picture_scale(ppem, font.units_per_em);
     let summary = c.pack.summary();
     let limits = vd::Limits {
-        ops: vd::OPS_ALL,
+        ops: vd::OPS_ALL & !vd::OP_FILTER,
         pixmap_formats: 0,
         glyph_formats: 0,
         max_width: u16::MAX,
@@ -1062,6 +1062,8 @@ fn write_colr_strike(
         mask_depth: 0,
         clip_paths: summary.clips,
         gradient_stops: summary.stops.max(1),
+        filter_reach: 0,
+        filter_results: 0,
     };
     let paint_bytes = Painter::paint_bytes(&limits);
     // Bytes a pixel of a band takes: its own four, four a group level, one

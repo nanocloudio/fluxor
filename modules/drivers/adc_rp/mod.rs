@@ -54,11 +54,14 @@ struct AdcState {
     ready_reported: u8,
     _pad: [u8; 1],
     step_count: u32,
+    /// The ADC's raw claim, taken once at the first open; negative until
+    /// then.
+    claim: i32,
 }
 
 use abi::platform::rp::adc_raw::{REG_READ as ADC_REG_READ, REG_WRITE as ADC_REG_WRITE};
 
-unsafe fn adc_reg_write(sys: &SyscallTable, offset: u8, val: u32) {
+unsafe fn adc_reg_write(sys: &SyscallTable, claim: i32, offset: u8, val: u32) {
     let mut buf = [0u8; 5];
     let bp = buf.as_mut_ptr();
     *bp = offset;
@@ -67,36 +70,22 @@ unsafe fn adc_reg_write(sys: &SyscallTable, offset: u8, val: u32) {
     *bp.add(2) = v[1];
     *bp.add(3) = v[2];
     *bp.add(4) = v[3];
-    (sys.provider_call)(
-        dev_raw_claim(sys, abi::platform::rp::raw_claim::family::ADC, 0),
-        ADC_REG_WRITE,
-        bp,
-        5,
-        core::ptr::null_mut(),
-        0,
-    );
+    (sys.provider_call)(claim, ADC_REG_WRITE, bp, 5, core::ptr::null_mut(), 0);
 }
 
-unsafe fn adc_reg_read(sys: &SyscallTable, offset: u8) -> u32 {
+unsafe fn adc_reg_read(sys: &SyscallTable, claim: i32, offset: u8) -> u32 {
     let mut buf = [0u8; 5];
     let bp = buf.as_mut_ptr();
     *bp = offset;
-    (sys.provider_call)(
-        dev_raw_claim(sys, abi::platform::rp::raw_claim::family::ADC, 0),
-        ADC_REG_READ,
-        bp,
-        5,
-        core::ptr::null_mut(),
-        0,
-    );
+    (sys.provider_call)(claim, ADC_REG_READ, bp, 5, core::ptr::null_mut(), 0);
     u32::from_le_bytes([*bp.add(1), *bp.add(2), *bp.add(3), *bp.add(4)])
 }
 
-unsafe fn adc_init(sys: &SyscallTable) {
+unsafe fn adc_init(sys: &SyscallTable, claim: i32) {
     // Enable ADC
-    adc_reg_write(sys, ADC_CS, CS_EN);
+    adc_reg_write(sys, claim, ADC_CS, CS_EN);
     // Disable FIFO
-    adc_reg_write(sys, ADC_FCS, 0);
+    adc_reg_write(sys, claim, ADC_FCS, 0);
 }
 
 const ADC_OPEN: u32 = abi::registry::adc::OPEN;
@@ -134,8 +123,15 @@ pub unsafe extern "C" fn adc_dispatch(
             }
 
             // Init ADC hardware on first open
+            // Claim and init the ADC on first open. Every claim mints a
+            // handle, so the state keeps this one for every later call.
             if s.initialized == 0 {
-                adc_init(sys);
+                let claim = dev_raw_claim(sys, abi::platform::rp::raw_claim::family::ADC, 0);
+                if claim < 0 {
+                    return claim;
+                }
+                s.claim = claim;
+                adc_init(sys, claim);
                 s.initialized = 1;
             }
 
@@ -143,7 +139,7 @@ pub unsafe extern "C" fn adc_dispatch(
             if ch < 4 {
                 let mut pin_buf = [26 + ch];
                 (sys.provider_call)(
-                    dev_raw_claim(sys, abi::platform::rp::raw_claim::family::ADC, 0),
+                    s.claim,
                     abi::platform::rp::adc_raw::PIN_INIT,
                     pin_buf.as_mut_ptr(),
                     1,
@@ -196,7 +192,7 @@ pub unsafe extern "C" fn adc_dispatch(
             let ch = (*s.handles.as_ptr().add(idx)).channel;
             // Select channel and start conversion
             let cs = CS_EN | CS_START_ONCE | ((ch as u32) << 12);
-            adc_reg_write(sys, ADC_CS, cs);
+            adc_reg_write(sys, s.claim, ADC_CS, cs);
             (*tp).active = 1;
             (*tp).result = 0;
             0
@@ -216,9 +212,9 @@ pub unsafe extern "C" fn adc_dispatch(
             }
 
             // Check if conversion is done
-            let cs = adc_reg_read(sys, ADC_CS);
+            let cs = adc_reg_read(sys, s.claim, ADC_CS);
             if (cs & CS_READY) != 0 {
-                (*tp).result = adc_reg_read(sys, ADC_RESULT) as i32 & 0xFFF;
+                (*tp).result = adc_reg_read(sys, s.claim, ADC_RESULT) as i32 & 0xFFF;
                 (*tp).active = 0;
                 (*tp).result
             } else {
@@ -262,6 +258,7 @@ pub unsafe extern "C" fn module_new(
         s.in_chan = in_chan;
         s.out_chan = out_chan;
         s.ctrl_chan = ctrl_chan;
+        s.claim = -1;
 
         let sys = &*s.syscalls;
         dev_log(sys, 3, b"[adc] ready".as_ptr(), 10);

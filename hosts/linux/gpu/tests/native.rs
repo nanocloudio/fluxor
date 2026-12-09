@@ -12,7 +12,11 @@
 //!
 //! A machine with no Vulkan adapter skips rather than fails. "No GPU here" is
 //! a fact about the machine; treating it as a defect would make the suite
-//! useless on every builder that lacks one.
+//! useless on every builder that lacks one. A run that names the adapter it
+//! expects, `FLUXOR_GPU_ADAPTER=<part of its name or driver>` (`fluxor ci`
+//! names Mesa's software rasteriser, `llvmpipe`, pinned by
+//! `VK_DRIVER_FILES`), skips nothing: an adapter that does not open, or is
+//! another, fails every test.
 //!
 //! Run with:
 //!   cargo test -p fluxor-provider-gpu --target aarch64-unknown-linux-gnu \
@@ -40,11 +44,19 @@ fn open() -> Option<Provider> {
     let one = ONE_DEVICE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let expected = std::env::var("FLUXOR_GPU_ADAPTER").ok();
     let mut p = GpuProvider::new(RESIDENT, STAGING);
     let mut sink = Vec::new();
     for _ in 0..2000 {
         p.step(&mut sink);
         if p.live() {
+            let (name, driver) = p.adapter().expect("a live provider names its adapter");
+            if let Some(want) = &expected {
+                assert!(
+                    name.contains(want.as_str()) || driver.contains(want.as_str()),
+                    "FLUXOR_GPU_ADAPTER={want}, but the adapter is {name} via {driver}"
+                );
+            }
             return Some(Provider {
                 inner: p,
                 out: Vec::new(),
@@ -53,9 +65,12 @@ fn open() -> Option<Provider> {
             });
         }
         if p.unavailable() {
-            return None;
+            break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if let Some(want) = expected {
+        panic!("FLUXOR_GPU_ADAPTER={want}, but no adapter opened");
     }
     None
 }
@@ -197,7 +212,9 @@ impl From<Outcome<'_>> for Rec {
                 bytes,
                 ..
             } => Self::Result(corr, offset, bytes.to_vec()),
-            Outcome::Surface { corr, .. } => Self::Surface(corr),
+            Outcome::Surface { corr, .. } | Outcome::SurfaceRetired { corr, .. } => {
+                Self::Surface(corr)
+            }
             Outcome::Catalogue { corr, .. } => Self::Catalogue(corr),
         }
     }
@@ -484,8 +501,9 @@ fn the_adapters_facts_are_read_off_the_adapter() {
     assert!(align.is_power_of_two() && align > 0);
     assert!(le::u32_at(&caps, CAPS_MAX_WORKGROUP_INVOCATIONS).unwrap() >= 64);
     assert!(le::u64_at(&caps, CAPS_MAX_RESIDENT_BYTES).unwrap() <= RESIDENT);
+    let (name, driver) = p.inner.adapter().unwrap();
     eprintln!(
-        "adapter facts: align {align} B, workgroup {}x{}x{}, {} bindings, f16 {}",
+        "adapter {name} via {driver}: align {align} B, workgroup {}x{}x{}, {} bindings, f16 {}",
         le::u32_at(&caps, CAPS_MAX_WORKGROUP_X).unwrap(),
         le::u32_at(&caps, CAPS_MAX_WORKGROUP_Y).unwrap(),
         le::u32_at(&caps, CAPS_MAX_WORKGROUP_Z).unwrap(),
@@ -3856,4 +3874,82 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         reason, REASON_BAD_HANDLE,
         "a released list cannot be executed"
     );
+}
+
+// ── The conformance script ──────────────────────────────────────────────
+//
+// The `gpu_conformance` module's script, run here against the native
+// provider exactly as the module runs it against the browser's: the same
+// requests, the same oracle, the same digest. The two digests side by side
+// are RFC §15.5's cross-provider image.
+
+#[path = "../../../../modules/fixtures/gpu_conformance/script.rs"]
+#[allow(dead_code, reason = "the module reads fields this suite does not")]
+mod conformance;
+
+#[test]
+fn the_conformance_script_draws_its_indirect_records_and_reads_back_only_the_target() {
+    let Some(mut p) = open() else {
+        eprintln!("skipping: no Vulkan adapter");
+        return;
+    };
+    let mut script = conformance::Script::new();
+    let mut request = vec![0u8; conformance::REQUEST_BYTES];
+    let mut held = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        match script.next(&mut request) {
+            conformance::Next::Send(n) => {
+                let mut fed = 0;
+                while fed < n {
+                    fed += p.inner.feed(&request[fed..n]);
+                    if fed < n {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the provider stopped taking commands: {:?}",
+                            script.verdict()
+                        );
+                        p.pump(4);
+                    }
+                }
+            }
+            conformance::Next::Wait => {}
+            conformance::Next::Done => break,
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the script stalled: {:?}",
+            script.verdict()
+        );
+        p.pump(1);
+        held.append(&mut p.out);
+        let mut used = 0;
+        while let Some((outcome, n)) = decode_outcome(&held[used..]).expect("decodes") {
+            script.apply(&outcome);
+            used += n;
+        }
+        held.drain(..used);
+    }
+    let v = script.verdict();
+    let (name, driver) = p.inner.adapter().expect("named");
+    let digest: String = v.digest.iter().map(|b| format!("{b:02x}")).collect();
+    eprintln!("conformance on {name} via {driver}: {v:?}\n  digest {digest}");
+    assert_eq!(v.fault, None, "a request was refused or failed");
+    assert_eq!(v.mismatches, 0, "pixels differ from the oracle");
+    assert!(
+        v.indexed && v.first_instance,
+        "the adapter advertises both: {v:?}"
+    );
+    assert_eq!(
+        v.mixed_mismatches,
+        Some(0),
+        "the general submission's image"
+    );
+    assert!(v.passed(), "{v:?}");
+    // The provider's own ledger agrees: the inputs and the indices went up,
+    // only the final targets came back. The geometry and the indirect
+    // records never crossed.
+    let metric = |id: usize| p.inner.metrics()[id].1;
+    assert_eq!(metric(6), v.expected_upload(), "upload_bytes");
+    assert_eq!(metric(7), v.read_back, "readback_bytes");
 }

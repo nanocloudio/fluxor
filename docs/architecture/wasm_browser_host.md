@@ -207,6 +207,12 @@ capability is one module with one extern block plus one binding.
 host_canvas_present(ptr, len, width: u32, height: u32, format: u32,
                     x: u32, y: u32, surface_w: u32, surface_h: u32, flags: u32)
 
+// GPU-resident present (wasm_browser_present, §4.4): one video_scanout frame
+// record, copied on the page device from the texture its lease names.
+// Answers a DISPOSITION_*: 1 presented, 3 dropped, 4 refused.
+host_present_frame(frame, frame_len, width: u32, height: u32) -> i32
+host_present_epoch() -> u32     // advances when the endpoint's configuration ends
+
 // Realtime audio sink (AudioWorklet ring).
 host_audio_play(ptr, len, sample_rate: u32, channels: u32)
 host_audio_ready() -> i32       // renderer can consume PCM now
@@ -351,7 +357,8 @@ Media, transport, and diagnostics:
 | `wasm_browser_canvas`   | `pixels` in (`VideoRaster`) | §4.2 |
 | `wasm_browser_image_codec` | `encoded` in (`OctetStream`) → `pixels` out (`VideoRaster`); `request_in` (`ExchangeRequest`) → `response_out` (`ExchangeResponse`) | §4.3 |
 | `wasm_browser_gpu`      | `commands` in (`OctetStream`); params `width`, `height` (default 800 × 600) | §4.4 |
-| `wasm_browser_compute`  | `commands` in (`GpuCommand`), `outcomes` out (`GpuOutcome`) | §4.4 |
+| `wasm_browser_compute`  | `commands` in (`GpuCommand`), `outcomes` out (`GpuOutcome`); optional `scanout` out (`VideoScanout`) and `scanout_outcomes` in (`VideoScanoutOutcome`) | §4.4 |
+| `wasm_browser_present`  | `frames` in (`VideoScanout`), `outcomes` out (`VideoScanoutOutcome`); params `width`, `height` | the GPU-resident display sink; §4.4 |
 | `wasm_browser_websocket`| `tx` in / `rx` out (`OctetStream`) | §4.5 |
 | `wasm_browser_ws`       | `open_in` in, `ws_in` in (`WsFrame`), `ws_out` out (`WsFrame`), `event_out` out | §4.5 |
 | `host_browser_fetch`    | `bytes` out (`OctetStream`) | §4.6 |
@@ -500,6 +507,18 @@ contract reset destroys it, every surface on the page sees the same
 loss: the contract provider reports it as a new epoch and opens a
 successor; the raster surface initialises again, and refuses commands
 naming pipelines, targets or buffers until the app sends them again.
+
+- **Present** (`wasm_browser_present`, `capabilities = ["video.scanout",
+  "display.scanout"]`, `transfer = "device_copy"`): the display sink of the
+  contract's presentation hand-off. When `wasm_browser_compute` has its
+  `scanout` ports wired to this sink, it advertises
+  `FEATURE_PRESENT_HANDOFF`. It forwards each export once its render has
+  completed, and lodges the frame's lease with the page device
+  (`host_gpu_service_lease`). The sink resolves the lease there and copies
+  the leased texture into its WebGPU canvas on the same device: no pixel
+  reaches CPU-visible memory, and completion means queued. Each frame gets
+  one outcome back. The provider then drops the lease and lets the storage
+  go. A device loss ends every lease and advances the sink's generation.
 
 The browser backend is WebGPU. The compute surface's contract is the
 same one the native (the host's GPU provider) and replay (`gpu_replay`)

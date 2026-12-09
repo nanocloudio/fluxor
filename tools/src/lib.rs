@@ -7,7 +7,7 @@
 
 #![allow(
     unsafe_code,
-    reason = "the agent's store lock is `flock` on a descriptor, and the tests set the process environment and zero provider state in place: calls std does not make safe"
+    reason = "the file lock (`file_lock`) is `flock` on a descriptor, and the tests set the process environment and zero provider state in place: calls std does not make safe"
 )]
 // The CLI prints subcommand output (`info`, `decode`, `inspect`, …)
 // to stdout and errors / progress to stderr.
@@ -34,8 +34,11 @@ pub mod capacity;
 pub mod ci_schema;
 pub mod compose;
 pub mod contract_claims;
+pub mod deflate;
 pub mod error;
+pub mod file_lock;
 pub mod genstore;
+pub mod gpu_browser;
 pub mod gpu_contract;
 pub mod gpu_pack;
 pub mod hash;

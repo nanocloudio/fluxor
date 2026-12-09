@@ -6,12 +6,16 @@
 //! | Value | Target | Read as |
 //! |---|---|---|
 //! | `program:<slot>` | a node image that carries programs | the instance's program in that slot: in place where the kernel answers an address, else through `PROGRAM_READ` |
-//! | `asset://<name>` | a wasm bundle | the `fs` contract |
-//! | a path | a process host | the `fs` contract |
+//! | `asset://<name>` | a wasm bundle, or a process host (the node image's asset table) | the `fs` contract |
+//! | a path | any target with `fs` | the `fs` contract |
 //!
 //! [`open`] tells them apart. A module that wants zero copy where the
 //! target offers it and correctness everywhere writes one branch for
 //! [`Asset::InPlace`] and one for streamed reads.
+//!
+//! A param its manifest marks `asset = "list"` takes a list asset
+//! (`${asset:<list>}`): the value of each asset of the list, joined by `,`,
+//! and empty for an empty list. [`each`] yields them, each for [`open`].
 
 use crate::*;
 use abi::kernel_abi::{answer, program as pg, PROGRAM_INFO, PROGRAM_READ};
@@ -72,6 +76,43 @@ pub fn slot(param: &[u8]) -> Option<u8> {
     match program_slot(param) {
         Some(Ok(slot)) => Some(slot),
         _ => None,
+    }
+}
+
+/// The asset values a list param holds: `value` split at each `,`, in
+/// order, empty pieces skipped, so an empty value yields none. No asset value
+/// holds a `,`: the build refuses one in a name or a path a list joins.
+pub fn each(value: &[u8]) -> Each<'_> {
+    Each { rest: value }
+}
+
+/// The asset values of a list param, from [`each`].
+#[derive(Clone, Debug)]
+pub struct Each<'p> {
+    rest: &'p [u8],
+}
+
+impl<'p> Iterator for Each<'p> {
+    type Item = &'p [u8];
+
+    fn next(&mut self) -> Option<&'p [u8]> {
+        loop {
+            if self.rest.is_empty() {
+                return None;
+            }
+            let mut end = 0;
+            while let Some(&b) = self.rest.get(end) {
+                if b == b',' {
+                    break;
+                }
+                end += 1;
+            }
+            let item = self.rest.get(..end).unwrap_or_default();
+            self.rest = self.rest.get(end + 1..).unwrap_or_default();
+            if !item.is_empty() {
+                return Some(item);
+            }
+        }
     }
 }
 

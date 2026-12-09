@@ -54,6 +54,9 @@ struct BusRings {
     tx_len: u16,
     rx_head: u16,
     rx_len: u16,
+    /// The bus's raw claim while any handle is open on it; negative
+    /// otherwise.
+    claim: i32,
 }
 
 #[repr(C)]
@@ -72,7 +75,7 @@ struct UartState {
 
 use abi::platform::rp::uart_raw::{REG_READ as UART_REG_READ, REG_WRITE as UART_REG_WRITE};
 
-unsafe fn uart_reg_write(sys: &SyscallTable, bus: u8, offset: u8, val: u32) {
+unsafe fn uart_reg_write(sys: &SyscallTable, claim: i32, offset: u8, val: u32) {
     let mut buf = [0u8; 5];
     let bp = buf.as_mut_ptr();
     *bp = offset;
@@ -81,34 +84,20 @@ unsafe fn uart_reg_write(sys: &SyscallTable, bus: u8, offset: u8, val: u32) {
     *bp.add(2) = v[1];
     *bp.add(3) = v[2];
     *bp.add(4) = v[3];
-    (sys.provider_call)(
-        dev_raw_claim(sys, abi::platform::rp::raw_claim::family::UART, bus),
-        UART_REG_WRITE,
-        bp,
-        5,
-        core::ptr::null_mut(),
-        0,
-    );
+    (sys.provider_call)(claim, UART_REG_WRITE, bp, 5, core::ptr::null_mut(), 0);
 }
 
-unsafe fn uart_reg_read(sys: &SyscallTable, bus: u8, offset: u8) -> u32 {
+unsafe fn uart_reg_read(sys: &SyscallTable, claim: i32, offset: u8) -> u32 {
     let mut buf = [0u8; 5];
     let bp = buf.as_mut_ptr();
     *bp = offset;
-    (sys.provider_call)(
-        dev_raw_claim(sys, abi::platform::rp::raw_claim::family::UART, bus),
-        UART_REG_READ,
-        bp,
-        5,
-        core::ptr::null_mut(),
-        0,
-    );
+    (sys.provider_call)(claim, UART_REG_READ, bp, 5, core::ptr::null_mut(), 0);
     u32::from_le_bytes([*bp.add(1), *bp.add(2), *bp.add(3), *bp.add(4)])
 }
 
-unsafe fn configure_uart(sys: &SyscallTable, bus: u8, baud: u32) {
+unsafe fn configure_uart(sys: &SyscallTable, claim: i32, baud: u32) {
     // Disable UART
-    uart_reg_write(sys, bus, UARTCR, 0);
+    uart_reg_write(sys, claim, UARTCR, 0);
 
     // Baud rate: IBRD = Fsys / (16 * baud), FBRD = fractional * 64
     // Use shift-based division to avoid panic_const_div_by_zero in PIC
@@ -128,18 +117,18 @@ unsafe fn configure_uart(sys: &SyscallTable, bus: u8, baud: u32) {
         frac_rem -= divisor;
         fbrd += 1;
     }
-    uart_reg_write(sys, bus, UARTIBRD, ibrd);
-    uart_reg_write(sys, bus, UARTFBRD, fbrd);
+    uart_reg_write(sys, claim, UARTIBRD, ibrd);
+    uart_reg_write(sys, claim, UARTFBRD, fbrd);
 
     // 8N1 + FIFO enable
-    uart_reg_write(sys, bus, UARTLCR_H, (0x3 << 5) | (1 << 4)); // WLEN=8, FEN=1
+    uart_reg_write(sys, claim, UARTLCR_H, (0x3 << 5) | (1 << 4)); // WLEN=8, FEN=1
 
     // Disable interrupts and DMA
-    uart_reg_write(sys, bus, UARTIMSC, 0);
-    uart_reg_write(sys, bus, UARTDMACR, 0);
+    uart_reg_write(sys, claim, UARTIMSC, 0);
+    uart_reg_write(sys, claim, UARTDMACR, 0);
 
     // Enable UART + TX + RX
-    uart_reg_write(sys, bus, UARTCR, 0x301); // UARTEN + TXE + RXE
+    uart_reg_write(sys, claim, UARTCR, 0x301); // UARTEN + TXE + RXE
 }
 
 /// Whether any open handle names `bus`.
@@ -151,22 +140,23 @@ fn bus_open(s: &UartState, bus: u8) -> bool {
 unsafe fn pump_bus(s: &mut UartState, bus: u8) {
     let sys = &*s.syscalls;
     let r = &mut s.buses[bus as usize];
+    let claim = r.claim;
     let mut n = 0usize;
     while n < BURST && r.tx_len > 0 {
-        if uart_reg_read(sys, bus, UARTFR) & FR_TXFF != 0 {
+        if uart_reg_read(sys, claim, UARTFR) & FR_TXFF != 0 {
             break;
         }
-        uart_reg_write(sys, bus, UARTDR, r.tx[r.tx_head as usize] as u32);
+        uart_reg_write(sys, claim, UARTDR, r.tx[r.tx_head as usize] as u32);
         r.tx_head = ((r.tx_head as usize + 1) % RING) as u16;
         r.tx_len -= 1;
         n += 1;
     }
     n = 0;
     while n < BURST && (r.rx_len as usize) < RING {
-        if uart_reg_read(sys, bus, UARTFR) & FR_RXFE != 0 {
+        if uart_reg_read(sys, claim, UARTFR) & FR_RXFE != 0 {
             break;
         }
-        let byte = uart_reg_read(sys, bus, UARTDR) as u8;
+        let byte = uart_reg_read(sys, claim, UARTDR) as u8;
         let at = (r.rx_head as usize + r.rx_len as usize) % RING;
         r.rx[at] = byte;
         r.rx_len += 1;
@@ -242,19 +232,27 @@ pub unsafe extern "C" fn module_provider_dispatch(
         if bus as usize >= MAX_BUSES {
             return answer::INVALID;
         }
-        let mut i = 0usize;
-        while i < MAX_HANDLES {
-            let idx = (s.next_handle as usize + i) % MAX_HANDLES;
-            let hp = &mut s.handles[idx];
-            if hp.in_use == 0 {
-                hp.in_use = 1;
-                hp.bus_id = bus;
-                s.next_handle = ((idx + 1) % MAX_HANDLES) as u8;
-                return idx as i32;
+        let Some(idx) = (0..MAX_HANDLES)
+            .map(|i| (s.next_handle as usize + i) % MAX_HANDLES)
+            .find(|&idx| s.handles[idx].in_use == 0)
+        else {
+            return answer::BUSY;
+        };
+        // The first handle on a bus claims it. Every claim mints a kernel
+        // handle, so the bus keeps this one until its last handle closes.
+        if !bus_open(s, bus) {
+            let sys = &*s.syscalls;
+            let claim = dev_raw_claim(sys, abi::platform::rp::raw_claim::family::UART, bus);
+            if claim < 0 {
+                return claim;
             }
-            i += 1;
+            s.buses[bus as usize].claim = claim;
         }
-        return answer::BUSY;
+        let hp = &mut s.handles[idx];
+        hp.in_use = 1;
+        hp.bus_id = bus;
+        s.next_handle = ((idx + 1) % MAX_HANDLES) as u8;
+        return idx as i32;
     }
 
     if handle < 0 {
@@ -269,6 +267,11 @@ pub unsafe extern "C" fn module_provider_dispatch(
     match opcode {
         UART_CLOSE => {
             s.handles[idx].in_use = 0;
+            if !bus_open(s, bus) {
+                let r = &mut s.buses[bus as usize];
+                ((*s.syscalls).provider_close)(r.claim);
+                r.claim = -1;
+            }
             0
         }
         // `uart::io`: the bytes are `data`, an `arg` is a call on another
@@ -301,7 +304,7 @@ pub unsafe extern "C" fn module_provider_dispatch(
             };
             let baud = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
             let sys = &*s.syscalls;
-            configure_uart(sys, bus, baud);
+            configure_uart(sys, s.buses[bus as usize].claim, baud);
             0
         }
         _ => answer::UNKNOWN_OP,
@@ -341,6 +344,9 @@ pub unsafe extern "C" fn module_new(
         s.in_chan = in_chan;
         s.out_chan = out_chan;
         s.ctrl_chan = ctrl_chan;
+        for r in s.buses.iter_mut() {
+            r.claim = -1;
+        }
 
         let sys = &*s.syscalls;
         dev_log(sys, 3, b"[uart] ready".as_ptr(), 11);

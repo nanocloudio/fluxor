@@ -691,6 +691,9 @@ match asset::open(sys, value)? {
 }
 ```
 
+A param marked `asset = "list"` takes a list asset, its assets' values
+joined by `,`; `asset::each(value)` yields each for `open`.
+
 `InPlace` bytes live as long as the node image, which outlives every
 module of it. `open` answers the kernel's `NOT_FOUND` when the slot the value
 names holds no program, on which a module refuses to construct.

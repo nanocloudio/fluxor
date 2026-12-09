@@ -9,6 +9,10 @@
 //! the module and nothing else of it.
 #![cfg(feature = "host-linux")]
 
+/// The node image's asset table, which `fs` opens `asset://<name>` by.
+pub mod assets;
+/// The files a run read, for a build step's depfile (`--depfile`).
+mod depfile;
 /// The command line, the boot sequence and the step loop.
 mod entry;
 mod spawner;

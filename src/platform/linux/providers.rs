@@ -240,7 +240,9 @@ fn two_paths(bytes: &[u8]) -> Option<([u8; 256], usize, [u8; 256], usize)> {
 ///     interior NUL byte (interior NULs let an attacker submit
 ///     `evil\0../etc/passwd` and have libc see `evil` while a
 ///     downstream policy check saw the longer string),
-///   - `TOO_BIG` if the path length exceeds `LINUX_FS_PATH_MAX`.
+///   - `TOO_BIG` if the path length exceeds `LINUX_FS_PATH_MAX`,
+///   - `INVALID` for an asset (`asset://<name>`), which only `OPEN` and
+///     `OPENDIR` take.
 ///
 /// Centralised so OPEN, OPEN_CREATE, and OPENDIR get identical path
 /// validation. Per-arm length handling is how one of them ends up
@@ -265,6 +267,11 @@ fn validate_fs_path(bytes: &[u8], out: &mut [u8; 256]) -> Result<usize, i32> {
             return Err(answer::INVALID);
         }
         i += 1;
+    }
+    // An asset is only read (`OPEN` and `OPENDIR` resolve it first); every
+    // other path operation on one is refused, never read as a relative path.
+    if bytes.starts_with(super::assets::SCHEME) {
+        return Err(answer::INVALID);
     }
     out[..arg_len].copy_from_slice(bytes);
     out[arg_len] = 0;
@@ -406,6 +413,25 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
                 return answer::NO_MEMORY;
             }
 
+            // An asset (`asset://<name>[/<rest>]`) is the file the node
+            // image's table names, opened read-only: an input of the graph.
+            if let Some(path) = super::assets::host_path(arg) {
+                let path = match path {
+                    Ok(p) => p,
+                    Err(e) => return e,
+                };
+                let fd_raw = libc::open(
+                    path.as_ptr() as *const libc::c_char,
+                    libc::O_RDONLY | libc::O_CLOEXEC,
+                    0,
+                );
+                if fd_raw < 0 {
+                    return fluxor_host_lane::answer::last_answer();
+                }
+                super::depfile::record(&path[..path.len() - 1]);
+                return claim_file_slot(fd_raw, owner);
+            }
+
             let mut path_buf = [0u8; 256];
             if let Err(e) = validate_fs_path(arg, &mut path_buf) {
                 return e;
@@ -436,10 +462,12 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
                     // must not initialise a new world after a failed existing-file read.
                     return fluxor_host_lane::answer::last_answer();
                 }
+                super::depfile::record(arg);
                 // FS handles carry their contract in the tag; the
                 // vtable wrapper strips it on re-entry.
                 return claim_file_slot(fd_raw, owner);
             }
+            super::depfile::record(arg);
             claim_file_slot(fd_raw, owner)
         }
         dev_fs::OPEN_CREATE => {
@@ -816,14 +844,23 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             }
         }
         dev_fs::OPENDIR => {
+            // An asset that is a directory lists as its host directory.
+            let asset = match super::assets::host_path(arg) {
+                Some(Ok(p)) => Some(p),
+                Some(Err(e)) => return e,
+                None => None,
+            };
             let mut path_buf = [0u8; 256];
-            if let Err(e) = validate_fs_path(arg, &mut path_buf) {
-                return e;
+            if asset.is_none() {
+                if let Err(e) = validate_fs_path(arg, &mut path_buf) {
+                    return e;
+                }
             }
             if !slot_free() {
                 return answer::NO_MEMORY;
             }
-            let dir = libc::opendir(path_buf.as_ptr() as *const libc::c_char);
+            let path = asset.as_deref().unwrap_or(&path_buf);
+            let dir = libc::opendir(path.as_ptr() as *const libc::c_char);
             if dir.is_null() {
                 return answer::NO_DEVICE;
             }

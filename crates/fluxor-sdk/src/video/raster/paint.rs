@@ -37,9 +37,14 @@ use super::band::{
     sampled, sampled_pair, solid, solid_alpha, solid_pair, solid_pair_alpha, Band, BAND_BPP,
     GROUP_BPP,
 };
-use super::coverage::{join, shadow, Reach, Shape, NEAR_PIXELS, PIXEL, WHOLE};
+use super::coverage::{
+    isqrt, join, shadow, shadow_at, ArcBand, Reach, Shape, NEAR_PIXELS, PIXEL, WHOLE,
+};
+use super::filter::{self, Area};
 use super::path::dash::{Dasher, Pattern};
-use super::path::{coverage, flatten, flatten_dashed, Cells, Fill, Pen, Place, Stroke};
+use super::path::{
+    coverage, flatten, flatten_dashed, union, Cells, EdgeList, Edges, Fill, Pen, Place, Stroke,
+};
 use super::replay::intersect;
 use super::round::{div255, Euclid};
 use super::shade::{Inverse, Sample, Shader};
@@ -51,12 +56,15 @@ use fluxor_abi::contracts::picture_pack::{
     PAINT_CURRENT, PAINT_CURRENT_ALPHA, PAINT_LINEAR, PAINT_PALETTE, PAINT_RADIAL, PAINT_SOLID,
     PAINT_SWEEP,
 };
+use fluxor_abi::contracts::video_draw::filter::{Program, PROGRAM_MAX};
 use fluxor_abi::contracts::video_draw::path::{self as vpath, Command, Path};
 use fluxor_abi::contracts::video_draw::{
     compose, parse_paint, picture_transform, put_paint, Colour, Dashed, Geometry, Glyphs, Limits,
-    PRect, Paint, Radii, Record, Rect, Transform, FILTER_BILINEAR, FILTER_NEAREST, LAYER_GROUP,
-    LAYER_MASK_LUMINANCE, OP_CLIP_PATH, OP_GRADIENT_LINEAR, OP_GRADIENT_RADIAL, OP_GRADIENT_SWEEP,
-    OP_LAYER, OP_MASK, OP_PATTERN, PAINT_FIXED, PAINT_STOP, RULE_EVENODD,
+    PRect, Paint, Radii, Record, Rect, Transform, AREA_SAMPLES_MAX, FILTER_AREA, FILTER_NEAREST,
+    LAYER_FILTER, LAYER_GROUP, LAYER_MASK_LUMINANCE, OPS_ALL, OP_ALPHA, OP_ARC_BAND, OP_CLIP_PATH,
+    OP_DASH, OP_FILTER, OP_FILTER_AREA, OP_GRADIENT_LINEAR, OP_GRADIENT_RADIAL, OP_GRADIENT_SWEEP,
+    OP_LAYER, OP_MASK, OP_PALETTE, OP_PATTERN, OP_SHADOW, OP_TRANSFORM, PAINT_FIXED, PAINT_STOP,
+    RULE_EVENODD, SHADOW_AA_SIGMA, STROKE_ROW_SEGMENTS,
 };
 
 pub use super::shade::{conical_t, linear_t, sweep_t};
@@ -121,8 +129,8 @@ impl Saved {
     };
 }
 
-/// The memory a painter lacks for an operation its consumer's `Limits`
-/// admit (`Painter::admit`): what the consumer refuses construction with.
+/// What a painter lacks for an operation its consumer's `Limits` admit
+/// (`Painter::admit`): what the consumer refuses construction with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Short {
     /// The SAVE stack holds fewer than `max_depth` levels, plus
@@ -131,6 +139,8 @@ pub enum Short {
     Stack,
     /// The rounded-clip list holds fewer than `max_depth`.
     Clips,
+    /// The `Limits` admit an operation the painter's `OPS` leave out.
+    Ops,
     /// Paint slots for fewer than every level (a gradient or pattern op):
     /// `Painter::paint_bytes`.
     Paints,
@@ -143,6 +153,10 @@ pub enum Short {
     /// Clip-path masks for fewer than `clip_paths` of the band (the
     /// `clip_path` op): `Painter::clip_path_bytes`.
     ClipPaths,
+    /// Filter memory short of a program and `filter_results` and two more
+    /// images of the widened band (the `filter` op):
+    /// `Painter::filter_bytes`.
+    Filters,
 }
 
 /// The paint state and the operations that draw through it.
@@ -154,15 +168,24 @@ pub enum Short {
 ///
 /// Paths are drawn through a strip of cells, one `i32` a pixel, that
 /// `with_paths` lends: as many rows at a time as fit at the columns a path
-/// reaches. A painter lent no cells, or fewer than one row of a path,
-/// draws no path. The paint state's PAINT records live in the slots
+/// reaches. A painter lent fewer than one row of a fill draws no fill, and
+/// one lent fewer than `Painter::STROKE_CELLS` draws no stroke; a consumer
+/// lends at least both. The paint state's PAINT records live in the slots
 /// `with_paints` lends (one a level), groups draw into the buffers
 /// `with_layers` lends (`Band::group_bytes` of the band a level), masks
 /// into those `with_masks` lends and clip paths into those
-/// `with_clip_paths` lends (a byte a band pixel each). `admit` checks the
+/// `with_clip_paths` lends (a byte a band pixel each); filter programs run
+/// in the images `with_filters` lends. With `filter` admitted, every one of
+/// these band-sized buffers is the band widened by `filter_reach` on each
+/// side, which a filter group draws over. `admit` checks the
 /// whole against the consumer's `Limits` and band once, at construction;
 /// a band drawn must then be no larger than the one admitted.
-pub struct Painter<'s> {
+///
+/// `OPS` is the operations the painter draws (`OP_*` bits), every one by
+/// default. A consumer that admits fewer names them (`Painter::admitting`)
+/// and carries no code for the rest: an operation outside `OPS` is not
+/// drawn, and `admit` refuses `Limits` that admit one.
+pub struct Painter<'s, const OPS: u64 = OPS_ALL> {
     stack: &'s mut [Saved],
     clips: &'s mut [Shape],
     cells: &'s mut [i32],
@@ -197,8 +220,17 @@ pub struct Painter<'s> {
     /// Groups open.
     groups: usize,
     /// The output band's region: what the group buffers and clip-path
-    /// masks are laid out over.
+    /// masks are laid out over; while a filter group is open, the band
+    /// widened by its program's reach.
     region: PRect,
+    /// The last FILTER's program (its first `filter::PROGRAM_MAX` bytes),
+    /// then the filter images: result slots and two temporaries.
+    filters: &'s mut [u8],
+    program_len: u16,
+    /// The open filter group's reach; 0 with none open.
+    open_reach: u16,
+    /// The band's own region while a filter group draws over it widened.
+    narrow: Option<PRect>,
 }
 
 /// Where a pixel's colour comes from.
@@ -206,22 +238,22 @@ pub struct Painter<'s> {
     clippy::large_enum_variant,
     reason = "one value a draw, on the stack; the SDK has no allocator to box the shader's stop table"
 )]
-enum Source<'r> {
+enum Source<'r, const OPS: u64> {
     /// A colour whose alpha already carries the state's alpha.
     Solid(Colour),
     /// The state's paint; `alpha` the record's alpha byte.
     Paint {
-        shader: Shader<'r>,
+        shader: Shader<'r, OPS>,
         alpha: u32,
         state_alpha: u32,
     },
     /// A pixmap or surface sampled through the inverse of the matrix.
-    Sampled(Sampler<'r>),
+    Sampled(Sampler<'r, OPS>),
 }
 
 /// A PIXMAP or SURFACE under a general matrix: each pixel's centre taken
 /// back to current coordinates and sampled by the PIXMAP rule.
-struct Sampler<'r> {
+struct Sampler<'r, const OPS: u64> {
     texels: Texels<'r>,
     inverse: Inverse,
     filter: u8,
@@ -233,13 +265,63 @@ struct Sampler<'r> {
     /// `dst` in current coordinates, fx.
     dst: [i64; 4],
     state_alpha: u32,
+    /// FILTER_AREA's samples a pixel along each axis; 1 for one sample.
+    k: u32,
+}
+
+/// FILTER_AREA's samples along an axis whose pixel spans `num / den`
+/// texels: the span rounded up, within `1..=AREA_SAMPLES_MAX`.
+fn area_k(num: i64, den: i64) -> u32 {
+    let k = num
+        .checked_add(den - 1)
+        .and_then(|n| n.checked_div(den))
+        .unwrap_or(1);
+    k.max(1).min(i64::from(AREA_SAMPLES_MAX)) as u32
+}
+
+/// The device offset, fx, of FILTER_AREA's sample `i` of `k` within a pixel:
+/// `((2i + 1) × 64 + k) / 2k`.
+fn area_offset(i: u32, k: u32) -> i64 {
+    (i64::from(2 * i + 1) * PIXEL + i64::from(k))
+        .checked_div(i64::from(2 * k))
+        .unwrap_or(PIXEL / 2)
+}
+
+/// The mean, per channel, of `n` samples summed into `sum`: `(sum + n / 2)
+/// / n`.
+fn mean(sum: [u32; 4], n: u32) -> [u32; 4] {
+    sum.map(|c| (c + n / 2).checked_div(n).unwrap_or(c))
+}
+
+/// The outline of `path`'s stroke by `pen` into `edges`, dashed by
+/// `pattern` when `OPS` admit dashes, leaving out what lies outside the
+/// rows `culled` (fx).
+fn outline<E: Edges, const OPS: u64>(
+    path: &Path<'_>,
+    place: &Place,
+    culled: (i32, i32),
+    pen: &Pen,
+    pattern: Option<Pattern<'_>>,
+    edges: &mut E,
+) {
+    let mut stroke = Stroke::new(edges, pen, culled);
+    match pattern {
+        // A dashed stroke measures its pattern along the full flattening,
+        // so every strip cuts the same dashes; the stroker still leaves out
+        // what is outside the strip.
+        Some(pattern) if OPS & OP_DASH != 0 => {
+            let mut dasher = Dasher::new(&mut stroke, *place, pattern, u32::MAX);
+            flatten_dashed(path, place, &mut dasher);
+        }
+        _ => flatten(path, place, culled, &mut stroke),
+    }
 }
 
 /// What a path record, or one layer of a picture, asks of the painter.
-struct PathPaint<'r> {
+struct PathPaint<'r, const OPS: u64> {
     path: Path<'r>,
     transform: &'r Transform,
-    source: &'r Source<'r>,
+    source: &'r Source<'r, OPS>,
     /// `None` for a fill; a stroke's width, join, cap and miter limit.
     stroke: Option<(i32, u8, u8, u16)>,
     evenodd: bool,
@@ -321,24 +403,45 @@ fn filtered(texels: &Texels<'_>, x: (u32, u32, u32), y: (u32, u32, u32)) -> [u32
     v
 }
 
-impl Sampler<'_> {
+impl<const OPS: u64> Sampler<'_, OPS> {
     /// The sample at device pixel `(px, py)`.
     fn at(&self, px: i32, py: i32) -> [u32; 4] {
-        let (sx, sy) = self.inverse.at(px, py);
         let [dx, dy, dw, dh] = self.dst;
-        let bilinear = self.filter == FILTER_BILINEAR;
-        let s = ((sx - dx) * self.sw * 256).div_by(dw) - 128;
-        let t = ((sy - dy) * self.sh * 256).div_by(dh) - 128;
-        let v = filtered(
-            &self.texels,
-            taps(s, self.sw, self.sx0, bilinear),
-            taps(t, self.sh, self.sy0, bilinear),
-        );
+        let bilinear = self.filter != FILTER_NEAREST;
+        let one = |(sx, sy): (i64, i64)| {
+            let s = ((sx - dx) * self.sw * 256).div_by(dw) - 128;
+            let t = ((sy - dy) * self.sh * 256).div_by(dh) - 128;
+            filtered(
+                &self.texels,
+                taps(s, self.sw, self.sx0, bilinear),
+                taps(t, self.sh, self.sy0, bilinear),
+            )
+        };
+        let v = if OPS & OP_FILTER_AREA != 0 && self.k > 1 {
+            let (x0, y0) = (i64::from(px) * PIXEL, i64::from(py) * PIXEL);
+            let mut sum = [0u32; 4];
+            for j in 0..self.k {
+                for i in 0..self.k {
+                    let p = self
+                        .inverse
+                        .at_fx(x0 + area_offset(i, self.k), y0 + area_offset(j, self.k));
+                    for (acc, c) in sum.iter_mut().zip(one(p)) {
+                        *acc += c;
+                    }
+                }
+            }
+            mean(sum, self.k * self.k)
+        } else {
+            one(self.inverse.at(px, py))
+        };
         scaled(v, self.state_alpha)
     }
 }
 
-impl Source<'_> {
+/// The paint operations: what a PAINT record may set.
+const PAINTS: u64 = OP_GRADIENT_LINEAR | OP_GRADIENT_RADIAL | OP_GRADIENT_SWEEP | OP_PATTERN;
+
+impl<const OPS: u64> Source<'_, OPS> {
     /// Whether the source paints nothing at all.
     fn is_clear(&self) -> bool {
         match self {
@@ -365,7 +468,7 @@ impl Source<'_> {
                 shader,
                 alpha,
                 state_alpha,
-            } => {
+            } if OPS & PAINTS != 0 => {
                 let Some(Sample { v, premultiplied }) = shader.at(x, y) else {
                     return;
                 };
@@ -381,12 +484,13 @@ impl Source<'_> {
                 }
             }
             Source::Sampled(s) => sampled(px, s.at(x, y), cov),
+            Source::Paint { .. } => {}
         }
     }
 
     /// Two sources of one shader, or two colours, sharing pixel `px`:
     /// `self` through `c1` and `other` through `c2` (together at most 255).
-    fn put_pair(&self, other: &Source<'_>, px: &mut [u8], x: i32, y: i32, c1: u32, c2: u32) {
+    fn put_pair(&self, other: &Source<'_, OPS>, px: &mut [u8], x: i32, y: i32, c1: u32, c2: u32) {
         match (self, other) {
             (Source::Solid(a), Source::Solid(b)) => solid_pair(px, *a, c1, *b, c2),
             (
@@ -396,7 +500,7 @@ impl Source<'_> {
                     state_alpha,
                 },
                 Source::Paint { alpha: a2, .. },
-            ) => {
+            ) if OPS & PAINTS != 0 => {
                 let Some(Sample { v, premultiplied }) = shader.at(x, y) else {
                     return;
                 };
@@ -543,8 +647,8 @@ impl<'a> Reaches<'a> {
 /// What the clip leaves of each row an operation paints: the rounded
 /// clips' reach, met with the clip rectangle's for a shape not already cut
 /// to it; no column is whole while a clip path is live.
-struct ClipRows<'a, 's> {
-    painter: &'a Painter<'s>,
+struct ClipRows<'a, 's, const OPS: u64> {
+    painter: &'a Painter<'s, OPS>,
     rect: Option<Reaches<'a>>,
 }
 
@@ -556,7 +660,7 @@ struct ClipRow {
     cut: bool,
 }
 
-impl ClipRows<'_, '_> {
+impl<const OPS: u64> ClipRows<'_, '_, OPS> {
     /// Row `py` as a [`ClipRow`].
     #[inline]
     fn row(&mut self, py: i32) -> ClipRow {
@@ -692,8 +796,101 @@ const MAX_COLUMN: i64 = i32::MAX as i64;
 const RECT_PATH: usize = vpath::HEADER + 4 * (1 + vpath::POINT) + 1;
 
 impl<'s> Painter<'s> {
-    /// A painter over a SAVE stack and a rounded-clip list.
+    /// A painter of every operation over a SAVE stack and a rounded-clip
+    /// list.
     pub fn new(stack: &'s mut [Saved], clips: &'s mut [Shape]) -> Self {
+        Self::admitting(stack, clips)
+    }
+
+    /// The fewest cells a stroke is drawn through: a column, beside room
+    /// for the `STROKE_ROW_SEGMENTS` outline segments its union counts.
+    pub const STROKE_CELLS: usize = STROKE_ROW_SEGMENTS as usize * EdgeList::EACH + 1;
+
+    /// Bytes one paint slot takes for paints of up to `stops` stops.
+    pub const fn paint_slot(stops: u8) -> usize {
+        PAINT_FIXED + PAINT_STOP * stops as usize
+    }
+
+    /// SAVE levels a consumer of `limits` keeps: `max_depth`, and
+    /// `layer_depth` more when groups are admitted (a picture's groups
+    /// push on top of the stream's levels).
+    pub const fn stack_levels(limits: &Limits) -> usize {
+        let groups = if limits.ops & (OP_LAYER | OP_MASK) != 0 {
+            limits.layer_depth as usize
+        } else {
+            0
+        };
+        limits.max_depth as usize + groups
+    }
+
+    /// Paint-slot bytes a consumer of `limits` lends `with_paints`: one
+    /// slot of `gradient_stops` stops for the live paint and one a level;
+    /// 0 without a gradient or pattern op.
+    pub const fn paint_bytes(limits: &Limits) -> usize {
+        if limits.ops & PAINTS == 0 {
+            return 0;
+        }
+        (1 + Self::stack_levels(limits)) * Self::paint_slot(limits.gradient_stops)
+    }
+
+    /// The pixels of a band of `width × rows` a band-sized buffer of a
+    /// consumer of `limits` holds: the band, widened by `filter_reach` on
+    /// every side with `filter` admitted.
+    pub const fn band_pixels(limits: &Limits, width: u16, rows: u16) -> usize {
+        let grow = if limits.ops & OP_FILTER != 0 {
+            2 * limits.filter_reach as usize
+        } else {
+            0
+        };
+        (width as usize + grow) * (rows as usize + grow)
+    }
+
+    /// Group-buffer bytes a consumer of `limits` drawing bands of `width ×
+    /// rows` lends `with_layers`; 0 without `layer` or `mask`.
+    pub const fn layer_bytes(limits: &Limits, width: u16, rows: u16) -> usize {
+        if limits.ops & (OP_LAYER | OP_MASK) == 0 {
+            return 0;
+        }
+        limits.layer_depth as usize * Self::band_pixels(limits, width, rows) * GROUP_BPP
+    }
+
+    /// Mask bytes a consumer of `limits` drawing bands of `width × rows`
+    /// lends `with_masks`; 0 without `mask`.
+    pub const fn mask_bytes(limits: &Limits, width: u16, rows: u16) -> usize {
+        if limits.ops & OP_MASK == 0 {
+            return 0;
+        }
+        limits.mask_depth as usize * Self::band_pixels(limits, width, rows)
+    }
+
+    /// Clip-path mask bytes a consumer of `limits` drawing bands of `width
+    /// × rows` lends `with_clip_paths`; 0 without `clip_path`.
+    pub const fn clip_path_bytes(limits: &Limits, width: u16, rows: u16) -> usize {
+        if limits.ops & OP_CLIP_PATH == 0 {
+            return 0;
+        }
+        limits.clip_paths as usize * Self::band_pixels(limits, width, rows)
+    }
+
+    /// Filter bytes a consumer of `limits` drawing bands of `width × rows`
+    /// lends `with_filters`: a program of `filter::PROGRAM_MAX` bytes, then
+    /// `filter_results` and two more images of the widened band, four
+    /// bytes a pixel; 0 without `filter`.
+    pub const fn filter_bytes(limits: &Limits, width: u16, rows: u16) -> usize {
+        if limits.ops & OP_FILTER == 0 {
+            return 0;
+        }
+        PROGRAM_MAX
+            + (limits.filter_results as usize + 2)
+                * Self::band_pixels(limits, width, rows)
+                * GROUP_BPP
+    }
+}
+
+impl<'s, const OPS: u64> Painter<'s, OPS> {
+    /// A painter of the operations in `OPS` over a SAVE stack and a
+    /// rounded-clip list.
+    pub fn admitting(stack: &'s mut [Saved], clips: &'s mut [Shape]) -> Self {
         Painter {
             stack,
             clips,
@@ -724,6 +921,10 @@ impl<'s> Painter<'s> {
                 w: 0,
                 h: 0,
             },
+            filters: &mut [],
+            program_len: 0,
+            open_reach: 0,
+            narrow: None,
         }
     }
 
@@ -738,11 +939,6 @@ impl<'s> Painter<'s> {
     pub fn with_paints(mut self, slots: &'s mut [u8]) -> Self {
         self.paints = slots;
         self
-    }
-
-    /// Bytes one paint slot takes for paints of up to `stops` stops.
-    pub const fn paint_slot(stops: u8) -> usize {
-        PAINT_FIXED + PAINT_STOP * stops as usize
     }
 
     /// This painter drawing groups into `buffers`: `Band::group_bytes` of
@@ -766,55 +962,11 @@ impl<'s> Painter<'s> {
         self
     }
 
-    /// SAVE levels a consumer of `limits` keeps: `max_depth`, and
-    /// `layer_depth` more when groups are admitted (a picture's groups
-    /// push on top of the stream's levels).
-    pub const fn stack_levels(limits: &Limits) -> usize {
-        let groups = if limits.ops & (OP_LAYER | OP_MASK) != 0 {
-            limits.layer_depth as usize
-        } else {
-            0
-        };
-        limits.max_depth as usize + groups
-    }
-
-    /// Paint-slot bytes a consumer of `limits` lends `with_paints`: one
-    /// slot of `gradient_stops` stops for the live paint and one a level;
-    /// 0 without a gradient or pattern op.
-    pub const fn paint_bytes(limits: &Limits) -> usize {
-        const PAINTS: u64 =
-            OP_GRADIENT_LINEAR | OP_GRADIENT_RADIAL | OP_GRADIENT_SWEEP | OP_PATTERN;
-        if limits.ops & PAINTS == 0 {
-            return 0;
-        }
-        (1 + Self::stack_levels(limits)) * Self::paint_slot(limits.gradient_stops)
-    }
-
-    /// Group-buffer bytes a consumer of `limits` drawing bands of `width ×
-    /// rows` lends `with_layers`; 0 without `layer` or `mask`.
-    pub const fn layer_bytes(limits: &Limits, width: u16, rows: u16) -> usize {
-        if limits.ops & (OP_LAYER | OP_MASK) == 0 {
-            return 0;
-        }
-        limits.layer_depth as usize * width as usize * rows as usize * GROUP_BPP
-    }
-
-    /// Mask bytes a consumer of `limits` drawing bands of `width × rows`
-    /// lends `with_masks`; 0 without `mask`.
-    pub const fn mask_bytes(limits: &Limits, width: u16, rows: u16) -> usize {
-        if limits.ops & OP_MASK == 0 {
-            return 0;
-        }
-        limits.mask_depth as usize * width as usize * rows as usize
-    }
-
-    /// Clip-path mask bytes a consumer of `limits` drawing bands of `width
-    /// × rows` lends `with_clip_paths`; 0 without `clip_path`.
-    pub const fn clip_path_bytes(limits: &Limits, width: u16, rows: u16) -> usize {
-        if limits.ops & OP_CLIP_PATH == 0 {
-            return 0;
-        }
-        limits.clip_paths as usize * width as usize * rows as usize
+    /// This painter running filter programs in `filters`: a FILTER's
+    /// payload, then the images it runs over (`Painter::filter_bytes`).
+    pub fn with_filters(mut self, filters: &'s mut [u8]) -> Self {
+        self.filters = filters;
+        self
     }
 
     /// This painter for a consumer of `limits` drawing bands of at most
@@ -823,28 +975,34 @@ impl<'s> Painter<'s> {
     /// which the consumer refuses construction. Checked once, here; the
     /// operations then never meet a missing buffer.
     pub fn admit(mut self, limits: &Limits, width: u16, rows: u16) -> Result<Self, Short> {
-        if self.stack.len() < Self::stack_levels(limits) {
+        if limits.ops & !OPS != 0 {
+            return Err(Short::Ops);
+        }
+        if self.stack.len() < Painter::stack_levels(limits) {
             return Err(Short::Stack);
         }
         if self.clips.len() < usize::from(limits.max_depth) {
             return Err(Short::Clips);
         }
-        if self.paints.len() < Self::paint_bytes(limits) {
+        if self.paints.len() < Painter::paint_bytes(limits) {
             return Err(Short::Paints);
         }
-        if self.layers.len() < Self::layer_bytes(limits, width, rows) {
+        if self.layers.len() < Painter::layer_bytes(limits, width, rows) {
             return Err(Short::Layers);
         }
-        if self.layer_masks.len() < Self::mask_bytes(limits, width, rows) {
+        if self.layer_masks.len() < Painter::mask_bytes(limits, width, rows) {
             return Err(Short::Masks);
         }
-        if self.masks.len() < Self::clip_path_bytes(limits, width, rows) {
+        if self.masks.len() < Painter::clip_path_bytes(limits, width, rows) {
             return Err(Short::ClipPaths);
         }
-        self.paint_slot = if Self::paint_bytes(limits) == 0 {
+        if self.filters.len() < Painter::filter_bytes(limits, width, rows) {
+            return Err(Short::Filters);
+        }
+        self.paint_slot = if Painter::paint_bytes(limits) == 0 {
             0
         } else {
-            Self::paint_slot(limits.gradient_stops)
+            Painter::paint_slot(limits.gradient_stops)
         };
         Ok(self)
     }
@@ -867,6 +1025,8 @@ impl<'s> Painter<'s> {
         self.groups = 0;
         self.live_masks = 0;
         self.pending_mask = None;
+        self.open_reach = 0;
+        self.narrow = None;
         let x0 = i64::from(region.x) * PIXEL;
         let y0 = i64::from(region.y) * PIXEL;
         self.clip = Shape::edges(
@@ -889,7 +1049,7 @@ impl<'s> Painter<'s> {
 
     /// Whether the matrix has a non-identity linear part.
     fn under_matrix(&self) -> bool {
-        !self.matrix.is_translation()
+        OPS & OP_TRANSFORM != 0 && !self.matrix.is_translation()
     }
 
     /// The four corners of `rect` in current coordinates: top-left,
@@ -1081,21 +1241,54 @@ impl<'s> Painter<'s> {
             Record::Translate { dx, dy } => {
                 self.transform(&Transform::at(*dx, *dy));
             }
-            Record::Transform(t) => self.transform(t),
+            Record::Transform(t) => {
+                if OPS & OP_TRANSFORM != 0 {
+                    self.transform(t);
+                }
+            }
             Record::CurrentColor(colour) => self.current = *colour,
-            Record::Alpha(alpha) => self.alpha = *alpha,
-            Record::Palette(index) => self.palette = *index,
-            Record::Paint(paint) => self.set_paint(paint),
+            Record::Alpha(alpha) => {
+                if OPS & OP_ALPHA != 0 {
+                    self.alpha = *alpha;
+                }
+            }
+            Record::Palette(index) => {
+                if OPS & OP_PALETTE != 0 {
+                    self.palette = *index;
+                }
+            }
+            Record::Paint(paint) => {
+                if OPS & PAINTS != 0 {
+                    self.set_paint(paint);
+                }
+            }
             Record::ClipPath { .. } => self.clip_paths += 1,
             Record::LayerBegin {
                 bounds,
                 alpha,
                 kind,
             } => {
-                self.layer_begin(bounds, *alpha, *kind);
+                if OPS & (OP_LAYER | OP_MASK) != 0 {
+                    self.layer_begin(bounds, *alpha, *kind);
+                }
             }
             Record::LayerEnd => {
-                self.layer_end_state();
+                if OPS & (OP_LAYER | OP_MASK) != 0 {
+                    self.layer_end_state();
+                }
+            }
+            Record::Filter(program) => {
+                if OPS & OP_FILTER != 0 {
+                    let bytes = program.bytes();
+                    let to = self.filters.get_mut(..PROGRAM_MAX.min(bytes.len()));
+                    self.program_len = match to {
+                        Some(to) if to.len() == bytes.len() => {
+                            to.copy_from_slice(bytes);
+                            bytes.len() as u16
+                        }
+                        _ => 0,
+                    };
+                }
             }
             _ => return false,
         }
@@ -1144,13 +1337,67 @@ impl<'s> Painter<'s> {
         }
     }
 
+    /// The region of a filter group with `bounds`: the device box of its
+    /// corners through the matrix rounded out to whole pixels, within
+    /// device coordinates `0..=65,535`, the clip rectangle not applied.
+    fn filter_extent(&self, bounds: &Rect) -> PRect {
+        const NONE: PRect = PRect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        };
+        if bounds.w <= 0 || bounds.h <= 0 {
+            return NONE;
+        }
+        let b = self.device_box(bounds);
+        if b.is_empty() {
+            return NONE;
+        }
+        let floor = |v: i32| (i64::from(v) >> 6).max(0).min(i64::from(u16::MAX));
+        let ceil = |v: i32| {
+            ((i64::from(v) + PIXEL - 1) >> 6)
+                .max(0)
+                .min(i64::from(u16::MAX))
+        };
+        let (x0, y0, x1, y1) = (floor(b.x0), floor(b.y0), ceil(b.x1), ceil(b.y1));
+        if x0 >= x1 || y0 >= y1 {
+            return NONE;
+        }
+        PRect {
+            x: x0 as u16,
+            y: y0 as u16,
+            w: (x1 - x0) as u16,
+            h: (y1 - y0) as u16,
+        }
+    }
+
+    /// The last FILTER's program.
+    fn filter_program(&self) -> Option<Program<'_>> {
+        Program::parse(self.filters.get(..usize::from(self.program_len))?).ok()
+    }
+
+    /// While a filter group is open, its program's reach: how far past a
+    /// band a record inside it can change the band's pixels. 0 otherwise.
+    pub(super) fn filter_reach(&self) -> u32 {
+        u32::from(self.open_reach)
+    }
+
     /// Open a group: push the state, clip to the extent, reset the alpha.
     /// A group takes the mask a mask group just left; a mask group takes
-    /// the next mask slot. Whether the group has a level of its own.
+    /// the next mask slot; a filter group takes neither. Whether the group
+    /// has a level of its own.
     fn layer_begin(&mut self, bounds: &Rect, alpha: u8, kind: u8) -> bool {
-        let extent = self.extent_of(bounds);
+        let filtering = OPS & OP_FILTER != 0 && kind == LAYER_FILTER;
+        let extent = if filtering {
+            self.filter_extent(bounds)
+        } else {
+            self.extent_of(bounds)
+        };
         let mask = if kind == LAYER_GROUP {
             self.pending_mask
+        } else if filtering {
+            None
         } else {
             u8::try_from(self.live_masks).ok()
         };
@@ -1164,7 +1411,10 @@ impl<'s> Painter<'s> {
             return false;
         }
         self.pending_mask = None;
-        if kind != LAYER_GROUP {
+        if filtering {
+            let reach = self.filter_program().map_or(0, |p| p.reach());
+            self.open_reach = u16::try_from(reach).unwrap_or(u16::MAX);
+        } else if kind != LAYER_GROUP {
             self.live_masks += 1;
         }
         let x0 = i64::from(extent.x) * PIXEL;
@@ -1201,6 +1451,8 @@ impl<'s> Painter<'s> {
             if group.mask.is_some() {
                 self.live_masks = self.live_masks.saturating_sub(1);
             }
+        } else if group.kind == LAYER_FILTER {
+            self.open_reach = 0;
         } else {
             self.pending_mask = group.mask;
         }
@@ -1241,18 +1493,25 @@ impl<'s> Painter<'s> {
         resources: &R,
         surfaces: &S,
     ) {
-        self.region = band.region();
+        self.region = match self.narrow {
+            Some(_) => self.region,
+            None => band.region(),
+        };
         match record {
             Record::LayerBegin {
                 bounds,
                 alpha,
                 kind,
             } => {
-                self.open_group(bounds, *alpha, *kind);
+                if OPS & (OP_LAYER | OP_MASK) != 0 {
+                    self.open_group(bounds, *alpha, *kind);
+                }
                 return;
             }
             Record::LayerEnd => {
-                self.layer_end(band);
+                if OPS & (OP_LAYER | OP_MASK) != 0 {
+                    self.layer_end(band);
+                }
                 return;
             }
             Record::ClipPath {
@@ -1260,8 +1519,10 @@ impl<'s> Painter<'s> {
                 rule,
                 transform,
             } => {
-                let path = resources.path(*path);
-                self.clip_path(path.as_ref(), transform, *rule == RULE_EVENODD);
+                if OPS & OP_CLIP_PATH != 0 {
+                    let path = resources.path(*path);
+                    self.clip_path(path.as_ref(), transform, *rule == RULE_EVENODD);
+                }
                 return;
             }
             Record::ClipRect(rect) if self.under_matrix() => {
@@ -1321,6 +1582,10 @@ impl<'s> Painter<'s> {
         if !self.layer_begin(bounds, alpha, kind) {
             return;
         }
+        if OPS & OP_FILTER != 0 && kind == LAYER_FILTER && self.narrow.is_none() {
+            self.narrow = Some(self.region);
+            self.region = widened(self.region, u32::from(self.open_reach));
+        }
         let layers = core::mem::take(&mut self.layers);
         if let Some(extent) = self.top_extent() {
             if let Some(mut g) =
@@ -1344,7 +1609,7 @@ impl<'s> Painter<'s> {
         record: &Transform,
         resources: &'r R,
         paints: &'r [u8],
-    ) -> Option<Source<'r>> {
+    ) -> Option<Source<'r, OPS>> {
         if paint {
             let p = self.paint_in(paints)?;
             return self.paint_source(p, record, colour[3], self.current, None, resources);
@@ -1366,13 +1631,16 @@ impl<'s> Painter<'s> {
         current: Colour,
         palette: Option<picture_pack::Palette<'r>>,
         resources: &'r R,
-    ) -> Option<Source<'r>> {
+    ) -> Option<Source<'r, OPS>> {
+        if OPS & PAINTS == 0 {
+            return None;
+        }
         let chain = compose(&compose(&self.matrix, record).ok()?, &paint.transform).ok()?;
         let texels = match paint.geometry {
             Geometry::Pattern { res, .. } => Some(resources.pixmap(res)?),
             _ => None,
         };
-        let shader = Shader::new(paint, &chain, current, texels)?.with_palette(palette);
+        let shader = Shader::admitting(paint, &chain, current, texels)?.with_palette(palette);
         Some(Source::Paint {
             shader,
             alpha: u32::from(alpha),
@@ -1438,6 +1706,19 @@ impl<'s> Painter<'s> {
                 };
                 self.fill_rrect(target, rect, radii, &source);
             }
+            Record::FillArcBand(b) if OPS & OP_ARC_BAND != 0 => {
+                let Some(source) = self.source(
+                    b.colour,
+                    b.current,
+                    b.paint,
+                    &Transform::IDENTITY,
+                    resources,
+                    paints,
+                ) else {
+                    return;
+                };
+                self.fill_arc_band(target, b, &source);
+            }
             Record::Border {
                 rect,
                 radii,
@@ -1446,7 +1727,7 @@ impl<'s> Painter<'s> {
                 current,
                 paint,
             } => {
-                let mut sources: [Option<Source<'_>>; 4] = [None, None, None, None];
+                let mut sources: [Option<Source<'_, OPS>>; 4] = [None, None, None, None];
                 for (side, slot) in sources.iter_mut().enumerate() {
                     *slot = self.source(
                         colours[side],
@@ -1524,7 +1805,11 @@ impl<'s> Painter<'s> {
                 };
                 self.path(target, &p);
             }
-            Record::StrokePathDashed(d) => self.dashed(target, d, resources, paints),
+            Record::StrokePathDashed(d) => {
+                if OPS & OP_DASH != 0 {
+                    self.dashed(target, d, resources, paints);
+                }
+            }
             Record::ShadowRRect {
                 rect,
                 radii,
@@ -1532,7 +1817,7 @@ impl<'s> Painter<'s> {
                 spread,
                 colour,
                 inset,
-            } => {
+            } if OPS & OP_SHADOW != 0 => {
                 let source = Source::Solid(self.faded(*colour));
                 self.shadow_rrect(target, rect, radii, (*sigma, *spread, *inset), &source);
             }
@@ -1610,6 +1895,10 @@ impl<'s> Painter<'s> {
             Record::FillRect { rect, .. } => within(self.placed(rect)),
             Record::FillRRect { rect, .. } | Record::Border { rect, .. } => {
                 within(self.device_box(rect))
+            }
+            Record::FillArcBand(b) => {
+                let (first, end) = ArcBand::new(b, self.matrix.tx, self.matrix.ty).rows();
+                (first.max(c0), end.min(c1))
             }
             Record::Pixmap { dst, .. }
             | Record::Surface { dst, .. }
@@ -1746,7 +2035,7 @@ impl<'s> Painter<'s> {
 
     /// What the clip leaves of the rows an operation paints, for a shape
     /// already cut to the clip rectangle (`cut`) or not.
-    fn clip_rows(&self, cut: bool) -> ClipRows<'_, 's> {
+    fn clip_rows(&self, cut: bool) -> ClipRows<'_, 's, OPS> {
         ClipRows {
             painter: self,
             rect: if cut {
@@ -1765,7 +2054,7 @@ impl<'s> Painter<'s> {
         py: i32,
         reach: Reach,
         clip_row: ClipRow,
-        source: &Source<'_>,
+        source: &Source<'_, OPS>,
         cover: F,
     ) {
         let ClipRow { reach: clip, cut } = clip_row;
@@ -1815,7 +2104,7 @@ impl<'s> Painter<'s> {
         }
     }
 
-    fn fill_rect(&mut self, band: &mut Band<'_>, rect: &Rect, source: &Source<'_>) {
+    fn fill_rect(&mut self, band: &mut Band<'_>, rect: &Rect, source: &Source<'_, OPS>) {
         if self.under_matrix() {
             let mut buf = [0u8; RECT_PATH];
             let Some(path) = Self::rect_path(rect, &mut buf) else {
@@ -1847,7 +2136,13 @@ impl<'s> Painter<'s> {
         }
     }
 
-    fn fill_rrect(&self, band: &mut Band<'_>, rect: &Rect, radii: &Radii, source: &Source<'_>) {
+    fn fill_rrect(
+        &self,
+        band: &mut Band<'_>,
+        rect: &Rect,
+        radii: &Radii,
+        source: &Source<'_, OPS>,
+    ) {
         let shape = Shape::rect(rect, self.matrix.tx, self.matrix.ty);
         if shape.is_empty() {
             return;
@@ -1868,6 +2163,24 @@ impl<'s> Painter<'s> {
         }
     }
 
+    /// A FILL_ARC_BAND: `coverage::ArcBand` at each pixel it can reach.
+    fn fill_arc_band(
+        &self,
+        band: &mut Band<'_>,
+        record: &fluxor_abi::contracts::video_draw::ArcBand,
+        source: &Source<'_, OPS>,
+    ) {
+        let arc = ArcBand::new(record, self.matrix.tx, self.matrix.ty);
+        let (first, end) = arc.rows();
+        let (c0, c1) = self.clip.rows();
+        let (first, end) = Self::rows(band, first.max(c0), end.min(c1));
+        let reach = arc.reach();
+        let mut clips = self.clip_rows(false);
+        for py in first..end {
+            self.shape_row(band, py, reach, clips.row(py), source, |px| arc.at(px, py));
+        }
+    }
+
     /// A border: the ring between the border box and the box drawn in by
     /// the four widths. A pixel's coverage is the outer shape's less the
     /// inner shape's. Sides of one colour are painted as one; where two
@@ -1880,7 +2193,7 @@ impl<'s> Painter<'s> {
         rect: &Rect,
         radii: &Radii,
         widths: &[i32; 4],
-        sources: &[Source<'_>; 4],
+        sources: &[Source<'_, OPS>; 4],
     ) {
         let outer = Shape::rect(rect, self.matrix.tx, self.matrix.ty);
         if outer.is_empty() {
@@ -2320,13 +2633,20 @@ impl<'s> Painter<'s> {
 
     /// Flatten `path` placed by `place` into the cells a strip of rows at
     /// a time over columns `lo..hi` and rows `first..end`, handing each
-    /// strip to `row` with the row and its cells. `reach` is a stroke's
-    /// reach in y.
+    /// strip to `row` with the row, the first column of its cells and the
+    /// cells. `reach` is a stroke's reach in y.
+    ///
+    /// A fill takes whole rows. A stroke's outline segments reaching the
+    /// strip are kept in the cells past it for their union, so a stroke
+    /// takes as many columns at a time as leave room for
+    /// `STROKE_ROW_SEGMENTS` of them, and as many rows as leave room for
+    /// those that reach the strip: cells left of a window sum into its
+    /// first, so the windows do not show.
     #[allow(
         clippy::too_many_arguments,
         reason = "one flattening: the path, its placement, pen and the strip's bounds"
     )]
-    fn strips<F: FnMut(&Self, i32, &[i32])>(
+    fn strips<F: FnMut(&Self, i32, i32, &[i32])>(
         &mut self,
         path: &Path<'_>,
         place: &Place,
@@ -2339,41 +2659,95 @@ impl<'s> Painter<'s> {
         if first >= end || lo >= hi {
             return;
         }
-        let width = hi - lo;
         let cells = core::mem::take(&mut self.cells);
-        let strip = cells
-            .len()
-            .checked_div(width as usize)
-            .unwrap_or(0)
-            .min(i32::MAX as usize) as i32;
-        let mut y = first;
-        while strip > 0 && y < end {
-            let rows = strip.min(end - y);
-            let Some(mut strip_cells) = Cells::new(&mut *cells, lo, width, y, rows) else {
-                break;
-            };
-            let culled = (y * 64 - reach, (y + rows) * 64 + reach);
-            match pen {
-                None => flatten(path, place, culled, &mut Fill::new(&mut strip_cells)),
-                Some((pen, None)) => flatten(
+        let culled = |y: i32, rows: i32| (y * 64 - reach, (y + rows) * 64 + reach);
+        let Some((pen, pattern)) = pen else {
+            let width = hi - lo;
+            let strip = cells
+                .len()
+                .checked_div(width as usize)
+                .unwrap_or(0)
+                .min(i32::MAX as usize) as i32;
+            let mut y = first;
+            while strip > 0 && y < end {
+                let rows = strip.min(end - y);
+                let Some(mut strip_cells) = Cells::new(&mut *cells, lo, width, y, rows) else {
+                    break;
+                };
+                flatten(
                     path,
                     place,
-                    culled,
-                    &mut Stroke::new(&mut strip_cells, pen, culled),
-                ),
-                // A dashed stroke measures its pattern along the full
-                // flattening, so every strip cuts the same dashes; the
-                // stroker still leaves out what is outside the strip.
-                Some((pen, Some(pattern))) => {
-                    let mut stroke = Stroke::new(&mut strip_cells, pen, culled);
-                    let mut dasher = Dasher::new(&mut stroke, *place, pattern, u32::MAX);
-                    flatten_dashed(path, place, &mut dasher);
+                    culled(y, rows),
+                    &mut Fill::new(&mut strip_cells),
+                );
+                for py in y..y + rows {
+                    row(self, py, lo, strip_cells.row(py));
                 }
+                y += rows;
             }
-            for py in y..y + rows {
-                row(self, py, strip_cells.row(py));
+            self.cells = cells;
+            return;
+        };
+        let held = Painter::STROKE_CELLS - 1;
+        let cols = cells.len().saturating_sub(held).min((hi - lo) as usize) as i32;
+        let mut left = lo;
+        while cols > 0 && left < hi {
+            let width = cols.min(hi - left);
+            let mut y = first;
+            while y < end {
+                // The most rows, down to one, whose segments fit beside
+                // them; one row's always do when no more than
+                // STROKE_ROW_SEGMENTS reach it. The outline goes into the
+                // list once; only a strip whose segments do not fit is
+                // taken again, shorter.
+                let mut rows = end - y;
+                let strip_cells = loop {
+                    let (acc, rest) =
+                        cells.split_at_mut(cells.len().min(rows as usize * width as usize));
+                    let span = (y * 64, (y + rows) * 64);
+                    let mut list = EdgeList::new(rest, span);
+                    outline::<_, OPS>(path, place, culled(y, rows), pen, pattern, &mut list);
+                    let given = list.len();
+                    if let Some(edges) = list.kept() {
+                        let Some(mut strip_cells) = Cells::new(acc, left, width, y, rows) else {
+                            break None;
+                        };
+                        union(&mut strip_cells, edges);
+                        break Some(strip_cells);
+                    }
+                    if rows <= 1 {
+                        // More segments reach the row than the union
+                        // counts: their coverage adds where they overlap.
+                        let Some(mut strip_cells) = Cells::new(acc, left, width, y, rows) else {
+                            break None;
+                        };
+                        outline::<_, OPS>(
+                            path,
+                            place,
+                            culled(y, rows),
+                            pen,
+                            pattern,
+                            &mut strip_cells,
+                        );
+                        break Some(strip_cells);
+                    }
+                    let store = given.saturating_mul(EdgeList::EACH);
+                    let room = cells
+                        .len()
+                        .saturating_sub(store)
+                        .checked_div(width as usize)
+                        .unwrap_or(0);
+                    rows = room.min(rows as usize - 1).max(1) as i32;
+                };
+                let Some(strip_cells) = strip_cells else {
+                    break;
+                };
+                for py in y..y + rows {
+                    row(self, py, left, strip_cells.row(py));
+                }
+                y += rows;
             }
-            y += rows;
+            left += width;
         }
         self.cells = cells;
     }
@@ -2381,7 +2755,7 @@ impl<'s> Painter<'s> {
     /// A path, filled or stroked: flattened into the cells a strip of rows
     /// at a time, each row's running sum of cells its coverage, combined
     /// with the clip as for a rounded rectangle.
-    fn path(&mut self, band: &mut Band<'_>, p: &PathPaint<'_>) {
+    fn path(&mut self, band: &mut Band<'_>, p: &PathPaint<'_, OPS>) {
         if p.source.is_clear() {
             return;
         }
@@ -2409,9 +2783,9 @@ impl<'s> Painter<'s> {
             reach[1],
             (lo, hi),
             rows,
-            |me, py, cells| {
+            |me, py, left, cells| {
                 let clip = me.clip_rows(false).at(py);
-                me.path_row(band, py, lo, cells, clip, p);
+                me.path_row(band, py, left, cells, clip, p);
             },
         );
     }
@@ -2437,17 +2811,25 @@ impl<'s> Painter<'s> {
                 let hi = ((x1 >> 6) + 1).min(rx1);
                 let rows = ((y0 >> 6).max(ry0), ((y1 >> 6) + 1).min(ry1));
                 let width = usize::from(region.w);
-                self.strips(path, &place, None, 0, (lo, hi), rows, |_, py, cells| {
-                    let at = (py - ry0) as usize * width + (lo - rx0) as usize;
-                    let Some(out) = mask.get_mut(at..at + cells.len()) else {
-                        return;
-                    };
-                    let mut sum = 0i32;
-                    for (m, c) in out.iter_mut().zip(cells) {
-                        sum = sum.wrapping_add(*c);
-                        *m = coverage(sum, evenodd) as u8;
-                    }
-                });
+                self.strips(
+                    path,
+                    &place,
+                    None,
+                    0,
+                    (lo, hi),
+                    rows,
+                    |_, py, left, cells| {
+                        let at = (py - ry0) as usize * width + (left - rx0) as usize;
+                        let Some(out) = mask.get_mut(at..at + cells.len()) else {
+                            return;
+                        };
+                        let mut sum = 0i32;
+                        for (m, c) in out.iter_mut().zip(cells) {
+                            sum = sum.wrapping_add(*c);
+                            *m = coverage(sum, evenodd) as u8;
+                        }
+                    },
+                );
             }
         }
         self.masks = masks;
@@ -2519,16 +2901,23 @@ impl<'s> Painter<'s> {
         for layer in picture.iter() {
             match layer.mode {
                 MODE_GROUP_BEGIN => {
-                    self.open_group(drawing.bounds, layer.colour[3], LAYER_GROUP);
+                    if OPS & OP_LAYER != 0 {
+                        self.open_group(drawing.bounds, layer.colour[3], LAYER_GROUP);
+                    }
                     continue;
                 }
                 MODE_GROUP_END => {
-                    self.layer_end(band);
+                    if OPS & OP_LAYER != 0 {
+                        self.layer_end(band);
+                    }
                     continue;
                 }
                 MODE_CLIP => {
-                    let path = pack.path(layer.path);
-                    self.clip_path(path.as_ref(), drawing.transform, layer.join == RULE_EVENODD);
+                    if OPS & OP_CLIP_PATH != 0 {
+                        let path = pack.path(layer.path);
+                        let evenodd = layer.join == RULE_EVENODD;
+                        self.clip_path(path.as_ref(), drawing.transform, evenodd);
+                    }
                     continue;
                 }
                 _ => {}
@@ -2538,6 +2927,7 @@ impl<'s> Painter<'s> {
             };
             let dash = match layer.dash {
                 0 => None,
+                _ if OPS & OP_DASH == 0 => None,
                 i => pack
                     .dash(i)
                     .map(|(offset, lengths)| Pattern::new(offset, lengths))
@@ -2581,7 +2971,7 @@ impl<'s> Painter<'s> {
         drawing: &Drawing<'r, '_>,
         resources: &'r R,
         paints: &'r [u8],
-    ) -> Option<Source<'r>> {
+    ) -> Option<Source<'r, OPS>> {
         let (colour, current, paint) = (drawing.colour, drawing.current, drawing.paint);
         let record = Transform::IDENTITY;
         match layer.paint {
@@ -2635,7 +3025,7 @@ impl<'s> Painter<'s> {
         lo: i32,
         cells: &[i32],
         clip: Reach,
-        p: &PathPaint<'_>,
+        p: &PathPaint<'_, OPS>,
     ) {
         let hi = lo + cells.len() as i32;
         let bpp = band.bpp();
@@ -2682,7 +3072,7 @@ impl<'s> Painter<'s> {
         span: core::ops::Range<usize>,
         c: u32,
         clip: Reach,
-        source: &Source<'_>,
+        source: &Source<'_, OPS>,
     ) {
         let [x, py] = first;
         let start = span.start;
@@ -2752,9 +3142,19 @@ impl<'s> Painter<'s> {
         let (sw, sh) = (i64::from(sx1 - sx0), i64::from(sy1 - sy0));
         let m = self.matrix;
         let state_alpha = u32::from(self.alpha);
-        if m.b != 0 || m.c != 0 || m.a <= 0 || m.d <= 0 {
+        if OPS & OP_TRANSFORM != 0 && (m.b != 0 || m.c != 0 || m.a <= 0 || m.d <= 0) {
             let Some(inverse) = Inverse::of(&m) else {
                 return;
+            };
+            // FILTER_AREA: one k for both axes, from the larger of the
+            // pixel image's spans in texels.
+            let k = if OPS & OP_FILTER_AREA != 0 && filter == FILTER_AREA {
+                let (ux, uy) = inverse.span();
+                let kx = area_k(ux * PIXEL * sw, i64::from(dst.w.max(1)) << 16);
+                let ky = area_k(uy * PIXEL * sh, i64::from(dst.h.max(1)) << 16);
+                kx.max(ky)
+            } else {
+                1
             };
             let mut buf = [0u8; RECT_PATH];
             let Some(path) = Self::rect_path(dst, &mut buf) else {
@@ -2775,6 +3175,7 @@ impl<'s> Painter<'s> {
                     i64::from(dst.h),
                 ],
                 state_alpha,
+                k,
             });
             let p = PathPaint {
                 path,
@@ -2815,7 +3216,24 @@ impl<'s> Painter<'s> {
         }
         let (first, end) = shape.rows();
         let (first, end) = Self::rows(band, first, end);
-        let bilinear = filter == FILTER_BILINEAR;
+        let bilinear = filter != FILTER_NEAREST;
+        if OPS & OP_FILTER_AREA != 0 && filter == FILTER_AREA {
+            let kx = area_k(sw * PIXEL, dw);
+            let ky = area_k(sh * PIXEL, dh);
+            if kx > 1 || ky > 1 {
+                self.sample_area(
+                    band,
+                    texels,
+                    (first, end),
+                    &shape,
+                    [sx0, sy0],
+                    [sw, sh, dx0, dy0, dw, dh],
+                    (kx, ky),
+                    state_alpha,
+                );
+                return;
+            }
+        }
         let bpp = band.bpp();
         let mut reaches = Reaches::of(&shape);
         let mut clips = self.clip_rows(true);
@@ -2861,6 +3279,68 @@ impl<'s> Painter<'s> {
         }
     }
 
+    /// PIXMAP or SURFACE by FILTER_AREA under a translation or a scale:
+    /// each pixel of `shape` the mean of `kx × ky` bilinear samples at the
+    /// device points of [`area_offset`], `src` at `[sx0, sy0]` of extent
+    /// `sw × sh` mapped onto the device rectangle `dx0, dy0, dw, dh` (fx).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the scale path's geometry, computed once in `sample`, passed whole rather than rebuilt per call"
+    )]
+    fn sample_area(
+        &self,
+        band: &mut Band<'_>,
+        texels: &Texels<'_>,
+        (first, end): (i32, i32),
+        shape: &Shape,
+        [sx0, sy0]: [u32; 2],
+        [sw, sh, dx0, dy0, dw, dh]: [i64; 6],
+        (kx, ky): (u32, u32),
+        state_alpha: u32,
+    ) {
+        let bpp = band.bpp();
+        let mut reaches = Reaches::of(shape);
+        let mut clips = self.clip_rows(true);
+        let mut ys = [(0u32, 0u32, 0u32); AREA_SAMPLES_MAX as usize];
+        for py in first..end {
+            let reach = reaches.at(py);
+            let clip = clips.at(py);
+            let both = reach.meet(&clip);
+            let Some((x0, run)) = band.span(py, both.lo, both.hi) else {
+                continue;
+            };
+            for (j, y) in ys.iter_mut().enumerate().take(ky as usize) {
+                let at = i64::from(py) * PIXEL + area_offset(j as u32, ky) - dy0;
+                *y = taps((at * sh * 256).div_by(dh) - 128, sh, sy0, true);
+            }
+            for (i, out) in pixels_mut(run, bpp).enumerate() {
+                let px = x0 + i as i32;
+                let mut c = if reach.whole(px) {
+                    255
+                } else {
+                    shape.at(px, py)
+                };
+                if c != 0 && !clip.whole(px) {
+                    c = self.through_clips(px, py, c);
+                }
+                if c == 0 {
+                    continue;
+                }
+                let mut sum = [0u32; 4];
+                for xi in 0..kx {
+                    let at = i64::from(px) * PIXEL + area_offset(xi, kx) - dx0;
+                    let x = taps((at * sw * 256).div_by(dw) - 128, sw, sx0, true);
+                    for y in &ys[..ky as usize] {
+                        for (acc, v) in sum.iter_mut().zip(filtered(texels, x, *y)) {
+                            *acc += v;
+                        }
+                    }
+                }
+                sampled(out, scaled(mean(sum, kx * ky), state_alpha), c);
+            }
+        }
+    }
+
     /// LAYER_END with the band. A group (kind 0) composites its buffer
     /// onto its parent (the band, or the enclosing group's buffer) with
     /// coverage `k = div255(div255(alpha × alpha_at_begin) ×
@@ -2878,6 +3358,10 @@ impl<'s> Painter<'s> {
         let Some(level) = level else {
             return;
         };
+        if group.kind == LAYER_FILTER {
+            self.filter_end(band, level, group);
+            return;
+        }
         let region = self.region;
         let stride = Band::group_bytes(region);
         let part = intersect(group.extent, region);
@@ -2912,6 +3396,57 @@ impl<'s> Painter<'s> {
                 self.layer_masks = masks;
             }
         }
+        self.layers = layers;
+    }
+
+    /// LAYER_END of the filter group at `level`: its program run over the
+    /// group's pixels in the widened band, the band's own region restored,
+    /// and the last result composited as a group's buffer is.
+    fn filter_end(&mut self, band: &mut Band<'_>, level: usize, group: Group) {
+        let wide = self.region;
+        let narrow = self.narrow.take().unwrap_or(wide);
+        self.region = narrow;
+        let (Some(part), Some(shown)) = (
+            intersect(group.extent, wide),
+            intersect(group.extent, narrow),
+        ) else {
+            return;
+        };
+        let area = Area {
+            x: i32::from(part.x),
+            y: i32::from(part.y),
+            w: usize::from(part.w),
+            h: usize::from(part.h),
+        };
+        let stride = Band::group_bytes(wide);
+        let layers = core::mem::take(&mut self.layers);
+        let filters = core::mem::take(&mut self.filters);
+        let (program, images) = match filters.split_at_mut_checked(PROGRAM_MAX) {
+            Some(parts) => parts,
+            None => (&mut [][..], &mut [][..]),
+        };
+        if let Some((below, this)) = layers.split_at_mut_checked(level * stride) {
+            let source = this.get(..area.bytes()).unwrap_or(&[]);
+            let program = program.get(..usize::from(self.program_len));
+            let result = program
+                .and_then(|p| Program::parse(p).ok())
+                .and_then(|p| filter::run(&p, area, source, images, self.current));
+            let result = result.and_then(|r| Band::group(images.get_mut(r)?, part));
+            if let Some(result) = result {
+                let parent = match (level.checked_sub(1), self.top_extent()) {
+                    (Some(l), Some(extent)) => Self::group_band(below, l, narrow, extent),
+                    _ => None,
+                };
+                match parent {
+                    Some(mut parent) => {
+                        self.composite(&result, &mut parent, shown, group.alpha, None)
+                    }
+                    None if level == 0 => self.composite(&result, band, shown, group.alpha, None),
+                    None => {}
+                }
+            }
+        }
+        self.filters = filters;
         self.layers = layers;
     }
 
@@ -2989,9 +3524,11 @@ impl<'s> Painter<'s> {
         self.path(target, &p);
     }
 
-    /// The shapes of a SHADOW_RRECT under the translation: the blurred
-    /// shape (the rectangle outset by `spread`, or for an inset shadow
-    /// inset by it) and, for an inset shadow, the rectangle it paints in.
+    /// The shapes of a SHADOW_RRECT: the blurred shape (the rectangle
+    /// outset by `spread`, or for an inset shadow inset by it) and, for an
+    /// inset shadow, the rectangle it paints in. Under the translation they
+    /// are in device space; under a matrix, in current coordinates, which
+    /// [`Self::shadow_map`] maps each pixel into.
     fn shadow_shapes(
         &self,
         rect: &Rect,
@@ -2999,7 +3536,11 @@ impl<'s> Painter<'s> {
         spread: i32,
         inset: bool,
     ) -> (Shape, Shape) {
-        let (tx, ty) = self.translation();
+        let (tx, ty) = if self.under_matrix() {
+            (0, 0)
+        } else {
+            self.translation()
+        };
         if inset {
             (
                 Shape::spread(rect, radii, tx, ty, spread.saturating_neg()),
@@ -3011,9 +3552,60 @@ impl<'s> Painter<'s> {
         }
     }
 
+    /// A SHADOW_RRECT under a matrix: the inverse each pixel centre maps
+    /// through, and the blur its hard edges take, `SHADOW_AA_SIGMA` in
+    /// current coordinates (divided by the matrix's scale, `sqrt |det|`).
+    /// `None` when the matrix is singular, which paints nothing.
+    fn shadow_map(&self) -> Option<(Inverse, i32)> {
+        let inverse = Inverse::of(&self.matrix)?;
+        let m = &self.matrix;
+        let det = i64::from(m.a) * i64::from(m.d) - i64::from(m.b) * i64::from(m.c);
+        let scale = i64::from(isqrt(det.unsigned_abs()));
+        let aa = (i64::from(SHADOW_AA_SIGMA) << 16).checked_div(scale)?;
+        Some((inverse, i32::try_from(aa).ok()?.max(1)))
+    }
+
+    /// The device box, fx, around the box `(x0, y0)..(x1, y1)` of current
+    /// coordinates through the matrix.
+    fn mapped_box(&self, x0: i64, y0: i64, x1: i64, y1: i64) -> Shape {
+        let place = Place::of(&self.matrix);
+        let (mut lo_x, mut lo_y, mut hi_x, mut hi_y) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+        for corner in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] {
+            let [x, y] = place.point(corner.map(clamp_fx));
+            lo_x = lo_x.min(i64::from(x));
+            lo_y = lo_y.min(i64::from(y));
+            hi_x = hi_x.max(i64::from(x));
+            hi_y = hi_y.max(i64::from(y));
+        }
+        Shape::edges(lo_x, lo_y, hi_x, hi_y)
+    }
+
+    /// The device box a SHADOW_RRECT under a matrix can paint: the
+    /// rectangle's (inset) or the spread shape's widened by 4 times its
+    /// blur (outer), each through the matrix.
+    fn shadow_mapped_box(&self, blurred: &Shape, within: &Shape, sigma: i32, inset: bool) -> Shape {
+        let Some((_, aa)) = self.shadow_map() else {
+            return Shape::edges(0, 0, 0, 0);
+        };
+        let (s, reach) = if inset {
+            (within, 0)
+        } else {
+            (blurred, 4 * i64::from(sigma.max(aa)))
+        };
+        if s.is_empty() {
+            return Shape::edges(0, 0, 0, 0);
+        }
+        self.mapped_box(
+            i64::from(s.x0) - reach,
+            i64::from(s.y0) - reach,
+            i64::from(s.x1) + reach,
+            i64::from(s.y1) + reach,
+        )
+    }
+
     /// The rows a SHADOW_RRECT can paint: an outer shadow the spread
     /// shape's rows widened by `ceil(4 sigma / 64)` pixels; an inset one
-    /// the rectangle's.
+    /// the rectangle's. Under a matrix, the rows of [`Self::shadow_mapped_box`].
     fn shadow_rows(
         &self,
         rect: &Rect,
@@ -3023,6 +3615,10 @@ impl<'s> Painter<'s> {
         inset: bool,
     ) -> (i32, i32) {
         let (blurred, within) = self.shadow_shapes(rect, radii, spread, inset);
+        if self.under_matrix() {
+            let b = self.shadow_mapped_box(&blurred, &within, sigma, inset);
+            return if b.is_empty() { (0, 0) } else { b.rows() };
+        }
         if inset {
             return if within.is_empty() {
                 (0, 0)
@@ -3048,7 +3644,7 @@ impl<'s> Painter<'s> {
         rect: &Rect,
         radii: &Radii,
         (sigma, spread, inset): (i32, i32, bool),
-        source: &Source<'_>,
+        source: &Source<'_, OPS>,
     ) {
         if source.is_clear() {
             return;
@@ -3057,6 +3653,25 @@ impl<'s> Painter<'s> {
         let (first, end) = self.shadow_rows(rect, radii, sigma, spread, inset);
         let (c0, c1) = self.clip.rows();
         let (first, end) = Self::rows(band, first.max(c0), end.min(c1));
+        if self.under_matrix() {
+            let Some((inverse, aa)) = self.shadow_map() else {
+                return;
+            };
+            let b = self.shadow_mapped_box(&blurred, &within, sigma, inset);
+            let (lo, hi) = b.columns();
+            let blur = sigma.max(aa);
+            self.shadow_rows_mapped(band, (first, end), (lo, hi), source, |px, py| {
+                let (u, v) = inverse.at(px, py);
+                let outer = shadow_at(&blurred, blur, u, v);
+                if inset {
+                    let rim = shadow_at(&within, aa, u, v);
+                    div255(rim * (255 - outer))
+                } else {
+                    outer
+                }
+            });
+            return;
+        }
         let widen = (4 * sigma.max(0) + 63) / 64;
         let (lo, hi) = if inset {
             within.columns()
@@ -3095,6 +3710,40 @@ impl<'s> Painter<'s> {
         }
     }
 
+    /// Paint rows `first..end`, columns `lo..hi`, of a SHADOW_RRECT under a
+    /// matrix with `cover`'s coverage per pixel, through the clip, by the
+    /// solid rule.
+    fn shadow_rows_mapped(
+        &self,
+        band: &mut Band<'_>,
+        (first, end): (i32, i32),
+        (lo, hi): (i32, i32),
+        source: &Source<'_, OPS>,
+        cover: impl Fn(i32, i32) -> u32,
+    ) {
+        let bpp = band.bpp();
+        let mut clips = self.clip_rows(false);
+        for py in first..end {
+            let clip = clips.at(py);
+            let Some((x0, run)) = band.span(py, lo.max(clip.lo), hi.min(clip.hi)) else {
+                continue;
+            };
+            for (i, out) in pixels_mut(run, bpp).enumerate() {
+                let px = x0 + i as i32;
+                let c = cover(px, py);
+                if c == 0 {
+                    continue;
+                }
+                let c = if clip.whole(px) {
+                    c
+                } else {
+                    self.through_clip(px, py, c, false)
+                };
+                source.put(out, px, py, c);
+            }
+        }
+    }
+
     /// Composite `source` (a group's buffer) over `part` onto `target` with
     /// the group's `alpha`, the state's alpha and clip (the state at its
     /// LAYER_BEGIN, restored), and `mask` where one applies.
@@ -3112,8 +3761,9 @@ impl<'s> Painter<'s> {
         }
         let (x0, y0) = (i32::from(part.x), i32::from(part.y));
         let (x1, y1) = (x0 + i32::from(part.w), y0 + i32::from(part.h));
+        let skip = usize::try_from(x0 - source.columns().0).unwrap_or(0) * GROUP_BPP;
         for py in y0..y1 {
-            let Some(row) = source.row(py) else {
+            let Some(row) = source.row(py).and_then(|r| r.get(skip..)) else {
                 continue;
             };
             for (i, gp) in row.chunks_exact(GROUP_BPP).enumerate() {
@@ -3143,5 +3793,21 @@ impl<'s> Painter<'s> {
                 sampled(out, v, k);
             }
         }
+    }
+}
+
+/// `region` widened by `reach` on every side, within device coordinates
+/// `0..=65,535`.
+fn widened(region: PRect, reach: u32) -> PRect {
+    let r = i64::from(reach);
+    let x0 = (i64::from(region.x) - r).max(0);
+    let y0 = (i64::from(region.y) - r).max(0);
+    let x1 = (i64::from(region.x) + i64::from(region.w) + r).min(i64::from(u16::MAX));
+    let y1 = (i64::from(region.y) + i64::from(region.h) + r).min(i64::from(u16::MAX));
+    PRect {
+        x: x0 as u16,
+        y: y0 as u16,
+        w: (x1 - x0).max(0) as u16,
+        h: (y1 - y0).max(0) as u16,
     }
 }

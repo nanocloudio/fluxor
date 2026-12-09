@@ -120,6 +120,10 @@ const GRANTS_MAX: usize = 512;
 /// workload's commands and events, never a bulk stream.
 const LANE_BURST: usize = 32;
 
+/// How often a provider that reports metrics is asked for them while
+/// something collects telemetry.
+const METRICS_INTERVAL: Duration = Duration::from_secs(5);
+
 use host_provider::overload;
 
 /// What this runtime tells a provider of its own, as its second argument
@@ -309,6 +313,8 @@ pub struct HostLane {
     restart: Restart,
     /// The runtime's name of the provider, for its log lines.
     runtime: String,
+    /// When the provider is next asked for its telemetry readings.
+    metrics_due: std::time::Instant,
 }
 
 fn build(slot: usize, name_hash: u32, params: &[u8]) -> Result<Box<HostLane>, i32> {
@@ -447,6 +453,7 @@ fn build(slot: usize, name_hash: u32, params: &[u8]) -> Result<Box<HostLane>, i3
         stopped: false,
         restart,
         runtime: runtime.clone(),
+        metrics_due: std::time::Instant::now() + METRICS_INTERVAL,
     });
     if !st.serves.is_empty() {
         let state = (&raw mut *st).cast::<u8>();
@@ -800,6 +807,34 @@ impl HostLane {
 
     /// The owners the provider reports realised or failed: the kernel
     /// commits or releases each.
+    /// Ask the provider for its telemetry readings every
+    /// [`METRICS_INTERVAL`] while something collects telemetry, and emit
+    /// each reading it answers as one of this instance's metric records:
+    /// the instruments are the module's, as its manifest declares them.
+    fn report_metrics(&mut self) {
+        use crate::kernel::sys::telemetry_ring;
+        use fluxor_abi::contracts::telemetry as tlm;
+        if telemetry_ring::is_enabled() {
+            let now = std::time::Instant::now();
+            if now >= self.metrics_due {
+                self.metrics_due = now + METRICS_INTERVAL;
+                self.lane.ask_metrics();
+            }
+        }
+        let readings = self.lane.take_metrics();
+        if readings.is_empty() {
+            return;
+        }
+        let me = self.slot as u16;
+        let t = crate::kernel::sys::hal::now_micros();
+        let mut rec = [0u8; tlm::METRIC_SCALAR_SIZE];
+        for r in readings {
+            if let Some(n) = tlm::write_metric_scalar(&mut rec, me, t, r.kind, r.id, r.value) {
+                telemetry_ring::emit(me, &rec[..n]);
+            }
+        }
+    }
+
     fn settle_owners(&mut self) {
         for ev in self.lane.take_owner_events() {
             let owner = OwnerHandle {
@@ -1201,6 +1236,7 @@ unsafe extern "C" fn host_lane_step(state: *mut u8) -> i32 {
         st.lane.poll_control();
     }
     st.settle_owners();
+    st.report_metrics();
     st.take_lanes();
     st.refresh_gates();
     for k in 0..st.lanes.len() {

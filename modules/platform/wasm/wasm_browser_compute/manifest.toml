@@ -25,8 +25,8 @@ capabilities = ["gpu.compute", "gpu.render"]
 [capability_facts."gpu.compute"]
 backend  = "webgpu"
 readback = "yes"
-# No device-resident surface is handed to a sink: no surface lease is
-# exported, and declaring one would be a capability nothing honours.
+# No device-resident surface is shared with another owner. Presenting to a
+# wired sink is a separate hand-off (the `scanout` ports below), not this.
 shared_surface = "no"
 
 # Raster through the contract — textures, raster pipelines, passes and draws —
@@ -49,5 +49,28 @@ direction = "output"
 content_type = "GpuOutcome"
 required = true
 
+# Presentation, optional and wired both ways or not at all. Frames go out to
+# a `display.scanout` sink on the page device; what became of each comes
+# back. Wired, the provider advertises the presentation hand-off and a frame
+# is served by a copy on the shared device (`device_copy`); unwired, an
+# export is refused at admission.
+[[ports]]
+name = "scanout"
+direction = "output"
+content_type = "VideoScanout"
+required = false
+
+[[ports]]
+name = "scanout_outcomes"
+direction = "input"
+content_type = "VideoScanoutOutcome"
+required = false
+
 [observability]
-exempt = "browser-API shim (wasm) — the provider's facts are its outcome records, and the device side is observed via browser devtools"
+# The device's own counters (`fluxor_sdk::gpu::DeviceScalars::metrics`), in
+# that order — the same set every GPU provider reports.
+metrics = [
+  "admitted", "rejected", "completed", "failed", "cancelled", "device_losses",
+  "upload_bytes", "readback_bytes", "output_stalls", "stray_scanout_outcomes",
+  "resident_bytes",
+]

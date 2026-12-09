@@ -1,14 +1,17 @@
-//! host_asset_source: one host file as a byte stream on `stream`.
+//! host_asset_source: host files as one byte stream on `stream`, in order.
 //!
-//! `path` is a host path, or a graph asset (`asset = true`), which a process
-//! host gives as the asset file's path ([`fluxor_rt::asset::open`]).
+//! `path` is a host path, or a graph asset, which a process host gives as
+//! `asset://<name>` ([`fluxor_rt::asset::open`]), which the node's `fs`
+//! opens through the image's asset table; or a list asset (`asset =
+//! "list"`), those joined by `,` ([`fluxor_rt::asset::each`]), streamed one
+//! after another. An empty list streams nothing.
 //!
-//! The file is the node's `fs` provider's to open (`fs::OPEN` on `path`)
-//! and read (`fs::READ`); on a Linux node that is the host's own
-//! filesystem. Bytes the channel cannot take are kept and written first on
-//! the next step, so a consumer that pushes back loses nothing and sees the
-//! file in order. The module is done at end of file, on a read error, and
-//! when the file cannot be opened (reported).
+//! Each file is the node's `fs` provider's to open (`fs::OPEN`) and read
+//! (`fs::READ`); on a Linux node that is the host's own filesystem. Bytes
+//! the channel cannot take are kept and written first on the next step, so
+//! a consumer that pushes back loses nothing and sees the files in order.
+//! The module is done after the last file's end, on a read error, and when
+//! a file cannot be opened (reported).
 
 #![no_std]
 
@@ -22,8 +25,9 @@ const FS_OPEN: u32 = abi::registry::fs::OPEN;
 const FS_READ: u32 = abi::registry::fs::READ;
 const FS_CLOSE: u32 = abi::registry::fs::CLOSE;
 
-/// The longest path a param carries.
-const PATH_MAX: usize = 255;
+/// The longest `path` a param carries: a whole list, at most 16 values of
+/// `asset://` and a 255-byte name each, joined.
+const PATH_MAX: usize = 16 * (9 + 255) + 15;
 /// Bytes read a step: well below the smallest channel buffer, since a
 /// channel write is all-or-nothing up to its free room.
 const CHUNK: usize = 1024;
@@ -35,8 +39,11 @@ struct State {
     file: i32,
     opened: u8,
     done: u8,
-    _pad: u16,
+    /// The index of the file streaming, in `path`'s list.
+    item: u16,
     path_len: u16,
+    /// `path` arrived longer than [`PATH_MAX`].
+    too_long: u8,
     pending_len: u16,
     pending_pos: u16,
     path: [u8; PATH_MAX],
@@ -57,19 +64,30 @@ mod params_def {
     fluxor_rt::define_params! {
         State;
 
-        1, path, str, 0, max super::PATH_MAX
-            => |s, d, len| { super::set_path(s, d, len); };
+        // Chunked: a list's value runs past one parameter entry's 255 bytes
+        // and arrives as several, each appended in order.
+        1, path, str_chunked, 0
+            => |s, d, len| { super::add_path(s, d, len); };
     }
 }
 
-fn set_path(s: &mut State, d: *const u8, len: usize) {
-    if d.is_null() || len == 0 || len > PATH_MAX {
+fn add_path(s: &mut State, d: *const u8, len: usize) {
+    if d.is_null() || len == 0 {
         return;
     }
+    let at = usize::from(s.path_len);
+    let Some(dst) = s.path.get_mut(at..at + len) else {
+        s.too_long = 1;
+        return;
+    };
     // SAFETY: `d` names `len` bytes of the params blob.
     let v = unsafe { core::slice::from_raw_parts(d, len) };
-    s.path[..len].copy_from_slice(v);
-    s.path_len = len as u16;
+    let mut i = 0;
+    while let (Some(o), Some(&b)) = (dst.get_mut(i), v.get(i)) {
+        *o = b;
+        i += 1;
+    }
+    s.path_len = (at + len) as u16;
 }
 
 /// A log line of three pieces of text (never a table of literals: a
@@ -85,6 +103,29 @@ fn log(sys: &SyscallTable, level: u8, a: &[u8], b: &[u8], c: &[u8]) {
     }
     // SAFETY: `n` readable bytes of `buf`.
     unsafe { dev_log(sys, level, buf.as_ptr(), n) };
+}
+
+/// Where file `index` of `path`'s list sits in `path`: its offset and
+/// length. The pieces are `fluxor_rt::asset::each`'s: split at `,`, empty
+/// ones skipped.
+fn item(s: &State, index: u16) -> Option<(usize, usize)> {
+    let len = usize::from(s.path_len);
+    let mut start = 0usize;
+    let mut found = 0u16;
+    let mut i = 0usize;
+    while i <= len {
+        if i == len || s.path.get(i).copied() == Some(b',') {
+            if i > start {
+                if found == index {
+                    return Some((start, i - start));
+                }
+                found += 1;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    None
 }
 
 fluxor_rt::module_facts! { state: State }
@@ -118,29 +159,27 @@ pub unsafe extern "C" fn module_new(
         // SAFETY: `params_len` bytes at `params`.
         unsafe { params_def::parse_tlv(s, params, params_len) };
     }
-    if s.path_len == 0 {
-        log(s.sys(), 1, b"[host_asset] no path", b"", b"");
+    if s.too_long != 0 {
+        log(s.sys(), 1, b"[host_asset] path too long", b"", b"");
         return abi::answer::INVALID;
     }
-    // `path` is a host path or an asset; a process host gives an asset as
-    // its file's path, read through `fs` like any other. A program is
-    // refused: this source streams host files only.
+    // Each file is a host path or an asset; a process host gives an asset
+    // as `asset://<name>`, read through `fs` like any other. A program is
+    // refused: this source streams host files only. An empty list (an
+    // empty `path`) streams nothing.
     let len = usize::from(s.path_len);
-    // SAFETY: the kernel's table, as this module was given it.
-    match unsafe { fluxor_rt::asset::open(s.sys(), &s.path[..len]) } {
-        Ok(fluxor_rt::asset::Asset::Fs(_)) => 0,
-        Ok(_) => {
-            log(
-                s.sys(),
-                1,
-                b"[host_asset] not a host file: ",
-                &s.path[..len],
-                b"",
-            );
-            abi::answer::INVALID
+    for one in fluxor_rt::asset::each(s.path.get(..len).unwrap_or_default()) {
+        // SAFETY: the kernel's table, as this module was given it.
+        match unsafe { fluxor_rt::asset::open(s.sys(), one) } {
+            Ok(fluxor_rt::asset::Asset::Fs(_)) => {}
+            Ok(_) => {
+                log(s.sys(), 1, b"[host_asset] not a host file: ", one, b"");
+                return abi::answer::INVALID;
+            }
+            Err(rc) => return rc,
         }
-        Err(rc) => rc,
     }
+    0
 }
 
 #[no_mangle]
@@ -170,13 +209,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     s.pending_pos = 0;
 
     if s.opened == 0 {
-        let len = usize::from(s.path_len);
-        // SAFETY: `len` bytes of `path`; the provider reads them for the call.
+        let Some((at, len)) = item(s, s.item) else {
+            s.done = 1;
+            return StepReturn::Done;
+        };
+        // SAFETY: `len` bytes of `path` from `at`; the provider reads them
+        // for the call.
         let file = unsafe {
             (sys.provider_call)(
                 -1,
                 FS_OPEN,
-                s.path.as_mut_ptr(),
+                s.path.as_mut_ptr().add(at),
                 len,
                 core::ptr::null_mut(),
                 0,
@@ -185,7 +228,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if file == answer::RETRY {
             return StepReturn::Continue;
         }
-        let path = &s.path[..len];
+        let path = s.path.get(at..at + len).unwrap_or_default();
         if file < 0 {
             log(sys, 2, b"[host_asset] open '", path, b"' failed");
             s.done = 1;
@@ -211,7 +254,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         return StepReturn::Continue;
     }
     if n <= 0 {
-        if n == 0 {
+        let eof = n == 0;
+        if eof {
             log(sys, 3, b"[host_asset] eof", b"", b"");
         } else {
             log(sys, 2, b"[host_asset] read error", b"", b"");
@@ -228,6 +272,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             )
         };
         s.file = -1;
+        // At a file's end the next one of the list opens.
+        if eof && item(s, s.item.wrapping_add(1)).is_some() {
+            s.item += 1;
+            s.opened = 0;
+            return StepReturn::Burst;
+        }
         s.done = 1;
         return StepReturn::Done;
     }

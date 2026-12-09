@@ -1,6 +1,7 @@
 //! The launcher's project rule: inside a project the CLI its `fluxor.lock`
 //! pins runs, `update`, `sync` and launches outside a project run the store's
-//! `:latest`, and a pinned CLI the store lacks is an error.
+//! `:latest`, an applet launch runs the CLI its installing project pins
+//! from anywhere, and a pinned CLI the store lacks is an error.
 //!
 //! The end-to-end cases run the built launcher over a scratch store whose
 //! pinned CLI blob is `/bin/true` and whose `:latest` blob is `/bin/false`:
@@ -11,7 +12,10 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use fluxor_launcher::{pinned_cli, project_root, runs_latest, subcommand};
+use fluxor_launcher::{
+    applet_name, applet_project, applet_registry_path, pinned_cli, project_root, runs_latest,
+    subcommand,
+};
 
 const TRIPLE: &str = env!("FLUXOR_HOST_TRIPLE");
 
@@ -119,8 +123,18 @@ fn cli(store: &Path, n: u8, bin: &str) -> String {
 }
 
 fn launch(cwd: &Path, store: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
+    launch_as("fluxor", cwd, store, args, env)
+}
+
+fn launch_as(
+    arg0: &str,
+    cwd: &Path,
+    store: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_fluxor-launcher"))
-        .arg0("fluxor")
+        .arg0(arg0)
         .args(args)
         .current_dir(cwd)
         .env("FLUXOR_STORE", store)
@@ -203,5 +217,145 @@ fn the_pinned_cli_runs_inside_a_project_and_latest_elsewhere() {
         err.contains("fluxor.lock") && err.contains(&pinned),
         "{err}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_applet_registry_is_where_the_cli_keeps_it() {
+    let os = |s: &str| Some(OsString::from(s));
+    assert_eq!(
+        applet_registry_path(os("/r/a.toml"), os("/x"), os("/h")),
+        PathBuf::from("/r/a.toml")
+    );
+    assert_eq!(
+        applet_registry_path(os(""), os("/x"), os("/h")),
+        PathBuf::from("/x/fluxor/applets.toml")
+    );
+    assert_eq!(
+        applet_registry_path(None, os(""), os("/h")),
+        PathBuf::from("/h/.local/share/fluxor/applets.toml")
+    );
+}
+
+#[test]
+fn an_applet_is_named_by_its_link_or_by_exec() {
+    let args = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+    let name = |v: &[&str]| applet_name(&args(v)).map(|n| n.into_string().unwrap());
+    assert_eq!(
+        name(&["/home/u/bin/spectra", "convert", "a.png"]),
+        Some("spectra".into())
+    );
+    assert_eq!(
+        name(&["fluxor", "exec", "spectra", "--", "x"]),
+        Some("spectra".into())
+    );
+    assert_eq!(
+        name(&[
+            "fluxor",
+            "-v",
+            "exec",
+            "--ca",
+            "ca.pem",
+            "--identity",
+            "c,k",
+            "zedex"
+        ]),
+        Some("zedex".into())
+    );
+    assert_eq!(name(&["fluxor", "exec", "--", "spectra"]), None);
+    assert_eq!(name(&["fluxor", "build", "spectra"]), None);
+    assert_eq!(name(&["fluxor"]), None);
+}
+
+#[test]
+fn an_applet_launches_for_the_project_it_was_installed_from() {
+    let dir = scratch("registry");
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join("target/fluxor/pkg")).unwrap();
+    std::fs::write(app.join("fluxor.toml"), "[project]\nname = \"app\"\n").unwrap();
+    // As the CLI writes it: one inline table a line, values in Rust's quoting.
+    let registry = format!(
+        "# fluxor applet registry: name -> installed package\n[applets]\n\
+         rec = {{ package = {:?}, runtime = \"/r\", project = {:?} }}\n\
+         bare = {{ package = {:?} }}\n\
+         lost = {{ package = \"/nowhere/pkg\" }}\n",
+        "/elsewhere/pkg",
+        "/projects/sp\u{e9}\"cial\\x",
+        app.join("target/fluxor/pkg").display().to_string(),
+    );
+    assert_eq!(
+        applet_project(&registry, "rec"),
+        Some(PathBuf::from("/projects/sp\u{e9}\"cial\\x"))
+    );
+    assert_eq!(applet_project(&registry, "bare"), Some(app.clone()));
+    assert_eq!(applet_project(&registry, "lost"), None);
+    assert_eq!(applet_project(&registry, "absent"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_applet_runs_its_projects_pinned_cli_from_anywhere() {
+    let dir = scratch("applet");
+    let store = dir.join("store");
+    let pinned = cli(&store, 1, "/bin/true");
+    let latest = cli(&store, 2, "/bin/false");
+    std::fs::write(
+        store.join("index.json"),
+        format!(
+            "{{\"schemaVersion\":2,\"manifests\":[{{\"digest\":\"{latest}\",\"annotations\":\
+             {{\"org.opencontainers.image.ref.name\":\"fluxor/run/fluxor-{TRIPLE}:latest\"}}}}]}}"
+        ),
+    )
+    .unwrap();
+    let app = dir.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("fluxor.toml"), "[project]\nname = \"app\"\n").unwrap();
+    std::fs::write(
+        app.join("fluxor.lock"),
+        lock_entry("fluxor", TRIPLE, &pinned),
+    )
+    .unwrap();
+    let registry = dir.join("applets.toml");
+    std::fs::write(
+        &registry,
+        format!(
+            "[applets]\nviewer = {{ package = \"/pkg\", project = {:?} }}\n",
+            app.display().to_string()
+        ),
+    )
+    .unwrap();
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let env = [("FLUXOR_APPLETS", registry.to_str().unwrap())];
+
+    let ran_pinned = |o: std::process::Output| {
+        assert!(o.status.code().is_some(), "{o:?}");
+        o.status.success()
+    };
+    // A link and `exec` run the installing project's CLI, whatever the
+    // applet's own argv says (`update` here is the applet's word, not a verb).
+    assert!(ran_pinned(launch_as(
+        "viewer",
+        &outside,
+        &store,
+        &["update"],
+        &env
+    )));
+    assert!(ran_pinned(launch(
+        &outside,
+        &store,
+        &["exec", "viewer"],
+        &env
+    )));
+    // An applet the registry lacks is the working directory's project's.
+    assert!(!ran_pinned(launch_as("other", &outside, &store, &[], &env)));
+    assert!(ran_pinned(launch(&app, &store, &["exec", "other"], &env)));
+    assert!(!ran_pinned(launch_as(
+        "viewer",
+        &outside,
+        &store,
+        &[],
+        &[env[0], ("FLUXOR_PINNED_CLI", "0")]
+    )));
     let _ = std::fs::remove_dir_all(&dir);
 }

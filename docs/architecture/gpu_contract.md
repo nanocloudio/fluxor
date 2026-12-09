@@ -292,25 +292,53 @@ completions.
 Optional and independent. A compute-only graph builds and runs with no canvas,
 display server, swapchain, compositor or input stack, and the absence is a
 capability refusal rather than a runtime branch: `EXPORT_SURFACE` against a
-provider without `FEATURE_SHARED_SURFACE` is rejected with the missing fact.
+provider without `FEATURE_PRESENT_HANDOFF` is rejected with that fact.
+Sharing a surface with another owner (`FEATURE_SHARED_SURFACE`) is a
+different capability and does not admit an export.
+
+Graph wiring selects the sink. A presenting provider has a `scanout` output
+(`VideoScanout`) and a `scanout_outcomes` input (`VideoScanoutOutcome`), wired
+to a `display.scanout` sink. No record names an owner, so no record can
+claim a different one.
 
 An export names the fence that produces the frame. A view that is already
 published needs none (`HANDLE_NONE`); an uncommitted candidate is exportable
-only behind a live fence that publishes it, which lets the export and the
-sink's wait be admitted before the frame is rendered, with no CPU poll. The
-descriptor's producer fence is that fence or `HANDLE_NONE` — never the
-export's own. A view exported for direct scanout needs `USAGE_SCANOUT`; one a
-sink copies on the device needs only `USAGE_COPY_SRC`.
+only behind a live fence that publishes it. The export's own fence waits on
+that render fence and completes when the frame has been forwarded, so an
+export is admitted before the frame is rendered and nothing polls. The two
+fences are never the same fence. A view exported for direct scanout needs
+`USAGE_SCANOUT`; one a sink copies on the device needs only `USAGE_COPY_SRC`.
 
-The `VideoScanout` descriptor carries provider and device epoch, the
-authorised view, a producer fence a sink must wait on, extent, stride, format,
-colour space, damage bounds, presentation sequence and time context. Its
-`transfer` capability fact — `zero_copy`, `readback_copy` or `unproven` —
-records what the hand-off actually costs; `unproven` is the honest default and
-the only value a provider may declare before it has a measurement.
+The frame record (`crates/fluxor-abi/src/contracts/video_scanout.rs`) is
+shared by this contract and the AV surface: `OUT_SURFACE` carries exactly the
+record the sink is sent. It holds an opaque lease token, the provider and
+device epochs, the sink generation the frame targets, extent, stride,
+format, colour space, damage, sequence, presentation time, and the transfer
+modes the provider can serve. It never carries the producer's view or fence
+handles. The lease is of a kind no operation accepts.
 
-No provider here advertises `FEATURE_SHARED_SURFACE`. The descriptor and its
-lease lifecycle exist and are tested; a sink that imports one does not.
+The provider's broker keeps the frame's storage retained from forwarding
+until the sink's outcome naming the lease arrives. Then it returns the
+outcome to the producer as `OUT_SURFACE_RETIRED`, under the export's
+correlation, and lets the storage go. An outcome naming no frame now at the
+sink is counted and ignored: a stale or never-minted lease, a lease of an
+ended epoch, or a second answer for the same frame. Releasing a surface
+still being forwarded is `REASON_IN_FLIGHT`. Once the frame is at the sink,
+a release is accepted, and the slot is reclaimed when the outcome arrives.
+A device reset ends every lease.
+
+Transfer modes are demonstrated path facts: `zero_copy`, `device_copy`
+(a copy on the device into sink-owned storage), `readback_copy`, or
+`unproven`. The outcome reports the one mode actually used and the bytes it
+moved. A frame record is never rewritten to claim what a sink later
+observed. A sink advances its generation on resize, reconfiguration or
+endpoint loss. It answers a frame for another generation or extent stale,
+with the current ones.
+
+`wasm_browser_compute` presents when it is wired to `wasm_browser_present`.
+The sink resolves the lease on the page's one device and copies the leased
+texture into its canvas: `device_copy`, completion queued. The native and
+replay providers advertise no hand-off.
 
 ## 13. Budgets
 
@@ -327,6 +355,14 @@ Four classes, kept apart because they bind for different reasons and a single
 Residency is explicit and never transparent: resident, uploading, evictable,
 retired or lost. An in-flight resource is never evicted, and a workload that
 cannot fit is refused so the consumer can choose another declared profile.
+
+Every module provider reports the device's own counters as telemetry, in
+one order (`fluxor_sdk::gpu::DeviceScalars::metrics`): requests admitted,
+rejected, completed, failed and cancelled; device losses; upload and
+readback bytes; output stalls; stray sink outcomes; and resident bytes. The
+transfer counters are what show that intermediate results stayed on the
+device. A fixture reads them rather than trusting the absence of a readback
+request.
 
 ## 14. Faults and recovery
 
@@ -455,8 +491,12 @@ operation means, not a camera or a projection.
 
 Named here so nothing above reads as more than it is.
 
-- **Presentation sinks.** The contract carries surface leases and the device
-  model validates them. No provider exports one.
+- **Presentation beyond the browser.** Only `wasm_browser_compute` with
+  `wasm_browser_present` presents. It has been exercised against a fake
+  WebGPU, never a browser on real hardware. No native window, compositor or
+  DRM sink exists, and nothing claims `zero_copy`.
+- **Host-process telemetry.** The process-host GPU provider keeps the same
+  counters but has no path to report them.
 - **Direct V3D.** No bare-metal provider drives a Pi 5's V3D: the kernel
   has no GPU-visible memory arena, and there is no offline WGSL→QPU compiler
   to produce an artifact for one.

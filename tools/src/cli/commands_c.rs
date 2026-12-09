@@ -2009,10 +2009,31 @@ fn cmd_lint_presentation(project_root_override: Option<&Path>) -> Result<()> {
     }
 }
 
+/// The targets `fluxor modules build` builds for: `--target T` or `--all`.
+fn modules_build_targets(target: Option<String>, all: bool) -> Result<modules_build::TargetSelector> {
+    match (target, all) {
+        (Some(t), false) => Ok(modules_build::TargetSelector::One(t)),
+        (None, true) => Ok(modules_build::TargetSelector::All),
+        (None, false) => {
+            Err(Error::Module(
+                "`fluxor modules build` requires `--target T` or `--all`".to_string(),
+            ))
+        }
+        (Some(_), true) => {
+            // clap's `conflicts_with` should catch this, but guard
+            // anyway so the error surfaces as a Module error rather
+            // than a clap panic.
+            Err(Error::Module(
+                "`--target` and `--all` are mutually exclusive".to_string(),
+            ))
+        }
+    }
+}
+
 /// `fluxor modules build` — drive the PIC / wasm module pipeline.
 fn cmd_modules_build(
-    target: Option<String>,
-    all: bool,
+    selector: modules_build::TargetSelector,
+    modules: Vec<String>,
     out: &Path,
     strict: bool,
     sign_key: Option<&Path>,
@@ -2029,30 +2050,13 @@ fn cmd_modules_build(
         project_root.join(out)
     };
 
-    let selector = match (target, all) {
-        (Some(t), false) => modules_build::TargetSelector::One(t),
-        (None, true) => modules_build::TargetSelector::All,
-        (None, false) => {
-            return Err(Error::Module(
-                "`fluxor modules build` requires `--target T` or `--all`".to_string(),
-            ));
-        }
-        (Some(_), true) => {
-            // clap's `conflicts_with` should catch this, but guard
-            // anyway so the error surfaces as a Module error rather
-            // than a clap panic.
-            return Err(Error::Module(
-                "`--target` and `--all` are mutually exclusive".to_string(),
-            ));
-        }
-    };
-
     let opts = modules_build::BuildOpts {
         project_root,
         selector,
         out_root,
         strict,
         verbose,
+        modules,
     };
     let report = modules_build::run(&opts)?;
     let mut had_failure = false;
@@ -2159,6 +2163,7 @@ fn cmd_modules_clean(out: &Path) -> Result<()> {
         out_root,
         strict: false,
         verbose: false,
+        modules: Vec::new(),
     };
     let removed = modules_build::clean(&opts)?;
     println!("modules clean: removed {removed} artefact file(s)");

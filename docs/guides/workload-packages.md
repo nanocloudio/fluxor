@@ -108,6 +108,7 @@ modules:
 | Field | Meaning |
 |---|---|
 | `type` | `string`, `integer`, `boolean` or `file` |
+| `list` | `true` on a `file`: any number of files, at most 16 |
 | `required` | a caller must supply it; it then declares no `default` and declares an `example` |
 | `default` | the value of an optional param; every optional param has one |
 | `min`, `max` | inclusive bounds, integers only |
@@ -125,6 +126,17 @@ path and goes where a module takes a path (`cert_file: ${param:cert}`,
 that renders the graph; a credential a module on a process host reads where it runs —
 from a volume lent to a workload, say — is a `string` param holding its absolute path, or
 an `{env: NAME}` binding in a workload image.
+
+A `file` param declared `list: true` takes any number of files, at most 16,
+each held to a file's rules, and renders as the sequence of their absolute
+paths. A graph names it only as the whole `from:` of a build step in
+`assets:`, which builds one asset per file (see
+[stacks.md](../architecture/stacks.md), "Build-time assets"); anywhere else
+it is refused, naming where it stands, and a stack declares none. An
+optional list declares no default and is empty when no value is given; a
+required one takes at least one file and declares an example list, whose
+paths are relative to the graph. A check renders an optional list with its
+example when it declares one, else empty.
 
 Param names are `[a-z][a-z0-9_]*`, at most 64 bytes. A default or example
 of the wrong type or outside `min`/`max` or `values`, bounds on a
@@ -210,8 +222,16 @@ graph = "convert_webm.yaml"
   (`missing --font: the --font-kind=none implementation reads it`), which a
   selecting option derived from it (`default_from`) arranges. At most 64
   options and operands per verb.
+- **`multiple = true`** on a `file` option makes it repeatable: given once
+  per file (`--font a.ttf -f b.otf`), at most 16 times, it binds a list
+  param (`list: true`) with the files in the order given, and absent it
+  binds an empty list, so one graph serves any number of files, none
+  included. Values are never split on a separator. An operand is not
+  `multiple`, and no `default_from` derives from a `multiple` option. Help
+  marks it repeatable.
 - **`param`** names the graph param an option binds. Every param a verb's
-  graph declares is bound by exactly one option or operand of that verb,
+  graph declares is bound or set (`sets`) by exactly one option or operand
+  of that verb,
   every binding names a param one of the verb's graphs declares, and a
   binding obeys the forward rule: the same type, an integer's range and a
   string's `values` inside the param's. A param name has one declaration
@@ -235,6 +255,16 @@ graph = "convert_webm.yaml"
   `--font` with `--font-kind` (`values = ["ttf", "otf", "none"]`,
   `default = "none"`) runs the graph that reads no font when `--font` is
   absent.
+- **`sets`** lets one value of a string option with `values` give several
+  graph params their values:
+  `sets = { apng = { container = "apng", pixel = "rgba8" }, gif = { container = "gif", pixel = "indexed8" } }`.
+  Every value of the option has an entry, every entry names the same
+  params, and each literal passes the param's own checks (type, range,
+  `values`); a `file` param is never set (the file is the caller's), and a
+  set param is bound by nothing else. The option's final value (argv's,
+  `default_from`'s or its default) picks the entry, so `--format apng`
+  renders the graph with `container: apng`. Help lists each value's
+  settings. Where the values need different graphs, select instead.
 
 **Who parses argv.** In a verb package the fluxor CLI owns every applet
 token before the first `--`, and the program's `cli_in` gets only the tokens
@@ -259,7 +289,7 @@ unchanged: its whole argv, `--` and `--help` included, goes to `cli_in`.
 
 **Help and `--print-graph`.** `<applet> --help` lists the verbs, their
 summaries and the default; `<applet> <verb> --help` lists each option's
-type, values, default, `default_from`, bounds and description, and the
+type, values, default, `default_from`, `sets`, bounds and description, and the
 combinations implemented. Help goes to stdout, exits 0, composes nothing,
 and wins over every usage error in the same argv. `--print-graph` prints the
 graph the argv runs — selected, rendered and expanded — on stdout and exits
@@ -399,12 +429,15 @@ file built on its own — that names it is refused at build.
 
 `--param name=value` is parsed by the declared type and may be repeated;
 `--params <file.toml>` is one flat TOML table of `name = value` with typed
-values. A `--param` overrides the file. A file param's path is relative to
+values, a list param's an array. A `--param` overrides the file. A list
+param takes `--param` once per file, in order, and those replace the
+file's array. A file param's path is relative to
 the working directory when given by `--param`, and to the values file when
 given in `--params`. Before anything is built, the run refuses an unknown
 param (listing the declared ones), every missing required param (each
 named), a type or range error, a file param naming no readable file, a
-repeated `--param`, and any value given to a graph that declares no params.
+repeated `--param` for a param that is not a list, and any value given to a
+graph that declares no params.
 
 The same flags run and build a plain graph: `fluxor run <graph.yaml>
 --param k=v` and `fluxor build <graph.yaml> --param k=v` render the graph's

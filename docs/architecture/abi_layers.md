@@ -778,7 +778,7 @@ The platform subdirectory makes the binding explicit:
 
 | Subtree                 | Binding                                                                                  | Examples                                                |
 |-------------------------|------------------------------------------------------------------------------------------|---------------------------------------------------------|
-| `modules/platform/<host>/` | A process host: the modules its host providers realise (`[host_provider]`), and `.fmod`s over its `fs` binding | the host's display, audio, GPU, net, pointer and surface-traits modules, its frame-level ethernet module and the key-custody token (served by `fluxor-provider-window`, `-playback`, `-gpu`, `-net`, `-eth`, `-hsm` and the host's input provider); PIC modules over the `fs` contract: `host_asset_source`, `host_asset_index` |
+| `modules/platform/<host>/` | A process host: the modules its host providers realise (`[host_provider]`), and `.fmod`s over its `fs` binding | the host's display, audio, GPU, net, pointer and surface-traits modules, its frame-level ethernet module and the key-custody token (served by `fluxor-provider-window`, `-playback`, `-gpu`, `-net`, `-eth`, `-hsm` and the host's input provider); PIC modules over the `fs` contract: `host_asset_source`, `host_asset_index`, `host_file_watch` |
 | `modules/platform/wasm/`  | Browser APIs (Canvas, WebAudio, DOM, fetch)                                            | `wasm_browser_canvas`, `wasm_browser_audio`, `wasm_browser_keyboard`, `host_browser_fetch` |
 
 Served vs PIC is a **deployment** distinction: a host provider holds what
