@@ -11,7 +11,7 @@
 //! either gives misses those rows, so no cell changes.
 
 use super::coverage::isqrt;
-use super::round::Euclid;
+use super::round::{mul_add_div, Euclid};
 use fluxor_abi::contracts::video_draw::path::{Command, Header, Path};
 use fluxor_abi::contracts::video_draw::{
     unit_circle, Transform, CAP_ROUND, CAP_SQUARE, CURVE_SEGMENTS_MAX, JOIN_MITER, JOIN_ROUND,
@@ -581,8 +581,8 @@ fn shut(cells: &mut Cells<'_>, row: &RowLines, open: &mut [i32; ROW], j: usize, 
         return;
     }
     if let Some(l) = row.get(j) {
-        // The bound's top height, and its way: odd down, even up.
-        let sign = if was & 1 != 0 { 1 } else { -1 };
+        // The bound's top height, and its way: odd down (+1), even up (−1).
+        let sign = (was & 1) * 2 - 1;
         cells.part(l, was >> 1, y, sign);
     }
 }
@@ -1361,7 +1361,7 @@ impl<E: Edges> Outline for Stroke<'_, E> {
 /// it. Lengths are measured in 1/2^[`dash::SUB`] fx, so what a segment's
 /// rounding leaves over carries into the next rather than accumulating.
 pub mod dash {
-    use super::{direction, isqrt, Euclid, Outline, Path, Place};
+    use super::{direction, isqrt, mul_add_div, Euclid, Outline, Path, Place};
     use fluxor_abi::contracts::video_draw::DASH_LENGTH;
 
     /// The fraction bits below an fx a dash measurement keeps.
@@ -1529,20 +1529,21 @@ pub mod dash {
 
     /// The point `g` (1/2^SUB fx of path) along device segment `p → q` of
     /// device length `dev` (1/2^SUB fx): at device distance `e = (g k +
-    /// 2^15) >> 16`, `p + floor((2 d e + dev) / 2 dev)`, in 128 bits.
+    /// 2^15) >> 16`, `p + floor((2 d e + dev) / 2 dev)`, each in 128 bits
+    /// (`round::mul_add_div`).
     fn along(p: [i32; 2], q: [i32; 2], g: i64, dev: i64, k: i64) -> [i32; 2] {
-        if dev == 0 {
+        if dev <= 0 {
             return p;
         }
-        // `max`/`min` and a checked division: no panic path in a PIC image.
-        let e = ((i128::from(g) * i128::from(k) + (1 << 15)) >> 16)
+        // `max`/`min`: no panic path in a PIC image. `e` is then within
+        // `0..=dev`.
+        let e = mul_add_div(g, k, 1 << 15, 1 << 16)
             .max(0)
-            .min(i128::from(dev));
+            .min(i128::from(dev)) as i64;
         let step = |a: i32, b: i32| {
-            let d = i128::from(b) - i128::from(a);
-            let dev = i128::from(dev);
+            let d = i64::from(b) - i64::from(a);
             // `round_div`'s rounding: floor((2n + dev) / 2 dev).
-            let r = (2 * d * e + dev).checked_div_euclid(2 * dev).unwrap_or(0);
+            let r = mul_add_div(2 * d, e, dev, 2 * dev);
             (i128::from(a) + r) as i32
         };
         [step(p[0], q[0]), step(p[1], q[1])]

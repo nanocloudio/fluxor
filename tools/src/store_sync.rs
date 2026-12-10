@@ -1020,6 +1020,9 @@ pub fn workspace_publish(dry_run: bool) -> Result<Vec<(String, MemberOutcome)>> 
         if !crate::modules_build::list(&path)?.is_empty() {
             build_member(&name, &path, &current_root)?;
         }
+        // Its sync may have moved the lock: the member publishes only once
+        // that is committed too.
+        crate::store_publish::require_clean_tree(&path)?;
         let tags = crate::store_publish::publish_project_to_store(&path, &[], false)?;
         outcomes.push((name, MemberOutcome::Published(tags)));
     }

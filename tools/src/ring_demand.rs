@@ -569,7 +569,7 @@ fn check_composed(
 
     let mut rows: Vec<&rings::Ring> = plan.rings.iter().collect();
     rows.sort_by(|a, b| b.arena.cmp(&a.arena));
-    println!(
+    crate::report::out(format_args!(
         "Buffer arena ({}{}): {} B, {} ring(s) for {} edge(s)",
         target.id,
         if arena.envelope {
@@ -580,13 +580,21 @@ fn check_composed(
         arena.value,
         plan.rings.len(),
         graph.edges.len()
-    );
+    ));
     for r in rows.iter().take(TABLE_ROWS) {
-        println!("  {:>9}  {}  [{}]", r.arena, namer.edge(&r.ends), asks(r));
+        crate::report::out(format_args!(
+            "  {:>9}  {}  [{}]",
+            r.arena,
+            namer.edge(&r.ends),
+            asks(r)
+        ));
     }
     if rows.len() > TABLE_ROWS {
         let rest: u64 = rows[TABLE_ROWS..].iter().map(|r| r.arena).sum();
-        println!("  {rest:>9}  ({} more ring(s))", rows.len() - TABLE_ROWS);
+        crate::report::out(format_args!(
+            "  {rest:>9}  ({} more ring(s))",
+            rows.len() - TABLE_ROWS
+        ));
     }
     if plan.rings.len() as u64 > slots.value {
         return Err(Error::Config(format!(
@@ -605,7 +613,10 @@ fn check_composed(
         )));
     }
     if total > arena.value {
-        println!("  {total:>9}  total, OVER by {}", total - arena.value);
+        crate::report::out(format_args!(
+            "  {total:>9}  total, OVER by {}",
+            total - arena.value
+        ));
         let largest: Vec<String> = rows
             .iter()
             .take(REFUSAL_EDGES)
@@ -622,12 +633,12 @@ fn check_composed(
             largest.join(", ")
         )));
     }
-    println!(
+    crate::report::out(format_args!(
         "  {total:>9}  total, {}% of {}, slack {}",
         total * 100 / arena.value,
         arena.value,
         arena.value - total
-    );
+    ));
     Ok(())
 }
 

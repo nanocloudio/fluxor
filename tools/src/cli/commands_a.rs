@@ -699,28 +699,32 @@ fn check_state_budget(
     }
     rows.sort_by(|a, b| b.1.cmp(&a.1));
 
-    println!(
+    crate::report::out(format_args!(
         "State arena ({}{}): {} B",
         target.id,
         if envelope { ", capacity envelope" } else { "" },
         arena
-    );
+    ));
     for (name, bytes, cap) in &rows {
         match cap {
-            _ if *bytes == 0 => println!("  {name:<20} unknown"),
-            Some(cap) => println!("  {name:<20} {bytes:>9} (cap {cap})"),
-            None => println!("  {name:<20} {bytes:>9}"),
+            _ if *bytes == 0 => crate::report::out(format_args!("  {name:<20} unknown")),
+            Some(cap) => crate::report::out(format_args!("  {name:<20} {bytes:>9} (cap {cap})")),
+            None => crate::report::out(format_args!("  {name:<20} {bytes:>9}")),
         }
     }
     let pct = if arena > 0 { total * 100 / arena } else { 0 };
     if total > arena {
-        println!("  {:<20} {total:>9}  OVER by {}", "total", total - arena);
+        crate::report::out(format_args!(
+            "  {:<20} {total:>9}  OVER by {}",
+            "total",
+            total - arena
+        ));
     } else {
-        println!(
+        crate::report::out(format_args!(
             "  {:<20} {total:>9}  {pct}% of {arena}, slack {}",
             "total",
             arena - total
-        );
+        ));
     }
 
     if !unknown.is_empty() {
@@ -733,12 +737,12 @@ fn check_state_budget(
                 target.id,
             )));
         }
-        println!(
+        crate::report::out(format_args!(
             "  note: {} module(s) publish no state size ({}), so this is a PARTIAL sum \
              and the budget is not enforced",
             unknown.len(),
             unknown.join(", ")
-        );
+        ));
         return Ok(());
     }
     if total > arena {
@@ -1045,12 +1049,15 @@ fn check_stack_budget(
     stacks.sort();
     stacks.dedup();
     for (limit, what) in &stacks {
-        println!("Module stack ({}): {limit} B, {what}", target.id);
+        crate::report::out(format_args!(
+            "Module stack ({}): {limit} B, {what}",
+            target.id
+        ));
         for (name, bytes, _, _) in rows.iter().filter(|r| r.2 == *limit) {
             if *bytes == 0 {
-                println!("  {name:<20} unknown");
+                crate::report::out(format_args!("  {name:<20} unknown"));
             } else {
-                println!("  {name:<20} {bytes:>9}");
+                crate::report::out(format_args!("  {name:<20} {bytes:>9}"));
             }
         }
     }
@@ -1257,13 +1264,13 @@ fn check_gated_admission(
         .filter(|m| m.manifest.grants != [0, 0])
         .collect();
     if !granted.is_empty() {
-        println!("Grants:");
+        crate::report::out(format_args!("Grants:"));
         for m in granted {
-            println!(
+            crate::report::out(format_args!(
                 "  {:<20} {}",
                 m.name,
                 crate::manifest::grant_names(m.manifest.grants).join(", ")
-            );
+            ));
         }
     }
     let levels = module_levels(config, target);
@@ -1276,14 +1283,14 @@ fn check_gated_admission(
     if gated.is_empty() {
         return Ok(());
     }
-    println!("Protection ({}):", target.id);
+    crate::report::out(format_args!("Protection ({}):", target.id));
     let mpu = target
         .isolation
         .planner_model()
         .filter(|m| !matches!(m, fluxor_contracts::isolation::RegionModel::Pages));
     for (m, l) in &gated {
         match mpu {
-            Some(model) => println!(
+            Some(model) => crate::report::out(format_args!(
                 "  {:<20} {:<9} private region {} B",
                 m.name,
                 l.name(),
@@ -1294,8 +1301,8 @@ fn check_gated_admission(
                     target.isolation.exception_frame_bytes as u64,
                     model,
                 ),
-            ),
-            None => println!("  {:<20} {}", m.name, l.name()),
+            )),
+            None => crate::report::out(format_args!("  {:<20} {}", m.name, l.name())),
         }
     }
 
@@ -1444,8 +1451,13 @@ fn cmd_combine(
         &firmware_path.display().to_string(),
     )?;
     match root {
-        Some(r) => eprintln!("Signing root: {}", crate::signing::root_id(&r)),
-        None => eprintln!("Signing root: none (the image verifies no signature)"),
+        Some(r) => crate::report::err(format_args!(
+            "Signing root: {}",
+            crate::signing::root_id(&r)
+        )),
+        None => crate::report::err(format_args!(
+            "Signing root: none (the image verifies no signature)"
+        )),
     }
 
     // Merge board hardware defaults for sections the YAML doesn't specify
@@ -1668,15 +1680,15 @@ fn cmd_combine(
     std::fs::write(output_path, &combined)?;
 
     if verbose {
-        println!(
+        crate::report::out(format_args!(
             "\x1b[1;32mSuccess:\x1b[0m Wrote {} ({} bytes)",
             output_path.display(),
             combined.len()
-        );
+        ));
     } else {
         // Concise output: filename modules config total
         let modules_size = modules_data.len();
-        println!(
+        crate::report::out(format_args!(
             "\x1b[1;32mSuccess\x1b[0m {} fw={}K mod={}K cfg={}K total={}K",
             output_path
                 .file_name()
@@ -1686,7 +1698,7 @@ fn cmd_combine(
             modules_size / 1024,
             config_data.len() / 1024,
             combined.len() / 1024
-        );
+        ));
     }
 
     Ok(())

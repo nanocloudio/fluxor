@@ -433,10 +433,10 @@ fn composing<R>(check: bool, runtime: Option<std::path::PathBuf>, f: impl FnOnce
 fn provider_pin(runtime: &str, project_root: &Path) -> Result<Option<[u8; 32]>> {
     if COMPOSING_CHECK.with(std::cell::Cell::get) {
         if !CHECK_NOTED.with(|c| c.replace(true)) {
-            println!(
+            crate::report::out(format_args!(
                 "  composed as a check: host provider `{runtime}` bound to no runtime (the node \
                  that runs the graph pins its own)"
-            );
+            ));
         }
         return Ok(None);
     }

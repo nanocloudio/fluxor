@@ -1934,9 +1934,12 @@ fn compose_step(
         ),
     )?;
     // The step's image runs here, so it pins this node's providers even
-    // inside a check.
-    let built = crate::config::compose_to_run(|| {
-        crate::build_one_from(&step_path, Some(&dir.join("node.img")), None, verbose)
+    // inside a check. Its report is held: the asset's own line says what
+    // it built.
+    let built = crate::report::held(verbose, || {
+        crate::config::compose_to_run(|| {
+            crate::build_one_from(&step_path, Some(&dir.join("node.img")), None, verbose)
+        })
     })
     .map_err(|e| Error::Config(format!("{what}: building its build-step graph: {e}")))?;
 

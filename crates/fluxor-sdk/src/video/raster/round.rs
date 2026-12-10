@@ -65,7 +65,20 @@ macro_rules! euclid {
     )*};
 }
 
-euclid!(i32, i64);
+euclid!(i32, i64, i128);
+
+/// `floor((x × y + add) / d)` in 128 bits, for `d > 0`; 0 for any other
+/// `d`. The rasteriser's one wide division (a conical gradient's roots, the
+/// point of a dash boundary), out of line so every caller shares one copy:
+/// on a core without a 64 × 64 multiply or a 128-bit divide it is most of
+/// the code of each.
+#[inline(never)]
+pub fn mul_add_div(x: i64, y: i64, add: i64, d: i64) -> i128 {
+    if d <= 0 {
+        return 0;
+    }
+    (i128::from(x) * i128::from(y) + i128::from(add)).div_by(i128::from(d))
+}
 
 /// One 8-bit colour as RGB565: each channel rounded to nearest, no dither.
 /// `r5 = (r × 31 + 127) / 255` and `g6 = (g × 63 + 127) / 255`, computed

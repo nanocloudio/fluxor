@@ -3,15 +3,16 @@
 //! inverse of the composed chain `M · T_record · P` and the pixel's point in
 //! paint space, the gradient parameter `t` of each kind (`linear_t`,
 //! `conical_t`, `sweep_t`), the extend modes and the stop interpolation,
-//! and a pattern's tiling. Everything is i64, except the conical
-//! quadratic, which is i128; the lengths a pixel is measured against are
+//! and a pattern's tiling. Everything is i64, except a conical gradient's
+//! discriminant, which is 128 bits, and its roots, divided in 128 bits
+//! (`round::mul_add_div`); the lengths a pixel is measured against are
 //! reduced before they are squared, so no input the validator admits can
 //! overflow.
 
 use core::cell::Cell;
 
 use super::coverage::{atan2, isqrt};
-use super::round::{div255, Euclid};
+use super::round::{div255, mul_add_div, Euclid};
 use super::source::Texels;
 use fluxor_abi::contracts::picture_pack::Palette;
 use fluxor_abi::contracts::video_draw::{
@@ -171,10 +172,10 @@ impl Linear {
 /// none is transparent (outside the cone of a focal point on or outside the
 /// end circle). With `dc = c1 − c0`, `dr = r1 − r0`, `q` the offset from `c0`
 /// (clamped to ±2^28), all six reduced together below 2^28 (at most a shift
-/// or two: coordinates lie within `PATH_COORD_MAX`), and in i128: `A = dc ·
-/// dc − dr²`, `B = q · dc + r0 dr`, `Cc = q · q − r0²`; `s` solves `A s² −
-/// 2 B s + Cc = 0`. The roots are taken without cancellation: `D = B² −
-/// A Cc` (`< 0`: none), `Q = B + sign(B) isqrt(D)` (sign(0) = +), the roots
+/// or two: coordinates lie within `PATH_COORD_MAX`): `A = dc · dc − dr²`,
+/// `B = q · dc + r0 dr`, `Cc = q · q − r0²`, each below 2^58; `s` solves
+/// `A s² − 2 B s + Cc = 0`. The roots are taken without cancellation: `D =
+/// B² − A Cc` in 128 bits (`< 0`: none), `Q = B + sign(B) isqrt(D)` (sign(0) = +), the roots
 /// `Q / A` and `Cc / Q`, each 16.16 by `Euclid` division and saturated to
 /// ±2^62; so a focal point within any distance of the end circle (`A`
 /// near 0) keeps its finite root to full precision. `A = 0`: the one root
@@ -203,11 +204,13 @@ pub fn conical_t(c0: [i32; 2], r0: i32, c1: [i32; 2], r1: i32, sx: i64, sy: i64)
             *x >>= 1;
         }
     }
-    let [qx, qy, dcx, dcy, r0, dr] = v.map(i128::from);
+    // Each term is below 2^28, so each product is below 2^56 and each sum
+    // of three below 2^58.
+    let [qx, qy, dcx, dcy, r0, dr] = v;
     let a = dcx * dcx + dcy * dcy - dr * dr;
     let b = qx * dcx + qy * dcy + r0 * dr;
     let c = qx * qx + qy * qy - r0 * r0;
-    let valid = |s: i64| (r0 << 16) + i128::from(s) * dr >= 0;
+    let valid = |s: i64| radius_holds(s, r0, dr);
     if a == 0 {
         if b == 0 {
             return None;
@@ -215,11 +218,12 @@ pub fn conical_t(c0: [i32; 2], r0: i32, c1: [i32; 2], r1: i32, sx: i64, sy: i64)
         let s = fixed_ratio(c, 2 * b);
         return valid(s).then_some(Param::At(s));
     }
-    let disc = b * b - a * c;
+    let disc = i128::from(b) * i128::from(b) - i128::from(a) * i128::from(c);
     if disc < 0 {
         return None;
     }
-    let root = isqrt128(disc as u128) as i128;
+    // `D` is below 2^117, so its root is below 2^59 and `Q` below 2^60.
+    let root = isqrt128(disc as u128) as i64;
     let q = if b >= 0 { b + root } else { b - root };
     let (s1, s2) = if q == 0 {
         (0, 0)
@@ -244,10 +248,25 @@ const CONICAL_REDUCED: i64 = 1 << 28;
 /// far as the extend modes can tell.
 const T_SATURATED: i128 = 1 << 62;
 
-/// `(n << 16) / d`, Euclidean, saturated to ±`T_SATURATED` (0 for `d =
-/// 0`, which no caller passes). Checked, so it carries no panic path.
-fn fixed_ratio(n: i128, d: i128) -> i64 {
-    let q = (n << 16).checked_div_euclid(d).unwrap_or(0);
+/// Whether the circle at `s` (16.16) has a radius `>= 0`: `(r0 << 16) + s
+/// dr >= 0`, exactly. `r0 << 16` is below 2^44, so a product or a sum past
+/// i64 has the sign of the product.
+fn radius_holds(s: i64, r0: i64, dr: i64) -> bool {
+    match s.checked_mul(dr) {
+        Some(p) => p.checked_add(r0 << 16).map_or(p > 0, |v| v >= 0),
+        None => (s > 0) == (dr > 0),
+    }
+}
+
+/// `(n << 16) / d`, Euclidean (floor for `d > 0`, and for `d < 0` the
+/// negated floor by `|d|`), saturated to ±`T_SATURATED`; 0 for `d = 0`,
+/// which no caller passes.
+fn fixed_ratio(n: i64, d: i64) -> i64 {
+    let q = if d > 0 {
+        mul_add_div(n, 1 << 16, 0, d)
+    } else {
+        -mul_add_div(n, 1 << 16, 0, d.wrapping_neg())
+    };
     #[allow(
         clippy::manual_clamp,
         reason = "the conical root saturates to ±T_SATURATED; `clamp` would link its panic into every module"

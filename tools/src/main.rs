@@ -80,6 +80,7 @@ pub(crate) use fluxor_tools::provider_chain;
 mod provision;
 pub(crate) use fluxor_tools::stack;
 pub mod reconfigure;
+mod report;
 pub(crate) use fluxor_tools::render_template;
 pub mod rig;
 mod ring_demand;
@@ -593,6 +594,22 @@ fn cmd_publish(
              `--store`"
                 .into(),
         ));
+    }
+    // A publish ships a committed tree; a dry run publishes nothing.
+    if !mode.dry_run {
+        let publishing = match &action {
+            Some(
+                PublishAction::Abi { project_root: r }
+                | PublishAction::Sdk { project_root: r }
+                | PublishAction::Common { project_root: r }
+                | PublishAction::Fmod { project_root: r }
+                | PublishAction::Runtime { project_root: r },
+            ) => r.clone(),
+            _ => None,
+        }
+        .or_else(|| project_root.map(Path::to_path_buf))
+        .unwrap_or_else(crate::project::root);
+        fluxor_tools::store_publish::require_clean_tree(&publishing)?;
     }
     if let Some(PublishAction::Package {
         package,

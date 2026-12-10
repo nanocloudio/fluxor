@@ -366,6 +366,42 @@ pub struct PublishMode {
     pub strict_pins: bool,
 }
 
+/// Refuse to publish from `project_root` unless it is a git checkout whose
+/// tree under the project matches `HEAD`: no change to a tracked file,
+/// staged or not, and no untracked file `.gitignore` does not exclude. What
+/// a publish ships is then the build of the revision its provenance names.
+pub fn require_clean_tree(project_root: &Path) -> Result<()> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(project_root)
+        .args(["status", "--porcelain", "--untracked-files=all", "--", "."])
+        .output()
+        .map_err(|e| Error::Config(format!("a publish reads the tree's git status: {e}")))?;
+    if !out.status.success() {
+        return Err(Error::Config(format!(
+            "{} is not a git checkout: a publish ships a committed tree; commit it first",
+            project_root.display()
+        )));
+    }
+    let status = String::from_utf8_lossy(&out.stdout);
+    let changed: Vec<&str> = status.lines().collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    const SHOWN: usize = 8;
+    let more = changed.len().saturating_sub(SHOWN);
+    Err(Error::Config(format!(
+        "{} has uncommitted changes, and a publish ships a committed tree; commit first:\n  {}{}",
+        project_root.display(),
+        changed[..changed.len().min(SHOWN)].join("\n  "),
+        if more > 0 {
+            format!("\n  … and {more} more")
+        } else {
+            String::new()
+        }
+    )))
+}
+
 /// The whole-project publish onto the store. Returns the committed tag
 /// names. `only` filters kinds: empty = everything publishable.
 pub fn publish_project_to_store(

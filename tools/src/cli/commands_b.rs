@@ -1655,14 +1655,17 @@ fn build_one_from(
                     },
                 ],
             )?;
-            println!(
+            crate::report::out(format_args!(
                 "  disk: {} ({} MiB, sparse, guid {})",
                 disk.display(),
                 crate::uefi_disk::DISK_BYTES >> 20,
                 report.disk_guid
-            );
+            ));
             for f in &report.files {
-                println!("    {} {} bytes sha256 {}", f.esp_path, f.bytes, f.sha256);
+                crate::report::out(format_args!(
+                    "    {} {} bytes sha256 {}",
+                    f.esp_path, f.bytes, f.sha256
+                ));
             }
         }
         _ if process => {
@@ -1690,13 +1693,13 @@ fn build_one_from(
             // replaces keeps the bytes it opened.
             crate::store_sync::write_file_atomic(&output_path, &image, false)
                 .map_err(|e| Error::Config(e.to_string()))?;
-            println!(
+            crate::report::out(format_args!(
                 "node image {}: modules {} B, config {} B, {}",
                 output_path.display(),
                 table.len(),
                 config_data.len(),
                 if seed.is_some() { "signed" } else { "unsigned" }
-            );
+            ));
         }
         "wasm" => {
             // wasm produces one self-contained `.wasm` file: the

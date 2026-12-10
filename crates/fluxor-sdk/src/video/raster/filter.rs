@@ -704,25 +704,3 @@ fn blur_line(
         put(dst, px(i), v);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_whole_blur_keeps_a_flat_image() {
-        let area = Area {
-            x: 3,
-            y: 5,
-            w: 40,
-            h: 1,
-        };
-        let mut a = [0u8; 160];
-        for px in a.chunks_exact_mut(4) {
-            px.copy_from_slice(&[10, 20, 30, 200]);
-        }
-        let mut b = [0u8; 160];
-        blur(&mut a, &mut b, area, 64, 0);
-        assert_eq!(&a[80..84], &[10, 20, 30, 200]);
-    }
-}

@@ -1949,14 +1949,18 @@ fn instance_heap_cap(
     };
     let cap = to_cap(cap)?;
     if floor.is_some() {
-        eprintln!("  heap: '{name}' cap {cap} B, its type's `heap_cap`");
+        crate::report::err(format_args!(
+            "  heap: '{name}' cap {cap} B, its type's `heap_cap`"
+        ));
         return Ok(Some(cap));
     }
     match &per_unit {
-        Some((extra, what, _)) => {
-            eprintln!("  heap: '{name}' cap {cap} B, {extra} B of it for {what}")
-        }
-        None => eprintln!("  heap: '{name}' cap {cap} B, sized from {bytes} B of declared params"),
+        Some((extra, what, _)) => crate::report::err(format_args!(
+            "  heap: '{name}' cap {cap} B, {extra} B of it for {what}"
+        )),
+        None => crate::report::err(format_args!(
+            "  heap: '{name}' cap {cap} B, sized from {bytes} B of declared params"
+        )),
     }
     Ok(Some(cap))
 }
@@ -3457,7 +3461,7 @@ fn build_module_entry_in(
         entry[base + extra_len + 3] = n as u8;
         entry[base + extra_len + 4..base + extra_len + 4 + n].copy_from_slice(&der);
         extra_len += 4 + n;
-        eprintln!("  {key}: {path} ({n} bytes)");
+        crate::report::err(format_args!("  {key}: {path} ({n} bytes)"));
     }
 
     // Tag 12: the deployment's trust anchors in their build-time form —
@@ -3483,7 +3487,9 @@ fn build_module_entry_in(
         }
         entry[base + extra_len..base + extra_len + blob.len()].copy_from_slice(&blob);
         extra_len += blob.len();
-        eprintln!("  trust: the platform's own store (verified by contract)");
+        crate::report::err(format_args!(
+            "  trust: the platform's own store (verified by contract)"
+        ));
     } else if let Some(spec) = trust_spec
         .as_deref()
         .filter(|s| schema::provision::placeholder_key(s).is_none())
@@ -3508,11 +3514,11 @@ fn build_module_entry_in(
         }
         entry[base + extra_len..base + extra_len + blob.len()].copy_from_slice(&blob);
         extra_len += blob.len();
-        eprintln!(
+        crate::report::err(format_args!(
             "  trust: {path} ({} anchor(s), {} bytes)",
             anchors.len(),
             blob.len() - 4
-        );
+        ));
     }
 
     // The params' length. The extended cert/key bytes were written past
@@ -3735,7 +3741,9 @@ const CHECK_NOMINAL_KEY: usize = 256;
 /// missing file fails the build.
 pub(crate) fn check_stand_in(path: &str, key: &str) -> Option<usize> {
     let n = stand_in_size(fluxor_tools::params::checking(), path, key)?;
-    eprintln!("  {key}: {path} is not here; checked at a nominal {n} bytes");
+    crate::report::err(format_args!(
+        "  {key}: {path} is not here; checked at a nominal {n} bytes"
+    ));
     Some(n)
 }
 

@@ -1090,7 +1090,7 @@ fn generate_config_impl(
     // declares.
     let declared = declared_demand(&demand)?;
     if let Some(line) = heap_per_demand_report(&plan, &demand, &module_entries) {
-        println!("{line}");
+        crate::report::out(format_args!("{line}"));
     }
     let demand_records: Vec<boot_config::PoolEntry> = declared
         .iter()
@@ -1144,7 +1144,7 @@ fn generate_config_impl(
         .collect();
     let summary = crate::capacity::check_boot_plan(target, &shape, &entries, &declared)
         .map_err(Error::Config)?;
-    println!("{summary}");
+    crate::report::out(format_args!("{summary}"));
 
     let records = composition.records();
     // A process host's asset table: what `asset://<name>` opens.
@@ -1280,7 +1280,7 @@ fn envelope_entries(config: &Value, target: &str) -> Result<Vec<(&'static str, u
         Error::Config("capacity: must be a map of pool name → count/bytes".into())
     })?;
     let mut entries = Vec::new();
-    println!("Capacity envelope ({target}):");
+    crate::report::out(format_args!("Capacity envelope ({target}):"));
     for (name, val) in obj {
         let Some((pool, pool_id)) = crate::capacity::pool_ids().find(|(n, _)| n == name) else {
             let known: Vec<&str> = crate::capacity::pool_ids().map(|(n, _)| n).collect();
@@ -1332,8 +1332,10 @@ fn envelope_entries(config: &Value, target: &str) -> Result<Vec<(&'static str, u
         }
         let what = if sized { "size" } else { "reserve" };
         match crate::capacity::kernel_pool_static_size(target, pool) {
-            Some(table) => println!("  {pool}: {what} {n} (static table {table})"),
-            None => println!("  {pool}: {what} {n} (sized at boot)"),
+            Some(table) => {
+                crate::report::out(format_args!("  {pool}: {what} {n} (static table {table})"))
+            }
+            None => crate::report::out(format_args!("  {pool}: {what} {n} (sized at boot)")),
         }
         entries.push((pool, pool_id, n));
     }
@@ -1675,12 +1677,10 @@ fn declared_demand(demand: &[InstanceDemand]) -> Result<Vec<(&'static str, u16, 
             ))
         })?;
         match crate::capacity::module_pool_contract(pool) {
-            Some(contract) => {
-                println!(
-                    "Declared demand: {pool} {n}, served by the graph's `{contract}` providers"
-                )
-            }
-            None => println!("Declared demand: {pool} {n}"),
+            Some(contract) => crate::report::out(format_args!(
+                "Declared demand: {pool} {n}, served by the graph's `{contract}` providers"
+            )),
+            None => crate::report::out(format_args!("Declared demand: {pool} {n}")),
         }
         entries.push((pool, id, n));
     }

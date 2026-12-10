@@ -647,17 +647,23 @@ pub fn emit_package(
                 std::fs::write(&at, rendered)?;
                 at
             };
-            let built = crate::config::compose_as_check(|| {
-                as_applet(&|| {
-                    crate::build_one_from(
-                        &check_graph,
-                        Some(&check_dir.join("node.img")),
-                        module_root,
-                        verbose,
-                    )
-                    .map(|_| ())
+            // The check's report is held: one line says what it checked.
+            let built = crate::report::held(verbose, || {
+                crate::config::compose_as_check(|| {
+                    as_applet(&|| {
+                        crate::build_one_from(
+                            &check_graph,
+                            Some(&check_dir.join("node.img")),
+                            module_root,
+                            verbose,
+                        )
+                        .map(|_| ())
+                    })
                 })
             });
+            if built.is_ok() && !verbose {
+                println!("  {}: composes (checked)", graph_path.display());
+            }
             let _ = std::fs::remove_dir_all(&check_dir);
             built.map_err(|e| {
                 if graph_params.is_empty() {
@@ -1397,7 +1403,10 @@ fn launch_package(
             params.resolve(&name, &schema)?;
         }
         let _report = crate::StdoutToStderr::hold();
-        emit_package(path, params.module_root.as_deref(), Emit::Run, verbose)?.root
+        crate::report::held(verbose, || {
+            emit_package(path, params.module_root.as_deref(), Emit::Run, verbose)
+        })?
+        .root
     } else {
         path.to_path_buf()
     };
@@ -2014,8 +2023,12 @@ pub fn install_applet(
     link: Option<&Path>,
     verbose: bool,
 ) -> Result<()> {
+    // The emit is on the way to the install: its report is held.
+    let emit = |source: &Path| {
+        crate::report::held(verbose, || emit_package(source, None, Emit::Run, verbose))
+    };
     let dir = if package.extension().is_some_and(|e| e == "toml") {
-        emit_package(package, None, Emit::Run, verbose)?.root
+        emit(package)?.root
     } else if !package.exists() {
         // Not a path: a name. The project's own package is emitted from its
         // packaging/; a sibling's CLI is consumed as the published artifact
@@ -2023,7 +2036,7 @@ pub fn install_applet(
         // applet cache.
         let name = package.to_string_lossy();
         match fluxor_tools::packaging::package_path(&crate::project::root(), &name) {
-            Some(own) => emit_package(&own, None, Emit::Run, verbose)?.root,
+            Some(own) => emit(&own)?.root,
             None => materialize_pinned_package(&name, verbose)?,
         }
     } else {

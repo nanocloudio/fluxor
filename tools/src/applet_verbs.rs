@@ -44,8 +44,13 @@ pub const HELP: &str = "--help";
 pub const PRINT_GRAPH: &str = "--print-graph";
 /// The one value of a verb's `forward`.
 pub const FORWARD_ALL: &str = "all";
-/// The one rule of a `default_from`.
+/// A `default_from` rule: the extension of the named option's value.
 pub const BY_EXTENSION: &str = "extension";
+/// A `default_from` rule: the scheme of the named `file` option's value,
+/// one of its `urls` when the value is such a URL, else [`PATH_SCHEME`].
+pub const BY_SCHEME: &str = "scheme";
+/// What [`BY_SCHEME`] gives for a value that is a path.
+pub const PATH_SCHEME: &str = "file";
 
 // ============================================================================
 // Declarations, as `workload.json` carries them
@@ -107,6 +112,11 @@ pub struct Arg {
     /// binding a list param; absent, the list is empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub multiple: bool,
+    /// The URL schemes a `file` value may also be (`urls = ["http",
+    /// "https"]`): a value `<scheme>://…` of one of them is passed as it
+    /// is, neither made absolute nor checked for a file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub urls: Vec<String>,
     /// The graph param it binds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub param: Option<String>,
@@ -241,6 +251,8 @@ pub struct ArgTable {
     pub selects: bool,
     #[serde(default)]
     pub multiple: bool,
+    #[serde(default)]
+    pub urls: Vec<String>,
     pub param: Option<String>,
     #[serde(default)]
     pub sets: BTreeMap<String, BTreeMap<String, ParamValue>>,
@@ -264,6 +276,7 @@ impl From<ArgTable> for Arg {
             default_from: a.default_from,
             selects: a.selects,
             multiple: a.multiple,
+            urls: a.urls,
             param: a.param,
             sets: a.sets,
         }
@@ -648,12 +661,13 @@ fn verb_errors(v: &Verb) -> Vec<String> {
                 "an operand is given once; `multiple` is an option's, given once per file".into(),
             ));
         }
+        errors.extend(urls_errors(a).into_iter().map(&at));
         if let Some(d) = &a.default_from {
             if v.arg(&d.option).is_some_and(|from| from.multiple) {
                 errors.push(at(format!(
-                    "default_from names {}, which takes several files and so has no one \
-                     extension",
-                    v.arg(&d.option).map_or_else(String::new, Arg::shown)
+                    "default_from names {}, which takes several files and so has no one {}",
+                    v.arg(&d.option).map_or_else(String::new, Arg::shown),
+                    d.by
                 )));
             }
         }
@@ -665,16 +679,42 @@ fn verb_errors(v: &Verb) -> Vec<String> {
             ));
         }
         if let Some(d) = &a.default_from {
-            if d.by != BY_EXTENSION {
+            if d.by != BY_EXTENSION && d.by != BY_SCHEME {
                 errors.push(at(format!(
-                    "default_from by = \"{}\": the one rule is \"{BY_EXTENSION}\"",
+                    "default_from by = \"{}\": the rules are \"{BY_EXTENSION}\" and \
+                     \"{BY_SCHEME}\"",
                     d.by
                 )));
             }
             if a.values.is_empty() || a.ty != ParamType::String {
-                errors.push(at(
-                    "default_from takes an extension, so it is on a string with `values`".into(),
-                ));
+                errors.push(at(format!(
+                    "default_from takes {} {}, so it is on a string with `values`",
+                    if d.by == BY_SCHEME { "a" } else { "an" },
+                    d.by
+                )));
+            }
+            if d.by == BY_SCHEME {
+                match v.arg(&d.option) {
+                    Some(from) if from.ty == ParamType::File && !from.urls.is_empty() => {
+                        let gives = std::iter::once(PATH_SCHEME)
+                            .chain(from.urls.iter().map(String::as_str));
+                        let missing: Vec<&str> =
+                            gives.filter(|g| !a.values.iter().any(|x| x == g)).collect();
+                        if !missing.is_empty() {
+                            errors.push(at(format!(
+                                "default_from by = \"{BY_SCHEME}\" gives {} for {}, which are \
+                                 not among its values",
+                                missing.join(", "),
+                                from.shown()
+                            )));
+                        }
+                    }
+                    Some(from) => errors.push(at(format!(
+                        "default_from by = \"{BY_SCHEME}\" names {}, which is no file with `urls`",
+                        from.shown()
+                    ))),
+                    None => {}
+                }
             }
             match v.arg(&d.option) {
                 None => errors.push(at(format!(
@@ -694,6 +734,37 @@ fn verb_errors(v: &Verb) -> Vec<String> {
             if a.required {
                 errors.push(at("a required option takes no default_from".into()));
             }
+        }
+    }
+    errors
+}
+
+/// The rules of an argument's `urls`: a `file`'s, each a lowercase URL
+/// scheme other than [`PATH_SCHEME`], named once.
+fn urls_errors(a: &Arg) -> Vec<String> {
+    let mut errors = Vec::new();
+    if a.urls.is_empty() {
+        return errors;
+    }
+    if a.ty != ParamType::File {
+        errors.push("`urls` are a file's: the URL schemes its value may be besides a path".into());
+    }
+    for (i, u) in a.urls.iter().enumerate() {
+        let scheme = u.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && u.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.')
+            });
+        if !scheme {
+            errors.push(format!(
+                "`urls` entry '{u}' is not a lowercase URL scheme ([a-z][a-z0-9+.-]*)"
+            ));
+        } else if u == PATH_SCHEME {
+            errors.push(format!(
+                "`urls` entry '{PATH_SCHEME}': a path is a file's own value"
+            ));
+        }
+        if a.urls[..i].contains(u) {
+            errors.push(format!("`urls` names '{u}' twice"));
         }
     }
     errors
@@ -1232,7 +1303,8 @@ pub struct Selection {
 /// a selecting value nothing gives, an option given for a graph that does
 /// not declare its param, an optional file absent for a graph that reads
 /// it, and a `file` value naming no readable file are refused. A file value
-/// is made absolute against `cwd`.
+/// that is a URL of one of its `urls` is passed as it is; any other is made
+/// absolute against `cwd`.
 pub fn select(s: &Surface<'_>, inv: &Invocation<'_>, cwd: &Path) -> Result<Selection, Usage> {
     let verb = inv.verb;
     let usage = |m: String| Usage::new(Some(verb), m);
@@ -1336,12 +1408,12 @@ pub fn select(s: &Surface<'_>, inv: &Invocation<'_>, cwd: &Path) -> Result<Selec
                 .cloned()
                 .ok_or_else(|| usage(format!("{} {chosen} sets no param '{p}'", a.shown())))?,
             (ParamType::File, ParamValue::String(path)) => {
-                ParamValue::String(readable_file(a, &cwd.join(path)).map_err(usage)?)
+                ParamValue::String(file_value(a, &path, cwd).map_err(usage)?)
             }
             (ParamType::File, ParamValue::List(paths)) => ParamValue::List(
                 paths
                     .iter()
-                    .map(|path| readable_file(a, &cwd.join(path)))
+                    .map(|path| file_value(a, path, cwd))
                     .collect::<Result<_, _>>()
                     .map_err(usage)?,
             ),
@@ -1376,6 +1448,19 @@ fn final_value(
                 Some(s) => format!("-{s}"),
                 None => a.shown(),
             };
+            if d.by == BY_SCHEME {
+                let scheme = from.map_or(PATH_SCHEME, |f| scheme(f, text));
+                let from = from.map_or_else(|| d.option.clone(), Arg::shown);
+                return if a.values.iter().any(|v| v == scheme) {
+                    Ok(Some(ParamValue::String(scheme.to_string())))
+                } else {
+                    Err(format!(
+                        "{from} '{text}': its scheme '{scheme}' is not one of {} ({}); give {flag}",
+                        a.shown(),
+                        a.values.join(", ")
+                    ))
+                };
+            }
             let from = from.map_or_else(|| d.option.clone(), Arg::shown);
             return match extension(text) {
                 Some(ext) if a.values.contains(&ext) => Ok(Some(ParamValue::String(ext))),
@@ -1392,6 +1477,26 @@ fn final_value(
         }
     }
     Ok(a.default.clone())
+}
+
+/// The URL scheme of `value` when it is `<scheme>://…` for one of `a`'s
+/// `urls` (the scheme matched without regard to case), else
+/// [`PATH_SCHEME`]: what `a` takes it as.
+pub fn scheme<'a>(a: &'a Arg, value: &str) -> &'a str {
+    value
+        .split_once("://")
+        .and_then(|(s, _)| a.urls.iter().find(|u| u.eq_ignore_ascii_case(s)))
+        .map_or(PATH_SCHEME, String::as_str)
+}
+
+/// A `file` value as a launch passes it: a URL `a` takes as it is, else an
+/// absolute path to a readable file (made absolute against `cwd`), or a
+/// refusal naming `a`.
+fn file_value(a: &Arg, value: &str, cwd: &Path) -> Result<String, String> {
+    if scheme(a, value) != PATH_SCHEME {
+        return Ok(value.to_string());
+    }
+    readable_file(a, &cwd.join(value))
 }
 
 /// `path` as an absolute path to a readable file, or a refusal naming `a`.
@@ -1528,6 +1633,9 @@ pub fn verb_help(s: &Surface<'_>, v: &Verb) -> String {
         }
         if !a.values.is_empty() {
             parts.push(format!("one of {}", a.values.join(", ")));
+        }
+        if !a.urls.is_empty() {
+            parts.push(format!("a path, or a URL ({})", a.urls.join(", ")));
         }
         match (a.min, a.max) {
             (Some(lo), Some(hi)) => parts.push(format!("{lo}..={hi}")),
@@ -2078,7 +2186,7 @@ forward = "all"
             ("{ long = \"x\", type = \"string\", default = \"a\", selects = true }", "a boolean or a string with `values`"),
             ("{ long = \"x\", type = \"string\", default = \"a\", param = \"p\" }, { long = \"y\", type = \"string\", default = \"a\", param = \"p\" }", "bound twice"),
             ("{ long = \"x\", type = \"string\", values = [\"a\"], default_from = { option = \"nope\", by = \"extension\" }, selects = true }", "names 'nope'"),
-            ("{ long = \"x\", type = \"string\", values = [\"a\"], default_from = { option = \"x\", by = \"sniff\" }, selects = true }", "the one rule is \"extension\""),
+            ("{ long = \"x\", type = \"string\", values = [\"a\"], default_from = { option = \"x\", by = \"sniff\" }, selects = true }", "the rules are \"extension\" and \"scheme\""),
             ("{ long = \"x\", type = \"string\", default = \"z\", values = [\"a\"], param = \"p\" }", "not one of its values"),
             ("{ long = \"x\", type = \"string\", param = \"p\" }", "declares no default"),
             ("{ long = \"x\", type = \"string\", default = \"a\", sets = { a = { p = \"1\" } } }", "on a string with `values`"),
@@ -2307,6 +2415,115 @@ option = [
             h.contains("default: the extension of --font when given, else none"),
             "{h}"
         );
+    }
+
+    /// A `file` operand with `urls` passes a URL of one of them as it is,
+    /// and a selecting option derived from it `by = "scheme"` picks the URL
+    /// implementation for it and the file implementation for a path; a
+    /// missing local file, or a URL of a scheme the operand does not take,
+    /// is still a usage error.
+    #[test]
+    fn a_file_operand_takes_the_urls_it_declares() {
+        const RENDER: &str = r#"
+[[verb]]
+name = "render"
+operand = [{ name = "input", type = "file", required = true, example = "a.html", urls = ["http", "https"], param = "input" }]
+option = [
+  { long = "source", type = "string", values = ["file", "http", "https"], default_from = { option = "input", by = "scheme" }, selects = true },
+]
+"#;
+        let p = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let f = Fixture {
+            verbs: verbs(RENDER),
+            whens: ["file", "http", "https"]
+                .into_iter()
+                .map(|s| ("render", when(&[("source", s)]), p(&["input"])))
+                .collect(),
+        };
+        let w: Vec<_> = ["file", "http", "https"]
+            .into_iter()
+            .map(|s| when(&[("source", s)]))
+            .collect();
+        let selectors: Vec<Selector<'_>> = w
+            .iter()
+            .map(|when| Selector {
+                label: "i".into(),
+                target: "host".into(),
+                process: true,
+                verb: Some("render"),
+                when,
+            })
+            .collect();
+        assert_eq!(
+            validate("cli", Some("render"), &f.verbs, &selectors),
+            Vec::<String>::new()
+        );
+        let s = f.surface(Some("render"));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.html"), b"x").unwrap();
+        let pick = |a: &str| select(&s, &run(&s, a), dir.path());
+
+        let sel = pick("https://h/x.html").unwrap();
+        assert_eq!(sel.index, 2);
+        assert_eq!(sel.values["input"], st("https://h/x.html"));
+        // The scheme matches without regard to case; the value is as given.
+        let sel = pick("HTTP://h/x").unwrap();
+        assert_eq!(sel.index, 1);
+        assert_eq!(sel.values["input"], st("HTTP://h/x"));
+        let sel = pick("./x.html").unwrap();
+        assert_eq!(sel.index, 0);
+        assert_eq!(
+            sel.values["input"],
+            st(&dir.path().join("x.html").display().to_string())
+        );
+        for a in ["missing.html", "ftp://h/x.html"] {
+            let e = pick(a).unwrap_err().message;
+            assert!(
+                e.contains("<input>: ") && e.contains("No such file"),
+                "{a}: {e}"
+            );
+        }
+        // Given, the selecting option wins over the scheme.
+        assert_eq!(pick("--source file ./x.html").unwrap().index, 0);
+
+        let Ok(Parsed::Help(h)) = parse(&s, &argv("render --help")) else {
+            panic!()
+        };
+        assert!(h.contains("a path, or a URL (http, https)"), "{h}");
+        assert!(h.contains("default: the scheme of <input>"), "{h}");
+    }
+
+    #[test]
+    fn urls_are_a_files_lowercase_schemes() {
+        for (options, want) in [
+            (
+                "{ long = \"x\", type = \"string\", urls = [\"http\"], param = \"p\" }",
+                "`urls` are a file's",
+            ),
+            (
+                "{ long = \"x\", type = \"file\", urls = [\"file\"], param = \"p\" }",
+                "a path is a file's own value",
+            ),
+            (
+                "{ long = \"x\", type = \"file\", urls = [\"HTTP\"], param = \"p\" }",
+                "is not a lowercase URL scheme",
+            ),
+            (
+                "{ long = \"x\", type = \"file\", urls = [\"http\", \"http\"], param = \"p\" }",
+                "names 'http' twice",
+            ),
+            (
+                "{ long = \"x\", type = \"file\", param = \"p\" }, { long = \"k\", type = \"string\", values = [\"file\"], default_from = { option = \"x\", by = \"scheme\" }, selects = true }",
+                "names --x, which is no file with `urls`",
+            ),
+            (
+                "{ long = \"x\", type = \"file\", urls = [\"https\"], param = \"p\" }, { long = \"k\", type = \"string\", values = [\"file\"], default_from = { option = \"x\", by = \"scheme\" }, selects = true }",
+                "gives https for --x, which are not among its values",
+            ),
+        ] {
+            let e = one_verb(options).join("\n");
+            assert!(e.contains(want), "{options}: {e}");
+        }
     }
 
     /// A `multiple` file option is given once per file and binds a list

@@ -7,13 +7,12 @@
 //! table of pointers. Every input comes through `black_box`, so no call is
 //! folded away; every result is folded into one word through `black_box`,
 //! so none is discarded. Every function and method is called by its path —
-//! `module::name(` or `Type::name(` — and
-//! `tools/tests/contracts_surface_covers.rs` holds this file to calling every
-//! one the crate exports without `alloc`, but the kernel's and the tools'
-//! own: the name tables (`vocabulary`, the attribute keys, the
-//! `as_str`/`name` of a kind), and
-//! the codecs that validate UTF-8 through `core` (`provision`,
-//! `host_provider`), which a module's link refuses.
+//! `module::name(` or `Type::name(` — and a gate of the tools holds this
+//! file to calling every one the crate exports without `alloc`, but the
+//! kernel's and the tools' own: the name tables (`vocabulary`, the
+//! attribute keys, the `as_str`/`name` of a kind), and the codecs that
+//! validate UTF-8 through `core` (`provision`, `host_provider`), which a
+//! module's link refuses.
 
 #![no_std]
 

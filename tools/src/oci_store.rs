@@ -127,7 +127,7 @@ pub const ANN_MODULE_NAME: &str = "io.fluxor.module.name";
 pub const ANN_ABI_SURFACE: &str = "io.fluxor.abi-surface";
 /// Token-canonical digest of the artifact's actual inputs, stamped at
 /// publish — the per-artifact staleness signal and `workspace publish`
-/// work-list key. Runtimes carry `source-rev` + a dirty bit instead.
+/// work-list key.
 pub const ANN_INPUT_DIGEST: &str = "io.fluxor.input-digest";
 /// Host triple of a runtime artifact's binary layer.
 pub const ANN_RUNTIME_TRIPLE: &str = "io.fluxor.runtime.triple";

@@ -98,6 +98,12 @@ package, carries the `.fmod` of every module it pins, and adds it to the
 project index in one transaction. Workload packages and their params are
 covered in [workload-packages.md](workload-packages.md).
 
+A publish composes every graph it ships as a check, and a graph that
+builds an asset composes the asset's build-step graph. Each such
+composition says what it checked in one line; its full report (boot plan,
+arenas, node image) is shown only if it fails, or under `-v`. A graph you
+build or run yourself reports in full.
+
 One stack publishes on its own with `fluxor publish stack <file>`: it
 checks the document, records the module artifacts it composes (the
 project's own published modules, else its `fluxor.lock` pins) and adds it
@@ -191,6 +197,10 @@ revision, and the ci digest (recorded when the artefact's current
 input digest matches the last green verification stamp under
 `target/fluxor/` — information, never a gate). Read them with
 `fluxor store ls` or `fluxor inspect`.
+
+A publish requires a clean tree: `fluxor publish` refuses a project with a
+changed tracked file or an untracked file not ignored, so the revision it
+records is the one it built.
 
 That split is what makes a publish cheap. Because the manifest is a
 pure function of content and identity, **re-publishing unchanged
@@ -409,7 +419,9 @@ published as found) and publishes, topologically ordered by the
 members' `fluxor.toml` dependency declarations. It
 aborts at the first member whose build or publish fails; the
 already-published prefix stands (each member's publish is
-transactional, so the prefix is a coherent store state).
+transactional, so the prefix is a coherent store state). A member whose
+tree is not clean once synced (its sync moved `fluxor.lock`, say) is
+refused like any publish: commit it and run the verb again.
 
 ## Gating a publish: `fluxor ci`
 

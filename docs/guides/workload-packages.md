@@ -229,6 +229,13 @@ graph = "convert_webm.yaml"
   included. Values are never split on a separator. An operand is not
   `multiple`, and no `default_from` derives from a `multiple` option. Help
   marks it repeatable.
+- **`urls = ["http", "https"]`** on a `file` option or operand names the
+  URL schemes its value may also be (lowercase, never `file`). A value
+  `<scheme>://…` of one of them, the scheme matched without regard to
+  case, reaches the graph as it is: it is neither made absolute nor checked
+  for a file. Any other value is a path, so a missing local file, and a URL
+  of a scheme not named (`ftp://…`), stay usage errors. Help shows
+  `a path, or a URL (http, https)`.
 - **`param`** names the graph param an option binds. Every param a verb's
   graph declares is bound or set (`sets`) by exactly one option or operand
   of that verb,
@@ -255,6 +262,13 @@ graph = "convert_webm.yaml"
   `--font` with `--font-kind` (`values = ["ttf", "otf", "none"]`,
   `default = "none"`) runs the graph that reads no font when `--font` is
   absent.
+  `by = "scheme"` gives instead the scheme of a `file` option or operand
+  with `urls`: the URL's scheme for such a URL, else `file`. Its `values`
+  hold `file` and every scheme of the named `urls`, so
+  `{ long = "source", type = "string", values = ["file", "http", "https"],
+  default_from = { option = "input", by = "scheme" }, selects = true }`
+  runs a `render` verb's URL graph for `https://h/x.html` and its file
+  graph for `./x.html`.
 - **`sets`** lets one value of a string option with `values` give several
   graph params their values:
   `sets = { apng = { container = "apng", pixel = "rgba8" }, gif = { container = "gif", pixel = "indexed8" } }`.
@@ -280,7 +294,7 @@ missing value, a surplus or missing operand, a repeated option, a value
 outside its type, bounds or `values`, a missing combination
 (`no implementation for --format=webm --codec=h264 (have: …)`), an option
 given for a graph that does not declare its param, and a `file` value naming
-no readable file are usage errors; a defaulted option a graph does not
+no readable file (other than a URL its `urls` take) are usage errors; a defaulted option a graph does not
 declare is ignored. The parse reads only the argv and the package: never the
 environment, a directory or a file's content, so one argv, package,
 runtime, installing project and working directory compose one graph (a
