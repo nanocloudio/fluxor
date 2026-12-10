@@ -278,6 +278,7 @@ fn resolve(s: &mut State, handle: i32) -> Result<usize, i32> {
 /// Copy `key` into slot `i` and mark it in use last, so a partial fill is
 /// never observed.
 fn fill_slot(s: &mut State, i: usize, suite: u16, usage: u32, key: &[u8], flags: u8) {
+    derive_drop_of(s, i);
     let sl = &mut slots(s)[i];
     sl.suite = suite;
     sl.usage = usage;

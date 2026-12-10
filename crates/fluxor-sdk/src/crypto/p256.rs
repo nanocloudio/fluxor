@@ -561,36 +561,92 @@ pub fn mont_mul(a: &U256, b: &U256, m: &U256, m0inv: u64) -> U256 {
     ct_select_u256(&d, &r, keep.wrapping_neg())
 }
 
-/// Modular inverse mod n using Fermat's little theorem, `a^(n-2)`.
-///
-/// The exponent n-2 is public, so the schedule is fixed, and each step
-/// is a fixed-cost Montgomery multiplication. The value enters the
-/// Montgomery form through one `fn_reduce_wide` (`a·R mod n`) and
-/// leaves through a multiplication by one.
+/// `-n⁻¹ mod 2⁶⁴`, the Montgomery constant of arithmetic mod n.
+const N0INV: u64 = 0xCCD1C8AA_EE00BC4F;
+
+/// Modular inverse mod n using Fermat's little theorem, `a^(n-2)`, in one
+/// call: [`ScalarInverseState`] run to completion.
 pub fn fn_inv(a: &U256) -> U256 {
-    let n = load_n();
-    let n0inv = 0xCCD1C8AA_EE00BC4F;
-    // R mod n = 2^256 - n, which is also 1 in the Montgomery form.
-    let (r_mod_n, _) = u256_sub(&ZERO, &n);
-    let mut base = fn_reduce_wide(&u256_mul_wide(a, &r_mod_n));
-    let mut result = r_mod_n;
+    let mut st = ScalarInverseState::new(a);
+    st.step(0);
+    let inv = st.result();
+    st.zeroise();
+    inv
+}
 
-    let n_minus_2: U256 = [n[0] - 2, n[1], n[2], n[3]];
+/// `a⁻¹ mod n` by Fermat's little theorem, `a^(n-2)`, a bounded number of
+/// exponent bits per [`step`](Self::step), so an inversion can be spread
+/// across calls.
+///
+/// The exponent n-2 is public, so the schedule is fixed, and each bit is
+/// a fixed-cost Montgomery multiplication or two. The value enters the
+/// Montgomery form through one `fn_reduce_wide` (`a·R mod n`) and leaves
+/// through a multiplication by one.
+pub struct ScalarInverseState {
+    result: U256,
+    base: U256,
+    /// Next exponent bit, 0 up to [`INV_DONE`].
+    bit: u16,
+}
 
-    let mut i = 0;
-    while i < 4 {
-        let mut j = 0;
-        while j < 64 {
-            if (n_minus_2[i] >> j) & 1 == 1 {
-                result = mont_mul(&result, &base, &n, n0inv);
-            }
-            base = mont_mul(&base, &base, &n, n0inv);
-            j += 1;
+impl ScalarInverseState {
+    /// No inversion: complete, with nothing in it.
+    pub const fn empty() -> Self {
+        Self {
+            result: ZERO,
+            base: ZERO,
+            bit: INV_DONE,
         }
-        i += 1;
     }
-    zeroize_u256(&mut base);
-    mont_mul(&result, &ONE, &n, n0inv)
+
+    /// Start inverting `a`.
+    pub fn new(a: &U256) -> Self {
+        let n = load_n();
+        // R mod n = 2^256 - n, which is also 1 in the Montgomery form.
+        let (r_mod_n, _) = u256_sub(&ZERO, &n);
+        Self {
+            result: r_mod_n,
+            base: fn_reduce_wide(&u256_mul_wide(a, &r_mod_n)),
+            bit: 0,
+        }
+    }
+
+    pub fn complete(&self) -> bool {
+        self.bit >= INV_DONE
+    }
+
+    /// Fold up to `bits` more exponent bits (0: every one left). True once
+    /// the inversion is complete.
+    pub fn step(&mut self, bits: u16) -> bool {
+        let n = load_n();
+        let n_minus_2: U256 = [n[0] - 2, n[1], n[2], n[3]];
+        let mut left = if bits == 0 { INV_DONE } else { bits };
+        while left > 0 && self.bit < INV_DONE {
+            let j = self.bit as usize;
+            if (n_minus_2[j >> 6] >> (j & 63)) & 1 == 1 {
+                self.result = mont_mul(&self.result, &self.base, &n, N0INV);
+            }
+            self.base = mont_mul(&self.base, &self.base, &n, N0INV);
+            self.bit += 1;
+            left -= 1;
+        }
+        if self.complete() {
+            zeroize_u256(&mut self.base);
+        }
+        self.complete()
+    }
+
+    /// The inverse, once [`complete`](Self::complete).
+    pub fn result(&self) -> U256 {
+        mont_mul(&self.result, &ONE, &load_n(), N0INV)
+    }
+
+    /// Wipe the value and the inverse.
+    pub fn zeroise(&mut self) {
+        zeroize_u256(&mut self.result);
+        zeroize_u256(&mut self.base);
+        self.bit = INV_DONE;
+    }
 }
 
 /// `fn_inv` for a signature's `s`; see `u256_inv_vartime`.
@@ -1836,16 +1892,34 @@ pub fn ecdsa_sign_init(
 /// this. Returns the 64-byte signature `r || s` in big-endian, with
 /// `s` normalised to low-s. Zeroises the in-state private key + nonce
 /// before returning.
-pub fn ecdsa_sign_finalise(mut state: EcdsaSignState) -> [u8; 64] {
+pub fn ecdsa_sign_finalise(state: EcdsaSignState) -> [u8; 64] {
+    let mut k_inv = fn_inv(&state.k);
+    let sig = ecdsa_sign_finalise_with(state, &k_inv);
+    zeroize_u256(&mut k_inv);
+    sig
+}
+
+impl EcdsaSignState {
+    /// The inversion of the nonce a signature needs, to be stepped beside
+    /// (after) the walk and handed to [`ecdsa_sign_finalise_with`]: the
+    /// one part of [`ecdsa_sign_finalise`] that costs as much as a walk
+    /// step.
+    pub fn nonce_inverse(&self) -> ScalarInverseState {
+        ScalarInverseState::new(&self.k)
+    }
+}
+
+/// [`ecdsa_sign_finalise`] with the nonce's inverse already computed
+/// (`state.nonce_inverse()` stepped to completion, its `result()`).
+pub fn ecdsa_sign_finalise_with(mut state: EcdsaSignState, k_inv: &U256) -> [u8; 64] {
     // r = (k * G).x mod n. `scalar_mul` already produced the point.
     let (rx, _) = state.scalar_mul.affine();
     let r = mod_n_reduce(&rx);
 
     // s = k^-1 * (z + r * d) mod n
-    let k_inv = fn_inv(&state.k);
     let rd = fn_mul(&r, &state.d);
     let z_rd = fn_add(&state.z, &rd);
-    let mut s = fn_mul(&k_inv, &z_rd);
+    let mut s = fn_mul(k_inv, &z_rd);
 
     // Low-s normalisation per RFC 6979 §2.4 / SEC 1 §4.1.4.
     let n_half = load_n_half();
@@ -2093,6 +2167,64 @@ pub fn decode_private_scalar(private_key: &[u8; 32]) -> Option<U256> {
         return None;
     }
     Some(d)
+}
+
+/// The public key of a private scalar, `d·G` by the comb, a bounded
+/// number of columns per [`step`](Self::step) and its affine inversion
+/// after them: [`public_key_from_scalar`] spread across calls. The comb's
+/// state alone, without [`ScalarMulState`]'s window table: a key holder
+/// keeps one beside its keys.
+pub struct PublicKeyState {
+    mul: CombMulState,
+}
+
+impl PublicKeyState {
+    pub const fn empty() -> Self {
+        Self {
+            mul: CombMulState::empty(),
+        }
+    }
+
+    pub fn is_initialised(&self) -> bool {
+        self.mul.is_initialised()
+    }
+
+    pub fn complete(&self) -> bool {
+        self.mul.complete()
+    }
+
+    /// Advance by one step's budget; true once the key is computed.
+    pub fn step(&mut self) -> bool {
+        self.mul.step()
+    }
+
+    /// The uncompressed key (0x04 || X || Y), once complete.
+    pub fn public_key(&self) -> [u8; 65] {
+        let (x, y) = self.mul.affine();
+        let mut pk = [0u8; 65];
+        pk[0] = 0x04;
+        pk[1..33].copy_from_slice(&u256_to_be(&x));
+        pk[33..65].copy_from_slice(&u256_to_be(&y));
+        pk
+    }
+
+    /// Wipe the private scalar and the walk.
+    pub fn zeroise(&mut self) {
+        self.mul.zeroise_scalar();
+        self.mul = CombMulState::empty();
+    }
+}
+
+/// Start [`PublicKeyState`] for `private_key`, `bits_per_step` comb
+/// columns per step (0: one step), or `None` when the scalar is outside
+/// `[1, n-1]`.
+pub fn public_key_init(private_key: &[u8; 32], bits_per_step: u8) -> Option<PublicKeyState> {
+    let mut d = decode_private_scalar(private_key)?;
+    let st = PublicKeyState {
+        mul: CombMulState::new_base(&d, bits_per_step),
+    };
+    zeroize_u256(&mut d);
+    Some(st)
 }
 
 /// The uncompressed public key (0x04 || X || Y) of a 32-byte big-endian

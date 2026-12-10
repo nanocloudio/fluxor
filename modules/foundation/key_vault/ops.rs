@@ -292,7 +292,7 @@ fn public(s: &mut State, idx: usize, arg: &mut [u8], buf: &mut [u8]) -> i32 {
         kv::public::set_len(arg, pub_len);
         return SHORT_BUFFER;
     }
-    if !write_public(s, idx, &mut buf[..pub_len]) {
+    if !public_now(s, idx, &mut buf[..pub_len]) {
         return FAILED;
     }
     pub_len as i32
@@ -548,8 +548,8 @@ fn open_by_label(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], buf: &
         if sl.flags & FLAG_TOKEN != 0 {
             return token_open_existing(s, i, handle, opcode, arg, buf);
         }
-        if !write_public(s, i, &mut buf[..pub_len]) {
-            return FAILED;
+        if let Err(e) = public_or_retry(s, i, &mut buf[..pub_len]) {
+            return e;
         }
         kv::open::set_len(arg, pub_len);
         return i as i32;
@@ -687,9 +687,18 @@ fn open_software(
             i
         }
     };
-    if !write_public(s, idx, &mut buf[..pub_len]) {
-        zeroise_slot(s, idx);
-        return FAILED;
+    match public_or_retry(s, idx, &mut buf[..pub_len]) {
+        Ok(()) => {}
+        // The slot is the caller's while its point is derived: asked again,
+        // the open finds it under the label and answers it.
+        Err(RETRY) => {
+            mint(s, idx, who, scope);
+            return RETRY;
+        }
+        Err(e) => {
+            zeroise_slot(s, idx);
+            return e;
+        }
     }
     kv::open::set_len(arg, pub_len);
     mint(s, idx, who, scope)

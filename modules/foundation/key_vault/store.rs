@@ -20,6 +20,11 @@ const SECTOR: u64 = 512;
 const RETRY_MS: u64 = 1000;
 /// The tag every read carries (one in flight).
 const READ_TAG: u64 = 1;
+/// Bytes of a block read that one step checks (and, filling, copies): a
+/// 4 KiB block hashes in about 190,000 Cortex-M33 instructions, over an
+/// RP2350's step deadline with the rest of the step, so a block is fed a
+/// quarter at a time.
+const FEED_BYTES: usize = 1024;
 
 mod phase {
     pub const OFF: u8 = 0;
@@ -55,6 +60,8 @@ struct Store {
     resume: u8,
     /// Slot of the pass or write in progress.
     slot: u8,
+    /// 0 idle, 1 a read in flight, 2 its block in the bounce buffer being
+    /// fed (`fed` bytes of it so far).
     reading: u8,
     /// The slot the newest durable image is in.
     durable_slot: u8,
@@ -67,6 +74,8 @@ struct Store {
     slot_blocks: u32,
     /// Byte offset within the slot of the block in progress.
     off: u32,
+    /// Bytes of the block read that are fed.
+    fed: u32,
     base_lba: u64,
     live_seq: u64,
     durable_seq: u64,
@@ -238,7 +247,8 @@ fn store_lba(s: &State) -> u64 {
     st.base_lba + u64::from(st.slot) * u64::from(st.slot_blocks) + u64::from(st.off >> st.shift)
 }
 
-/// One step of a load pass: one block read and fed in.
+/// One step of a load pass: a block read submitted, or reaped, or
+/// `FEED_BYTES` of the block read fed in.
 fn store_load_step(s: &mut State) {
     if s.store.reading == 0 {
         let at = store_lba(s);
@@ -251,38 +261,52 @@ fn store_load_step(s: &mut State) {
         }
         return;
     }
-    // SAFETY: the client and table are this instance's.
-    unsafe { s.store.blk.reap(&*s.syscalls) };
-    let Some((_, status)) = s.store.blk.take_read() else {
-        return;
-    };
-    s.store.reading = 0;
-    if status < 0 {
-        log_n(
-            s,
-            2,
-            b"[key_vault] store read failed, loading again answer=",
-            status.unsigned_abs(),
-        );
-        store_back_off(s, phase::DESCRIBE);
-        return;
+    if s.store.reading == 1 {
+        // SAFETY: the client and table are this instance's.
+        unsafe { s.store.blk.reap(&*s.syscalls) };
+        let Some((_, status)) = s.store.blk.take_read() else {
+            return;
+        };
+        if status < 0 {
+            s.store.reading = 0;
+            log_n(
+                s,
+                2,
+                b"[key_vault] store read failed, loading again answer=",
+                status.unsigned_abs(),
+            );
+            store_back_off(s, phase::DESCRIBE);
+            return;
+        }
+        s.store.reading = 2;
+        s.store.fed = 0;
     }
     let bs = s.store.bs as usize;
-    let off = s.store.off as usize;
+    let fed = s.store.fed as usize;
+    let n = (bs - fed).min(FEED_BYTES);
+    let at = s.store.off as usize + fed;
     let len = s.image_len as usize;
-    // SAFETY: the bounce block holds the `bs` bytes just read.
-    let piece = unsafe { core::slice::from_raw_parts(store_bounce(s), bs) };
+    // SAFETY: the bounce block holds the `bs` bytes just read; `fed + n`
+    // is within it.
+    let piece = unsafe { core::slice::from_raw_parts(store_bounce(s).add(fed), n) };
     let slot = usize::from(s.store.slot);
     if s.store.phase == phase::FILL {
-        if !s.store.fill.feed(len, off, piece) {
+        if !s.store.fill.feed(len, at, piece) {
+            s.store.reading = 0;
             store_rescan(s);
             return;
         }
-        store_image(s)[off..off + bs].copy_from_slice(piece);
-    } else if !s.store.scan[slot].feed(len, off, piece) {
+        store_image(s)[at..at + n].copy_from_slice(piece);
+    } else if !s.store.scan[slot].feed(len, at, piece) {
+        s.store.reading = 0;
         store_rescan(s);
         return;
     }
+    s.store.fed += n as u32;
+    if (s.store.fed as usize) < bs {
+        return;
+    }
+    s.store.reading = 0;
     s.store.off += s.store.bs;
     if s.store.off < s.image_len {
         return;

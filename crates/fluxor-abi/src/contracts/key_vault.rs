@@ -168,9 +168,10 @@ pub use super::super::registry::key_vault::CUSTODY;
 /// - `NO_MEMORY`: no slot is free;
 /// - `SHORT_BUFFER`: `data` is short for the public key, whose length is in
 ///   `len` (nothing was opened or made);
-/// - `RETRY`: the vault's store cannot be read yet, or the key (`PERSIST`)
-///   is not on the store's medium yet; asked again, the same key is
-///   answered once it is;
+/// - `RETRY`: the vault's store cannot be read yet, the key (`PERSIST`)
+///   is not on the store's medium yet, or its public key is still being
+///   derived (a vault that signs in bounded calls derives it across its
+///   own steps); asked again, the same key is answered once it is;
 /// - `FAILED`: the store's medium refused the key's record.
 ///
 /// **This is the operation that makes an issuer key survive a restart**,

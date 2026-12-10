@@ -526,7 +526,11 @@ profile reports none. A consumer that admits fewer peers than the trust
 does names them by that principal or by key fingerprint
 (`remote_channel`'s `peers`). The validity flag is set whenever the lifetime was
 enforced: under `clock_policy: require`, for both `ca_dns` and
-`ca_uri`. The record's flags name the checks that ran: key possession
+`ca_uri`. Until the platform vouches for its clock, such a client dials
+nothing: each `CMD_CONNECT_TO` is answered `RETRY` on the requester's
+tag, as it is while the client's own identity awaits its certificate, so
+the consumer dials again shortly instead of paying for a handshake that
+could only fail `no-clock`. The record's flags name the checks that ran: key possession
 under every profile, the chain and EKU checks only under `ca_dns` and
 `ca_uri`, the pin match only under `pinned`. A chain or a pin binds an
 identity; an `insecure_no_verify` session reports key possession alone

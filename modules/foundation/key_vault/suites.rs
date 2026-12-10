@@ -321,6 +321,96 @@ fn write_public(s: &mut State, idx: usize, out: &mut [u8]) -> bool {
     ok
 }
 
+/// A P-256 public key being derived for one slot by the vault's own steps
+/// (`derive_step`), `sign_bits` comb columns a step, and kept once derived:
+/// on a microcontroller the whole multiplication is many steps' worth, too
+/// long for the caller's step that asks for it. All-zero is "none".
+#[repr(C)]
+struct Derive {
+    /// The slot's index plus one; 0 for none.
+    slot: u16,
+    /// The point is derived and in `point`.
+    ready: bool,
+    point: [u8; 65],
+    st: p256::PublicKeyState,
+}
+
+/// Forget a derivation for slot `i`: its key is being replaced or wiped.
+fn derive_drop_of(s: &mut State, i: usize) {
+    if usize::from(s.derive.slot) == i + 1 {
+        s.derive.st.zeroise();
+        s.derive.slot = 0;
+        s.derive.ready = false;
+    }
+}
+
+/// One step of the derivation in hand.
+fn derive_step(s: &mut State) {
+    let d = &mut s.derive;
+    if d.slot == 0 || d.ready {
+        return;
+    }
+    if d.st.step() {
+        d.point = d.st.public_key();
+        d.st.zeroise();
+        d.ready = true;
+    }
+}
+
+/// Slot `idx`'s public key into `out`, as `write_public`, where a caller
+/// may come back for it: a P-256 key on a vault that signs in bounded
+/// calls (`sign_bits`, the microcontroller default) is derived by the
+/// vault's own steps, and `RETRY` answers until it is. Any other key, or a
+/// vault that signs whole, is answered at once.
+fn public_or_retry(s: &mut State, idx: usize, out: &mut [u8]) -> Result<(), i32> {
+    let sl = slots(s)[idx];
+    let per_step = p256_bits_per_call(s);
+    if sl.suite != kv::suite::P256 || per_step == 0 {
+        return if write_public(s, idx, out) {
+            Ok(())
+        } else {
+            Err(FAILED)
+        };
+    }
+    if out.len() != 65 || usize::from(sl.key_len) != 32 {
+        return Err(FAILED);
+    }
+    let d = &mut s.derive;
+    if usize::from(d.slot) == idx + 1 {
+        if !d.ready {
+            return Err(RETRY);
+        }
+        out.copy_from_slice(&d.point);
+        return Ok(());
+    }
+    // One derivation at a time; another slot's waits for it.
+    if d.slot != 0 && !d.ready {
+        return Err(RETRY);
+    }
+    let mut priv_key = [0u8; 32];
+    priv_key.copy_from_slice(&sl.data[..32]);
+    let started = p256::public_key_init(&priv_key, per_step);
+    zeroize(&mut priv_key);
+    let Some(st) = started else {
+        return Err(FAILED);
+    };
+    d.st = st;
+    d.slot = (idx + 1) as u16;
+    d.ready = false;
+    Err(RETRY)
+}
+
+/// Slot `idx`'s public key into `out` now: the one derived already, else
+/// `write_public`.
+fn public_now(s: &mut State, idx: usize, out: &mut [u8]) -> bool {
+    let d = &s.derive;
+    if usize::from(d.slot) == idx + 1 && d.ready && out.len() == 65 {
+        out.copy_from_slice(&d.point);
+        return true;
+    }
+    write_public(s, idx, out)
+}
+
 /// The record of the first suite this vault supports at or after `cursor`,
 /// the token's P-256 record standing in for its own when `custody = token`
 /// (a labelled persisted P-256 key is made there).

@@ -132,7 +132,7 @@ pub mod volume {
     pub const MOUNT_CALL_CT: &[u8] = b"HostMountCall";
     pub const MOUNT_ANSWER_CT: &[u8] = b"HostMountAnswer";
     /// The most one `host_mount` request carries: a projection's files
-    /// whole (a ConfigMap or Secret is at most 1 MiB).
+    /// whole, with room past the largest projection a consumer writes.
     pub const MOUNT_DATA_MAX: usize = 4 << 20;
     /// The longest `arg` a `host_mount` op takes (CAPS' word).
     pub const MOUNT_ARG_MAX: usize = 4;

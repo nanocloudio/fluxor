@@ -58,7 +58,10 @@
 //! ChaCha20-Poly1305 and AES-256-GCM keys, KDF masters), `pq` adds ML-DSA,
 //! `rsa` adds imported RSA identities, `full` both. P-256 signs as a job of
 //! `sign_bits` ladder bits per call (whole by default on aarch64 and the process hosts,
-//! 16 on a microcontroller); RSA and ML-DSA sign as jobs too.
+//! 2 on a microcontroller); RSA and ML-DSA sign as jobs too. On a vault that
+//! signs in bounded calls a P-256 key's public point is derived the same
+//! way, by the vault's own steps: `OPEN` and `OPEN_OR_GENERATE` answer
+//! `RETRY` until it is.
 //!
 //! Parameters: `slots`, `persisted`, `sign_jobs`, `consumed` size the
 //! tables (from the heap the composer sizes for them); `image`,
@@ -195,6 +198,8 @@ pub struct State {
     /// the image sequence that removal waits on: its repeat is answered
     /// from here once nothing is left to remove.
     removing: Removal,
+    /// A P-256 public key being derived across this vault's steps.
+    derive: Derive,
     // ── The durable store ──
     store: Store,
 }
@@ -541,6 +546,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     let s = unsafe { &mut *(state as *mut State) };
     seal_in_step(s);
     store_step(s);
+    derive_step(s);
     #[cfg(not(target_arch = "arm"))]
     custody_step(s);
     StepReturn::Continue

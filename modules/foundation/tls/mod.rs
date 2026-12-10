@@ -1406,6 +1406,9 @@ struct TlsState {
     /// treats a missing wall clock as a failure; `CLOCK_POLICY_UNCHECKED`
     /// is the explicitly recorded posture for a target with no time source.
     clock_policy: u8,
+    /// Dials refused because the peer's certificate lifetime would be
+    /// checked against a clock nobody has synchronised yet.
+    clockless_dials: u32,
 
     /// Configured trust anchors, DER, in configured order: the
     /// deployment's bundle (`trust`) first, then any the operator appended
@@ -3843,6 +3846,14 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
                     // tag, and the requester's backoff dials again.
                     identity_refuse_dial(s);
                     refuse(s, abi::answer::RETRY as i8, new_tag);
+                } else if s.mode == MODE_CLIENT && !clock_dialable(s, sys) {
+                    // The peer's certificate lifetime is enforced and no
+                    // trusted clock exists yet: the handshake could only
+                    // fail `no-clock`. Not dialled; RETRY on the request's
+                    // tag, so the requester dials again soon rather than
+                    // backing off from a failed handshake.
+                    clock_refuse_dial(s);
+                    refuse(s, abi::answer::RETRY as i8, new_tag);
                 } else if s.pending_connect_active {
                     // SERIALIZE: a connect is already in flight and TLS
                     // routes all mediated connects through its single tag,
@@ -4496,6 +4507,23 @@ fn chain_policy<'a>(
 fn validity_enforced(s: &TlsState) -> bool {
     s.clock_policy == CLOCK_POLICY_REQUIRE
         && (s.peer_auth == PROFILE_CA_DNS || s.peer_auth == PROFILE_CA_URI)
+}
+
+/// May a client dial now, as far as the clock goes? Under an enforced
+/// lifetime a handshake before the clock is synchronised fails `no-clock`
+/// after costing both ends a key exchange, so the dial waits for the clock.
+unsafe fn clock_dialable(s: &TlsState, sys: &SyscallTable) -> bool {
+    !validity_enforced(s) || trusted_now_secs(sys) != 0
+}
+
+/// Count, and say on the first and every 64th, a dial refused for want of
+/// a trusted clock.
+unsafe fn clock_refuse_dial(s: &mut TlsState) {
+    s.clockless_dials = s.clockless_dials.wrapping_add(1);
+    if s.clockless_dials & 63 == 1 {
+        let msg = b"[tls] no trusted clock yet: dial refused RETRY";
+        dev_log(&*s.syscalls, 2, msg.as_ptr(), msg.len());
+    }
 }
 
 /// Validate a peer's Certificate message.
@@ -5941,10 +5969,6 @@ unsafe fn pump_session(s: &mut TlsState, idx: usize) -> bool {
         HandshakeState::SendCertificateRequest if !STREAM_CLIENT => {
             pump_send_certificate_request(s, idx)
         }
-        HandshakeState::SendCertificate if !STREAM_CLIENT => pump_send_certificate(s, idx),
-        HandshakeState::SendCertificateVerify if !STREAM_CLIENT => {
-            pump_send_certificate_verify(s, idx)
-        }
         HandshakeState::SendFinished if !STREAM_CLIENT => pump_send_finished(s, idx),
         HandshakeState::RecvClientCert if !STREAM_CLIENT => pump_recv_client_cert(s, idx),
         HandshakeState::RecvClientCertVerify if !STREAM_CLIENT => {
@@ -5953,10 +5977,14 @@ unsafe fn pump_session(s: &mut TlsState, idx: usize) -> bool {
         HandshakeState::RecvClientFinished if !STREAM_CLIENT => pump_recv_client_finished(s, idx),
         HandshakeState::DeriveAppKeys if !STREAM_CLIENT => pump_derive_app_keys(s, idx),
 
-        // ── Either role: a stepped signature verification ──
+        // ── Either role: a stepped signature verification, and presenting
+        // an identity (a server always; a client when the server's
+        // CertificateRequest asked for one, answered empty without one) ──
         HandshakeState::VerifyChain | HandshakeState::VerifyPeerSignature => {
             pump_rsa_verify(s, idx)
         }
+        HandshakeState::SendCertificate => pump_send_certificate(s, idx),
+        HandshakeState::SendCertificateVerify => pump_send_certificate_verify(s, idx),
 
         // ── Client flow ──
         HandshakeState::SendClientHello => pump_send_client_hello(s, idx),

@@ -547,27 +547,89 @@ fn fn_reduce_wide(t: &[u64; 8]) -> U256 {
     mod_n_reduce(&[acc[0], acc[1], acc[2], acc[3]])
 }
 
-/// Modular inverse mod n using Fermat's little theorem
+/// Modular inverse mod n using Fermat's little theorem, in one call:
+/// [`ScalarInverseState`] run to completion.
 fn fn_inv(a: &U256) -> U256 {
-    let mut result = ONE;
-    let mut base = *a;
+    let mut st = ScalarInverseState::new(a);
+    st.step(0);
+    let inv = st.result();
+    st.zeroise();
+    inv
+}
 
-    let n = load_n();
-    let n_minus_2: U256 = [n[0] - 2, n[1], n[2], n[3]];
+/// Exponent bits of an inversion mod n.
+const INV_BITS: u16 = 256;
 
-    let mut i = 0;
-    while i < 4 {
-        let mut j = 0;
-        while j < 64 {
-            if (n_minus_2[i] >> j) & 1 == 1 {
-                result = fn_mul(&result, &base);
-            }
-            base = fn_mul(&base, &base);
-            j += 1;
+/// Fermat bits a stepped inversion folds per ladder bit of its caller's
+/// budget: a ladder bit is an addition and a doubling, a Fermat bit at most
+/// two multiplications, so four keep an inversion step near a ladder step.
+pub const FERMAT_BITS_PER_LADDER_BIT: u16 = 4;
+
+/// `a⁻¹ mod n` by Fermat's little theorem, `a^(n-2)`, a bounded number of
+/// exponent bits per [`step`](Self::step). The exponent is public, so the
+/// schedule is fixed.
+pub struct ScalarInverseState {
+    result: U256,
+    base: U256,
+    /// Next exponent bit, 0 up to `INV_BITS`.
+    bit: u16,
+}
+
+impl ScalarInverseState {
+    /// No inversion: complete, with nothing in it.
+    pub const fn empty() -> Self {
+        Self {
+            result: ZERO,
+            base: ZERO,
+            bit: INV_BITS,
         }
-        i += 1;
     }
-    result
+
+    /// Start inverting `a`.
+    pub fn new(a: &U256) -> Self {
+        Self {
+            result: ONE,
+            base: *a,
+            bit: 0,
+        }
+    }
+
+    pub fn complete(&self) -> bool {
+        self.bit >= INV_BITS
+    }
+
+    /// Fold up to `bits` more exponent bits (0: every one left). True once
+    /// the inversion is complete.
+    pub fn step(&mut self, bits: u16) -> bool {
+        let n = load_n();
+        let n_minus_2: U256 = [n[0] - 2, n[1], n[2], n[3]];
+        let mut left = if bits == 0 { INV_BITS } else { bits };
+        while left > 0 && self.bit < INV_BITS {
+            let j = self.bit as usize;
+            if (n_minus_2[j >> 6] >> (j & 63)) & 1 == 1 {
+                self.result = fn_mul(&self.result, &self.base);
+            }
+            self.base = fn_mul(&self.base, &self.base);
+            self.bit += 1;
+            left -= 1;
+        }
+        if self.complete() {
+            zeroize_u256(&mut self.base);
+        }
+        self.complete()
+    }
+
+    /// The inverse, once [`complete`](Self::complete).
+    pub fn result(&self) -> U256 {
+        self.result
+    }
+
+    /// Wipe the value and the inverse.
+    pub fn zeroise(&mut self) {
+        zeroize_u256(&mut self.result);
+        zeroize_u256(&mut self.base);
+        self.bit = INV_BITS;
+    }
 }
 
 // ============================================================================
@@ -1301,15 +1363,31 @@ pub fn ecdsa_sign_init(
 
 /// The signature `r || s` (big-endian, low-s) of a state whose ladder is
 /// complete. Zeroises the state's secrets.
-pub fn ecdsa_sign_finalise(mut state: EcdsaSignState) -> [u8; 64] {
+pub fn ecdsa_sign_finalise(state: EcdsaSignState) -> [u8; 64] {
+    let mut k_inv = fn_inv(&state.k);
+    let sig = ecdsa_sign_finalise_with(state, &k_inv);
+    zeroize_u256(&mut k_inv);
+    sig
+}
+
+impl EcdsaSignState {
+    /// The inversion of the nonce a signature needs, to be stepped after
+    /// the ladder and handed to [`ecdsa_sign_finalise_with`].
+    pub fn nonce_inverse(&self) -> ScalarInverseState {
+        ScalarInverseState::new(&self.k)
+    }
+}
+
+/// [`ecdsa_sign_finalise`] with the nonce's inverse already computed
+/// (`state.nonce_inverse()` stepped to completion, its `result()`).
+pub fn ecdsa_sign_finalise_with(mut state: EcdsaSignState, k_inv: &U256) -> [u8; 64] {
     // r = (k * G).x mod n
     let (rx, _) = state.scalar_mul.r0.to_affine();
     let r = mod_n_reduce(&rx);
     // s = k^-1 * (z + r * d) mod n
-    let k_inv = fn_inv(&state.k);
     let rd = fn_mul(&r, &state.d);
     let z_rd = fn_add(&state.z, &rd);
-    let mut s = fn_mul(&k_inv, &z_rd);
+    let mut s = fn_mul(k_inv, &z_rd);
     // Low-s normalisation: if s > n/2 replace with n - s.
     let n_half = load_n_half();
     if u256_gte(&s, &n_half) != 0 {
@@ -1322,6 +1400,65 @@ pub fn ecdsa_sign_finalise(mut state: EcdsaSignState) -> [u8; 64] {
     sig[..32].copy_from_slice(&u256_to_be(&r));
     sig[32..].copy_from_slice(&u256_to_be(&s));
     sig
+}
+
+/// The public key of a private scalar, `d·G` on the ladder, a bounded
+/// number of bits per [`step`](Self::step): [`public_key_from_scalar`]
+/// spread across calls. The affine conversion is one inversion, made by
+/// [`public_key`](Self::public_key).
+pub struct PublicKeyState {
+    mul: ScalarMulState,
+    initialised: bool,
+}
+
+impl PublicKeyState {
+    pub const fn empty() -> Self {
+        Self {
+            mul: ScalarMulState::empty(),
+            initialised: false,
+        }
+    }
+
+    pub fn is_initialised(&self) -> bool {
+        self.initialised
+    }
+
+    pub fn complete(&self) -> bool {
+        self.initialised && self.mul.complete()
+    }
+
+    /// Advance by one step's budget; true once the product is computed.
+    pub fn step(&mut self) -> bool {
+        self.initialised && self.mul.step()
+    }
+
+    /// The uncompressed key (0x04 || X || Y), once complete.
+    pub fn public_key(&self) -> [u8; 65] {
+        let (x, y) = self.mul.r0.to_affine();
+        let mut pk = [0u8; 65];
+        pk[0] = 0x04;
+        pk[1..33].copy_from_slice(&u256_to_be(&x));
+        pk[33..65].copy_from_slice(&u256_to_be(&y));
+        pk
+    }
+
+    /// Wipe the private scalar and the ladder.
+    pub fn zeroise(&mut self) {
+        zeroize_u256(&mut self.mul.k);
+        *self = Self::empty();
+    }
+}
+
+/// Start [`PublicKeyState`] for `private_key`, `bits_per_step` ladder bits
+/// per step (0: one step), or `None` when the scalar is outside `[1, n-1]`.
+pub fn public_key_init(private_key: &[u8; 32], bits_per_step: u8) -> Option<PublicKeyState> {
+    let mut d = decode_private_scalar(private_key)?;
+    let st = PublicKeyState {
+        mul: ScalarMulState::new_base(&d, bits_per_step),
+        initialised: true,
+    };
+    zeroize_u256(&mut d);
+    Some(st)
 }
 
 /// ECDSA sign over a message hash, in one call. The nonce is derived

@@ -194,7 +194,7 @@ impl FollowCursor {
     }
 
     /// Start past everything in `records` — `--follow` without `--tail` begins
-    /// at the live tail rather than replaying history (kubectl semantics).
+    /// at the live tail rather than replaying history, as `tail -f` does.
     pub fn at_end_of(records: &[LogRecord]) -> Self {
         FollowCursor {
             position: records.last().map(|r| (r.owner_generation, r.seq)),

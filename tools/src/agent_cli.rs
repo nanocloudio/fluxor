@@ -659,7 +659,7 @@ fn logs(a: LogsArgs) -> Result<()> {
     };
 
     // Emit lines and stop cleanly when the consumer hangs up: a follow stream's
-    // normal end is the reader (kubectl / an HTTP client) closing the pipe.
+    // normal end is the reader (a node agent client, a pager) closing the pipe.
     let emit = |lines: &[String]| -> bool {
         let stdout = std::io::stdout();
         let mut out = stdout.lock();

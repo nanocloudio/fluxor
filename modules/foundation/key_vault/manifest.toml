@@ -72,12 +72,13 @@ heap_per_param = { base = 88848 }
 [capacities]
 # Every table from the heap, one allocation each (the base covers the
 # allocator's per-allocation rounding): a slot is 176 bytes, a persisted
-# record 200, a sign job 448 (its P-256 state), an anti-replay id 16, and
+# record 200, a sign job 456 (its P-256 state and its nonce inversion,
+# the RP2040 ladder's the widest), an anti-replay id 16, and
 # the store's image with its bounce block at most twice `image`.
 heap_per_param = { base = 256, params = [
     { tag = 1, default = 8, bytes_each = 176 },
     { tag = 2, default = 8, bytes_each = 200 },
-    { tag = 3, default = 2, bytes_each = 448 },
+    { tag = 3, default = 2, bytes_each = 456 },
     { tag = 4, default = 0, bytes_each = 2 },
     { tag = 5, default = 32, bytes_each = 16 },
 ] }

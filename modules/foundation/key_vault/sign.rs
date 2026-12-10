@@ -17,6 +17,10 @@ struct SignJob {
     /// When the job was last advanced (ms since boot).
     touched: u64,
     p256: p256::EcdsaSignState,
+    /// The nonce's inversion, stepped after the walk (`inverting`): the
+    /// one part of a P-256 finalise that costs as much as a walk step.
+    inv: p256::ScalarInverseState,
+    inverting: bool,
 }
 
 impl SignJob {
@@ -27,6 +31,8 @@ impl SignJob {
             fingerprint: [0; 32],
             touched: 0,
             p256: p256::EcdsaSignState::empty(),
+            inv: p256::ScalarInverseState::empty(),
+            inverting: false,
         }
     }
 
@@ -38,6 +44,8 @@ impl SignJob {
     fn clear(&mut self) {
         self.p256.zeroise_secrets();
         self.p256 = p256::EcdsaSignState::empty();
+        self.inv.zeroise();
+        self.inverting = false;
         self.slot = -1;
         self.handle = -1;
         self.fingerprint = [0; 32];
@@ -52,17 +60,21 @@ fn jobs(s: &mut State) -> &mut [SignJob] {
 
 /// Ladder bits a P-256 job advances per call: `sign_bits`, or the target's
 /// default — the whole signature where a core signs well inside a step, a
-/// bounded slice on a microcontroller. 0 runs to completion.
+/// bounded slice on a microcontroller. 0 runs to completion. Two comb
+/// columns are about 56,000 Cortex-M33 instructions, a few hundred
+/// microseconds of an RP2350's step; the nonce's inversion and the public
+/// point's derivation are paced to the same slice.
 fn p256_bits_per_call(s: &State) -> u8 {
     match s.sign_bits {
-        0 if cfg!(target_arch = "arm") => 16,
+        0 if cfg!(target_arch = "arm") => 2,
         0 => 0,
         n => n.min(255) as u8,
     }
 }
 
-/// Drop every job on slot `i`.
+/// Drop every job on slot `i`, its public key's derivation among them.
 fn drop_jobs_of(s: &mut State, i: usize) {
+    derive_drop_of(s, i);
     for j in jobs(s).iter_mut() {
         if j.slot == i as i32 {
             j.clear();
@@ -283,12 +295,35 @@ fn advance_job(
     let suite = slots(s)[idx].suite;
     let rc = match suite {
         kv::suite::P256 => {
-            let st = &mut jobs(s)[j].p256;
-            if !st.scalar_mul.complete() && !st.scalar_mul.step() {
-                return RETRY;
+            let per_call = p256_bits_per_call(s);
+            let job = &mut jobs(s)[j];
+            if !job.p256.scalar_mul.complete() {
+                let walked = job.p256.scalar_mul.step();
+                // A bounded call ends where the walk does: the inversion
+                // starts on the next.
+                if !walked || per_call != 0 {
+                    return RETRY;
+                }
             }
-            let st = core::mem::replace(&mut jobs(s)[j].p256, p256::EcdsaSignState::empty());
-            let sig = p256::ecdsa_sign_finalise(st);
+            let sig = if per_call == 0 {
+                let st = core::mem::replace(&mut job.p256, p256::EcdsaSignState::empty());
+                p256::ecdsa_sign_finalise(st)
+            } else {
+                if !job.inverting {
+                    job.inv = job.p256.nonce_inverse();
+                    job.inverting = true;
+                    return RETRY;
+                }
+                let fermat = u16::from(per_call) * p256::FERMAT_BITS_PER_LADDER_BIT;
+                if !job.inv.step(fermat) {
+                    return RETRY;
+                }
+                let st = core::mem::replace(&mut job.p256, p256::EcdsaSignState::empty());
+                let sig = p256::ecdsa_sign_finalise_with(st, &job.inv.result());
+                job.inv.zeroise();
+                job.inverting = false;
+                sig
+            };
             buf[..64].copy_from_slice(&sig);
             64
         }

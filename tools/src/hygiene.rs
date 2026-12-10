@@ -22,8 +22,9 @@
 //!        into `write_answer(...)`, because the write may answer
 //!        `IN_PROGRESS`. There is no exemption row; classify the answer.
 //!      - Vocabulary rule: the portable surface, the kernel and the
-//!        architecture docs name no Unix credential, orchestrator noun or
-//!        host mechanism, outside a reasoned `vocabulary-exempt` block.
+//!        architecture docs name no Unix credential or host mechanism, and
+//!        no file of the repo names an orchestrator's nouns, outside a
+//!        reasoned `vocabulary-exempt` block.
 //!      - Descriptor-hygiene rule: in every process host's
 //!        `src/platform/<host>/`, every descriptor-creating call its TOML's
 //!        `[descriptors]` table names carries its close-on-exec flag and
@@ -497,6 +498,9 @@ pub fn scan(project_root: &Path, config: &Config) -> Result<Report, ScanError> {
                 if let Ok(content) = fs::read_to_string(path) {
                     report
                         .violations
+                        .extend(scan_orchestrator_vocabulary(&rel, &content));
+                    report
+                        .violations
                         .extend(scan_retired_identifiers(&rel, &content));
                 }
             }
@@ -541,6 +545,7 @@ pub fn scan(project_root: &Path, config: &Config) -> Result<Report, ScanError> {
         if sdk_owner {
             file_violations.extend(scan_consumer_naming(&rel, &content, &consumers));
             file_violations.extend(scan_tenancy_vocabulary(&rel, &content));
+            file_violations.extend(scan_orchestrator_vocabulary(&rel, &content));
             file_violations.extend(scan_retired_vocabulary(&rel, &content));
             file_violations.extend(scan_retired_identifiers(&rel, &content));
         }
@@ -1603,10 +1608,30 @@ const UNIX_CREDENTIAL_WORDS: &[&str] = &[
     "st_mode",
 ];
 
-/// An orchestrator's nouns: they belong to the orchestrator built on the
-/// portable surface, not to the surface itself, which says workload, owner
+/// An orchestrator's nouns, matched whatever their case: they belong to the
+/// orchestrator built on Fluxor, not to Fluxor, which says workload, owner
 /// and node agent.
-const ORCHESTRATOR_WORDS: &[&str] = &["kubelet", "kubernetes", "k8s"];
+const ORCHESTRATOR_WORDS: &[&str] = &["kubelet", "kubernetes", "k8s", "kubectl", "downward api"];
+
+/// An orchestrator's object kinds, matched case-sensitively (each is also an
+/// English word or an identifier fragment in lower case). Fluxor's own words
+/// for what they stand for are a projection, a volume and a workload.
+const ORCHESTRATOR_KINDS: &[&str] = &[
+    "ConfigMap",
+    "ConfigMaps",
+    "AtomicWriter",
+    "PersistentVolume",
+    "PersistentVolumes",
+    "PersistentVolumeClaim",
+    "PersistentVolumeClaims",
+    "hostPath",
+    "DaemonSet",
+    "DaemonSets",
+    "StatefulSet",
+    "StatefulSets",
+    "ReplicaSet",
+    "ReplicaSets",
+];
 
 /// Host mechanisms: how one platform realizes a portable concept. They belong
 /// to that platform (`src/platform/<p>/`, `crates/fluxor-abi/src/platform/<p>/`); a
@@ -1760,18 +1785,6 @@ fn scan_tenancy_vocabulary(rel: &Path, src: &str) -> Vec<Violation> {
                          workload may reach is a grant on its owner, made real inside a root of \
                          its own; a credential belongs to the host-process platform \
                          (`src/platform/<host>/`, `crates/fluxor-abi/src/platform/<host>/`)"
-                    ),
-                ));
-            }
-        }
-        for word in ORCHESTRATOR_WORDS {
-            if word_appears(&lower, word) {
-                out.push(violation(
-                    i + 1,
-                    format!(
-                        "names the orchestrator noun `{word}` in {scope} — say \
-                         workload, owner or node agent; an orchestrator's vocabulary lives in \
-                         the orchestrator"
                     ),
                 ));
             }
@@ -2443,6 +2456,50 @@ fn scan_descriptor_hygiene(rel: &Path, src: &str) -> Vec<Violation> {
                  descriptors"
             ),
         ));
+    }
+    out
+}
+
+/// No file of the repo speaks an orchestrator's vocabulary: its nouns and
+/// object kinds name the orchestrator built on Fluxor, and Fluxor's surface,
+/// hosts, modules, tools and tests say workload, owner, node agent,
+/// projection and volume. This file defines the words, so it is not read; a
+/// ruling that must name them sits in a reasoned `vocabulary-exempt` block.
+fn scan_orchestrator_vocabulary(rel: &Path, src: &str) -> Vec<Violation> {
+    if rel.to_string_lossy().replace('\\', "/") == "tools/src/hygiene.rs" {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut exempt = false;
+    for (i, line) in src.lines().enumerate() {
+        if line.contains(VOCABULARY_EXEMPT_END) {
+            exempt = false;
+            continue;
+        }
+        if line.contains(VOCABULARY_EXEMPT_BEGIN) {
+            exempt = true;
+            continue;
+        }
+        if exempt {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let found = ORCHESTRATOR_WORDS
+            .iter()
+            .find(|w| word_appears(&lower, w))
+            .or_else(|| ORCHESTRATOR_KINDS.iter().find(|w| word_appears(line, w)));
+        if let Some(word) = found {
+            out.push(Violation {
+                path: rel.to_path_buf(),
+                line: i + 1,
+                rule: Rule::TenancyVocabulary,
+                message: format!(
+                    "names the orchestrator's `{word}` — say workload, owner, node agent, \
+                     projection or volume; an orchestrator's vocabulary lives in the \
+                     orchestrator"
+                ),
+            });
+        }
     }
     out
 }
@@ -3352,9 +3409,12 @@ mod tests {
             "Driven by kubernetes.\n<!-- vocabulary-exempt-begin: host ruling -->\n{w1} v2\n<!-- vocabulary-exempt-end -->\n"
         );
         let md = md.as_str();
-        let v = scan_tenancy_vocabulary(Path::new("docs/architecture/x.md"), md);
+        // The orchestrator's nouns are the tree-wide rule's
+        // (`scan_orchestrator_vocabulary`), not this one's.
+        assert!(scan_tenancy_vocabulary(Path::new("docs/architecture/x.md"), md).is_empty());
+        let v = scan_orchestrator_vocabulary(Path::new("docs/architecture/x.md"), md);
         assert_eq!(v.len(), 1);
-        assert!(v[0].line == 1 && v[0].message.contains("`kubernetes` in an architecture doc"));
+        assert!(v[0].line == 1 && v[0].message.contains("`kubernetes`"));
         assert!(
             scan_tenancy_vocabulary(
                 Path::new(&crate::test_host::sub("src/platform/$HOST/providers.rs")),
@@ -3414,6 +3474,40 @@ mod tests {
         let md = "`EINVAL`\n<!-- vocabulary-exempt-begin: the D20 map -->\n| EINVAL | INVALID |\n<!-- vocabulary-exempt-end -->\n";
         let v = scan_retired_identifiers(Path::new("docs/architecture/x.md"), md);
         assert_eq!(v.iter().map(|v| v.line).collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn an_orchestrators_vocabulary_is_refused_anywhere_in_the_repo() {
+        let src = "/// a projection's files whole (a ConfigMap or Secret)\n\
+                   // the reader (kubectl / an HTTP client)\n\
+                   /// the configmap key, a config map\n\
+                   /// the Downward API's fields\n\
+                   /// a PersistentVolumeClaim on a hostPath\n\
+                   // vocabulary-exempt-begin: quotes the orchestrator's own field\n\
+                   /// spec.volumes[].hostPath\n\
+                   // vocabulary-exempt-end\n\
+                   /// the K8s node agent\n";
+        for place in [
+            "hosts/linux/lane/src/served.rs",
+            "tools/src/agent_cli.rs",
+            "modules/foundation/a/mod.rs",
+            "tests/harness/tests/a.rs",
+            "docs/hosts/linux/storage.md",
+            "src/kernel/a.rs",
+        ] {
+            let v = scan_orchestrator_vocabulary(Path::new(place), src);
+            let lines: Vec<_> = v.iter().map(|v| (v.line, v.message.clone())).collect();
+            assert_eq!(
+                v.iter().map(|v| v.line).collect::<Vec<_>>(),
+                vec![1, 2, 4, 5, 9],
+                "{place}: {lines:?}"
+            );
+            assert!(v[0].message.contains("`ConfigMap`"));
+            assert!(v[1].message.contains("`kubectl`"));
+            assert!(v[2].message.contains("`downward api`"));
+            assert!(v[4].message.contains("`k8s`"));
+        }
+        assert!(scan_orchestrator_vocabulary(Path::new("tools/src/hygiene.rs"), src).is_empty());
     }
 
     #[test]
