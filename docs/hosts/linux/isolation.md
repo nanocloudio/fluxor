@@ -45,3 +45,21 @@ default devices bound from the host, a new devpts instance, a sized
 whose host internals are masked; it is entered with `pivot_root`, never a
 `chroot` a default capability could leave. The hardened posture is that
 confinement whole, in an isolated workload.
+
+On a `user` node ([privilege modes](runtime.md#privilege-modes)) the
+provider runs in the node namespace: every isolated workload maps the same
+ids, the node namespace's `0..65536`, and nothing is mounted mapped (an
+idmapped mount of a host filesystem needs the host's root). Workloads there
+are kept apart by their namespaces, not by their ids; a node that needs
+both runs `rooted`.
+
+A workload that declares a network of its own may declare what that
+network needs beyond its address (`host_process::net`): TUN or TAP devices,
+routes through them, and translation of the traffic it routes as it leaves
+through the uplink. The provider realizes them in the workload's own
+network namespace before the workload starts: the device made and owned by
+the workload's uid 0, which attaches to it through the host's
+`/dev/net/tun` bound into its `/dev`; the routes installed and forwarding
+on; the translation one `nf_tables` table (`ip fluxor`). The workload holds
+no capability for any of it, so an image never needs `CAP_NET_ADMIN`,
+`CAP_NET_RAW` or `CAP_MKNOD` to set up a tunnel.

@@ -55,7 +55,8 @@ pub const CLASS: u16 = super::super::super::registry::host_mount::ID;
 /// The privileges the provider holds for these ops, as the [`caps`] word:
 /// [`caps::SYS_ADMIN`] (it may mount: `MOUNT`, `UMOUNT`, a memory-backed
 /// `PROJECT`) and [`caps::CHOWN`] (it may give a file any group: `PROJECT`
-/// and `GROUP_TREE` with a group the provider is not a member of).
+/// and `GROUP_TREE` with a group the provider is not a member of), and
+/// whether it runs the device ops ([`caps::DEVICE_OPS`]).
 /// `arg` out is exactly 4 bytes, the `u32` LE word; no `data`. Returns 0.
 pub use super::super::super::registry::host_mount::CAPS;
 /// [`CAPS`] bits.
@@ -71,6 +72,11 @@ pub mod caps {
     pub const SYS_ADMIN: u32 = 1 << 0;
     /// `CAP_CHOWN` is held.
     pub const CHOWN: u32 = 1 << 1;
+    /// The device ops (`NBD_ATTACH`, `NBD_DETACH`, `FLUSH`, `MKFS`, `FSCK`,
+    /// `SIGNATURE`) run: the provider has a tool directory. A node in the
+    /// `user` privilege mode that names none runs no device op, and each
+    /// answers `DENIED`.
+    pub const DEVICE_OPS: u32 = 1 << 2;
 }
 
 /// Mount a block device. `data = [dev_len:u16 LE][dir_len:u16 LE][fs_len:u8]

@@ -515,6 +515,12 @@ pub use super::super::super::registry::fs::LINK;
 /// where a path is often the whole of an authority check that turns a
 /// symlink into a confused-deputy primitive: the caller names one thing, the
 /// provider opens another, and nothing in the return value says so.
+///
+/// One kind of link is not the caller's: a link a provider wrote itself as
+/// part of how it stores something, such as a projection's names, each a
+/// link through `..data` that one rename swaps whole. A provider may read
+/// through those, because no caller could have made them. A link any caller
+/// could have made is never followed: the open answers `DENIED`.
 pub use super::super::super::registry::fs::READLINK;
 
 /// Rename an entry, publishing the new name durably.
@@ -759,7 +765,8 @@ pub mod caps {
     /// Resolution stays in the consumer: a provider that silently follows
     /// links makes `O_NOFOLLOW` inexpressible and turns a symlink into a
     /// confused-deputy primitive on a system where a path is often the whole
-    /// of an authority check.
+    /// of an authority check. The one exception is a provider's own links
+    /// ([`READLINK`]).
     pub const SYMLINK: u32 = 1 << 13;
     /// [`RMDIR`] — remove an empty directory by path.
     pub const RMDIR: u32 = 1 << 14;

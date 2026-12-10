@@ -178,10 +178,22 @@ struct Told {
 }
 
 fn told_of(f: &RuntimeFlags) -> Told {
+    // Every host provider of the node's own learns the node's privilege
+    // mode, decided once as the node started.
+    let mode = (
+        sp::PrivilegeMode::WORD.to_string(),
+        sp::PrivilegeMode::of_this_process().name().to_string(),
+    );
+    let with_mode = |words: Result<Vec<(String, String)>, String>| {
+        words.map(|mut w| {
+            w.push(mode.clone());
+            w
+        })
+    };
     Told {
-        net: net_told(f),
-        volume: volume_told(f),
-        workload: workload_told(f),
+        net: with_mode(net_told(f)),
+        volume: with_mode(volume_told(f)),
+        workload: with_mode(workload_told(f)),
         terminal: vec![("argv".to_string(), f.app_args.join("\0"))],
     }
 }
@@ -272,6 +284,9 @@ fn workload_told(f: &RuntimeFlags) -> Result<Vec<(String, String)>, String> {
     if let Some(ids) = ids {
         words.push(("ids".to_string(), ids));
     }
+    for uid in node_uids(f) {
+        words.push(("node_uid".to_string(), uid.to_string()));
+    }
     if f.allow_null_sandboxes {
         words.push(("null_sandboxes".to_string(), "allow".to_string()));
     }
@@ -294,6 +309,41 @@ fn workload_told(f: &RuntimeFlags) -> Result<Vec<(String, String)>, String> {
         words.push(("builders".to_string(), n.to_string()));
     }
     Ok(words)
+}
+
+/// The uids the node's own processes run as: the runtime's, the
+/// providers' and the secret holders'. No workload runs as one of them or
+/// maps one, since the volume provider tells its own files from a
+/// workload's by owner. An identity that does not resolve is left out here:
+/// the runtime refuses to start under it anyway.
+fn node_uids(f: &RuntimeFlags) -> Vec<u32> {
+    // SAFETY: getuid has no preconditions.
+    let own = unsafe { libc::getuid() };
+    let root = sp::host_root();
+    let service = match (&f.service_user, root) {
+        (Some(spec), _) => sp::resolve_user(spec).ok().map(|i| i.uid),
+        (None, true) => sp::resolve_user(super::service::DEFAULT_SERVICE_USER)
+            .ok()
+            .map(|i| i.uid),
+        (None, false) => Some(own),
+    };
+    let policy = Policy::new(
+        PathBuf::new(),
+        f.provider_user.as_deref(),
+        f.secret_provider_user.as_deref(),
+    );
+    let of = |id: &Result<Option<sp::Ident>, String>| match id {
+        Ok(Some(i)) => Some(i.uid),
+        Ok(None) => Some(own),
+        Err(_) => None,
+    };
+    let mut out: Vec<u32> = [service, of(&policy.provider), of(&policy.secret)]
+        .into_iter()
+        .flatten()
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// The workload provider's control-group subtree beneath `--cgroup-root`.

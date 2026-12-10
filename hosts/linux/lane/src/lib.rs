@@ -49,6 +49,8 @@ pub use fluxor_contracts::host_lane::call as frame;
 pub mod input_queue;
 pub mod link;
 pub mod log;
+pub mod node_ns;
+pub mod owned_links;
 pub mod privilege;
 pub mod provider;
 pub mod ring;

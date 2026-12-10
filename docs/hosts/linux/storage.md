@@ -41,19 +41,31 @@ directory:
 The volume provider (`fluxor-provider-volume`, the host provider that
 realises `linux_volume`) serves `fs` over the volume roots
 (`fluxor-linux --volume-root`, default the mount root). A path is resolved
-beneath its root with `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`:
+beneath its root with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+RESOLVE_NO_MAGICLINKS)`. A path outside every root, or one with a `..`
+component, is `DENIED`.
 
-- a symbolic link that stays beneath the root is followed, on the way and
-  at the end. A projection (`host_mount` `PROJECT`: each name a link
-  through `..data` to a `..<timestamp>` directory, swapped by one rename)
-  is read at `<dir>/<name>`, and one open file is one projection's whole,
-  whatever swaps in after;
-- a link that leaves the root — a relative one that climbs out, any
-  absolute one, a magic link such as `/proc/<pid>/fd/<n>` — is `DENIED`,
-  as is a path outside every root or one with a `..` component;
-- a name operation (`UNLINK`, `MKDIR`, `RMDIR`, `LINK`, `RENAME`,
-  `READLINK`) resolves the parent that way and acts on the last name
-  itself, never what it links to.
+The provider follows a symbolic link only when no workload could have made
+it. Those are a projection's own links (`host_mount` `PROJECT`: each name a
+link through `..data` to a `..<timestamp>` directory, swapped by one
+rename). A link is followed when all of these hold:
+
+- the link and the directory holding it are owned by the provider's uid,
+  which no workload runs as or maps;
+- that directory has no group or other write bit;
+- the target is relative and stays inside that directory: no `..`
+  component and no leading `/`;
+- it is one of at most 8 links in the path.
+
+So a projection is read at `<dir>/<name>`, and one open file is one
+projection's whole, whatever swaps in after. Any other link, on the way or
+at the end, is `DENIED`. That includes a link that stays beneath the root:
+the root holds every workload's volumes, and a link planted in one must not
+reach another's files.
+
+A name operation (`UNLINK`, `MKDIR`, `RMDIR`, `LINK`, `RENAME`, `READLINK`)
+resolves the parent that way and acts on the last name itself, never what
+it links to.
 
 `host_mount`'s own directory operations (mount points, `PROJECT`,
 `REMOVE_TREE`, `GROUP_TREE`, `MKDIR_MODE`) follow no link at all.
@@ -71,7 +83,7 @@ writable by neither group nor others). In a user namespace (`unshare -U`)
 the host's `/usr/sbin` is owned by a user the namespace does not map, so
 the provider refuses it ("owned by an unmapped user"): a node run that way
 names a tool directory of its own, as
-[the runtime page](runtime.md#without-root-a-user-namespace) describes.
+[the runtime page](runtime.md#inside-a-user-namespace-already) describes. A `user` node with a node namespace names none and runs no device op ([privilege modes](runtime.md#privilege-modes)).
 
 ## Workload roots: `host_tree` and `image_unpack`
 

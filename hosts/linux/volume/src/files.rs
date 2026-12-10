@@ -8,18 +8,23 @@
 //! platform's own file system. The path must lie beneath one of the volume
 //! roots (the longest that holds it), with no `..` component; anything else
 //! is `DENIED`. What lies below the root is resolved from a descriptor of
-//! the root with `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`: a
-//! symbolic link that stays beneath the root is followed, the last
-//! component's included, and one that leaves it — a relative link that
-//! climbs out, an absolute link, a magic link (`/proc/<pid>/fd/<n>` and its
-//! kin) — is `DENIED`; nothing resolves outside the root however the tree
-//! beneath it is changed meanwhile. A projection's layout (each name a link
-//! through `..data` to a `..<timestamp>` directory, swapped by one rename)
-//! is read through its links: one open is one projection's file, whole.
-//! A name operation (`UNLINK`, `MKDIR`, `RMDIR`, `LINK`, `RENAME`,
-//! `READLINK`) resolves the parent that way and acts on the last name
-//! through the parent's descriptor, never following it. Mounts beneath a
-//! root are crossed: the volumes are mounted there.
+//! the root with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+//! RESOLVE_NO_MAGICLINKS)`, so nothing resolves outside the root however
+//! the tree beneath it is changed meanwhile. A name operation (`UNLINK`,
+//! `MKDIR`, `RMDIR`, `LINK`, `RENAME`, `READLINK`) resolves the parent that
+//! way and acts on the last name through the parent's descriptor, never
+//! following it. Mounts beneath a root are crossed: the volumes are mounted
+//! there.
+//!
+//! # Links
+//!
+//! The server follows a symbolic link only when no workload could have
+//! made it: a projection's own links (see [`crate::mount`]), owned by this
+//! provider's uid, which no workload holds or maps
+//! ([`fluxor_host_lane::owned_links`] states the rule and resolves by it).
+//! Any other link on the way, the last component's included, is `DENIED`:
+//! the root holds every workload's volumes, so a link planted in one must
+//! not reach another's files, though it stays beneath the root.
 //!
 //! # Confinement
 //!
@@ -45,6 +50,9 @@ use std::sync::mpsc;
 use fluxor_abi::contracts::storage::fs as dev_fs;
 
 use crate::answer;
+use fluxor_host_lane::owned_links::resolve;
+#[cfg(test)]
+use fluxor_host_lane::owned_links::MAX_LINKS;
 
 /// Files and directories the server holds open at once, over every caller.
 pub const MAX_OPEN: usize = 256;
@@ -88,10 +96,12 @@ struct Root {
     fd: OwnedFd,
 }
 
-/// The file server's state: the roots and the open slots.
+/// The file server's state: the roots, the open slots, and the uid whose
+/// links it follows (its own; see [Links](self#links)).
 pub struct Files {
     roots: Vec<Root>,
     slots: Vec<Option<Slot>>,
+    owner: u32,
 }
 
 /// The answer for this thread's last host error.
@@ -105,59 +115,6 @@ fn ok_or_errno(rc: libc::c_int) -> i32 {
     } else {
         0
     }
-}
-
-/// How often a resolution the kernel could not hold beneath the root
-/// against a concurrent rename (`EAGAIN`) is tried again before it is
-/// answered.
-const RESOLVE_TRIES: usize = 8;
-
-/// `openat2` beneath `dir`: links that stay beneath it followed, no magic
-/// link, nothing outside.
-fn openat2(dir: &OwnedFd, rel: &CString, flags: i32, mode: u32) -> Result<OwnedFd, i32> {
-    // SAFETY: open_how is plain integers; all-zero is its empty value.
-    let mut how: libc::open_how = unsafe { core::mem::zeroed() };
-    how.flags = (flags | libc::O_CLOEXEC) as u64;
-    how.mode = if flags & libc::O_CREAT != 0 {
-        u64::from(mode)
-    } else {
-        0
-    };
-    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS;
-    let mut tries = 0;
-    loop {
-        // SAFETY: `how` is live for its size; `rel` NUL-terminated; `dir`
-        // open.
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_openat2,
-                dir.as_raw_fd(),
-                rel.as_ptr(),
-                &how as *const libc::open_how,
-                core::mem::size_of::<libc::open_how>(),
-            )
-        };
-        if fd >= 0 {
-            // SAFETY: a descriptor just returned, owned by nobody else.
-            return Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) });
-        }
-        tries += 1;
-        return Err(match fluxor_host_lane::answer::last_host_errno() {
-            libc::EAGAIN if tries < RESOLVE_TRIES => continue,
-            // A link that leaves the root (`EXDEV`) or is a magic link
-            // (`ELOOP`) is refused, as a path outside the roots is.
-            libc::EXDEV | libc::ELOOP => answer::DENIED,
-            e => fluxor_host_lane::answer::answer_of(e),
-        });
-    }
-}
-
-/// A path's components below its root, `/`-joined (`.` for the root).
-fn joined(comps: &[&[u8]]) -> Result<CString, i32> {
-    if comps.is_empty() {
-        return Ok(c".".to_owned());
-    }
-    CString::new(comps.join(&b'/')).map_err(|_| answer::INVALID)
 }
 
 fn name(leaf: &[u8]) -> Result<CString, i32> {
@@ -198,6 +155,12 @@ impl Files {
     /// The server of `roots`, each opened now; `Err` names one that cannot
     /// be.
     pub fn open(roots: &[PathBuf]) -> Result<Files, String> {
+        // SAFETY: geteuid has no preconditions.
+        Files::open_as(roots, unsafe { libc::geteuid() })
+    }
+
+    /// [`Files::open`], following the links `owner` made.
+    fn open_as(roots: &[PathBuf], owner: u32) -> Result<Files, String> {
         let mut out = Vec::new();
         for r in roots {
             let c = CString::new(r.as_os_str().as_bytes())
@@ -225,6 +188,7 @@ impl Files {
         Ok(Files {
             roots: out,
             slots: (0..MAX_OPEN).map(|_| None).collect(),
+            owner,
         })
     }
 
@@ -276,7 +240,7 @@ impl Files {
     /// Open `path` beneath its root with `flags`.
     fn open_path(&self, path: &[u8], flags: i32, mode: u32) -> Result<OwnedFd, i32> {
         let (r, comps) = self.locate(path)?;
-        openat2(&self.roots[r].fd, &joined(&comps)?, flags, mode)
+        resolve(&self.roots[r].fd, &comps, flags, mode, self.owner)
     }
 
     /// The directory holding `path`'s last name, opened beneath its root,
@@ -287,11 +251,12 @@ impl Files {
         let Some((leaf, above)) = comps.split_last() else {
             return Err(answer::INVALID);
         };
-        let dir = openat2(
+        let dir = resolve(
             &self.roots[r].fd,
-            &joined(above)?,
+            above,
             libc::O_RDONLY | libc::O_DIRECTORY,
             0,
+            self.owner,
         )?;
         Ok((dir, name(leaf)?))
     }
@@ -932,5 +897,218 @@ impl Server {
     /// Close every slot `caller` holds.
     pub fn release(&self, caller: Caller) {
         let _ = self.to.send(Msg::Release(caller));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::path::Path;
+
+    /// A fresh directory for one test, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Scratch {
+            let p = std::env::temp_dir()
+                .join(format!("fluxor-volume-files-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Scratch(p)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn me() -> u32 {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+
+    fn mkdir(p: &Path) {
+        std::fs::create_dir_all(p).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A projection at `dir` the way `PROJECT` writes one: `key` a link
+    /// through `..data` to `..<stamp>/key`.
+    fn project(dir: &Path, stamp: &str, value: &str) {
+        mkdir(dir);
+        let ts = dir.join(format!("..{stamp}"));
+        mkdir(&ts);
+        std::fs::write(ts.join("key"), value).unwrap();
+        symlink(format!("..{stamp}"), dir.join("..data")).unwrap();
+        symlink("..data/key", dir.join("key")).unwrap();
+    }
+
+    /// Swap the projection at `dir` to `..<stamp>` holding `value`, as
+    /// `PROJECT` does: a new directory, a link renamed over `..data`, the
+    /// old directory removed.
+    fn swap(dir: &Path, old: &str, stamp: &str, value: &str) {
+        let ts = dir.join(format!("..{stamp}"));
+        mkdir(&ts);
+        std::fs::write(ts.join("key"), value).unwrap();
+        let tmp = dir.join("..data_tmp");
+        symlink(format!("..{stamp}"), &tmp).unwrap();
+        std::fs::rename(&tmp, dir.join("..data")).unwrap();
+        std::fs::remove_dir_all(dir.join(format!("..{old}"))).unwrap();
+    }
+
+    fn path(p: &Path) -> Vec<u8> {
+        p.as_os_str().as_bytes().to_vec()
+    }
+
+    fn read(files: &Files, p: &Path) -> Result<String, i32> {
+        let fd = files.open_path(&path(p), libc::O_RDONLY, 0)?;
+        let mut s = String::new();
+        std::fs::File::from(fd).read_to_string(&mut s).unwrap();
+        Ok(s)
+    }
+
+    #[test]
+    fn a_projection_is_read_through_its_own_links() {
+        let t = Scratch::new("projection");
+        let vol = t.0.join("pod-a/secret");
+        project(&vol, "1", "tok-1");
+        let files = Files::open_as(std::slice::from_ref(&t.0), me()).unwrap();
+        assert_eq!(read(&files, &vol.join("key")), Ok("tok-1".into()));
+        assert_eq!(read(&files, &vol.join("..data/key")), Ok("tok-1".into()));
+    }
+
+    #[test]
+    fn a_path_with_no_link_resolves_and_a_missing_one_is_not_found() {
+        let t = Scratch::new("plain");
+        mkdir(&t.0.join("v"));
+        std::fs::write(t.0.join("v/f"), "x").unwrap();
+        let files = Files::open_as(std::slice::from_ref(&t.0), me()).unwrap();
+        assert_eq!(read(&files, &t.0.join("v/f")), Ok("x".into()));
+        assert_eq!(read(&files, &t.0.join("v/nope")), Err(answer::NOT_FOUND));
+    }
+
+    #[test]
+    fn a_link_another_uid_made_is_denied() {
+        let t = Scratch::new("other-owner");
+        let vol = t.0.join("pod-a/secret");
+        project(&vol, "1", "tok-1");
+        // Every link here is this test's; a server following another uid's
+        // links finds none of them its own.
+        let files = Files::open_as(std::slice::from_ref(&t.0), me().wrapping_add(1)).unwrap();
+        assert_eq!(read(&files, &vol.join("key")), Err(answer::DENIED));
+    }
+
+    #[test]
+    fn a_link_climbing_into_another_workloads_volume_is_denied() {
+        let t = Scratch::new("climb");
+        project(&t.0.join("pod-b/secret"), "1", "theirs");
+        let mine = t.0.join("pod-a/claim");
+        mkdir(&mine);
+        // A relative link that stays beneath the root.
+        symlink("../../pod-b/secret/key", mine.join("steal")).unwrap();
+        let files = Files::open_as(std::slice::from_ref(&t.0), me()).unwrap();
+        assert_eq!(read(&files, &mine.join("steal")), Err(answer::DENIED));
+    }
+
+    #[test]
+    fn an_absolute_link_is_denied() {
+        let t = Scratch::new("absolute");
+        project(&t.0.join("pod-b/secret"), "1", "theirs");
+        let mine = t.0.join("pod-a/claim");
+        mkdir(&mine);
+        symlink(t.0.join("pod-b/secret/..1/key"), mine.join("steal")).unwrap();
+        symlink("/proc/self/fd/0", mine.join("magic")).unwrap();
+        let files = Files::open_as(std::slice::from_ref(&t.0), me()).unwrap();
+        assert_eq!(read(&files, &mine.join("steal")), Err(answer::DENIED));
+        assert_eq!(read(&files, &mine.join("magic")), Err(answer::DENIED));
+    }
+
+    #[test]
+    fn a_link_in_a_directory_others_can_write_is_denied() {
+        let t = Scratch::new("writable");
+        let vol = t.0.join("pod-a/claim");
+        project(&vol, "1", "planted");
+        for mode in [0o775, 0o757, 0o1777] {
+            std::fs::set_permissions(&vol, std::fs::Permissions::from_mode(mode)).unwrap();
+            let files = Files::open_as(std::slice::from_ref(&t.0), me()).unwrap();
+            assert_eq!(
+                read(&files, &vol.join("key")),
+                Err(answer::DENIED),
+                "{mode:o}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_through_more_links_than_the_bound_is_denied() {
+        let t = Scratch::new("chain");
+        let d = t.0.join("v");
+        mkdir(&d);
+        std::fs::write(d.join("end"), "x").unwrap();
+        // l0 -> l1 -> ... -> l<n> -> end
+        let n = MAX_LINKS;
+        symlink("end", d.join(format!("l{n}"))).unwrap();
+        for i in (0..n).rev() {
+            symlink(format!("l{}", i + 1), d.join(format!("l{i}"))).unwrap();
+        }
+        let files = Files::open_as(std::slice::from_ref(&t.0), me()).unwrap();
+        assert_eq!(read(&files, &d.join("l1")), Ok("x".into()));
+        assert_eq!(read(&files, &d.join("l0")), Err(answer::DENIED));
+    }
+
+    #[test]
+    fn a_read_during_swaps_is_one_projections_file_whole() {
+        let t = Scratch::new("swap");
+        let vol = t.0.join("pod-a/secret");
+        project(&vol, "0", "value-0");
+        let files = Files::open_as(std::slice::from_ref(&t.0), me()).unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let swapper = {
+            let vol = vol.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let mut i = 0;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    swap(
+                        &vol,
+                        &i.to_string(),
+                        &(i + 1).to_string(),
+                        &format!("value-{}", i + 1),
+                    );
+                    i += 1;
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                }
+                i
+            })
+        };
+        for _ in 0..2000 {
+            let v = read(&files, &vol.join("key")).expect("a read during a swap");
+            assert!(
+                v.starts_with("value-") && v[6..].parse::<u32>().is_ok(),
+                "{v}"
+            );
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(swapper.join().unwrap() > 0);
+    }
+
+    #[test]
+    fn a_name_operation_acts_on_the_link_itself() {
+        let t = Scratch::new("unlink");
+        let vol = t.0.join("pod-a/secret");
+        project(&vol, "1", "tok-1");
+        let mut files = Files::open_as(std::slice::from_ref(&t.0), me()).unwrap();
+        let p = path(&vol.join("key"));
+        assert_eq!(files.act((1, 1), dev_fs::UNLINK, -1, &p, &[]), 0);
+        assert!(std::fs::symlink_metadata(vol.join("key")).is_err());
+        assert_eq!(
+            std::fs::read_to_string(vol.join("..1/key")).unwrap(),
+            "tok-1"
+        );
     }
 }

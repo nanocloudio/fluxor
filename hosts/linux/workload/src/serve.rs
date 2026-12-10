@@ -415,6 +415,13 @@ impl WorkloadProvider {
         if fluxor_host_lane::confine::filter_available() {
             c |= hp::caps::SYSCALL_FILTER;
         }
+        if self.policy.privilege == Some(fluxor_host_lane::spawner::PrivilegeMode::Rooted) {
+            c |= hp::caps::ROOTED;
+        }
+        // A declared interface is a device of the host's TUN driver.
+        if std::path::Path::new("/dev/net/tun").exists() {
+            c |= hp::caps::NET;
+        }
         c
     }
 

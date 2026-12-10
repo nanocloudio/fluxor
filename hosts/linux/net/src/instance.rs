@@ -849,11 +849,11 @@ impl Registry {
             return;
         }
         let path = self.tunables.join(&rec.key);
-        let now = fs::read_to_string(&path).unwrap_or_default();
+        let now = crate::domain::read_tunable(&path).unwrap_or_default();
         if now.trim() == rec.prior.trim() {
             return;
         }
-        match fs::write(&path, rec.prior.as_bytes()) {
+        match crate::domain::write_tunable(&path, rec.prior.as_bytes()) {
             Ok(()) => log::info!("[instance] restored {} to {}", rec.key, rec.prior.trim()),
             Err(e) => log::warn!("[instance] cannot restore {}: {e}", rec.key),
         }
@@ -993,7 +993,7 @@ impl Live {
             Some(r) => r,
             None => TunableRecord {
                 key: key.to_string(),
-                prior: fs::read_to_string(&file).map_err(|e| io_answer(&e))?,
+                prior: crate::domain::read_tunable(&file).map_err(|e| io_answer(&e))?,
                 deps: Vec::new(),
             },
         };
@@ -1003,9 +1003,9 @@ impl Live {
         // Recorded before the change: a crash after it still leaves the
         // record the restore needs.
         write_whole(&path, &rec.render())?;
-        let now = fs::read_to_string(&file).unwrap_or_default();
+        let now = crate::domain::read_tunable(&file).unwrap_or_default();
         if now.trim() != value.trim() {
-            fs::write(&file, value.as_bytes()).map_err(|e| io_answer(&e))?;
+            crate::domain::write_tunable(&file, value.as_bytes()).map_err(|e| io_answer(&e))?;
         }
         Ok(())
     }

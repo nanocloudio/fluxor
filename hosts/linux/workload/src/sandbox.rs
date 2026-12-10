@@ -56,6 +56,9 @@ pub struct Spec {
     pub rootfs: Option<String>,
     pub isolate: bool,
     pub own_network: bool,
+    /// Its network declarations, realized in its own network namespace
+    /// before it starts ([`crate::netdecl`]).
+    pub net: crate::netdecl::NetDecls,
     pub binds: Vec<VolumeBind>,
     pub process: ProcessParams,
     pub envelope: ResourceEnvelope,
@@ -215,6 +218,7 @@ pub fn spawn(policy: &Policy, idx: usize, spec: &Spec) -> Result<Built, i32> {
     plan.pids_max = pids;
     plan.cpu_max = cpu;
     plan.dev = DevPlan::for_memory(spec.envelope.memory_bytes);
+    plan.dev.tun = !spec.net.interfaces.is_empty();
     // SAFETY: getpid has no preconditions.
     plan.parent = unsafe { libc::getpid() };
 
@@ -224,10 +228,12 @@ pub fn spawn(policy: &Policy, idx: usize, spec: &Spec) -> Result<Built, i32> {
     let mut held: Vec<OwnedFd> = Vec::new();
     if spec.isolate {
         let ns = crate::userns::create(base)?;
+        // In the node namespace no mount is mapped (`crate::userns`).
+        let idmap = policy.node_namespace.is_none().then_some(&ns);
         if let Some(rootfs) = spec.rootfs.as_deref() {
             let (root, rel) =
                 crate::plan::beneath(rootfs, &policy.source_roots).ok_or(answer::DENIED)?;
-            let tree = crate::userns::mapped_tree(root, &rel, &ns, libc::MOUNT_ATTR_NODEV)?;
+            let tree = crate::userns::mapped_tree(root, &rel, idmap, libc::MOUNT_ATTR_NODEV)?;
             plan.root_tree = tree.as_raw_fd();
             held.push(tree);
         }
@@ -237,7 +243,7 @@ pub fn spawn(policy: &Policy, idx: usize, spec: &Spec) -> Result<Built, i32> {
             let attrs = libc::MOUNT_ATTR_NODEV
                 | libc::MOUNT_ATTR_NOSUID
                 | if v.ro { libc::MOUNT_ATTR_RDONLY } else { 0 };
-            let tree = crate::userns::mapped_tree(root, &rel, &ns, attrs)?;
+            let tree = crate::userns::mapped_tree(root, &rel, idmap, attrs)?;
             b.tree = tree.as_raw_fd();
             held.push(tree);
         }
@@ -276,7 +282,7 @@ pub fn spawn(policy: &Policy, idx: usize, spec: &Spec) -> Result<Built, i32> {
     // The network namespace, before START: not best-effort — the source
     // asked for it.
     let netlink = if spec.own_network {
-        match owner_network(&slot) {
+        match owner_network(&slot, &spec.net) {
             Ok(fd) => Some(fd),
             Err(e) => {
                 let mut slot = slot;
@@ -414,12 +420,14 @@ pub(crate) unsafe fn pidfd_exited(fd: i32) -> bool {
     libc::poll(&mut p, 1, 0) != 0
 }
 
-/// `lo` up in the workload's own network namespace, and a `NETLINK_ROUTE`
-/// socket opened there: both by a single-threaded helper that enters the
-/// workload's user and network namespaces through its intermediate's pid
-/// descriptor, so the socket administers that network alone. The socket
-/// comes back over a socket pair.
-fn owner_network(slot: &HpSlot) -> Result<OwnedFd, i32> {
+/// `lo` up in the workload's own network namespace, its network
+/// declarations `net` realized there ([`crate::netdecl::realize`]), and a
+/// `NETLINK_ROUTE` socket opened there: all by a single-threaded helper
+/// that enters the workload's user and network namespaces through its
+/// intermediate's pid descriptor, so it administers that network alone,
+/// with every capability over it and none beyond. The socket comes back
+/// over a socket pair.
+fn owner_network(slot: &HpSlot, net: &crate::netdecl::NetDecls) -> Result<OwnedFd, i32> {
     if slot.pidfd < 0 {
         return Err(answer::INVALID);
     }
@@ -454,6 +462,8 @@ fn owner_network(slot: &HpSlot) -> Result<OwnedFd, i32> {
     let mut lo = [0u8; 16];
     lo[..2].copy_from_slice(b"lo");
     let send_fd = theirs.as_raw_fd();
+    // Built here: the helper only issues system calls.
+    let batch = net.egress_batch();
     // SAFETY: the helper child runs only system calls on its stack and
     // `_exit`s; the parent waits for it.
     let child = unsafe { libc::fork() };
@@ -482,6 +492,9 @@ fn owner_network(slot: &HpSlot) -> Result<OwnedFd, i32> {
             if sock < 0 || !if_up(sock, &lo) {
                 libc::_exit(13);
             }
+            if let Err(step) = crate::netdecl::realize(net, &batch, sock) {
+                libc::_exit(step);
+            }
             let nl = libc::socket(
                 libc::AF_NETLINK,
                 libc::SOCK_RAW | libc::SOCK_CLOEXEC,
@@ -507,8 +520,9 @@ fn owner_network(slot: &HpSlot) -> Result<OwnedFd, i32> {
     }
     if !(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0) {
         log::warn!(
-            "[workload] the network of a workload could not be readied (helper exit {}: 11 \
-             setns, 13 lo, 14 netlink, 64 + n entering its namespaces refused with errno n)",
+            "[workload] the network of a workload could not be readied (helper exit {}: 13 lo, \
+             14 netlink, 20..=31 a network declaration (netdecl::step), 64 + n entering its \
+             namespaces refused with errno n)",
             libc::WEXITSTATUS(status)
         );
         return Err(answer::FAILED);

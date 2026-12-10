@@ -12,6 +12,9 @@
 //! |---|---|---|
 //! | `source_root` (one per root) | spawner, `--workload-source-root` (default: the mount root and the volume roots) | where a workload's root and its volumes' sources lie; nothing outside them is mounted into a workload |
 //! | `ids` | spawner, `--workload-ids <start>:<count>` (default on a root node: the provider user's `/etc/subuid` range) | the host ids workloads run as, `count` a multiple of 65536: one slice of 65536 per sandbox slot |
+//! | `privilege` | spawner: `user` or `rooted`, the node's privilege mode | stated to the node agent through `host_process::caps::ROOTED` |
+//! | `node_namespace` | spawner, on a `user` node with a node namespace (`fluxor_host_lane::node_ns`): the node's own id there | this provider runs in the node namespace: every workload shares its ids `0..65536` (`ids` and `node_uid` are not told), up to [`SHARED_SEATS`] at once, and no mount is mapped |
+//! | `node_uid` (one per identity) | spawner: the runtime's, the providers' and the secret holders' uids | ids no workload runs as or maps; `ids` holding one, or this provider's own uid, is refused |
 //! | `null_sandboxes` | spawner, `--allow-null-sandboxes` | `allow` lets a SHARED workload (no namespaces of its own) run, within its slice of the ids; absent, every workload is isolated |
 //! | `cap_ceiling` | spawner, `--workload-cap-ceiling` | the capabilities a workload may add (`cap_add`), held inside its own user namespace; absent, none beyond the defaults |
 //! | `cgroup` | spawner, beneath `--cgroup-root` | the control-group subtree the provider owns, its own leaf `provider` inside; absent, workloads run without limits and PAUSE is `UNKNOWN_OP` |
@@ -21,6 +24,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use fluxor_abi::answer;
+use fluxor_host_lane::spawner::PrivilegeMode;
 
 use crate::plan::SLICE;
 use crate::sandbox::Spec;
@@ -38,6 +42,10 @@ pub struct IdRange {
 /// the host into the ground.
 pub const DEFAULT_BUILDERS: usize = 4;
 
+/// Sandboxes a node-namespace provider seats at once, all on the one
+/// shared slice.
+pub const SHARED_SEATS: usize = 64;
+
 /// The most builders a policy may name.
 pub const BUILDERS_MAX: usize = 64;
 
@@ -54,6 +62,12 @@ pub struct Policy {
     /// This host makes user namespaces of the policy's slices (probed at
     /// start).
     pub userns: bool,
+    /// How the node runs; `None` when no mode was told (run by hand).
+    pub privilege: Option<PrivilegeMode>,
+    /// The node's own id in the node namespace this provider runs in
+    /// (`node_namespace`): every sandbox shares the slice `0..65536`, and
+    /// no mount is mapped. `None` on a node without one.
+    pub node_namespace: Option<u32>,
 }
 
 /// Whether `p` is an absolute path with no `.` or `..` component: a root
@@ -87,7 +101,10 @@ impl Policy {
             cgroup: None,
             builders: DEFAULT_BUILDERS,
             userns: false,
+            privilege: None,
+            node_namespace: None,
         };
+        let mut node_uids = Vec::new();
         for (k, v) in told {
             match k.as_str() {
                 "source_root" => {
@@ -138,6 +155,28 @@ impl Policy {
                         .filter(|n| (1..=BUILDERS_MAX).contains(n))
                         .ok_or_else(|| format!("builders `{v}` is not 1..={BUILDERS_MAX}"))?;
                 }
+                PrivilegeMode::WORD => {
+                    p.privilege = Some(
+                        PrivilegeMode::parse(v)
+                            .ok_or_else(|| format!("privilege `{v}` is not user or rooted"))?,
+                    );
+                }
+                "node_namespace" => {
+                    let id = v
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&id| id >= SLICE)
+                        .ok_or_else(|| {
+                            format!("node_namespace `{v}` is not an id past the workloads'")
+                        })?;
+                    p.node_namespace = Some(id);
+                }
+                "node_uid" => {
+                    node_uids.push(
+                        v.parse::<u32>()
+                            .map_err(|_| format!("node_uid `{v}` is not a uid"))?,
+                    );
+                }
                 // The runtime's own words, which carry no authority.
                 "clock_origin_us" | "mailbox_bytes" => {}
                 other => return Err(format!("told `{other}`, which is no word of its policy")),
@@ -151,18 +190,52 @@ impl Policy {
                 other => return Err(format!("unknown argument `{other}`")),
             }
         }
+        if let Some(id) = p.node_namespace {
+            if p.ids.is_some() || !node_uids.is_empty() {
+                return Err(
+                    "node_namespace with ids or node_uid: a node-namespace provider's ids are \
+                     the namespace's own"
+                        .into(),
+                );
+            }
+            p.ids = Some(IdRange {
+                start: 0,
+                count: SLICE,
+            });
+            node_uids.push(id);
+        }
+        // SAFETY: geteuid has no preconditions.
+        node_uids.push(unsafe { libc::geteuid() });
+        if let Some(r) = p.ids {
+            let end = u64::from(r.start) + u64::from(r.count);
+            if let Some(u) = node_uids
+                .iter()
+                .find(|&&u| (u64::from(r.start)..end).contains(&u64::from(u)))
+            {
+                return Err(format!(
+                    "ids {}:{} hold uid {u}, which the node itself runs as: no workload runs \
+                     as the node or maps it",
+                    r.start, r.count
+                ));
+            }
+        }
         Ok(p)
     }
 
     /// Sandboxes the policy seats: one per slice of its ids.
     pub fn capacity(&self) -> usize {
+        if self.node_namespace.is_some() {
+            return SHARED_SEATS;
+        }
         self.ids.map_or(0, |r| (r.count / SLICE) as usize)
     }
 
-    /// The first host id of slot `idx`'s slice.
+    /// The first host id of slot `idx`'s slice: in the node namespace,
+    /// the one slice every slot shares.
     pub fn slice_base(&self, idx: usize) -> Option<u32> {
         let r = self.ids?;
-        (idx < self.capacity()).then(|| r.start + idx as u32 * SLICE)
+        let shared = self.node_namespace.is_some();
+        (idx < self.capacity()).then(|| r.start + if shared { 0 } else { idx as u32 * SLICE })
     }
 
     /// Whether `path` lies beneath a source root.
@@ -261,6 +334,7 @@ mod tests {
             rootfs: Some("/srv/roots/a".into()),
             isolate: true,
             own_network: false,
+            net: Default::default(),
             binds: vec![VolumeBind {
                 src: "/srv/vols/v".into(),
                 dst: "/data".into(),
@@ -306,6 +380,56 @@ mod tests {
             );
         }
         assert!(Policy::from_words(&[], &w(&[("source_root", "/")])).is_err());
+    }
+
+    #[test]
+    fn ids_holding_a_node_identity_are_refused() {
+        let ids = ("ids", "200000:131072");
+        assert!(Policy::from_words(&w(&[ids, ("node_uid", "1000")]), &[]).is_ok());
+        for uid in ["200000", "265536", "331071"] {
+            assert!(
+                Policy::from_words(&w(&[ids, ("node_uid", "1000"), ("node_uid", uid)]), &[])
+                    .is_err(),
+                "a range holding node uid {uid} is refused"
+            );
+        }
+        assert!(Policy::from_words(&w(&[ids, ("node_uid", "331072")]), &[]).is_ok());
+        assert!(Policy::from_words(&w(&[("node_uid", "root")]), &[]).is_err());
+        // The provider's own uid, told or not.
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        let around = format!("{}:65536", me.saturating_sub(10).max(1));
+        assert!(Policy::from_words(&w(&[("ids", &around)]), &[]).is_err());
+    }
+
+    /// In the node namespace every slot shares the one slice, and the
+    /// host's ids are not the provider's to be told.
+    #[test]
+    fn a_node_namespace_provider_seats_every_workload_on_one_shared_slice() {
+        let mut p = policy();
+        p.ids = Some(IdRange {
+            start: 0,
+            count: SLICE,
+        });
+        p.node_namespace = Some(SLICE);
+        assert_eq!(p.capacity(), SHARED_SEATS);
+        assert_eq!(p.slice_base(0), Some(0));
+        assert_eq!(p.slice_base(SHARED_SEATS - 1), Some(0));
+        assert_eq!(p.slice_base(SHARED_SEATS), None);
+        let ns = ("node_namespace", "65536");
+        for extra in [("ids", "200000:65536"), ("node_uid", "1000")] {
+            assert!(
+                Policy::from_words(&w(&[ns, extra]), &[]).is_err(),
+                "{extra:?}"
+            );
+        }
+        assert!(Policy::from_words(&w(&[("node_namespace", "100")]), &[]).is_err());
+        // A provider told it while outside one, its own uid among the
+        // workloads' ids, is refused.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } < SLICE {
+            assert!(Policy::from_words(&w(&[ns]), &[]).is_err());
+        }
     }
 
     #[test]

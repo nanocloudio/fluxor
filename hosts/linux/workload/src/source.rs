@@ -94,7 +94,7 @@ pub(crate) fn validate_options(
 /// ```text
 ///   [flags:u8]                         SRC_ISOLATED | SRC_ROOT_READ_ONLY |
 ///                                      SRC_CAP_ADD | SRC_NO_SYSCALL_FILTER |
-///                                      SRC_OWN_NETWORK
+///                                      SRC_OWN_NETWORK | SRC_NET
 ///   [rootfs_len:u16][rootfs]           the root to pivot into; empty = none
 ///   [argv_len:u16][argv]               NUL-separated tokens, at least one
 ///   [env_len:u16][env]                 NUL-separated `NAME=VALUE` — the WHOLE
@@ -106,15 +106,19 @@ pub(crate) fn validate_options(
 ///                                      groups_len = 1 + 4n; GROUPS_STRICT
 ///   [cap_add_len:u16 = 8][cap_add:u64] with SRC_CAP_ADD only: capabilities
 ///                                      granted beyond the defaults
+///   [net_len:u16][net]                 with SRC_NET only: the network
+///                                      declarations ([`crate::netdecl`])
 /// ```
 /// Nothing may follow the last part. A read-only root without isolation is
-/// INVALID (there is no mount namespace of its own to make read-only), and so
-/// is any flag bit this provider does not define. The rules for each part
+/// INVALID (there is no mount namespace of its own to make read-only), so are
+/// network declarations without a network of its own, and so is any flag bit this provider does not define. The rules for each part
 /// are the plan's ([`crate::plan`]).
 pub struct HostSource<'a> {
     pub isolate: bool,
     /// A network namespace of its own (`SRC_OWN_NETWORK`).
     pub own_network: bool,
+    /// Its network declarations (`SRC_NET`); empty without them.
+    pub net: crate::netdecl::NetDecls,
     pub rootfs: Option<&'a str>,
     pub argv: std::vec::Vec<&'a str>,
     pub process: ProcessParams,
@@ -136,7 +140,8 @@ pub fn parse_host_source(src: &[u8]) -> Result<HostSource<'_>, i32> {
             | hp::SRC_ROOT_READ_ONLY
             | hp::SRC_CAP_ADD
             | hp::SRC_NO_SYSCALL_FILTER
-            | hp::SRC_OWN_NETWORK)
+            | hp::SRC_OWN_NETWORK
+            | hp::SRC_NET)
         != 0
     {
         return Err(answer::INVALID);
@@ -144,7 +149,8 @@ pub fn parse_host_source(src: &[u8]) -> Result<HostSource<'_>, i32> {
     let isolate = flags & hp::SRC_ISOLATED != 0;
     let root_read_only = flags & hp::SRC_ROOT_READ_ONLY != 0;
     let own_network = flags & hp::SRC_OWN_NETWORK != 0;
-    if (root_read_only || own_network) && !isolate {
+    let declares_net = flags & hp::SRC_NET != 0;
+    if ((root_read_only || own_network) && !isolate) || (declares_net && !own_network) {
         return Err(answer::INVALID);
     }
     let mut part = || -> Result<&[u8], i32> {
@@ -167,6 +173,11 @@ pub fn parse_host_source(src: &[u8]) -> Result<HostSource<'_>, i32> {
         u64::from_le_bytes(b)
     } else {
         0
+    };
+    let net = if declares_net {
+        crate::netdecl::parse(part()?)?
+    } else {
+        crate::netdecl::NetDecls::default()
     };
     if p != src.len() {
         return Err(answer::INVALID);
@@ -192,6 +203,7 @@ pub fn parse_host_source(src: &[u8]) -> Result<HostSource<'_>, i32> {
     Ok(HostSource {
         isolate,
         own_network,
+        net,
         rootfs,
         argv: args,
         process: ProcessParams {
@@ -259,6 +271,7 @@ pub fn spec_of(buf: &[u8]) -> Result<(wl::CreateHeader, crate::sandbox::Spec), i
         rootfs: src.rootfs.map(str::to_string),
         isolate: src.isolate,
         own_network: src.own_network,
+        net: src.net,
         binds,
         process,
         envelope: crate::plan::ResourceEnvelope {
@@ -268,4 +281,70 @@ pub fn spec_of(buf: &[u8]) -> Result<(wl::CreateHeader, crate::sandbox::Spec), i
         },
     };
     Ok((h, spec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fluxor_abi::answer;
+
+    /// A source with `flags`, argv `/bin/true`, every other part empty, and
+    /// `net` as the net part when given.
+    fn source(flags: u8, net: Option<&[u8]>) -> Vec<u8> {
+        let mut s = vec![flags];
+        let mut part = |b: &[u8]| {
+            s.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            s.extend_from_slice(b);
+        };
+        part(b"");
+        part(b"/bin/true");
+        part(b"");
+        part(b"");
+        part(b"");
+        part(&[0]);
+        if let Some(n) = net {
+            part(n);
+        }
+        s
+    }
+
+    /// One TUN device, `tun0`.
+    const ONE_TUN: &[u8] = &[
+        1,
+        hp::net::INTERFACE,
+        13,
+        hp::net::TUN,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        4,
+        b't',
+        b'u',
+        b'n',
+        b'0',
+    ];
+
+    #[test]
+    fn network_declarations_need_a_network_of_its_own() {
+        let own = hp::SRC_ISOLATED | hp::SRC_OWN_NETWORK;
+        let declared = source(own | hp::SRC_NET, Some(ONE_TUN));
+        let s = parse_host_source(&declared).unwrap();
+        assert_eq!(s.net.interfaces.len(), 1);
+        let plain = source(own, None);
+        assert!(parse_host_source(&plain).unwrap().net.is_empty());
+        // Declarations without a network of its own, the flag without its
+        // part, and a malformed part.
+        for bad in [
+            source(hp::SRC_ISOLATED | hp::SRC_NET, Some(ONE_TUN)),
+            source(own | hp::SRC_NET, None),
+            source(own | hp::SRC_NET, Some(&[1, hp::net::INTERFACE, 0])),
+            source(own, Some(ONE_TUN)),
+        ] {
+            assert_eq!(parse_host_source(&bad).err(), Some(answer::INVALID));
+        }
+    }
 }

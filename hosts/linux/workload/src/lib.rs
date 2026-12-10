@@ -34,6 +34,7 @@
 
 pub mod builders;
 pub mod child;
+pub mod netdecl;
 pub mod plan;
 pub mod policy;
 pub mod sandbox;

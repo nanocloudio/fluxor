@@ -80,6 +80,12 @@ pub struct Launch {
     /// inside the subtree its policy gives it, entered before it gives up
     /// the spawner's privileges.
     pub cgroup: Option<PathBuf>,
+    /// The node namespace's user and mount namespaces (`(user, mnt)`, held
+    /// by the spawner for the call), entered after the control group and
+    /// before the capabilities are cut ([`crate::node_ns`]): entering a
+    /// user namespace grants every capability in it and resets the
+    /// bounding set, so the cut to [`Launch::privilege`] comes after.
+    pub enter: Option<(RawFd, RawFd)>,
 }
 
 /// Start `launch` from `binary` (a regular file opened by the caller),
@@ -301,6 +307,7 @@ pub(crate) fn start_opened(
         .transpose()
         .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
     let identity = launch.identity.clone();
+    let enter = launch.enter;
     // SAFETY: getpid takes no arguments.
     let parent = unsafe { libc::getpid() };
     // SAFETY: the hook runs between fork and exec in the child and calls
@@ -355,6 +362,13 @@ pub(crate) fn start_opened(
                 let n = libc::write(fd, b"0".as_ptr().cast(), 1);
                 libc::close(fd);
                 if n != 1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            if let Some((user, mnt)) = enter {
+                if libc::setns(user, libc::CLONE_NEWUSER) != 0
+                    || libc::setns(mnt, libc::CLONE_NEWNS) != 0
+                {
                     return Err(std::io::Error::last_os_error());
                 }
             }
@@ -490,6 +504,7 @@ mod tests {
             terminal: false,
             link: None,
             cgroup: None,
+            enter: None,
         }
     }
 

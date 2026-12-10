@@ -453,7 +453,12 @@ impl HostMount {
                 if arg.len() < 4 {
                     return answer::INVALID;
                 }
-                arg[..4].copy_from_slice(&privileges().to_le_bytes());
+                let device = if self.policy.tool_dir.is_some() {
+                    hm::caps::DEVICE_OPS
+                } else {
+                    0
+                };
+                arg[..4].copy_from_slice(&(privileges() | device).to_le_bytes());
                 0
             }
             hm::MOUNT => {
@@ -475,7 +480,9 @@ impl HostMount {
             }),
             hm::NBD_ATTACH | hm::NBD_DETACH | hm::FLUSH | hm::MKFS | hm::FSCK | hm::SIGNATURE => {
                 let nodes = self.policy.node_volumes.clone();
-                let tools = self.policy.tool_dir.clone();
+                let Some(tools) = self.policy.tool_dir.clone() else {
+                    return answer::DENIED;
+                };
                 self.off_thread(caller, opcode, data, || {
                     check_device_op(&nodes, &tools, opcode, data)
                 })

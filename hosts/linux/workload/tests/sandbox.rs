@@ -43,6 +43,8 @@ fn policy(roots: &[&Path]) -> Policy {
         cgroup: None,
         builders: fluxor_provider_workload::policy::DEFAULT_BUILDERS,
         userns: true,
+        privilege: None,
+        node_namespace: None,
     }
 }
 
@@ -70,6 +72,7 @@ fn spec(argv: &[&str], root: Option<&Path>, binds: Vec<VolumeBind>) -> Spec {
         rootfs: root.map(|r| r.to_string_lossy().into_owned()),
         isolate: true,
         own_network: false,
+        net: Default::default(),
         binds,
         process: ProcessParams::default(),
         envelope: ResourceEnvelope::UNSET,
@@ -326,6 +329,153 @@ fn an_isolated_workload_runs_confined_with_stdio_alone() {
     assert!(
         fds.iter().all(|&fd| fd <= 3),
         "stdio (and ls's own directory) alone: {fds:?}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A tunnelling workload's declarations, realized in its own network
+/// before it starts: its device made, addressed, up and its own to attach
+/// to through the `/dev/net/tun` bound into its `/dev`; its clients'
+/// prefix routed through it, forwarding on, and their traffic masqueraded
+/// out through the uplink. The workload itself holds no `CAP_NET_ADMIN`:
+/// it cannot make a device of its own.
+#[test]
+#[ignore = "needs root; sudo -n <testbin> --ignored --test-threads=1"]
+fn a_tunnels_declarations_are_realized_in_its_own_network() {
+    use fluxor_abi::platform::linux::host_process::net;
+    use fluxor_provider_workload::netdecl::{Egress, Interface, NetDecls, Route};
+    assert!(root());
+    let base = scratch("tunnel");
+    let r = rootfs(&base);
+    let p = policy(&[&base, Path::new("/usr")]);
+    let name = |n: &[u8]| {
+        let mut b = [0u8; 16];
+        b[..n.len()].copy_from_slice(n);
+        b
+    };
+    let mut s = spec(
+        &[
+            "/usr/bin/python3",
+            "-c",
+            "import fcntl, os, struct\n\
+             f = os.open('/dev/net/tun', os.O_RDWR)\n\
+             fcntl.ioctl(f, 0x400454ca, struct.pack('16sH', b'tun0', 0x1001))\n\
+             print('attached')\n\
+             try:\n\
+             \x20   fcntl.ioctl(os.open('/dev/net/tun', os.O_RDWR), 0x400454ca, struct.pack('16sH', b'mine', 0x1001))\n\
+             \x20   print('made one')\n\
+             except PermissionError:\n\
+             \x20   print('cannot make one')\n",
+        ],
+        Some(&r),
+        vec![bind(Path::new("/usr"), "/usr", true)],
+    );
+    s.own_network = true;
+    s.net = NetDecls {
+        interfaces: vec![Interface {
+            kind: net::TUN,
+            mtu: 1420,
+            addr: [10, 8, 0, 1],
+            prefix: 24,
+            name: name(b"tun0"),
+        }],
+        routes: vec![
+            Route {
+                addr: [10, 8, 0, 0],
+                prefix: 24,
+                via: name(b"tun0"),
+            },
+            Route {
+                addr: [10, 9, 0, 0],
+                prefix: 16,
+                via: name(b"tun0"),
+            },
+        ],
+        egress: vec![Egress {
+            addr: [10, 8, 0, 0],
+            prefix: 24,
+        }],
+    };
+    let mut b = sandbox::spawn(&p, 0, &s).expect("spawn");
+    let netns = format!("--net=/proc/{}/ns/net", b.slot.container_pid);
+    let inside = |args: &[&str]| {
+        let o = std::process::Command::new("nsenter")
+            .arg(&netns)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{args:?}: {o:?}");
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let link = inside(&["ip", "-o", "link", "show", "tun0"]);
+    assert!(link.contains("mtu 1420") && link.contains(",UP"), "{link}");
+    let addr = inside(&["ip", "-o", "-4", "addr", "show", "tun0"]);
+    assert!(addr.contains("10.8.0.1/24"), "{addr}");
+    let routes = inside(&["ip", "-4", "route"]);
+    assert!(routes.contains("10.8.0.0/24 dev tun0"), "{routes}");
+    assert!(routes.contains("10.9.0.0/16 dev tun0"), "{routes}");
+    assert_eq!(
+        inside(&["cat", "/proc/sys/net/ipv4/ip_forward"]).trim(),
+        "1"
+    );
+    let rules = inside(&["nft", "list", "table", "ip", "fluxor"]);
+    for want in [
+        "type nat hook postrouting priority srcnat",
+        "ip saddr 10.8.0.0/24",
+        "oifname != \"tun0\"",
+        "oifname != \"lo\"",
+        "masquerade",
+    ] {
+        assert!(rules.contains(want), "{want:?} in {rules}");
+    }
+    // The host's own network holds none of it.
+    let host = std::process::Command::new("ip")
+        .args(["-o", "link", "show", "tun0"])
+        .output()
+        .unwrap();
+    assert!(!host.status.success(), "tun0 leaked onto the host");
+    let (out, code) = run(&mut b);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("attached"), "{out}");
+    assert!(out.contains("cannot make one"), "{out}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A rendered file binds by its name: a projection's names are the
+/// providers' own links (`..data`, swapped by one rename), which the
+/// provider follows, and the workload sees the file whole. The same layout
+/// owned by anyone else is a link a workload could have made: refused.
+#[test]
+#[ignore = "needs root; sudo -n <testbin> --ignored --test-threads=1"]
+fn a_projected_file_binds_by_its_name_and_a_planted_link_does_not() {
+    use std::os::unix::fs::{lchown, symlink};
+    assert!(root());
+    let base = scratch("projected");
+    let r = rootfs(&base);
+    let proj = base.join("proj");
+    std::fs::create_dir_all(proj.join("..2026_12_10")).unwrap();
+    std::fs::write(proj.join("..2026_12_10/server.conf"), "port 1194\n").unwrap();
+    symlink("..2026_12_10", proj.join("..data")).unwrap();
+    symlink("..data/server.conf", proj.join("server.conf")).unwrap();
+    let p = policy(&[&base, Path::new("/usr")]);
+    let s = spec(
+        &["/bin/cat", "/etc/app/server.conf"],
+        Some(&r),
+        vec![
+            bind(Path::new("/usr"), "/usr", true),
+            bind(&proj.join("server.conf"), "/etc/app/server.conf", true),
+        ],
+    );
+    let mut b = sandbox::spawn(&p, 0, &s).expect("spawn");
+    let (out, code) = run(&mut b);
+    assert_eq!((out.as_str(), code), ("port 1194\n", 0));
+    // Owned by another user, the same links are refused.
+    for l in ["..data", "server.conf"] {
+        lchown(proj.join(l), Some(4242), Some(4242)).unwrap();
+    }
+    assert_eq!(
+        sandbox::spawn(&p, 0, &s).err(),
+        Some(fluxor_abi::answer::DENIED)
     );
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -58,11 +58,15 @@ pub struct SpawnPlan {
 
 /// A workload's own `/dev`, sized before the fork ([`DEV_SIZE`],
 /// [`DEV_INODES`], and `/dev/shm` at [`DEV_SHM_DEFAULT`] or the memory quota
-/// when that is smaller).
+/// when that is smaller), and whether it holds `/dev/net/tun`.
 pub(crate) struct DevPlan {
     pub(crate) size: CString,
     pub(crate) inodes: CString,
     pub(crate) shm_size: CString,
+    /// The host's `/dev/net/tun` bound in: the workload declared an
+    /// interface (`host_process::net::INTERFACE`), which it attaches to
+    /// there; it never makes one.
+    pub(crate) tun: bool,
 }
 
 impl DevPlan {
@@ -77,6 +81,7 @@ impl DevPlan {
             size: c(DEV_SIZE),
             inodes: c(DEV_INODES),
             shm_size: c(shm),
+            tun: false,
         }
     }
 }
@@ -632,17 +637,16 @@ pub fn beneath<'a>(
 /// segment, a mount point of `/`, or a bind without a rootfs to bind into — a
 /// volume that would land somewhere other than inside the workload's own root
 /// is not a volume — and (DENIED) a source beneath none of the policy's
-/// source `roots`. The source is opened beneath its root through no symbolic
-/// link at all, as the trees are made, so a source that cannot be fails here
-/// with its errno: NOT_FOUND when it is missing, INVALID when a component is a
-/// symbolic link.
+/// source `roots`. The source is opened beneath its root through no link
+/// but the providers' own ([`source_beneath`]), as the trees are made, so a
+/// source that cannot be fails here: NOT_FOUND when it is missing, DENIED
+/// when a component is any other link.
 pub fn plan_binds_in(
     rootfs: Option<&str>,
     binds: &[VolumeBind],
     roots: &[std::path::PathBuf],
 ) -> Result<Vec<PlannedBind>, i32> {
     use fluxor_abi::answer;
-    use std::os::unix::ffi::OsStrExt;
     if binds.is_empty() {
         return Ok(Vec::new());
     }
@@ -664,22 +668,11 @@ pub fn plan_binds_in(
         let Some((root, rel)) = beneath(&b.src, roots) else {
             return Err(answer::DENIED);
         };
-        let src_beneath = Some((
-            cstr(root.as_os_str().as_bytes())?,
-            cstr(rel.as_os_str().as_bytes())?,
-        ));
-        let src = cstr(b.src.as_bytes())?;
-        // SAFETY: NUL-terminated strings owned here.
-        let fd = unsafe { open_bind_source(&src, src_beneath.as_ref()) };
-        if fd < 0 {
-            return Err(fluxor_host_lane::answer::answer_of(fd.saturating_neg()));
-        }
-        // SAFETY: a descriptor just opened, closed once read.
+        let src = source_beneath(root, &rel)?;
+        // SAFETY: a zeroed stat is a valid out-parameter; `src` is open.
         let file = unsafe {
             let mut st: libc::stat = core::mem::zeroed();
-            let ok = libc::fstat(fd, &mut st) == 0;
-            libc::close(fd);
-            if !ok {
+            if libc::fstat(std::os::fd::AsRawFd::as_raw_fd(&src), &mut st) != 0 {
                 return Err(answer::FAILED);
             }
             st.st_mode & libc::S_IFMT != libc::S_IFDIR
@@ -701,58 +694,29 @@ pub fn plan_binds_in(
     Ok(out)
 }
 
-/// Open a bind's source as an `O_PATH` descriptor: below the mount root
-/// through no symlink at all (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`),
-/// elsewhere without following a symlink at the last component. Returns the
-/// descriptor, or the host's errno negated (ENOENT; EINVAL for a symlink),
-/// which the caller answers through `fluxor_host_lane::answer::answer_of`.
-/// Async-signal-safe.
-///
-/// # Safety
-/// The strings are NUL-terminated.
-pub(crate) unsafe fn open_bind_source(
-    src: &core::ffi::CStr,
-    beneath: Option<&(CString, CString)>,
-) -> i32 {
-    let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let fd = match beneath {
-        Some((root, rel)) => {
-            let rfd = libc::open(
-                root.as_ptr(),
-                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            );
-            if rfd < 0 {
-                return -fluxor_host_lane::answer::last_host_errno();
-            }
-            let fd = openat2_raw(
-                rfd,
-                rel.as_ptr(),
-                flags,
-                libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS,
-            );
-            libc::close(rfd);
-            fd
-        }
-        None => openat2_raw(
-            libc::AT_FDCWD,
-            src.as_ptr(),
-            flags,
-            libc::RESOLVE_NO_MAGICLINKS,
-        ),
-    };
-    if fd == -libc::ELOOP {
-        return -libc::EINVAL;
-    }
-    if fd < 0 {
-        return fd;
-    }
-    // `O_PATH | O_NOFOLLOW` opens a symlink itself rather than failing.
-    let mut st: libc::stat = core::mem::zeroed();
-    if libc::fstat(fd, &mut st) == 0 && st.st_mode & libc::S_IFMT != libc::S_IFLNK {
-        return fd;
-    }
-    libc::close(fd);
-    -libc::EINVAL
+/// The source at `rel` beneath the source root `root`, as an `O_PATH`
+/// descriptor: resolved beneath it through no link but the providers' own
+/// (a projection's names, `fluxor_host_lane::owned_links`, owned by this
+/// provider's uid, which no workload holds or maps), so a rendered file
+/// binds by its name. `DENIED` for any other link, else the step's answer.
+pub fn source_beneath(
+    root: &std::path::Path,
+    rel: &std::path::Path,
+) -> Result<std::os::fd::OwnedFd, i32> {
+    use std::os::unix::ffi::OsStrExt;
+    let root = std::fs::File::open(root)
+        .map(std::os::fd::OwnedFd::from)
+        .map_err(|e| fluxor_host_lane::answer::answer_of_io(&e))?;
+    let comps: Vec<&[u8]> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n.as_bytes()),
+            _ => None,
+        })
+        .collect();
+    // SAFETY: geteuid has no preconditions.
+    let own = unsafe { libc::geteuid() };
+    fluxor_host_lane::owned_links::resolve(&root, &comps, libc::O_PATH, 0, own)
 }
 
 /// Build the fork-safe plan from explicit spawn parameters. The caller (the

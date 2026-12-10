@@ -107,6 +107,12 @@ fn main() {
     }
     match provider::told().and_then(|t| Settings::from_words(&t)) {
         Ok(s) => {
+            // The domain first, before any thread: its broker is forked
+            // from this one.
+            if let Err(why) = fluxor_provider_net::domain::install(s.node_ns) {
+                let _ = provider::unable(&format!("its network domain: {why}"));
+                std::process::exit(1);
+            }
             let _ = settings::install(s);
         }
         Err(why) => {
@@ -145,6 +151,14 @@ fn main() {
         p.receive_link(link);
     }
     instance::set_incarnation(&p.incarnation());
+    // The node namespace's uplink, held for the provider's life.
+    let _uplink = match fluxor_provider_net::domain::start_uplink() {
+        Ok(u) => u,
+        Err(why) => {
+            log::error!("[net] {why}: the node's network reaches nothing beyond it");
+            None
+        }
+    };
     serve::start();
     let r = p.serve(&mut h);
     if p.stop_asked() {

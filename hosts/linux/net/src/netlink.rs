@@ -154,19 +154,9 @@ fn nl_finish(msg: &mut [u8], ty: u16, flags: u16) {
 
 /// An rtnetlink socket, or a negative answer.
 pub(crate) fn nl_socket() -> Result<i32, i32> {
-    // SAFETY: plain libc socket call; CLOEXEC keeps the fd out of any child.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_NETLINK,
-            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-            NETLINK_ROUTE,
-        )
-    };
-    if fd < 0 {
-        Err(answer::FAILED)
-    } else {
-        Ok(fd)
-    }
+    // In the provider's domain, close-on-exec.
+    crate::domain::socket(libc::AF_NETLINK, libc::SOCK_RAW, NETLINK_ROUTE)
+        .map_err(|_| answer::FAILED)
 }
 
 /// Send `msg` on `fd`, retrying EINTR.

@@ -30,8 +30,13 @@ fn main() {
     if let Err(why) = policy.check_mount_ns() {
         refuse(&why);
     }
-    if let Err(why) = fluxor_provider_volume::mount::check_tool_dir(&policy.tool_dir) {
-        refuse(&format!("its tool directory: {why}"));
+    match &policy.tool_dir {
+        Some(dir) => {
+            if let Err(why) = fluxor_provider_volume::mount::check_tool_dir(dir) {
+                refuse(&format!("its tool directory: {why}"));
+            }
+        }
+        None => log::info!("[volume] no tool directory: this node runs no device op"),
     }
     let files = Server::start(&policy.volume_roots)
         .unwrap_or_else(|why| refuse(&format!("the file server: {why}")));

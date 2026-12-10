@@ -101,10 +101,20 @@ mod tests {
             t.elapsed()
         );
         assert_eq!(done.recv().unwrap(), 3000);
-        let mut n = 0u64;
-        // SAFETY: the eventfd, read its eight bytes.
-        unsafe { libc::read(b.as_raw_fd(), (&raw mut n).cast(), 8) };
-        assert_eq!(n, 3, "rung once per answer");
+        // The bell rings just after each answer is sent: gather the rings
+        // until all three have come.
+        let mut rung = 0u64;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rung < 3 && Instant::now() < deadline {
+            let mut n = 0u64;
+            // SAFETY: the eventfd, read its eight bytes.
+            if unsafe { libc::read(b.as_raw_fd(), (&raw mut n).cast(), 8) } == 8 {
+                rung += n;
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(rung, 3, "rung once per answer");
     }
 
     /// Every builder busy, the next job waits for the first to be free:
@@ -114,17 +124,16 @@ mod tests {
         let b = bell();
         let (jobs, done) = start(2, slow, b.as_raw_fd());
         let t = Instant::now();
-        for ms in [400, 400, 0] {
+        // Both builders busy (400 and 1600 ms): the instant job waits for
+        // the first to be free, and is done long before the second.
+        for ms in [400, 1600, 0] {
             jobs.send(ms).unwrap();
         }
-        let got: Vec<u64> = (0..3).map(|_| done.recv().unwrap()).collect();
-        assert_eq!(got[2], 400, "{got:?}");
-        assert!(got[..2].contains(&0), "{got:?}");
-        assert!(
-            t.elapsed() >= Duration::from_millis(400),
-            "{:?}",
-            t.elapsed()
-        );
+        assert_eq!(done.recv().unwrap(), 400);
+        assert_eq!(done.recv().unwrap(), 0);
+        let waited = t.elapsed();
+        assert!(waited >= Duration::from_millis(400), "{waited:?}");
+        assert_eq!(done.recv().unwrap(), 1600);
         // One builder is the floor.
         let (jobs, done) = start(0, slow, b.as_raw_fd());
         jobs.send(1).unwrap();

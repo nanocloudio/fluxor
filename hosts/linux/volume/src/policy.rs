@@ -12,10 +12,13 @@
 //! | `volume_root` (one per root) | spawner, `--volume-root` (default: the mount root) | the trees `fs` serves; nothing outside them is reached |
 //! | `mount_ns` | spawner | `<device>:<inode>` of the spawner's mount namespace, which the provider must share |
 //! | `tree_root` | spawner, `--tree-root` (default `/var/lib/fluxor/trees`) | where every `host_tree` tree lies; neither beneath nor above the mount root or a volume root, so no other contract reaches a tree; none told, `host_tree` is not served |
-//! | `tool_dir` | spawner, `--volume-tool-dir` (default `/usr/sbin`) | where the device ops' host tools are run from: a directory only this user namespace's root may change — owned by uid 0 as the provider sees it, writable by neither its group nor others, every directory above it the same or (in a user namespace) owned by a user the namespace does not map — and each tool a regular file held the same way; checked at start (`mount::check_tool_dir`) and before each run, never waived. In a user namespace (an unprivileged rig, `unshare -U`) the host's `/usr/sbin` is owned by an unmapped user and refused: the rig names a directory of its own, holding the tools its device ops run (`nbd-client`, `blockdev`, `blkid`, `mkfs`, `fsck` and their `mkfs.<type>`/`fsck.<type>` helpers), empty when it runs none |
+//! | `privilege` | spawner: `user` or `rooted`, the node's privilege mode | a `user` node names a tool directory only when it runs device ops |
+//! | `tool_dir` | spawner, `--volume-tool-dir` (default `/usr/sbin` on a `rooted` node, none on a `user` node: no device op runs) | where the device ops' host tools are run from: a directory only this user namespace's root may change — owned by uid 0 as the provider sees it, writable by neither its group nor others, every directory above it the same or (in a user namespace) owned by a user the namespace does not map — and each tool a regular file held the same way; checked at start (`mount::check_tool_dir`) and before each run, never waived. In a user namespace (an unprivileged rig, `unshare -U`) the host's `/usr/sbin` is owned by an unmapped user and refused: the rig names a directory of its own, holding the tools its device ops run (`nbd-client`, `blockdev`, `blkid`, `mkfs`, `fsck` and their `mkfs.<type>`/`fsck.<type>` helpers), empty when it runs none |
 //! | `node_volumes` | the image's record (`linux_volume`'s param) | devices this node serves itself that may be mounted all the same |
 
 use std::path::{Component, Path, PathBuf};
+
+use fluxor_host_lane::spawner::PrivilegeMode;
 
 use crate::mount::NodeVolumes;
 
@@ -34,8 +37,12 @@ pub struct Policy {
     /// The mount namespace the spawner runs in, `(device, inode)`; `None`
     /// when it stated none.
     pub mount_ns: Option<(u64, u64)>,
-    /// Where the device ops' host tools are run from.
-    pub tool_dir: PathBuf,
+    /// How the node runs; `None` when the spawner told no mode (a provider
+    /// run by hand), served as `rooted` is.
+    pub privilege: Option<PrivilegeMode>,
+    /// Where the device ops' host tools are run from; `None`: the node runs
+    /// no device op (a `user` node that names no tool directory).
+    pub tool_dir: Option<PathBuf>,
     /// Where `host_tree`'s trees lie; `None`: it is not served.
     pub tree_root: Option<PathBuf>,
 }
@@ -59,12 +66,19 @@ impl Policy {
         let mut mount_root = None;
         let mut volume_roots = Vec::new();
         let mut mount_ns = None;
-        let mut tool_dir = PathBuf::from(DEFAULT_TOOL_DIR);
+        let mut tool_dir = None;
+        let mut privilege = None;
         let mut tree_root = None;
         for (k, v) in told {
             match k.as_str() {
                 "mount_root" => mount_root = Some(PathBuf::from(v)),
-                "tool_dir" => tool_dir = PathBuf::from(v),
+                "tool_dir" => tool_dir = Some(PathBuf::from(v)),
+                PrivilegeMode::WORD => {
+                    privilege = Some(
+                        PrivilegeMode::parse(v)
+                            .ok_or_else(|| format!("privilege `{v}` is not user or rooted"))?,
+                    );
+                }
                 "tree_root" => tree_root = Some(PathBuf::from(v)),
                 "volume_root" => volume_roots.push(PathBuf::from(v)),
                 "mount_ns" => {
@@ -90,12 +104,17 @@ impl Policy {
             }
         }
         let mount_root = mount_root.ok_or("the spawner told no mount_root")?;
+        // A rooted node runs the device ops from the default directory when
+        // it names none; a user node runs none unless it names one.
+        if tool_dir.is_none() && privilege != Some(PrivilegeMode::User) {
+            tool_dir = Some(PathBuf::from(DEFAULT_TOOL_DIR));
+        }
         if volume_roots.is_empty() {
             volume_roots.push(mount_root.clone());
         }
         for r in std::iter::once(&mount_root)
             .chain(&volume_roots)
-            .chain(std::iter::once(&tool_dir))
+            .chain(tool_dir.iter())
             .chain(tree_root.iter())
         {
             if !plain_absolute(r) {
@@ -122,6 +141,7 @@ impl Policy {
             volume_roots,
             node_volumes,
             mount_ns,
+            privilege,
             tool_dir,
             tree_root,
         })
@@ -178,6 +198,22 @@ mod tests {
         .unwrap();
         assert_eq!(p.volume_roots.len(), 2);
         assert_eq!(p.node_volumes.0.len(), 2);
+    }
+
+    #[test]
+    fn a_user_node_runs_device_ops_only_from_a_tool_directory_it_names() {
+        let m = ("mount_root", "/m");
+        let p = Policy::from_words(&w(&[m]), &[]).unwrap();
+        assert_eq!(p.tool_dir, Some(PathBuf::from(DEFAULT_TOOL_DIR)));
+        let p = Policy::from_words(&w(&[m, ("privilege", "rooted")]), &[]).unwrap();
+        assert_eq!(p.privilege, Some(PrivilegeMode::Rooted));
+        assert_eq!(p.tool_dir, Some(PathBuf::from(DEFAULT_TOOL_DIR)));
+        let p = Policy::from_words(&w(&[m, ("privilege", "user")]), &[]).unwrap();
+        assert_eq!(p.tool_dir, None);
+        let p =
+            Policy::from_words(&w(&[m, ("privilege", "user"), ("tool_dir", "/t")]), &[]).unwrap();
+        assert_eq!(p.tool_dir, Some(PathBuf::from("/t")));
+        assert!(Policy::from_words(&w(&[m, ("privilege", "root")]), &[]).is_err());
     }
 
     #[test]

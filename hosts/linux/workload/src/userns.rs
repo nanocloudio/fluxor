@@ -16,15 +16,22 @@
 //! the workload makes lands unshifted. A filesystem that cannot be mounted
 //! mapped is named in the log and the spawn refused (`EOPNOTSUPP`): an
 //! isolated workload never runs without its namespace.
+//!
+//! In the node namespace of a `user` node (`Policy::node_namespace`) the
+//! provider is that namespace's, every workload maps its ids `0..65536`
+//! (`base` 0, as the node namespace numbers them), and no mount is mapped:
+//! an idmapped mount of a host filesystem needs the host's own
+//! `CAP_SYS_ADMIN`. A tree is cloned as it lies, and its files already
+//! carry the workloads' ids, which the volume provider writes from inside
+//! the same namespace.
 
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use fluxor_abi::answer;
 
-use crate::plan::{openat2_raw, SLICE};
+use crate::plan::SLICE;
 
 /// `mount_setattr(2)`'s id-mapping attribute (`<linux/mount.h>`).
 const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
@@ -151,40 +158,22 @@ fn filesystem_name(fd: RawFd) -> String {
     name.into()
 }
 
-/// The tree at `rel` beneath `root` (resolved through no symbolic link),
+/// The tree at `rel` beneath `root` (resolved through no link but the
+/// providers' own, [`crate::plan::source_beneath`]),
 /// cloned whole and mounted mapped through user namespace `ns` with the
 /// `MOUNT_ATTR_*` `attrs`, detached. `EOPNOTSUPP` for a filesystem that
 /// cannot be mounted mapped (logged by name), else the step's errno.
-pub fn mapped_tree(root: &Path, rel: &Path, ns: &OwnedFd, attrs: u64) -> Result<OwnedFd, i32> {
-    let root_c = CString::new(root.as_os_str().as_bytes()).map_err(|_| answer::INVALID)?;
-    let rel_c = CString::new(rel.as_os_str().as_bytes()).map_err(|_| answer::INVALID)?;
-    // SAFETY: a NUL-terminated path.
-    let rfd = unsafe {
-        libc::open(
-            root_c.as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if rfd < 0 {
-        return Err(neg_errno());
-    }
-    // SAFETY: a descriptor just returned to us.
-    let rfd = unsafe { OwnedFd::from_raw_fd(rfd) };
-    let src = openat2_raw(
-        rfd.as_raw_fd(),
-        rel_c.as_ptr(),
-        libc::O_PATH | libc::O_NOFOLLOW,
-        libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS,
-    );
-    if src < 0 {
-        return Err(if src == -libc::ELOOP {
-            answer::INVALID
-        } else {
-            fluxor_host_lane::answer::answer_of(src.saturating_neg())
-        });
-    }
-    // SAFETY: a descriptor just returned to us.
-    let src = unsafe { OwnedFd::from_raw_fd(src) };
+///
+/// `ns` `None` clones it unmapped: in the node namespace
+/// (`Policy::node_namespace`), where the workloads' ids are the
+/// namespace's own and on-disk ids are written as such.
+pub fn mapped_tree(
+    root: &Path,
+    rel: &Path,
+    ns: Option<&OwnedFd>,
+    attrs: u64,
+) -> Result<OwnedFd, i32> {
+    let src = crate::plan::source_beneath(root, rel)?;
     // SAFETY: integer arguments and a NUL-terminated empty path.
     let tree = unsafe {
         libc::syscall(
@@ -205,10 +194,10 @@ pub fn mapped_tree(root: &Path, rel: &Path, ns: &OwnedFd, attrs: u64) -> Result<
     // Private: a clone of a shared mount joins its peer group, and what the
     // workload mounts beneath it would propagate back to the host's.
     let a = libc::mount_attr {
-        attr_set: attrs | MOUNT_ATTR_IDMAP,
+        attr_set: attrs | ns.map_or(0, |_| MOUNT_ATTR_IDMAP),
         attr_clr: 0,
         propagation: libc::MS_PRIVATE,
-        userns_fd: ns.as_raw_fd() as u64,
+        userns_fd: ns.map_or(0, |n| n.as_raw_fd() as u64),
     };
     // SAFETY: a live mount_attr of the size passed, on our own descriptor.
     let rc = unsafe {

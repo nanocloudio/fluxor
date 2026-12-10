@@ -281,6 +281,13 @@ reason = """The workload provider's proofs make a FIFO, read the ids and end the
 sandboxes they start, all system calls."""
 
 [[ci.hygiene.allow_crate_root]]
+files = ["hosts/linux/workload/tests/node_namespace.rs", "hosts/linux/net/tests/node_domain.rs"]
+lints = ["unsafe_code"]
+reason = """The node namespace proofs enter a user namespace and its mount and \
+network namespaces with setns before exec and read socket namespaces, all \
+system calls."""
+
+[[ci.hygiene.allow_crate_root]]
 files = ["hosts/linux/gpu/tests/native.rs"]
 lints = ["clippy::print_stderr"]
 reason = """A suite that skips on a machine with no adapter says so on stderr."""

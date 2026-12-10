@@ -32,6 +32,7 @@
               pre-exec descriptor sweep are system calls with no safe std equivalent"
 )]
 
+pub mod domain;
 pub mod endpoints;
 pub mod identity;
 pub mod instance;

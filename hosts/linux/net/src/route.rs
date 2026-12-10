@@ -54,7 +54,7 @@ use crate::instance;
 use crate::netlink as nl;
 use fluxor_abi::answer;
 use fluxor_abi::contracts::net::route as wire;
-use fluxor_host_lane::privilege::{self, cap};
+use fluxor_host_lane::privilege::cap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -271,14 +271,13 @@ fn set_own_tunable(key: &str, value: &str) -> bool {
 /// the capabilities that grant a network domain's tunables
 /// (`CAP_NET_ADMIN`), so it answers no where a write succeeds.
 fn writable(path: &std::path::Path) -> bool {
-    std::fs::OpenOptions::new().write(true).open(path).is_ok()
+    crate::domain::tunable_writable(path)
 }
 
 /// Run the probes now (the forwarding probe included).
 pub fn probe() -> Probes {
-    let caps = privilege::effective();
-    let admin = caps & (1 << cap::NET_ADMIN) != 0;
-    let raw = caps & (1 << cap::NET_RAW) != 0;
+    let admin = crate::domain::holds(cap::NET_ADMIN);
+    let raw = crate::domain::holds(cap::NET_RAW);
     let tunables = writable(&tunable_path("net/ipv4/conf/all/send_redirects"))
         && writable(&tunable_path("net/ipv4/conf/all/forwarding"));
     let nft = admin && crate::nft::works();
@@ -376,17 +375,10 @@ fn probe_packet(nonce: &[u8; 8]) -> Vec<u8> {
 
 fn packet_socket(index: i32) -> Option<i32> {
     let proto = (libc::ETH_P_IP as u16).to_be();
-    // SAFETY: plain socket call; CLOEXEC keeps it out of any child.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_PACKET,
-            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
-            proto as i32,
-        )
-    };
-    if fd < 0 {
+    // In the provider's domain, close-on-exec.
+    let Ok(fd) = crate::domain::socket(libc::AF_PACKET, libc::SOCK_DGRAM, i32::from(proto)) else {
         return None;
-    }
+    };
     // SAFETY: a zeroed sockaddr_ll is a valid starting value.
     let mut sll: libc::sockaddr_ll = unsafe { core::mem::zeroed() };
     sll.sll_family = libc::AF_PACKET as u16;
@@ -1421,17 +1413,10 @@ fn msg_held_addr(index: i32, addr: [u8; 4]) -> Vec<u8> {
 /// broadcast request whose sender and target are both the address.
 fn announce(index: i32, mac: [u8; 6], addr: [u8; 4]) -> bool {
     let proto = ETH_P_ARP.to_be();
-    // SAFETY: plain socket call; CLOEXEC keeps it out of any child.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_PACKET,
-            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
-            proto as i32,
-        )
-    };
-    if fd < 0 {
+    // In the provider's domain, close-on-exec.
+    let Ok(fd) = crate::domain::socket(libc::AF_PACKET, libc::SOCK_DGRAM, i32::from(proto)) else {
         return false;
-    }
+    };
     let mut frame = [0u8; 28];
     frame[0..2].copy_from_slice(&1u16.to_be_bytes()); // Ethernet
     frame[2..4].copy_from_slice(&0x0800u16.to_be_bytes()); // IPv4

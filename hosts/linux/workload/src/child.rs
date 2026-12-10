@@ -567,6 +567,14 @@ unsafe fn hp_container_body(plan: &SpawnPlan, start_r: i32, out_w: i32, lifeline
             if !clone_host_devices(&mut devs) {
                 libc::_exit(112);
             }
+            let tun = if plan.dev.tun {
+                clone_host_node(c"/dev/net/tun")
+            } else {
+                NO_FD
+            };
+            if plan.dev.tun && tun < 0 {
+                libc::_exit(112);
+            }
             if !attach_root(plan.root_tree, rootfs) {
                 libc::_exit(123);
             }
@@ -584,10 +592,10 @@ unsafe fn hp_container_body(plan: &SpawnPlan, start_r: i32, out_w: i32, lifeline
                 libc::_exit(115);
             }
             // Then its own `/dev`, and the volumes (which may land in it).
-            if !make_dev(rfd, &devs, &plan.dev) {
+            if !make_dev(rfd, &devs, tun, &plan.dev) {
                 libc::_exit(112);
             }
-            for d in devs {
+            for d in devs.into_iter().chain([tun]) {
                 if d >= 0 {
                     libc::close(d);
                 }
@@ -710,12 +718,7 @@ const FSMOUNT_CLOEXEC: libc::c_uint = 1;
 /// failure. Async-signal-safe.
 unsafe fn clone_host_devices(out: &mut [i32; DEV_NODES.len()]) -> bool {
     for (i, path) in DEV_HOST.iter().enumerate() {
-        let t = libc::syscall(
-            libc::SYS_open_tree,
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC,
-        ) as i32;
+        let t = clone_host_node(path);
         if t < 0 {
             if fluxor_host_lane::answer::last_host_errno() == libc::ENOENT {
                 continue;
@@ -725,6 +728,42 @@ unsafe fn clone_host_devices(out: &mut [i32; DEV_NODES.len()]) -> bool {
         out[i] = t;
     }
     true
+}
+
+/// The host node at `path` as a detached mount of that one file, or -1.
+/// Async-signal-safe.
+unsafe fn clone_host_node(path: &core::ffi::CStr) -> i32 {
+    libc::syscall(
+        libc::SYS_open_tree,
+        libc::AT_FDCWD,
+        path.as_ptr(),
+        libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC,
+    ) as i32
+}
+
+/// Bind the detached node mount `src` onto a new file `name` in the
+/// directory `dir`. Async-signal-safe.
+unsafe fn bind_node(dir: i32, name: &core::ffi::CStr, src: i32) -> bool {
+    let f = libc::openat(
+        dir,
+        name.as_ptr(),
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0o666 as libc::c_uint,
+    );
+    if f < 0 {
+        return false;
+    }
+    libc::close(f);
+    let t = libc::openat(
+        dir,
+        name.as_ptr(),
+        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    );
+    let ok = t >= 0 && move_mount_to(src, t);
+    if t >= 0 {
+        libc::close(t);
+    }
+    ok
 }
 
 /// A new, detached mount of a fresh `fstype` filesystem configured with
@@ -799,13 +838,14 @@ unsafe fn attach_at(m: i32, dir: i32, name: &core::ffi::CStr) -> bool {
 /// filesystem (`0755`, `nosuid`, `noexec`, `nodev`, sized by `dev`) at
 /// `/dev`, resolved inside the root; the host's [`DEV_NODES`] bound onto
 /// files in it (`devs`, a node the host lacks left out); `/dev/pts` a new
-/// `devpts` instance (`ptmxmode=0666`, `mode=0620`, `gid=5`); `/dev/shm` a
+/// `devpts` instance (`ptmxmode=0666`, `mode=0620`, `gid=5`); the host's
+/// `/dev/net/tun` at `/dev/net/tun` when `tun` holds it; `/dev/shm` a
 /// memory filesystem (`1777`, `nosuid`, `nodev`, `noexec`) sized by `dev`;
 /// and the [`DEV_LINKS`]. Every mount is made detached and attached by
 /// descriptor, and everything inside is created through the new
 /// filesystem's own descriptor, so no path is looked up twice.
 /// Async-signal-safe.
-unsafe fn make_dev(rfd: i32, devs: &[i32; DEV_NODES.len()], dev: &DevPlan) -> bool {
+unsafe fn make_dev(rfd: i32, devs: &[i32; DEV_NODES.len()], tun: i32, dev: &DevPlan) -> bool {
     libc::mkdirat(rfd, c"dev".as_ptr(), 0o755);
     let at = openat2_raw(
         rfd,
@@ -837,28 +877,24 @@ unsafe fn make_dev(rfd: i32, devs: &[i32; DEV_NODES.len()], dev: &DevPlan) -> bo
     // through it.
     let mut ok = true;
     for (name, &src) in DEV_NODES.iter().zip(devs.iter()) {
-        if src < 0 || !ok {
-            continue;
+        if src >= 0 {
+            ok = ok && bind_node(m, name, src);
         }
-        let f = libc::openat(
-            m,
-            name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o666 as libc::c_uint,
-        );
-        if f < 0 {
-            ok = false;
-            continue;
-        }
-        libc::close(f);
-        let t = libc::openat(
-            m,
-            name.as_ptr(),
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        );
-        ok = t >= 0 && move_mount_to(src, t);
-        if t >= 0 {
-            libc::close(t);
+    }
+    if ok && tun >= 0 {
+        ok = libc::mkdirat(m, c"net".as_ptr(), 0o755) == 0;
+        let net = if ok {
+            libc::openat(
+                m,
+                c"net".as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        } else {
+            NO_FD
+        };
+        ok = net >= 0 && bind_node(net, c"tun", tun);
+        if net >= 0 {
+            libc::close(net);
         }
     }
     ok = ok

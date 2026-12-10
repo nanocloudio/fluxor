@@ -40,8 +40,14 @@ fn sweep() -> std::io::Result<()> {
 fn command() -> Command {
     let mut c = Command::new("nft");
     // SAFETY: the hook runs between fork and exec in the child and makes
-    // one async-signal-safe system call.
-    unsafe { c.pre_exec(sweep) };
+    // async-signal-safe system calls only: the sweep, and entering the
+    // provider's domain ([`crate::domain::enter_in_child`]).
+    unsafe {
+        c.pre_exec(|| {
+            sweep()?;
+            crate::domain::enter_in_child()
+        })
+    };
     c
 }
 

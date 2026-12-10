@@ -8,6 +8,8 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use fluxor_host_lane::spawner::PrivilegeMode;
+
 /// The node's settings this provider acts on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
@@ -24,6 +26,12 @@ pub struct Settings {
     pub net_policy_dryrun: Option<PathBuf>,
     /// Where the bound-endpoint report is written (node-agent mode).
     pub facts_dir: Option<PathBuf>,
+    /// How the node runs; `None` when no mode was told (run by hand).
+    pub privilege: Option<PrivilegeMode>,
+    /// The node namespace's holder (`node_ns`, a pid), whose network
+    /// namespace this provider administers ([`crate::domain`]); `None` for
+    /// its own.
+    pub node_ns: Option<i32>,
 }
 
 impl Settings {
@@ -40,6 +48,22 @@ impl Settings {
                 "tunable_dir" => s.tunable_dir = v.map(PathBuf::from),
                 "net_policy_dryrun" => s.net_policy_dryrun = v.map(PathBuf::from),
                 "facts_dir" => s.facts_dir = v.map(PathBuf::from),
+                PrivilegeMode::WORD => {
+                    let w = v.unwrap_or_default();
+                    s.privilege = Some(
+                        PrivilegeMode::parse(&w)
+                            .ok_or_else(|| format!("privilege `{w}` is not user or rooted"))?,
+                    );
+                }
+                "node_ns" => {
+                    let w = v.unwrap_or_default();
+                    s.node_ns = Some(
+                        w.parse::<i32>()
+                            .ok()
+                            .filter(|p| *p > 0)
+                            .ok_or_else(|| format!("node_ns `{w}` is not a pid"))?,
+                    );
+                }
                 "clock_origin_us" => {}
                 other => return Err(format!("unknown setting `{other}`")),
             }

@@ -14,7 +14,7 @@
 //! | `mount` | `CAP_SYS_ADMIN` | — |
 //! | `file_authority` | `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_CHOWN`, `CAP_FSETID` | — |
 //! | `isolate` | `CAP_SYS_ADMIN`, `CAP_SYS_CHROOT`, `CAP_KILL`, `CAP_SETPCAP` | — |
-//! | `identity` | `CAP_SETUID`, `CAP_SETGID` | — |
+//! | `identity` | `CAP_SETUID`, `CAP_SETGID`; in the node namespace also `CAP_SETFCAP` ([`Privilege::in_node_namespace`]) | — |
 //!
 //! The spawner starts every provider with the capabilities its
 //! [`Privilege`] names and no others: the bounding set is cut to them
@@ -150,6 +150,21 @@ pub struct Privilege {
 impl Privilege {
     /// Nothing beyond an ordinary process.
     pub const NONE: Privilege = Privilege { keep: 0 };
+
+    /// The capabilities of the named privileges `bits` for a provider in
+    /// the node namespace ([`crate::node_ns`]), where each reaches that
+    /// namespace and those below it alone: [`Privilege::of`], and with
+    /// `identity` `CAP_SETFCAP`, which mapping the namespace's own uid 0
+    /// into a workload's takes (the workloads' ids start at it). On the
+    /// host's own namespace it would set capabilities on the host's files,
+    /// so `identity` never carries it there.
+    pub const fn in_node_namespace(bits: u16) -> Privilege {
+        let mut p = Privilege::of(bits);
+        if bits & named::IDENTITY != 0 {
+            p.keep |= 1 << cap::SETFCAP;
+        }
+        p
+    }
 
     /// The capabilities of the named privileges `bits`
     /// (`host_provider::privilege`).
@@ -318,7 +333,7 @@ pub fn require(bits: u16) -> Result<(), String> {
 /// when one is given. Async-signal-safe: system calls only, nothing
 /// allocated. `Err` where going on would start the provider with more than
 /// `p` and `id` name, or under another identity.
-pub(crate) fn apply_in_child(p: Privilege, id: Option<&ChildIdentity>) -> std::io::Result<()> {
+pub fn apply_in_child(p: Privilege, id: Option<&ChildIdentity>) -> std::io::Result<()> {
     let Some((eff, permitted, _)) = get() else {
         return Err(std::io::Error::last_os_error());
     };

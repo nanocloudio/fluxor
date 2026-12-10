@@ -402,6 +402,9 @@ fn apply(name: &[u8], old: Option<&[u8]>, rules: Option<&[u8]>) -> Result<(), i3
         return Ok(());
     }
     crate::nft::apply(&render(&tag, &inc, n, rules), &format!("table {n}"))?;
+    // In a node namespace, the ports it publishes on the node's own
+    // address reach it from the host.
+    crate::domain::publish(n, &published(rules));
     // A flow already pinned to a backend the table no longer names would
     // keep reaching it: discard it, so its next packet is balanced afresh.
     if let Some(old) = old {
@@ -416,6 +419,27 @@ fn apply(name: &[u8], old: Option<&[u8]>, rules: Option<&[u8]>) -> Result<(), i3
         }
     }
     Ok(())
+}
+
+/// The ports `rules` publish: each DNAT of TCP or UDP to a port, as
+/// [`crate::domain::publish`] holds them (only those on the node's own
+/// address bind there).
+fn published(rules: Option<&[u8]>) -> Vec<crate::domain::Published> {
+    let Some(r) = rules else {
+        return Vec::new();
+    };
+    vips(r)
+        .into_iter()
+        .filter_map(|v| {
+            let (proto, vip, vport) = v.key;
+            let p = match proto {
+                wire::rule::PROTO_TCP => libc::IPPROTO_TCP as u8,
+                wire::rule::PROTO_UDP => libc::IPPROTO_UDP as u8,
+                _ => return None,
+            };
+            (vport != 0 && !v.backends.is_empty()).then_some((p, vip.to_be_bytes(), vport))
+        })
+        .collect()
 }
 
 /// Every stored table rendered for instance `tag`'s start `inc`: what a
@@ -444,7 +468,7 @@ pub fn discard_address_flows(addr: [u8; 4]) -> usize {
 /// tool dependency). Needs CAP_NET_ADMIN, probed from the effective set;
 /// without it nothing is discarded and the gap is logged once.
 pub mod ctnl {
-    use fluxor_host_lane::privilege::{self, cap};
+    use fluxor_host_lane::privilege::cap;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const NETLINK_NETFILTER: i32 = 12;
@@ -600,15 +624,10 @@ pub mod ctnl {
     }
 
     fn socket() -> Option<Sock> {
-        // SAFETY: plain libc socket call; CLOEXEC keeps the fd out of any child.
-        let fd = unsafe {
-            libc::socket(
-                libc::AF_NETLINK,
-                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                NETLINK_NETFILTER,
-            )
-        };
-        (fd >= 0).then_some(Sock(fd))
+        // In the provider's domain, close-on-exec.
+        crate::domain::socket(libc::AF_NETLINK, libc::SOCK_RAW, NETLINK_NETFILTER)
+            .ok()
+            .map(Sock)
     }
 
     fn send(s: &Sock, m: &[u8]) -> bool {
@@ -650,7 +669,7 @@ pub mod ctnl {
     /// Discard every flow `m` matches; the count discarded. Nothing (and a
     /// warning, once) without CAP_NET_ADMIN.
     pub fn discard(m: &Match) -> usize {
-        if !privilege::holds(cap::NET_ADMIN) {
+        if !crate::domain::holds(cap::NET_ADMIN) {
             if !WARNED.swap(true, Ordering::Relaxed) {
                 log::warn!(
                     "[net_policy] no CAP_NET_ADMIN: connection state of removed backends is kept"

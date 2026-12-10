@@ -77,15 +77,10 @@ pub fn keeps(name: &str, proc_env: &[String]) -> bool {
     KEPT_ENV.contains(&name) || name.starts_with("LC_") || proc_env.iter().any(|n| n == name)
 }
 
-/// Whether this process runs as the host's root: uid 0 in any of its ids,
-/// in a user namespace that maps uid 0 to the host's. A uid 0 that maps to
-/// another user (a namespace an ordinary user made) is that user, as the
-/// spawner judges it.
+/// Whether this process runs as the host's root: the node's privilege mode
+/// is `rooted` ([`sp::PrivilegeMode`]).
 fn started_as_root() -> bool {
-    let (mut r, mut e, mut s) = (0, 0, 0);
-    // SAFETY: three writable ids for the call.
-    unsafe { libc::getresuid(&mut r, &mut e, &mut s) };
-    (r == 0 || e == 0 || s == 0) && sp::uid0_is_host_root()
+    sp::PrivilegeMode::of_this_process() == sp::PrivilegeMode::Rooted
 }
 
 /// The identity the runtime becomes, or `None` to keep its own; `Err` for
@@ -215,6 +210,7 @@ pub fn drop_privilege(f: &RuntimeFlags) -> String {
         eprintln!("error: the runtime refuses to run: {why}");
         std::process::exit(1);
     };
+    let mode = sp::PrivilegeMode::of_this_process();
     let to = service_identity(f).unwrap_or_else(|why| fail(why));
     super::hal::take_seal_key();
     clear_environment(f, to.as_ref());
@@ -225,7 +221,11 @@ pub fn drop_privilege(f: &RuntimeFlags) -> String {
     });
     let done = privilege::drop_all(child.as_ref())
         .unwrap_or_else(|why| fail(format!("its privilege could not be given up: {why}")));
-    describe(to.as_ref(), done)
+    format!(
+        "privilege mode {}: {}",
+        mode.name(),
+        describe(to.as_ref(), done)
+    )
 }
 
 fn describe(to: Option<&Ident>, done: Dropped) -> String {

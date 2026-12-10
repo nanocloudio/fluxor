@@ -24,21 +24,76 @@ It runs a node image with `--image`, and takes:
 | `--proc-allow` | the commands a node may run itself (`HOST_PROCESS`), none unless given |
 | `--mount-root` | the directory every `HOST_MOUNT` mount point lies under |
 | `--tree-root` | the directory every `host_tree` workload root is built under (default `/var/lib/fluxor/trees`), apart from the mount and volume roots |
-| `--volume-tool-dir` | where the volume provider's device tools are (default `/usr/sbin`); see [Without root](#without-root-a-user-namespace) |
+| `--volume-tool-dir` | where the volume provider's device tools are (default `/usr/sbin` on a `rooted` node, none on a `user` node); see [Privilege modes](#privilege-modes) |
 | `--drain-ms` | the drain deadline at a stop, default 10 s |
 
 `fluxor run --ca <pem>` and `fluxor exec --ca <pem>` add the PEM's
 certificates to the anchors of every client-mode `tls` and `quic` instance
 for that run. The node seals with `FLUXOR_SEAL_KEY`.
 
-## Without root: a user namespace
+## Privilege modes
 
-A node a rig or an end-to-end run starts without root — under `unshare -Ur`
-or `unshare -Urn` — runs its volume provider in that user namespace, where
-the host's `/usr/sbin` is owned by a user the namespace does not map. The
-provider refuses it as its tool directory and the node does not start; no
-flag waives the check. Such a rig names a tool directory of its own with
-`fluxor-linux --volume-tool-dir <dir>`:
+A node decides how it runs once, as it starts, logs it (`privilege mode
+user` or `rooted`) and tells every provider (`host_process::caps::ROOTED`
+states it to a node agent):
+
+| | `rooted` | `user` |
+|---|---|---|
+| Started as | the host's root | any other user |
+| Identities | three: `--service-user`, `--provider-user`, `--secret-provider-user`, distinct | one: the runtime, the providers and the secret holders run as the starting user |
+| Workload ids | a slice of 65536 per workload from the provider user's `/etc/subuid` range; roots and volumes mounted idmapped | the node namespace's `0..65536`, shared by every workload; nothing idmapped |
+| Volume and workload providers | the host's mount namespace | the node namespace's user and mount namespaces |
+| The net provider administers | the host's network | the node namespace's network, from the host's |
+| Device ops | `/usr/sbin`'s tools, or `--volume-tool-dir` | none, unless `--volume-tool-dir` names a directory |
+
+### The node namespace
+
+A `user` node started in the host's own user namespace makes the node
+namespace as the first provider that serves in it starts (a node with no
+volume, workload or net provider makes none): a user namespace mapping
+
+```text
+0..65536   the user's /etc/subuid and /etc/subgid range (the workloads)
+65536      the user itself (the node)
+```
+
+through the host's `newuidmap` and `newgidmap` (package `uidmap`), with a
+mount and a network namespace it owns. The owner of a user namespace holds
+every capability in it and in the namespaces below it, so the node
+administers its own namespaces, its workloads' among them, without any
+privilege of the host's:
+
+- the volume and workload providers enter its user and mount namespaces
+  and hold their privileges there (the workload provider also
+  `CAP_SETFCAP`, which mapping the namespace's uid 0 into a workload's
+  takes); both see the same mounts;
+- the net provider stays in the host's namespaces, where the host sockets
+  a graph's `linux_net` lanes use and `CAP_NET_BIND_SERVICE` are, and
+  administers the node's network through a broker that entered it (see
+  [the network](network.md#a-user-node));
+- the image trees and projections the volume provider writes carry the
+  workloads' ids as the node namespace numbers them.
+
+The user needs a subordinate range of at least 65536 ids in each file. A
+service manager that starts the node must leave `CAP_SETUID` and
+`CAP_SETGID` in its bounding set: `newuidmap` and `newgidmap` are setuid
+programs, which gain only what the bounding set allows. A node without a
+range, or without the tools, makes no node namespace; it runs, and its
+providers' CAPS say what it lacks (no isolated workload, no mount).
+
+`user` shares one identity between the runtime, which parses untrusted
+network input, and the secret holders, which only non-dumpability and an
+unreadable executable copy keep apart. It suits a node with one owner,
+not one shared between owners.
+
+### Inside a user namespace already
+
+A node a rig or an end-to-end run starts under `unshare -Ur` or
+`unshare -Urn` is `user` too, but makes no node namespace: it runs its
+providers in the namespace it was given, where the host's `/usr/sbin` is
+owned by a user the namespace does not map. Such a rig names a tool
+directory of its own with `fluxor-linux --volume-tool-dir <dir>` when it
+runs device ops:
 
 - `<dir>` is owned by the rig's user (the namespace's root) and writable by
   neither its group nor others (`0755` or tighter);
@@ -49,9 +104,8 @@ flag waives the check. Such a rig names a tool directory of its own with
   `nbd-client`, `blockdev`, `blkid`, `mkfs`, `fsck`, with the
   `mkfs.<type>` and `fsck.<type>` helpers of the filesystems it makes and
   checks (a tool's only search path is this directory). Each is a regular
-  file — a copy, not a link out of the directory — owned by the rig's user
-  and writable by neither group nor others. A rig that runs no device op
-  names an empty directory.
+  file (a copy, not a link out of the directory) owned by the rig's user
+  and writable by neither group nor others.
 
 ```sh
 tools="$HOME/.local/share/fluxor-rig/tools"

@@ -28,6 +28,35 @@ shared rings, and the runtime tells the provider each lane's owner and what
 that owner may claim (see the module's README). A lane the provider cannot
 carry is closed, its events ending in error.
 
+## A user node
+
+On a `user` node with a node namespace
+([privilege modes](runtime.md#privilege-modes)) the provider serves a
+graph's sockets from the host's network, as on any node: full rate, the
+clients' own addresses, and the low ports its `CAP_NET_BIND_SERVICE`
+grants. What it administers (the workloads' links and routes, `net_policy`
+tables, the tunables) is the node namespace's network, reached from the
+host's through a broker the provider forks at start: the broker entered
+the node namespace and hands back the sockets and tunables the provider
+administers with, and `nft` runs entering it. The node's user owns the
+node namespace, so the provider holds every capability over it and over
+each workload's namespace below it, and none of the host's.
+
+The node namespace's uplink is pasta (`pasta --config-net`, a host
+dependency): it takes the host's address and default route, and forwards
+each host port that something listens on inside it (`-t auto`,
+`-u auto`). For each port a `net_policy` DNAT publishes on the node's own
+address, the provider holds a placeholder listener there; the DNAT takes
+the traffic to its backend before the placeholder sees it, with the
+client's address intact. A host-process workload is reached that way;
+traffic through the uplink is copied through user space, so a node that
+needs line rate runs `rooted`.
+
+A workload's network declarations (`host_process::net`: its TUN or TAP
+devices, routes through them, translation of what it routes) are realized
+by the workload provider inside the workload's own network namespace, the
+same in either mode.
+
 ## linux_eth
 
 A graph that needs the stack itself — the transport-continuity surfaces

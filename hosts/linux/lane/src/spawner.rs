@@ -338,6 +338,55 @@ pub fn host_root() -> bool {
     euid == 0 && uid0_is_host_root()
 }
 
+/// How a node runs on this host, decided once when it starts and never
+/// changed while it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivilegeMode {
+    /// Never root: one identity runs the runtime, the providers and the
+    /// secret holders.
+    User,
+    /// Started as the host's root, whose power is split at once across the
+    /// runtime's, the providers' and the secret holders' identities.
+    Rooted,
+}
+
+impl PrivilegeMode {
+    /// The told word a provider learns the mode by.
+    pub const WORD: &'static str = "privilege";
+
+    /// The mode of a node started as this process was: `Rooted` when any
+    /// of its uids is 0 in a user namespace that maps uid 0 to the host's
+    /// root. A uid 0 that maps to another user (a namespace an ordinary
+    /// user made) is that user, so the node is `User`.
+    pub fn of_this_process() -> PrivilegeMode {
+        let (mut r, mut e, mut s) = (0, 0, 0);
+        // SAFETY: three writable ids for the call.
+        unsafe { libc::getresuid(&mut r, &mut e, &mut s) };
+        if (r == 0 || e == 0 || s == 0) && uid0_is_host_root() {
+            PrivilegeMode::Rooted
+        } else {
+            PrivilegeMode::User
+        }
+    }
+
+    /// Its name, as logged and told.
+    pub fn name(self) -> &'static str {
+        match self {
+            PrivilegeMode::User => "user",
+            PrivilegeMode::Rooted => "rooted",
+        }
+    }
+
+    /// The mode a told word names.
+    pub fn parse(word: &str) -> Option<PrivilegeMode> {
+        match word {
+            "user" => Some(PrivilegeMode::User),
+            "rooted" => Some(PrivilegeMode::Rooted),
+            _ => None,
+        }
+    }
+}
+
 /// Whether uid 0 in this process's user namespace is the host's root: the
 /// namespace maps it to uid 0 of its parent.
 pub fn uid0_is_host_root() -> bool {
@@ -556,6 +605,10 @@ pub struct Spawner {
     links: Arc<Mutex<Links>>,
     children: Vec<Running>,
     next_child: u32,
+    /// The node namespace a `user` node makes ([`crate::node_ns`]) when a
+    /// provider first serves in it: unset until then, `None` where the
+    /// node makes none, `Some(Err)` where it should and could not.
+    node: std::cell::OnceCell<Option<Result<crate::node_ns::NodeNamespace, String>>>,
 }
 
 fn records_of(r: &Mutex<Records>) -> std::sync::MutexGuard<'_, Records> {
@@ -578,6 +631,7 @@ impl Spawner {
             links: Arc::new(Mutex::new(Links::new())),
             children: Vec::new(),
             next_child: 1,
+            node: std::cell::OnceCell::new(),
         }
     }
 
@@ -783,6 +837,7 @@ impl Spawner {
         words.extend(
             fluxor_contracts::provider_args::parse(told).map_err(|why| (refused::TOLD, why))?,
         );
+        let enter = self.node_words(rec.privileges, &mut words)?;
         let launch = Launch {
             binary: self.policy.provider_dir.join(&rec.runtime),
             pin: rec.pin,
@@ -791,12 +846,17 @@ impl Spawner {
                 words.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             ),
             env: rec.env.clone(),
-            privilege: Privilege::of(rec.privileges),
+            privilege: if enter.is_some() {
+                Privilege::in_node_namespace(rec.privileges)
+            } else {
+                Privilege::of(rec.privileges)
+            },
             identity,
             secret: rec.secret,
             terminal: rec.terminal,
             link,
             cgroup,
+            enter,
         };
         let child = spawn::start(launch, &binary, &handed[0]).map_err(|e| match e.kind() {
             std::io::ErrorKind::InvalidData => (
@@ -830,6 +890,89 @@ impl Spawner {
         .encode()
         .to_vec())
     }
+}
+
+impl Spawner {
+    /// A provider of `privileges` on a node with a node namespace: one
+    /// that mounts, holds file authority, isolates or maps ids enters the
+    /// node's user and mount namespaces (the descriptors returned), told
+    /// the mount namespace it serves in and, when it isolates, that its
+    /// workloads share the node namespace's ids (`node_namespace`, the
+    /// node's own id there), in place of the host's (`mount_ns`, `ids`,
+    /// `node_uid`); one that administers the network is told the holder
+    /// (`node_ns`), whose network namespace it administers from its own.
+    /// Each is told the node is `user`.
+    fn node_words(
+        &self,
+        privileges: u16,
+        words: &mut Vec<(String, String)>,
+    ) -> Result<Option<(RawFd, RawFd)>, (u8, String)> {
+        use crate::privilege::named;
+        let enters = named::MOUNT | named::FILE_AUTHORITY | named::ISOLATE | named::IDENTITY;
+        if privileges & (enters | named::NETWORK_ADMIN) == 0 {
+            return Ok(None);
+        }
+        let node = match self.node.get_or_init(make_node_namespace) {
+            None => return Ok(None),
+            Some(Err(why)) => {
+                return Err((
+                    refused::START,
+                    format!("this user node has no node namespace: {why}"),
+                ))
+            }
+            Some(Ok(ns)) => ns,
+        };
+        // Only a `user` node makes a node namespace: a provider that serves
+        // in it learns so from the spawner that made it.
+        words.retain(|(k, _)| k != PrivilegeMode::WORD);
+        words.push((
+            PrivilegeMode::WORD.into(),
+            PrivilegeMode::User.name().into(),
+        ));
+        if privileges & named::NETWORK_ADMIN != 0 {
+            words.push(("node_ns".into(), node.holder.to_string()));
+        }
+        if privileges & enters == 0 {
+            return Ok(None);
+        }
+        let (dev, ino) = node
+            .mnt_id()
+            .map_err(|e| (refused::START, format!("the node mount namespace: {e}")))?;
+        let told_mount_ns = words.iter().any(|(k, _)| k == "mount_ns");
+        words.retain(|(k, _)| !matches!(k.as_str(), "mount_ns" | "ids" | "node_uid"));
+        if told_mount_ns {
+            words.push(("mount_ns".into(), format!("{dev}:{ino}")));
+        }
+        if privileges & (named::ISOLATE | named::IDENTITY) != 0 {
+            words.push(("node_namespace".into(), crate::node_ns::NODE_ID.to_string()));
+        }
+        Ok(Some((node.user.as_raw_fd(), node.mnt.as_raw_fd())))
+    }
+}
+
+/// The node namespace of this node, made as the first provider that serves
+/// in it starts: `None` where the node makes none ([`crate::node_ns::plan`]
+/// says why), `Err` where it should and could not.
+fn make_node_namespace() -> Option<Result<crate::node_ns::NodeNamespace, String>> {
+    let plan = match crate::node_ns::plan() {
+        Ok(plan) => plan,
+        Err(why) => {
+            crate::debug!("[spawner] no node namespace: {why}");
+            return None;
+        }
+    };
+    let made = crate::node_ns::NodeNamespace::create(plan);
+    match &made {
+        Ok(ns) => crate::debug!(
+            "[spawner] node namespace: ids 0..{} are the host's {}.., the node is {} (holder {})",
+            crate::node_ns::WORKLOAD_IDS,
+            plan.subuid,
+            crate::node_ns::NODE_ID,
+            ns.holder
+        ),
+        Err(why) => crate::error!("[spawner] no node namespace: {why}"),
+    }
+    Some(made)
 }
 
 /// The leaf a provider whose policy gives it the control-group subtree

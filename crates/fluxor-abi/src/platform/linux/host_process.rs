@@ -133,7 +133,9 @@ pub mod session {
 ///                                 no system-call filter;
 ///                                 SRC_OWN_NETWORK: a network namespace of
 ///                                 its own (needs SRC_ISOLATED, else
-///                                 INVALID). Any other bit is INVALID
+///                                 INVALID); SRC_NET: the net part follows
+///                                 the cap_add part (needs SRC_OWN_NETWORK,
+///                                 else INVALID). Any other bit is INVALID
 ///   [rootfs_len:u16][rootfs]      the root to pivot into; empty = none
 ///   [argv_len:u16][argv]          NUL-separated tokens, at least one
 ///   [env_len:u16][env]            NUL-separated `NAME=VALUE`: the WHOLE
@@ -165,6 +167,9 @@ pub mod session {
 ///                                 the workload's own user namespace. A
 ///                                 number past the host's last is INVALID;
 ///                                 one past the operator's ceiling, DENIED
+///   [net_len:u16][net]            present only with SRC_NET: the
+///                                 workload's network declarations
+///                                 ([`net`])
 /// ```
 /// Policy: the workload provider checks every CREATE against the
 /// operator's policy, which reaches it from the node's spawner, never from
@@ -275,8 +280,66 @@ pub const SRC_NO_SYSCALL_FILTER: u8 = 1 << 3;
 /// provider's `addr_ctl`, the owner plan's grants); without the bit it
 /// shares the host's network.
 pub const SRC_OWN_NETWORK: u8 = 1 << 4;
+/// Source `flags` bit: the net part ([`net`]) follows the cap_add part
+/// (with [`SRC_OWN_NETWORK`] only).
+pub const SRC_NET: u8 = 1 << 5;
 /// Source `groups_flags` bit: the listed groups and the primary only.
 pub const GROUPS_STRICT: u8 = 1 << 0;
+
+/// A workload's network declarations: what its own network namespace needs
+/// beyond its address, set up by the workload provider before the
+/// workload's first process starts and gone with the namespace. The
+/// workload holds no capability for any of it (no `CAP_NET_ADMIN`,
+/// `CAP_NET_RAW` or `CAP_MKNOD`): it declares, the platform realizes.
+///
+/// The part is `[count:u8]` then `count` entries, each
+/// `[kind:u8][len:u8][body: len bytes]`, at most [`net::MAX_ENTRIES`];
+/// addresses are IPv4, four bytes in network order. A malformed part, an
+/// unknown kind, or an entry that breaks a rule below is `INVALID`:
+///
+/// - [`net::INTERFACE`] `[type:u8][mtu:u16][prefix_len:u8][addr:4]
+///   [name_len:u8][name]`: a device of `type` ([`net::TUN`] or
+///   [`net::TAP`]) named `name` (1..=15 bytes of `[A-Za-z0-9_.-]`, not
+///   `lo` and not the uplink's), in the workload's namespace, up, with
+///   `mtu` (0: the kernel's default) and `addr/prefix_len` (`prefix_len`
+///   0: no address). It persists for the workload's life, owned by the
+///   workload's uid 0, so the workload attaches to it with `TUNSETIFF` on
+///   `/dev/net/tun` — bound into its `/dev` — and never creates one. Names
+///   are distinct.
+/// - [`net::ROUTE`] `[addr:4][prefix_len:u8][via_len:u8][via]`: a route in
+///   the workload's namespace to `addr/prefix_len` through the interface
+///   this part declares named `via`. The workload serves that prefix
+///   itself (a tunnel's clients). Prefixes are distinct.
+/// - [`net::EGRESS`] `[addr:4][prefix_len:u8][translate:u8]`: traffic from
+///   `addr/prefix_len` that leaves the workload's namespace through its
+///   uplink is translated (`translate` [`net::MASQUERADE`]: to the
+///   workload's own address). The prefix lies within one this part routes
+///   ([`net::ROUTE`]): a workload translates only traffic it routes. The
+///   rule matches the uplink by not being a declared interface or `lo`, so
+///   the workload never names it.
+///
+/// Only these, and only inside the workload's own namespace: what lies
+/// beyond it (the workload's address, its translation onward, its ports)
+/// stays the node's net provider's.
+pub mod net {
+    /// A TUN or TAP device.
+    pub const INTERFACE: u8 = 1;
+    /// A route through a declared interface.
+    pub const ROUTE: u8 = 2;
+    /// Translation of a routed prefix's traffic leaving through the
+    /// uplink.
+    pub const EGRESS: u8 = 3;
+    /// [`INTERFACE`] type: a layer-3 device.
+    pub const TUN: u8 = 0;
+    /// [`INTERFACE`] type: a layer-2 device.
+    pub const TAP: u8 = 1;
+    /// [`EGRESS`] translation: to the workload's own address.
+    pub const MASQUERADE: u8 = 0;
+    /// Most entries one part holds.
+    pub const MAX_ENTRIES: usize = 16;
+    /// The longest interface name (`IFNAMSIZ - 1`).
+    pub const NAME_MAX: usize = 15;
+}
 
 /// What the host's workload provider realizes of the source above, through
 /// the `host` binding (the platform's own answers 0: it runs no source).
@@ -299,6 +362,18 @@ pub mod caps {
     /// A workload runs under the default system-call filter, and
     /// [`super::SRC_NO_SYSCALL_FILTER`] runs one without it.
     pub const SYSCALL_FILTER: u32 = 1 << 4;
+    /// The node runs in the `rooted` privilege mode: started as the host's
+    /// root and split across identities of its own. A workload may share
+    /// the host's network (no [`super::SRC_OWN_NETWORK`]) and a volume may
+    /// be block-backed. Clear on a node in the `user` mode, which never
+    /// held root: there a workload always has a network of its own, and
+    /// the volume provider runs no device op (`host_mount::caps::DEVICE_OPS`
+    /// clear). A node agent's admission reads the mode here rather than
+    /// infer it.
+    pub const ROOTED: u32 = 1 << 5;
+    /// [`super::SRC_NET`] is honoured: the provider realizes the network
+    /// declarations ([`super::net`]) in a workload's own namespace.
+    pub const NET: u32 = 1 << 6;
 }
 
 /// Kill the command if still running, reap it, and free its slot, through
