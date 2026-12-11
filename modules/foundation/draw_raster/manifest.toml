@@ -145,7 +145,7 @@ active_when_params = ["pack0", "pack1", "pack2", "pack3", "pack4", "pack5", "pac
 # = 199,680 bytes.
 [[variant]]
 name = "full"
-features = ["transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "palette", "filter_area", "layer", "mask", "clip_path", "filter"]
+features = ["transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "border_sides", "palette", "filter_area", "layer", "mask", "clip_path", "filter"]
 default = true
 [variant.capacities]
 heap_per_param = { params = [
@@ -157,9 +157,9 @@ heap_per_param = { params = [
 
 [[variant]]
 name = "panel"
-features = ["transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "palette", "filter_area"]
+features = ["transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "border_sides", "palette", "filter_area"]
 [variant.ports.draw.facts]
-ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "palette", "filter_area"]
+ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "border_sides", "palette", "filter_area"]
 layer_depth = 0
 mask_depth = 0
 clip_paths = 0
@@ -188,7 +188,7 @@ required = true
 # holds them where the target has the room.
 buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
 [ports.facts]
-ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "layer", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "clip_path", "dash", "shadow", "arc_band", "mask", "palette", "filter_area", "filter"]
+ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "layer", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "clip_path", "dash", "shadow", "arc_band", "border_sides", "mask", "palette", "filter_area", "filter"]
 layer_depth = { param = "layer_depth" }
 mask_depth = { param = "mask_depth" }
 clip_paths = { param = "clip_paths" }

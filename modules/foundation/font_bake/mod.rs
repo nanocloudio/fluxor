@@ -30,6 +30,11 @@
 //! than source-over, say) is left out of the pack and named on
 //! `diagnostics` as a warning; the pack is still made.
 //!
+//! `embolden` grows every outline the baker draws by `units_per_em /
+//! embolden` font units (`ppem / embolden` pixels at each strike), right and
+//! up, and every advance with it (`raster::Bold`); colour bitmaps are left
+//! as they are.
+//!
 //! A string param longer than the baker holds is refused, naming it.
 //!
 //! Fluxor ships no fonts: the project that builds the asset supplies the
@@ -92,6 +97,9 @@ const READ_CHUNK: usize = 64 * 1024;
 const WRITE_CHUNK: usize = 4096;
 /// Points of one contour.
 const POINTS: usize = 16 * 1024;
+/// Nodes of one glyph's outline while it is grown, twice its points
+/// (`raster::Bold`), allocated only when `embolden` is given.
+const BOLD: usize = 2 * 64 * 1024;
 /// Accumulation cells: the largest glyph bitmap, about 2000 × 2000 pixels.
 const ACC: usize = 4 * 1024 * 1024;
 /// The pack buffer's first size, grown by doubling while it is too small.
@@ -159,6 +167,7 @@ pub struct State {
     clip_paths: u8,
     variations: [u8; VARIATIONS_MAX],
     variations_len: usize,
+    embolden: u16,
     /// The tag of the first string param whose value was longer than its
     /// buffer; 0 for none.
     overlong: u8,
@@ -244,6 +253,8 @@ mod params_def {
             => |s, d, len| { s.clip_paths = p_u8(d, len, 0, 255); };
         16, variations, str, 0, max VARIATIONS_MAX
             => |s, d, len| { copy_param(s, 16, d, len); };
+        17, embolden, u16, 0
+            => |s, d, len| { s.embolden = p_u16(d, len, 0, 0); };
     }
 }
 
@@ -266,6 +277,7 @@ fluxor_rt::name_table!(
         b"layer_depth",
         b"clip_paths",
         b"variations",
+        b"embolden",
     ]
 );
 
@@ -847,6 +859,10 @@ fn step_bake(s: &mut State) {
     let set_len = 8 * 1024;
     let set = unsafe { (sys.heap_alloc)(set_len as u32) };
     let points = unsafe { (sys.heap_alloc)((POINTS * core::mem::size_of::<ttf::Point>()) as u32) };
+    let bold_len = if s.embolden > 0 { BOLD } else { 0 };
+    let bold = unsafe {
+        (sys.heap_alloc)((bold_len * core::mem::size_of::<raster::Node>()).max(1) as u32)
+    };
     let acc = unsafe { (sys.heap_alloc)((ACC * 4) as u32) };
     // The core's cells, only under `raster = core` (with a path buffer)
     // and for `rgba8` (with the core's canvas, stack and clip, which a
@@ -882,6 +898,7 @@ fn step_bake(s: &mut State) {
     let mut refused_list = [(0u16, 0u8); REFUSED];
     if set.is_null()
         || points.is_null()
+        || bold.is_null()
         || acc.is_null()
         || cells.is_null()
         || canvas.is_null()
@@ -916,6 +933,7 @@ fn step_bake(s: &mut State) {
         bake::Scratch {
             set: core::slice::from_raw_parts_mut(set, set_len),
             points: core::slice::from_raw_parts_mut(points as *mut ttf::Point, POINTS),
+            bold: core::slice::from_raw_parts_mut(bold as *mut raster::Node, bold_len),
             acc: core::slice::from_raw_parts_mut(acc as *mut f32, ACC),
             cells: core::slice::from_raw_parts_mut(
                 cells as *mut i32,
@@ -951,6 +969,7 @@ fn step_bake(s: &mut State) {
         palettes,
         palette: s.palette,
         variations,
+        embolden: s.embolden,
     };
     let mut cap = OUT_FIRST;
     loop {
@@ -1086,6 +1105,7 @@ fn step_bake(s: &mut State) {
         }
         (sys.heap_free)(palettes_copy);
         (sys.heap_free)(acc);
+        (sys.heap_free)(bold);
         (sys.heap_free)(points);
         (sys.heap_free)(set);
     }

@@ -13,7 +13,7 @@
 //!
 //! Each operation past the first contract is a feature of its own
 //! (`transform`, `alpha`, `gradient_linear`, `gradient_radial`,
-//! `gradient_sweep`, `pattern`, `dash`, `shadow`, `arc_band`, `palette`,
+//! `gradient_sweep`, `pattern`, `dash`, `shadow`, `arc_band`, `border_sides`, `palette`,
 //! `filter_area`, `layer`, `mask`, `clip_path`, `filter`), and the painter
 //! is built for exactly the operations the build's features name
 //! (`Painter<OPS>`): a build carries no code for an operation it does not
@@ -121,6 +121,7 @@ const OPS_FEATURES: u64 = op_if(cfg!(feature = "transform"), vd::OP_TRANSFORM)
     | op_if(cfg!(feature = "dash"), vd::OP_DASH)
     | op_if(cfg!(feature = "shadow"), vd::OP_SHADOW)
     | op_if(cfg!(feature = "arc_band"), vd::OP_ARC_BAND)
+    | op_if(cfg!(feature = "border_sides"), vd::OP_BORDER_SIDES)
     | op_if(cfg!(feature = "palette"), vd::OP_PALETTE)
     | op_if(cfg!(feature = "filter_area"), vd::OP_FILTER_AREA)
     | op_if(cfg!(feature = "layer"), vd::OP_LAYER)
@@ -282,7 +283,7 @@ pub struct State {
     clips: [Shape; MAX_DEPTH],
     paints: [u8; PAINT_BYTES],
     /// Built once every pack is held: until then no stream is taken.
-    ingest: Option<Ingest<'static>>,
+    ingest: Option<Ingest<'static, OPS>>,
     painter: Option<Painter<'static, OPS>>,
     // The parts of the heap block.
     resources: *mut vd::Resource,
@@ -1065,7 +1066,7 @@ unsafe fn build(s: &mut State) {
     // heap block, both of which live, unmoved, as long as the instance; the
     // state was zeroed at construction, and each table is filled before it
     // is read. The held byte strings are in the node image or in the heap.
-    let sequence = vd::Sequence::new(
+    let sequence = vd::Sequence::with_ops(
         limits,
         core::slice::from_raw_parts_mut(s.resources, ids),
         &mut (*me).saves,

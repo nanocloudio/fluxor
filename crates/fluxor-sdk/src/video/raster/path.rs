@@ -354,14 +354,19 @@ impl Line {
 }
 
 /// Where a stroke's outline goes: the cells, or a list kept for its union.
-pub trait Edges {
-    /// The outline goes from `p` to `q`, device fx.
-    fn edge(&mut self, p: [i32; 2], q: [i32; 2]);
+/// One stroker serves both, chosen as it runs, so its code is linked once.
+pub enum Edges<'a, 'c> {
+    Cells(&'a mut Cells<'c>),
+    List(&'a mut EdgeList<'c>),
 }
 
-impl Edges for Cells<'_> {
+impl Edges<'_, '_> {
+    /// The outline goes from `p` to `q`, device fx.
     fn edge(&mut self, p: [i32; 2], q: [i32; 2]) {
-        Cells::edge(self, p, q);
+        match self {
+            Edges::Cells(cells) => cells.edge(p, q),
+            Edges::List(list) => list.edge(p, q),
+        }
     }
 }
 
@@ -406,8 +411,10 @@ impl<'b> EdgeList<'b> {
     }
 }
 
-impl Edges for EdgeList<'_> {
-    fn edge(&mut self, p: [i32; 2], q: [i32; 2]) {
+impl EdgeList<'_> {
+    /// Keep the segment from `p` to `q`, device fx, if it reaches the span
+    /// and is not level.
+    pub fn edge(&mut self, p: [i32; 2], q: [i32; 2]) {
         if p[1] == q[1] || p[1].max(q[1]) <= self.ylo || p[1].min(q[1]) >= self.yhi {
             return;
         }
@@ -760,10 +767,11 @@ fn forward(coef: [[i64; 4]; 2], n: u32, shift: u32, end: [i32; 2], out: &mut imp
 fn quad(p0: [i32; 2], p1: [i32; 2], p2: [i32; 2], fine: u32, out: &mut impl Outline) {
     let k = segments(second(p0, p1, p2), 12 >> fine);
     let n = 1i64 << k;
-    let coef = [0, 1].map(|ax| {
+    let axis = |ax: usize| {
         let (p0, p1, p2) = (i64::from(p0[ax]), i64::from(p1[ax]), i64::from(p2[ax]));
         [0, p0 - 2 * p1 + p2, 2 * (p1 - p0) * n, p0 * n * n]
-    });
+    };
+    let coef = [axis(0), axis(1)];
     forward(coef, 1 << k, 2 * k, p2, out);
 }
 
@@ -777,7 +785,7 @@ fn cubic(
 ) {
     let k = segments(second(p0, p1, p2).max(second(p1, p2, p3)), 4 >> fine);
     let n = 1i64 << k;
-    let coef = [0, 1].map(|ax| {
+    let axis = |ax: usize| {
         let (p0, p1, p2, p3) = (
             i64::from(p0[ax]),
             i64::from(p1[ax]),
@@ -790,7 +798,8 @@ fn cubic(
             3 * (p1 - p0) * n * n,
             p0 * n * n * n,
         ]
-    });
+    };
+    let coef = [axis(0), axis(1)];
     forward(coef, 1 << k, 3 * k, p3, out);
 }
 
@@ -1063,8 +1072,8 @@ impl Pen {
 /// vertex outside the strip's rows (widened by the pen's reach), and a
 /// segment both of whose ends are outside on one side, is left out: none
 /// of it reaches the strip.
-pub struct Stroke<'a, E: Edges> {
-    cells: &'a mut E,
+pub struct Stroke<'a, 'c> {
+    cells: Edges<'a, 'c>,
     pen: &'a Pen,
     /// The rows, fx, outside which geometry is left out.
     rows: (i32, i32),
@@ -1082,10 +1091,10 @@ pub struct Stroke<'a, E: Edges> {
     open: bool,
 }
 
-impl<'a, E: Edges> Stroke<'a, E> {
+impl<'a, 'c> Stroke<'a, 'c> {
     /// A stroke into `cells`, leaving out geometry about points above
     /// `rows.0` or below `rows.1` (device fx).
-    pub fn new(cells: &'a mut E, pen: &'a Pen, rows: (i32, i32)) -> Self {
+    pub fn new(cells: Edges<'a, 'c>, pen: &'a Pen, rows: (i32, i32)) -> Self {
         Stroke {
             cells,
             pen,
@@ -1241,8 +1250,8 @@ impl<'a, E: Edges> Stroke<'a, E> {
                 }
             }
             CAP_SQUARE => {
-                let corners = [[1, 1], [-1, 1], [-1, -1], [1, -1], [1, 1]]
-                    .map(|[x, y]| self.pen.at(p, [x * UNIT, y * UNIT]));
+                let at = |x: i64, y: i64| self.pen.at(p, [x * UNIT, y * UNIT]);
+                let corners = [at(1, 1), at(-1, 1), at(-1, -1), at(1, -1), at(1, 1)];
                 self.chain(&corners);
             }
             _ => {}
@@ -1259,7 +1268,7 @@ impl<'a, E: Edges> Stroke<'a, E> {
     }
 }
 
-impl<E: Edges> Outline for Stroke<'_, E> {
+impl Outline for Stroke<'_, '_> {
     fn start(&mut self, p: [i32; 2]) {
         self.reset();
         self.start = p;

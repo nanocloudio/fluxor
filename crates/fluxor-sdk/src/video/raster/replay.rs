@@ -4,7 +4,7 @@
 use super::band::Band;
 use super::paint::Painter;
 use super::source::{Resources, Surfaces};
-use fluxor_abi::contracts::video_draw::{parse, PRect, Parse, Record, KIND_BAND};
+use fluxor_abi::contracts::video_draw::{parse_for, PRect, Parse, Record, KIND_BAND};
 
 /// The part of `a` inside `b`; `None` when they do not meet.
 pub fn intersect(a: PRect, b: PRect) -> Option<PRect> {
@@ -145,7 +145,7 @@ impl<'m> Index<'m> {
         let mut damage = None;
         let mut at = 0usize;
         while let Some(rest) = frame.get(at..) {
-            let Parse::Record { record, consumed } = parse(rest, usize::MAX) else {
+            let Parse::Record { record, consumed } = parse_for::<OPS>(rest, usize::MAX) else {
                 break;
             };
             if matches!(record, Record::Commit { .. }) || self.len >= cap {
@@ -370,7 +370,7 @@ pub fn replay<R: Resources, S: Surfaces, const OPS: u64>(
         let Some(rest) = frame.get(e.at()..) else {
             return;
         };
-        let Parse::Record { record, .. } = parse(rest, usize::MAX) else {
+        let Parse::Record { record, .. } = parse_for::<OPS>(rest, usize::MAX) else {
             return;
         };
         if !walk.take(&record, painter, band, resources, surfaces) {
@@ -379,7 +379,7 @@ pub fn replay<R: Resources, S: Surfaces, const OPS: u64>(
     }
     let mut at = index.covered;
     while let Some(rest) = frame.get(at..) {
-        let Parse::Record { record, consumed } = parse(rest, usize::MAX) else {
+        let Parse::Record { record, consumed } = parse_for::<OPS>(rest, usize::MAX) else {
             break;
         };
         at += consumed;
@@ -418,7 +418,7 @@ pub fn surface_reach<const OPS: u64>(
     let mut found: Option<(u32, u32, u32, u32)> = None;
     let mut at = 0usize;
     while let Some(rest) = frame.get(at..) {
-        let Parse::Record { record, consumed } = parse(rest, usize::MAX) else {
+        let Parse::Record { record, consumed } = parse_for::<OPS>(rest, usize::MAX) else {
             break;
         };
         at += consumed;

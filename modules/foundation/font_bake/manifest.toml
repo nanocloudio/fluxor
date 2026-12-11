@@ -88,6 +88,18 @@ hardware_targets = ["bcm2712", "process"]
 #               the font does not have is ignored, a value past its axis is
 #               clamped; malformed text is refused naming the setting. A
 #               static font ignores it
+#   embolden    synthetic bold, as a divisor of the strike size: every
+#               outline drawn is grown by ppem / embolden pixels in x and
+#               in y (48 grows a 48-pixel strike by one pixel), each edge
+#               moved outward and the growth going right and up (the left
+#               and bottom edges and the origin stay), and every advance by
+#               as much, rounded to a whole font unit; 0 (default) grows
+#               none. `a1` and `a8` strikes, `COLR` layers in `rgba8`, and
+#               `picture` outlines (`COLR` or plain) all grow, by
+#               units_per_em / embolden font units, the same at every size;
+#               colour bitmaps (`CBDT`, `sbix`) are left as they are, and so
+#               are the advances of a pack of them. The pack does not record
+#               it: the consumer picks which pack it loads
 #
 # A string param longer than the baker holds is refused, naming it.
 #

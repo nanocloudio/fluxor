@@ -308,9 +308,16 @@ address. Choose between `static` and `const` on Rust's terms (one copy with an
 address versus a value inlined at each use), not on the loader's.
 
 That holds because of how `fluxor modules build` compiles a module:
-`--crate-type=staticlib -C relocation-model=pie`. A module is a leaf whose
-only exports are its `#[no_mangle]` entry points, and `staticlib` makes every
-other item internal; `pie` makes even those entry points non-preemptible.
+`--crate-type=staticlib -C relocation-model=pie` (`ropi` on Thumb). A module
+is a leaf whose only exports are its `#[no_mangle]` entry points, and
+`staticlib` makes every other item internal; `pie` makes even those entry
+points non-preemptible. On Thumb, `pie` still leaves a function of another
+crate (an SDK helper a generic SDK function calls from inside the module)
+reachable through a GOT when LLVM calls it through a register, which it
+does at `opt-level=z`; `ropi` reaches code and read-only data PC-relative
+whoever defines them, so no call goes that way. A module, native or wasm,
+compiles as one codegen unit (`-C codegen-units=1`), as the SDK rlibs do, so
+its code does not depend on how rustc partitions the crate.
 A `lib` built under `pic` would export every `pub` item reachable from the
 crate root as preemptible, so code would reach each `pub static` through a
 GOT entry: a link-time address the loader never relocates, in a `.got` the
@@ -478,7 +485,7 @@ upgrade that moves a row is caught the day it lands.
 #### Lint gate
 
 `fluxor ci` runs a `clippy (modules)` phase over every module source, with
-the strict build's flags (`--crate-type=staticlib -C relocation-model=pie`,
+the strict build's flags (`--crate-type=staticlib`, the target's relocation model,
 the module's target and features) and `-D warnings`. Module
 sources are not cargo workspace members, so the phase runs beside the
 workspace `clippy` in a project that has both — fluxor's own included — and

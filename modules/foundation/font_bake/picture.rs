@@ -27,7 +27,7 @@ use super::bake::{BakeError, Out, Refused};
 use super::closure::GlyphSet;
 use super::colr::{self, Colr, Kind, Layer, Paint};
 use super::options::{self, Base, Derived};
-use super::raster::floor;
+use super::raster::{floor, Bold};
 use super::ttf::{Font, Point, Sink, Transform, IDENTITY};
 
 /// The consumer's limits a picture glyph is held to: its `path_commands`,
@@ -264,6 +264,18 @@ impl Sink for PathSink<'_, '_> {
     }
 }
 
+/// The transforms a layer's outline is drawn through: the path's own and
+/// the one it is grown after. Grown, the outline is grown where the path
+/// lies (after the layer's transform), so every layer of a glyph grows
+/// alike.
+fn transforms(bold: &Bold, m: &Transform) -> (Transform, Transform) {
+    if bold.on() {
+        (IDENTITY, *m)
+    } else {
+        (*m, IDENTITY)
+    }
+}
+
 fn is_identity(m: &Transform) -> bool {
     m.xx == 1.0 && m.xy == 0.0 && m.yx == 0.0 && m.yy == 1.0 && m.dx == 0.0 && m.dy == 0.0
 }
@@ -430,10 +442,11 @@ fn write_palettes(colr: &Colr, derived: &[u8], out: &mut Out) {
 /// Write the `pict` section: the picture pack of every glyph in `set`
 /// `drawing` draws; glyphs refused are listed in `refused`. The glyphs
 /// drawn are marked `COLOUR` in `map`, a word per glyph. `derived` is the
-/// `palettes` param: the palettes a `pals` section appends.
+/// `palettes` param: the palettes a `pals` section appends. Every outline
+/// is grown by `bold` (fills and clips alike).
 #[allow(
     clippy::too_many_arguments,
-    reason = "a pack's font, drawing, glyphs, limits, palettes and buffers"
+    reason = "a pack's font, drawing, glyphs, emboldening, limits, palettes and buffers"
 )]
 pub fn write_pictures(
     font: &Font,
@@ -442,6 +455,7 @@ pub fn write_pictures(
     points: &mut [Point],
     map: &mut [u32],
     refused: &mut Refused,
+    bold: &mut Bold,
     limits: Limits,
     derived: &[u8],
     out: &mut Out,
@@ -471,8 +485,12 @@ pub fn write_pictures(
             if !layer.has_path() {
                 return;
             }
-            let mut sink = PathSink::new(None, &layer.m);
-            if font.outline(layer.glyph, points, &mut sink).is_err() {
+            let (m, grown) = transforms(bold, &layer.m);
+            let mut sink = PathSink::new(None, &m);
+            if bold
+                .outline(font, layer.glyph, points, &grown, &mut sink)
+                .is_err()
+            {
                 sink.bad = true;
             }
             sink.close();
@@ -535,8 +553,11 @@ pub fn write_pictures(
         }
         out.put_u32(table + index as usize * 4, (out.len - paths_at) as u32);
         let header = out.reserve(vpath::HEADER);
-        let mut sink = PathSink::new(Some(out), &layer.m);
-        failed |= font.outline(layer.glyph, points, &mut sink).is_err();
+        let (m, grown) = transforms(bold, &layer.m);
+        let mut sink = PathSink::new(Some(out), &m);
+        failed |= bold
+            .outline(font, layer.glyph, points, &grown, &mut sink)
+            .is_err();
         sink.close();
         sink.finish(header);
     });

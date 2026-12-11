@@ -66,6 +66,9 @@ use fluxor_abi::contracts::video_draw::{
     OP_LAYER, OP_MASK, OP_PALETTE, OP_PATTERN, OP_SHADOW, OP_TRANSFORM, PAINT_FIXED, PAINT_STOP,
     RULE_EVENODD, SHADOW_AA_SIGMA, STROKE_ROW_SEGMENTS,
 };
+use fluxor_abi::contracts::video_draw::{
+    CORNER_HORIZONTAL, CORNER_VERTICAL, CORNER_VERTICAL_FIRST, OP_BORDER_SIDES,
+};
 
 pub use super::shade::{conical_t, linear_t, sweep_t};
 
@@ -290,19 +293,20 @@ fn area_offset(i: u32, k: u32) -> i64 {
 /// The mean, per channel, of `n` samples summed into `sum`: `(sum + n / 2)
 /// / n`.
 fn mean(sum: [u32; 4], n: u32) -> [u32; 4] {
-    sum.map(|c| (c + n / 2).checked_div(n).unwrap_or(c))
+    let one = |c: u32| (c + n / 2).checked_div(n).unwrap_or(c);
+    [one(sum[0]), one(sum[1]), one(sum[2]), one(sum[3])]
 }
 
 /// The outline of `path`'s stroke by `pen` into `edges`, dashed by
 /// `pattern` when `OPS` admit dashes, leaving out what lies outside the
 /// rows `culled` (fx).
-fn outline<E: Edges, const OPS: u64>(
+fn outline<const OPS: u64>(
     path: &Path<'_>,
     place: &Place,
     culled: (i32, i32),
     pen: &Pen,
     pattern: Option<Pattern<'_>>,
-    edges: &mut E,
+    edges: Edges<'_, '_>,
 ) {
     let mut stroke = Stroke::new(edges, pen, culled);
     match pattern {
@@ -351,7 +355,12 @@ fn scaled(v: [u32; 4], k: u32) -> [u32; 4] {
     if k == 255 {
         v
     } else {
-        v.map(|c| div255(c * k))
+        [
+            div255(v[0] * k),
+            div255(v[1] * k),
+            div255(v[2] * k),
+            div255(v[3] * k),
+        ]
     }
 }
 
@@ -701,6 +710,17 @@ const TOP: usize = 0;
 const RIGHT: usize = 1;
 const BOTTOM: usize = 2;
 const LEFT: usize = 3;
+
+/// The BORDER_SIDES corner (top-left, top-right, bottom-right,
+/// bottom-left) where horizontal side `h` meets vertical side `v`.
+const fn corner_of(h: usize, v: usize) -> usize {
+    match (h, v) {
+        (TOP, LEFT) => 0,
+        (TOP, _) => 1,
+        (_, RIGHT) => 2,
+        _ => 3,
+    }
+}
 
 /// A border's two boxes and what its sides are.
 struct Ring {
@@ -1059,7 +1079,8 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
         let y0 = i64::from(rect.y);
         let x1 = x0 + i64::from(rect.w.max(0));
         let y1 = y0 + i64::from(rect.h.max(0));
-        [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|[x, y]| [clamp_fx(x), clamp_fx(y)])
+        let at = |x: i64, y: i64| [clamp_fx(x), clamp_fx(y)];
+        [at(x0, y0), at(x1, y0), at(x1, y1), at(x0, y1)]
     }
 
     /// The device box, fx, around `rect`'s corners through the matrix.
@@ -1741,7 +1762,39 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                 let [Some(top), Some(right), Some(bottom), Some(left)] = sources else {
                     return;
                 };
-                self.border(target, rect, radii, widths, &[top, right, bottom, left]);
+                self.border(
+                    target,
+                    rect,
+                    radii,
+                    widths,
+                    &[top, right, bottom, left],
+                    None,
+                );
+            }
+            Record::BorderSides(b) if OPS & OP_BORDER_SIDES != 0 => {
+                let mut sources: [Option<Source<'_, OPS>>; 4] = [None, None, None, None];
+                for (side, slot) in sources.iter_mut().enumerate() {
+                    *slot = self.source(
+                        b.colours[side],
+                        b.current,
+                        b.paint,
+                        &Transform::IDENTITY,
+                        resources,
+                        paints,
+                    );
+                }
+                let [Some(top), Some(right), Some(bottom), Some(left)] = sources else {
+                    return;
+                };
+                let sides = [top, right, bottom, left];
+                self.border(
+                    target,
+                    &b.rect,
+                    &b.radii,
+                    &b.widths,
+                    &sides,
+                    Some(&b.corners),
+                );
             }
             Record::Pixmap {
                 id,
@@ -1896,10 +1949,15 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             Record::FillRRect { rect, .. } | Record::Border { rect, .. } => {
                 within(self.device_box(rect))
             }
-            Record::FillArcBand(b) => {
+            Record::BorderSides(b) if OPS & OP_BORDER_SIDES != 0 => {
+                within(self.device_box(&b.rect))
+            }
+            Record::FillArcBand(b) if OPS & OP_ARC_BAND != 0 => {
                 let (first, end) = ArcBand::new(b, self.matrix.tx, self.matrix.ty).rows();
                 (first.max(c0), end.min(c1))
             }
+            // An operation this painter does not admit paints nothing.
+            Record::BorderSides(_) | Record::FillArcBand(_) => (0, 0),
             Record::Pixmap { dst, .. }
             | Record::Surface { dst, .. }
             | Record::Picture { dst, .. } => within(self.placed(dst)),
@@ -2187,6 +2245,10 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
     /// sides of different colours share a pixel, `join` gives the
     /// horizontal side `coverage × share / 64` (rounded down) and the
     /// vertical side the rest.
+    ///
+    /// With `corners` (BORDER_SIDES), a pixel two sides share is drawn by
+    /// the corner's rule instead: one side's whole, or each side's share
+    /// rounded to the nearest, drawn one after the other.
     fn border(
         &self,
         band: &mut Band<'_>,
@@ -2194,7 +2256,9 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
         radii: &Radii,
         widths: &[i32; 4],
         sources: &[Source<'_, OPS>; 4],
+        corners: Option<&[u8; 4]>,
     ) {
+        let corners = corners.filter(|_| OPS & OP_BORDER_SIDES != 0);
         let outer = Shape::rect(rect, self.matrix.tx, self.matrix.ty);
         if outer.is_empty() {
             return;
@@ -2297,6 +2361,28 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                 }
                 match ring.owner(px, py) {
                     Owner::One(side) => sources[side].put(out, px, py, c),
+                    Owner::Two(h, v, share) if corners.is_some() => {
+                        let rule = corners.map_or(0, |r| r[corner_of(h, v)]);
+                        if rule == CORNER_HORIZONTAL {
+                            sources[h].put(out, px, py, c);
+                        } else if rule == CORNER_VERTICAL {
+                            sources[v].put(out, px, py, c);
+                        } else {
+                            let ch = (c * share + WHOLE / 2) / WHOLE;
+                            let cv = (c * (WHOLE - share) + WHOLE / 2) / WHOLE;
+                            let ((a, ca), (b, cb)) = if rule & CORNER_VERTICAL_FIRST != 0 {
+                                ((v, cv), (h, ch))
+                            } else {
+                                ((h, ch), (v, cv))
+                            };
+                            if ca != 0 {
+                                sources[a].put(out, px, py, ca);
+                            }
+                            if cb != 0 {
+                                sources[b].put(out, px, py, cb);
+                            }
+                        }
+                    }
                     Owner::Two(h, v, share) => {
                         if same(h, v) || share == WHOLE {
                             sources[h].put(out, px, py, c);
@@ -2706,7 +2792,14 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                         cells.split_at_mut(cells.len().min(rows as usize * width as usize));
                     let span = (y * 64, (y + rows) * 64);
                     let mut list = EdgeList::new(rest, span);
-                    outline::<_, OPS>(path, place, culled(y, rows), pen, pattern, &mut list);
+                    outline::<OPS>(
+                        path,
+                        place,
+                        culled(y, rows),
+                        pen,
+                        pattern,
+                        Edges::List(&mut list),
+                    );
                     let given = list.len();
                     if let Some(edges) = list.kept() {
                         let Some(mut strip_cells) = Cells::new(acc, left, width, y, rows) else {
@@ -2721,13 +2814,13 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                         let Some(mut strip_cells) = Cells::new(acc, left, width, y, rows) else {
                             break None;
                         };
-                        outline::<_, OPS>(
+                        outline::<OPS>(
                             path,
                             place,
                             culled(y, rows),
                             pen,
                             pattern,
-                            &mut strip_cells,
+                            Edges::Cells(&mut strip_cells),
                         );
                         break Some(strip_cells);
                     }
@@ -3199,7 +3292,8 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             )
         } else {
             let place = Place::of(&m);
-            let [p0, _, p1, _] = Self::corners(dst).map(|c| place.point(c));
+            let corners = Self::corners(dst);
+            let (p0, p1) = (place.point(corners[0]), place.point(corners[2]));
             (
                 i64::from(p0[0]),
                 i64::from(p0[1]),
@@ -3358,7 +3452,7 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
         let Some(level) = level else {
             return;
         };
-        if group.kind == LAYER_FILTER {
+        if OPS & OP_FILTER != 0 && group.kind == LAYER_FILTER {
             self.filter_end(band, level, group);
             return;
         }

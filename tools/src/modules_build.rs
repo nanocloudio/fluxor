@@ -183,7 +183,7 @@ pub struct TargetReport {
 }
 
 /// Discovered module candidate.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Candidate {
     /// Artifact name — the `.fmod`/`.o`/`.elf` filename stem. For a
     /// variant candidate this carries the `-<variant>` suffix (default
@@ -863,7 +863,10 @@ pub fn clippy_check_modules(project_root: &Path, verbose: bool) -> Result<Module
             .arg(spec.module_target)
             .arg("-O")
             .arg("-C")
-            .arg(format!("relocation-model={PIC_RELOCATION_MODEL}"))
+            .arg(format!(
+                "relocation-model={}",
+                pic_relocation_model(spec.module_target)
+            ))
             .args(spec.extra_rustflags)
             .args(cfg_abi_args(spec))
             .args(cfg_feature_args(cand))
@@ -1353,17 +1356,23 @@ fn remap_args(project_root: &Path) -> Vec<String> {
 }
 
 fn compile_key(spec: &AbiSpec) -> String {
-    // The crate type and relocation model are part of the compile (they
-    // decide how a module's data is reached, `PIC_CRATE_TYPE`), so an
-    // artefact built under others rebuilds. wasm builds as a cdylib whatever
-    // these say, and its key stays the target.
+    // The crate type, relocation model and codegen units are part of the
+    // compile (they decide how a module's data is reached,
+    // `PIC_CRATE_TYPE`, and what code it gets), so an artefact built under
+    // others rebuilds. wasm builds as a cdylib with no relocation model;
+    // its codegen units still count.
     // Source paths are remapped to the project's name (`remap_args`); an
     // artefact built before that carries this machine's paths and rebuilds.
     let mut key = format!("{} remap-path-prefix", spec.module_target);
     if spec.linker.is_some() {
         key.push_str(&format!(
-            " crate-type={PIC_CRATE_TYPE} relocation-model={PIC_RELOCATION_MODEL}"
+            " crate-type={PIC_CRATE_TYPE} relocation-model={}",
+            pic_relocation_model(spec.module_target)
         ));
+    }
+    for flag in MODULE_CODEGEN_ARGS.iter().skip(1) {
+        key.push(' ');
+        key.push_str(flag);
     }
     for flag in spec.extra_rustflags {
         key.push(' ');
@@ -1540,7 +1549,7 @@ fn source_ref_macro_paths(src: &str) -> Vec<String> {
 ///
 /// A module is a leaf: the kernel reaches it only through its `#[no_mangle]`
 /// C entry points, and no crate links against its Rust items. `staticlib`
-/// says exactly that, and with `PIC_RELOCATION_MODEL` it decides how the
+/// says exactly that, and with `pic_relocation_model` it decides how the
 /// module's own data is reached. Under `lib`, every `pub` item reachable from
 /// the crate root is exported — and the SDK is mounted textually at every
 /// module's crate root, so every `pub static` it or the module declares is —
@@ -1553,7 +1562,8 @@ fn source_ref_macro_paths(src: &str) -> Vec<String> {
 /// internal data is reached PC-relative like a `const`.
 const PIC_CRATE_TYPE: &str = "staticlib";
 
-/// The relocation model a PIC module compiles under.
+/// The relocation model PIC code for `target` (a module, and the crates it
+/// links) compiles under.
 ///
 /// `pie`, not `pic`: both keep every address the code forms relative to the
 /// code (and both make LLVM lower a `match` of literals on AArch64 to a table
@@ -1561,7 +1571,23 @@ const PIC_CRATE_TYPE: &str = "staticlib";
 /// under `pie` an item the module itself defines is never preemptible, so the
 /// C entry points the crate does export — `module_step`, whose address a
 /// module may take — are reached PC-relative too, not through a GOT.
-const PIC_RELOCATION_MODEL: &str = "pie";
+///
+/// Thumb takes `ropi`: code and read-only data are reached PC-relative
+/// whoever defines them, which is the module's whole model (its image is
+/// placed anywhere, and it holds no writable static). Under `pie` an item
+/// another crate defines is a declaration rustc does not mark local, and at
+/// `opt-level=z` LLVM calls a function three or more times in one block
+/// through a register (`blx` is the shorter encoding), loading the address
+/// through a GOT. A generic SDK function the module instantiates makes those
+/// calls to the SDK's private helpers, so which ones went through the GOT
+/// depended on the caller's inlining. Under `ropi` none can.
+fn pic_relocation_model(target: &str) -> &'static str {
+    if target.starts_with("thumb") {
+        "ropi"
+    } else {
+        "pie"
+    }
+}
 
 /// The LLVM option every PIC compile (a module and the crates it links)
 /// runs under: `-switch-to-lookup=false` keeps SimplifyCFG from lowering a
@@ -1581,6 +1607,12 @@ const PIC_RELOCATION_MODEL: &str = "pie";
 /// `relocation_refusals` refuses after this is a table the source spelled
 /// out (a `const`/`static` of references), named by symbol and section.
 const PIC_LLVM_ARGS: &[&str] = &["-C", "llvm-args=-switch-to-lookup=false"];
+
+/// A module compiles as one codegen unit, as the SDK rlibs do: every
+/// function of the crate is in reach of the inliner, so the code a build
+/// gets does not hang on how rustc partitioned the crate, and the image is
+/// smaller (no partition-boundary copies of generic and inline code).
+const MODULE_CODEGEN_ARGS: &[&str] = &["-C", "codegen-units=1"];
 
 fn compile_module_pic(
     cand: &Candidate,
@@ -1613,8 +1645,12 @@ fn compile_module_pic(
             cand.opt_level.as_deref().unwrap_or("2")
         ))
         .arg("-C")
-        .arg(format!("relocation-model={PIC_RELOCATION_MODEL}"))
+        .arg(format!(
+            "relocation-model={}",
+            pic_relocation_model(spec.module_target)
+        ))
         .args(PIC_LLVM_ARGS)
+        .args(MODULE_CODEGEN_ARGS)
         .args(remap_args(&opts.project_root))
         .args(spec.extra_rustflags)
         .args(cfg_abi_args(spec))
@@ -1928,7 +1964,7 @@ struct Refusals {
     absolute: Vec<String>,
     /// Symbols the code reaches through a GOT entry. The entry is a stored
     /// link-time address like any absolute one, in a `.got` the packer does
-    /// not carry. Under `PIC_CRATE_TYPE` and `PIC_RELOCATION_MODEL` nothing
+    /// not carry. Under `PIC_CRATE_TYPE` and `pic_relocation_model` nothing
     /// the module defines goes this way, with one exception rustc makes: a
     /// static exported by name (`#[no_mangle]`, `#[export_name]`) whose
     /// initializer it emits as another type (any table not of bytes) loses
@@ -2273,6 +2309,25 @@ fn relocation_refusals_in(obj: &[u8], judged: &dyn Fn(&str) -> bool) -> Result<R
     const SHN_COMMON: u64 = 0xfff2;
     let mut found = Refusals::default();
 
+    // Whether symbol `sym` of a relocation written into section `into` is
+    // writable data.
+    let writable_data = |symtab: &Shdr, sym: u64, into: u64| -> Result<bool> {
+        let (_, shndx) = symbol(symtab, sym)?;
+        Ok(if shndx == SHN_COMMON {
+            true
+        } else if shndx == 0 || shndx >= 0xff00 || shndx == into {
+            false
+        } else {
+            let h = header(shndx)?;
+            // `.data.rel.ro` is constant data LLVM marks writable only
+            // because a dynamic linker would patch its pointers; this
+            // build has none, its pointers are judged as absolute
+            // relocations, and the linker script places it in `.rodata`.
+            let relro = name(h.name)?.starts_with(".data.rel.ro");
+            h.flags & SHF_ALLOC != 0 && (h.ty == SHT_NOBITS || (h.flags & SHF_WRITE != 0 && !relro))
+        })
+    };
+
     // GOT and writable-data references, from every allocated section.
     for rel in &rels {
         let into = header(rel.info)?;
@@ -2291,22 +2346,7 @@ fn relocation_refusals_in(obj: &[u8], judged: &dyn Fn(&str) -> bool) -> Result<R
                 found.got.push(symbol_name(&symtab, sym)?);
                 continue;
             }
-            let (_, shndx) = symbol(&symtab, sym)?;
-            let writable = if shndx == SHN_COMMON {
-                true
-            } else if shndx == 0 || shndx >= 0xff00 || shndx == rel.info {
-                false
-            } else {
-                let h = header(shndx)?;
-                // `.data.rel.ro` is constant data LLVM marks writable only
-                // because a dynamic linker would patch its pointers; this
-                // build has none, its pointers are judged as absolute
-                // relocations, and the linker script places it in `.rodata`.
-                let relro = name(h.name)?.starts_with(".data.rel.ro");
-                h.flags & SHF_ALLOC != 0
-                    && (h.ty == SHT_NOBITS || (h.flags & SHF_WRITE != 0 && !relro))
-            };
-            if writable {
+            if writable_data(&symtab, sym, rel.info)? {
                 found.writable.push(symbol_name(&symtab, sym)?);
             }
         }
@@ -2330,7 +2370,9 @@ fn relocation_refusals_in(obj: &[u8], judged: &dyn Fn(&str) -> bool) -> Result<R
         while e.checked_add(rel.entsize).is_some_and(|n| n <= rel.size) {
             let (r_off, ty, sym, addend) = entry(rel, e)?;
             e += rel.entsize;
-            if !absolute(ty) {
+            // The address of writable data (a literal pool's word under
+            // `ropi`) is refused once, as the writable static it reaches.
+            if !absolute(ty) || (sym != 0 && writable_data(&symtab, sym, rel.info)?) {
                 continue;
             }
             // A REL entry keeps its addend in the word it relocates.
@@ -2423,6 +2465,7 @@ fn compile_module_wasm(
         ))
         .arg("-C")
         .arg("strip=symbols")
+        .args(MODULE_CODEGEN_ARGS)
         .args(remap_args(&opts.project_root));
     if !cand.wasm_target_features.is_empty() {
         let plus: Vec<String> = cand
@@ -2984,7 +3027,7 @@ pub static RS_NAMES: [&[u8]; 2] = [b"src/a.rs", b"src/b.rs"];
     }
 
     /// `source` compiled for `target` under `PIC_CRATE_TYPE` and
-    /// `PIC_RELOCATION_MODEL`, with `extra` rustc arguments.
+    /// `pic_relocation_model`, with `extra` rustc arguments.
     fn compiled_with(target: &str, tag: &str, source: &str, extra: &[&str]) -> Vec<u8> {
         let dir =
             std::env::temp_dir().join(format!("fluxor-{tag}-{}-{target}", std::process::id()));
@@ -2996,7 +3039,7 @@ pub static RS_NAMES: [&[u8]; 2] = [b"src/a.rs", b"src/b.rs"];
             .args(["--target", target, "--crate-type", PIC_CRATE_TYPE])
             .args(extra)
             .arg("-C")
-            .arg(format!("relocation-model={PIC_RELOCATION_MODEL}"))
+            .arg(format!("relocation-model={}", pic_relocation_model(target)))
             .args(["--emit", "obj", "-o"])
             .arg(&obj)
             .arg(&src)
@@ -3015,25 +3058,24 @@ pub static RS_NAMES: [&[u8]; 2] = [b"src/a.rs", b"src/b.rs"];
     /// Every table code reads is refused, whatever it is called and whatever
     /// its strings end in; a retention static and a panic location pass.
     ///
-    /// A `match` returning literals differs by machine: on 32-bit Arm LLVM
-    /// lowers it to a table of absolute pointers, on AArch64 to a table of
-    /// PC-relative offsets (`PREL32`), which needs no relocation at all. So
-    /// the hazard is the RP dies', and a `static` of references is absolute
-    /// everywhere.
+    /// A `match` returning literals builds no table of absolute pointers
+    /// under the target's relocation model: on AArch64 LLVM lowers it to a
+    /// table of PC-relative offsets (`PREL32`), and under `ropi` on Thumb
+    /// to no table of addresses at all. A `static` of references is
+    /// absolute everywhere.
     #[test]
     fn the_lint_refuses_every_table_code_reads_and_nothing_else() {
-        for (target, match_table_absolute) in [
-            ("thumbv6m-none-eabi", true),
-            ("thumbv8m.main-none-eabi", true),
-            ("aarch64-unknown-none", false),
+        for target in [
+            "thumbv6m-none-eabi",
+            "thumbv8m.main-none-eabi",
+            "aarch64-unknown-none",
         ] {
             let found = relocation_refusals(&compiled(target))
                 .expect("parses")
                 .absolute;
             let has = |needle: &str| found.iter().any(|s| s.contains(needle));
-            assert_eq!(
-                has("switch.table.name"),
-                match_table_absolute,
+            assert!(
+                !has("switch.table.name"),
                 "{target}: match table: {found:?}"
             );
             assert!(
@@ -3052,8 +3094,7 @@ pub static RS_NAMES: [&[u8]; 2] = [b"src/a.rs", b"src/b.rs"];
                 !has(".Lanon"),
                 "{target}: panic location refused: {found:?}"
             );
-            let expected = 2 + usize::from(match_table_absolute);
-            assert_eq!(found.len(), expected, "{target}: {found:?}");
+            assert_eq!(found.len(), 2, "{target}: {found:?}");
         }
     }
 
@@ -3207,7 +3248,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub static mut COUNTER_MUT: u32 = 7;
 pub static mut ZEROED_MUT: [u8; 64] = [0; 64];
 pub static TICKS_ATOMIC: AtomicU32 = AtomicU32::new(3);
-// Exported by name and not of bytes: rustc reaches it through the GOT.
+// Exported by name and not of bytes: under `pie` rustc reaches it through
+// the GOT.
 #[no_mangle] pub static EXPORTED_TABLE: [u32; 4] = [1, 2, 3, 4];
 #[no_mangle] pub extern "C" fn bump() -> u32 {
     unsafe { COUNTER_MUT += 1; COUNTER_MUT }
@@ -3254,21 +3296,32 @@ pub static TICKS_ATOMIC: AtomicU32 = AtomicU32::new(3);
             for name in ["COUNTER_MUT", "ZEROED_MUT", "TICKS_ATOMIC"] {
                 assert!(writable(name), "{target}: {name} not refused: {found:?}");
             }
-            assert!(
+            // A writable static is refused as one, not again as a table.
+            assert!(found.absolute.is_empty(), "{target}: {found:?}");
+            // `ropi` reaches even an exported table PC-relative; `pie` reads
+            // it through the GOT.
+            let ropi = pic_relocation_model(target) == "ropi";
+            assert_eq!(
                 found.got.iter().any(|s| s.contains("EXPORTED_TABLE")),
-                "{target}: a `#[no_mangle]` table read through the GOT passed: {found:?}"
+                !ropi,
+                "{target}: a `#[no_mangle]` table: {found:?}"
             );
             let msg = found.into_result("probe").expect_err("refused").to_string();
+            let got: &[&str] = if ropi {
+                &[]
+            } else {
+                &["read through a GOT entry", "EXPORTED_TABLE", "#[no_mangle]"]
+            };
             for needle in [
                 "probe: ",
                 "writable static",
                 "COUNTER_MUT",
                 "state block",
-                "read through a GOT entry",
-                "EXPORTED_TABLE",
-                "#[no_mangle]",
                 "Position-independent data",
-            ] {
+            ]
+            .iter()
+            .chain(got)
+            {
                 assert!(msg.contains(needle), "{target}: no `{needle}` in: {msg}");
             }
         }
@@ -3506,7 +3559,10 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
                     .args(["--crate-type", PIC_CRATE_TYPE, "--edition", "2021"])
                     .args(["--target", spec.module_target, "-O"])
                     .arg("-C")
-                    .arg(format!("relocation-model={PIC_RELOCATION_MODEL}"))
+                    .arg(format!(
+                        "relocation-model={}",
+                        pic_relocation_model(spec.module_target)
+                    ))
                     .args(spec.extra_rustflags)
                     .args(cfg_abi_args(spec))
                     .args(sdk.extern_args())
@@ -3629,6 +3685,43 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
                 dir.path().join("switch_probe.fmod").exists(),
                 "{abi}: no artefact"
             );
+        }
+    }
+
+    /// The reference rasteriser built for size on Thumb: every build of
+    /// `draw_raster` at `opt_level = "z"`, as a consumer that instantiates
+    /// the generic painter in its own crate builds it. At `z` LLVM calls a
+    /// helper used three times in a block through a register; the helpers
+    /// are the SDK's, and each such call must still reach its callee
+    /// PC-relative (`pic_relocation_model`), not through a GOT.
+    #[test]
+    fn the_rasteriser_builds_at_z_on_thumb() {
+        let all = discover(&repo_root()).expect("discovery");
+        let builds: Vec<&Candidate> = all
+            .iter()
+            .filter(|c| c.embed_name == "draw_raster")
+            .collect();
+        assert!(builds.len() >= 3, "draw_raster's builds");
+        for (abi, target) in [("thumbv8m", "rp2350"), ("thumbv6m", "rp2040")] {
+            let spec = abi_spec(abi).expect("recipe");
+            let sdk = test_rlibs(spec);
+            let region = module_image_region_bytes(abi, &repo_root()).expect("a region");
+            for build in &builds {
+                let dir = tempfile::tempdir().unwrap();
+                let mut cand = (*build).clone();
+                cand.opt_level = Some("z".into());
+                let opts = BuildOpts {
+                    project_root: repo_root(),
+                    selector: TargetSelector::One(target.into()),
+                    out_root: dir.path().join("out"),
+                    strict: true,
+                    verbose: false,
+                    modules: Vec::new(),
+                };
+                if let Err(e) = compile_module_pic(&cand, spec, dir.path(), &opts, &sdk, region) {
+                    panic!("{abi}: {} at z: {e}", cand.name);
+                }
+            }
         }
     }
 

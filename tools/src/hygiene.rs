@@ -3488,14 +3488,14 @@ mod tests {
                    // vocabulary-exempt-end\n\
                    /// the K8s node agent\n";
         for place in [
-            "hosts/linux/lane/src/served.rs",
-            "tools/src/agent_cli.rs",
-            "modules/foundation/a/mod.rs",
-            "tests/harness/tests/a.rs",
-            "docs/hosts/linux/storage.md",
-            "src/kernel/a.rs",
+            crate::test_host::sub("hosts/$HOST/lane/src/served.rs"),
+            "tools/src/agent_cli.rs".into(),
+            "modules/foundation/a/mod.rs".into(),
+            "tests/harness/tests/a.rs".into(),
+            crate::test_host::sub("docs/hosts/$HOST/storage.md"),
+            "src/kernel/a.rs".into(),
         ] {
-            let v = scan_orchestrator_vocabulary(Path::new(place), src);
+            let v = scan_orchestrator_vocabulary(Path::new(&place), src);
             let lines: Vec<_> = v.iter().map(|v| (v.line, v.message.clone())).collect();
             assert_eq!(
                 v.iter().map(|v| v.line).collect::<Vec<_>>(),

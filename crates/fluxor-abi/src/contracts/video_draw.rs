@@ -342,6 +342,8 @@
 //   0x49 FILL_ARC_BAND len 44 [cx fx][cy fx][inner rx fx][inner ry fx]
 //                            [outer rx fx][outer ry fx][from x fx][from y fx]
 //                            [to x fx][to y fx][colour]
+//   0x4A BORDER_SIDES len 84 [rect][radii][widths 4 × fx][colours 4 × 4]
+//                            [corners 4 × u8]
 //   0x50 FILL_PATH   len 32  [path u16][rule u8][0 u8][colour][transform]
 //   0x51 STROKE_PATH len 40  [path u16][join u8][cap u8][colour][transform]
 //                            [width fx][miter_limit u16][0 u16]
@@ -500,7 +502,18 @@
 // and `stroke_path`.
 //
 // BORDER: widths and colours run top, right, bottom, left; `rect` is the
-// border box. PIXMAP scales `src` of resource `id` into `dst`; `filter` is
+// border box. BORDER_SIDES is a BORDER whose sides are drawn apart, each
+// with its own coverage, with a rule at each corner; corners run top-left,
+// top-right, bottom-right, bottom-left (needs `border_sides`). A corner's
+// byte is CORNER_SPLIT, CORNER_HORIZONTAL or CORNER_VERTICAL, with
+// CORNER_VERTICAL_FIRST or'd onto CORNER_SPLIT alone; any other bit is
+// BadValue. Under CORNER_SPLIT the pixels the two sides share are split on
+// the line from the outer corner to the inner one as BORDER splits them,
+// each side's share rounded to the nearest, and the two are drawn one after
+// the other, the horizontal side (top or bottom) first unless
+// CORNER_VERTICAL_FIRST: a pixel the line halves keeps a quarter of what is
+// under it. Under CORNER_HORIZONTAL every pixel the sides share is the
+// horizontal side's whole, under CORNER_VERTICAL the vertical side's. PIXMAP scales `src` of resource `id` into `dst`; `filter` is
 // FILTER_NEAREST or FILTER_BILINEAR; `src` has w, h >= 1 and lies inside
 // the pixmap; a `dst` with w or h 0 draws nothing. FILTER_AREA (2, PIXMAP
 // and SURFACE only, needs `filter_area`) is a downscale filter: a pixel is
@@ -773,6 +786,7 @@ pub const KIND_SHADOW_RRECT: u8 = 0x47;
 /// `ops` fact.
 pub const KIND_TEXT_RESERVED: u8 = 0x48;
 pub const KIND_FILL_ARC_BAND: u8 = 0x49;
+pub const KIND_BORDER_SIDES: u8 = 0x4A;
 pub const KIND_FILL_PATH: u8 = 0x50;
 pub const KIND_STROKE_PATH: u8 = 0x51;
 pub const KIND_STROKE_PATH_DASHED: u8 = 0x52;
@@ -789,6 +803,7 @@ pub const fn takes_current_color(kind: u8) -> bool {
         KIND_FILL_RECT
             | KIND_FILL_RRECT
             | KIND_BORDER
+            | KIND_BORDER_SIDES
             | KIND_GLYPHS
             | KIND_FILL_ARC_BAND
             | KIND_FILL_PATH
@@ -805,6 +820,7 @@ pub const fn takes_paint(kind: u8) -> bool {
         KIND_FILL_RECT
             | KIND_FILL_RRECT
             | KIND_BORDER
+            | KIND_BORDER_SIDES
             | KIND_GLYPHS
             | KIND_FILL_ARC_BAND
             | KIND_FILL_PATH
@@ -830,6 +846,14 @@ pub const TRANSLATE_LEN: usize = 8;
 pub const FILL_RECT_LEN: usize = 20;
 pub const FILL_RRECT_LEN: usize = 52;
 pub const BORDER_LEN: usize = 80;
+pub const BORDER_SIDES_LEN: usize = 84;
+
+/// BORDER_SIDES corner rules (see the DRAWING rules).
+pub const CORNER_SPLIT: u8 = 0;
+pub const CORNER_HORIZONTAL: u8 = 1;
+pub const CORNER_VERTICAL: u8 = 2;
+/// On CORNER_SPLIT: the vertical side is drawn first.
+pub const CORNER_VERTICAL_FIRST: u8 = 0x04;
 pub const PIXMAP_LEN: usize = 28;
 pub const GLYPHS_FIXED: usize = 16;
 pub const GLYPH_ENTRY: usize = 6;
@@ -994,6 +1018,7 @@ pub mod off {
     pub const FILL_RRECT_COLOUR: usize = 48;
     pub const BORDER_WIDTHS: usize = 48;
     pub const BORDER_COLOURS: usize = 64;
+    pub const BORDER_CORNERS: usize = 80;
 
     pub const PIXMAP_ID: usize = 0;
     pub const PIXMAP_FILTER: usize = 2;
@@ -1179,8 +1204,9 @@ pub const OP_FILTER_AREA: u64 = 1 << 26;
 pub const OP_ARC_BAND: u64 = 1 << 27;
 /// FILTER, and LAYER_BEGIN of kind LAYER_FILTER.
 pub const OP_FILTER: u64 = 1 << 28;
+pub const OP_BORDER_SIDES: u64 = 1 << 29;
 /// Number of allocated operation bits.
-pub const OP_COUNT: u8 = 29;
+pub const OP_COUNT: u8 = 30;
 /// Every allocated operation bit.
 pub const OPS_ALL: u64 = (1 << OP_COUNT) - 1;
 
@@ -1734,6 +1760,8 @@ pub enum Record<'a> {
         /// Every side in the state's paint, each colour's rgb zero.
         paint: bool,
     },
+    /// A BORDER drawn side by side, with a rule at each corner.
+    BorderSides(BorderSides),
     Pixmap {
         id: u16,
         filter: u8,
@@ -1795,6 +1823,22 @@ pub enum Record<'a> {
     FillArcBand(ArcBand),
     /// A filter program, for the LAYER_BEGIN of kind LAYER_FILTER after it.
     Filter(filter::Program<'a>),
+}
+
+/// A BORDER_SIDES record: a BORDER's fields and a rule at each corner,
+/// top-left, top-right, bottom-right, bottom-left (`CORNER_*`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BorderSides {
+    pub rect: Rect,
+    pub radii: Radii,
+    /// Top, right, bottom, left.
+    pub widths: [i32; 4],
+    pub colours: [Colour; 4],
+    pub corners: [u8; 4],
+    /// Every side in the current colour, `colours` zero.
+    pub current: bool,
+    /// Every side in the state's paint, each colour's rgb zero.
+    pub paint: bool,
 }
 
 /// A FILL_ARC_BAND: the part of the ring between two ellipses about one
@@ -2021,6 +2065,7 @@ const fn fixed_len(kind: u8) -> Option<usize> {
         KIND_FILL_RECT => FILL_RECT_LEN,
         KIND_FILL_RRECT => FILL_RRECT_LEN,
         KIND_BORDER => BORDER_LEN,
+        KIND_BORDER_SIDES => BORDER_SIDES_LEN,
         KIND_PIXMAP => PIXMAP_LEN,
         KIND_SURFACE => SURFACE_LEN,
         KIND_CURRENT_COLOR => CURRENT_COLOR_LEN,
@@ -2267,7 +2312,29 @@ fn sample_at(p: &[u8], filter: usize, src: usize, dst: usize) -> Result<(u8, PRe
     Ok((p[filter], s, rect_at(p, dst)?))
 }
 
-fn parse_payload(kind: u8, current: bool, paint: bool, p: &[u8]) -> Result<Record<'_>, Fault> {
+/// Whether a consumer whose admitted ops include no more than `OPS` refuses
+/// every record of `kind`, for the kinds whose value checks are code of
+/// their own (a filter program, an arc band, a border's corner rules). With
+/// `OPS` a constant this is one too, and that code is left out.
+const fn refused<const OPS: u64>(kind: u8) -> bool {
+    let op = match kind {
+        KIND_FILTER => OP_FILTER,
+        KIND_FILL_ARC_BAND => OP_ARC_BAND,
+        KIND_BORDER_SIDES => OP_BORDER_SIDES,
+        _ => return false,
+    };
+    OPS & op == 0
+}
+
+fn parse_payload<const OPS: u64>(
+    kind: u8,
+    current: bool,
+    paint: bool,
+    p: &[u8],
+) -> Result<Record<'_>, Fault> {
+    if refused::<OPS>(kind) {
+        return Err(Fault::NotAdmitted);
+    }
     Ok(match kind {
         KIND_STREAM => {
             if p[off::STREAM_RESERVED] != 0 {
@@ -2505,7 +2572,7 @@ fn parse_payload(kind: u8, current: bool, paint: bool, p: &[u8]) -> Result<Recor
             current,
             paint,
         },
-        KIND_BORDER => {
+        KIND_BORDER | KIND_BORDER_SIDES => {
             let mut widths = [0i32; 4];
             let mut colours = [[0u8; 4]; 4];
             for i in 0..4 {
@@ -2515,13 +2582,31 @@ fn parse_payload(kind: u8, current: bool, paint: bool, p: &[u8]) -> Result<Recor
                 }
                 colours[i] = paint_at(p, off::BORDER_COLOURS + 4 * i, current, paint)?;
             }
-            Record::Border {
-                rect: rect_at(p, off::RECT)?,
-                radii: radii_at(p, off::RADII)?,
-                widths,
-                colours,
-                current,
-                paint,
+            let (rect, radii) = (rect_at(p, off::RECT)?, radii_at(p, off::RADII)?);
+            if kind == KIND_BORDER {
+                Record::Border {
+                    rect,
+                    radii,
+                    widths,
+                    colours,
+                    current,
+                    paint,
+                }
+            } else {
+                let mut corners = [0u8; 4];
+                corners.copy_from_slice(&p[off::BORDER_CORNERS..off::BORDER_CORNERS + 4]);
+                if !corners.iter().all(|c| valid_corner(*c)) {
+                    return Err(Fault::BadValue);
+                }
+                Record::BorderSides(BorderSides {
+                    rect,
+                    radii,
+                    widths,
+                    colours,
+                    corners,
+                    current,
+                    paint,
+                })
             }
         }
         KIND_PIXMAP => {
@@ -2645,6 +2730,14 @@ fn parse_payload(kind: u8, current: bool, paint: bool, p: &[u8]) -> Result<Recor
 /// record's header shows (an unknown kind, a flag, a wrong fixed length) is
 /// answered before its payload has arrived.
 pub fn parse(buf: &[u8], capacity: usize) -> Parse<'_> {
+    parse_for::<OPS_ALL>(buf, capacity)
+}
+
+/// [`parse`] for a consumer that admits no ops past `OPS`: a FILTER,
+/// FILL_ARC_BAND or BORDER_SIDES record whose op `OPS` leaves out faults
+/// `NotAdmitted` here, as `Sequence` would fault it, and the code that
+/// parses it is not linked.
+pub fn parse_for<const OPS: u64>(buf: &[u8], capacity: usize) -> Parse<'_> {
     if buf.len() < HEADER {
         return Parse::NeedMore;
     }
@@ -2673,7 +2766,7 @@ pub fn parse(buf: &[u8], capacity: usize) -> Parse<'_> {
     if buf.len() < total {
         return Parse::NeedMore;
     }
-    match parse_payload(kind, current, paint, &buf[HEADER..total]) {
+    match parse_payload::<OPS>(kind, current, paint, &buf[HEADER..total]) {
         Ok(record) => Parse::Record {
             record,
             consumed: total,
@@ -2866,6 +2959,7 @@ fn payload_len(record: &Record<'_>) -> usize {
         Record::FillRect { .. } => FILL_RECT_LEN,
         Record::FillRRect { .. } => FILL_RRECT_LEN,
         Record::Border { .. } => BORDER_LEN,
+        Record::BorderSides(_) => BORDER_SIDES_LEN,
         Record::Pixmap { .. } => PIXMAP_LEN,
         Record::Glyphs(g) => GLYPHS_FIXED + g.entries.len(),
         Record::Surface { .. } => SURFACE_LEN,
@@ -3051,6 +3145,12 @@ fn valid_border(
         && colours.iter().all(|c| valid_paint(c, current, paint))
 }
 
+/// Whether `c` is a BORDER_SIDES corner byte.
+pub const fn valid_corner(c: u8) -> bool {
+    matches!(c, CORNER_SPLIT | CORNER_HORIZONTAL | CORNER_VERTICAL)
+        || c == CORNER_SPLIT | CORNER_VERTICAL_FIRST
+}
+
 fn valid_fill_path(
     rule: u8,
     colour: &Colour,
@@ -3101,6 +3201,12 @@ fn valid_shadow(rect: &Rect, radii: &Radii, sigma: i32, spread: i32) -> bool {
 /// Whether `parse` accepts `record` as `write` lays it out: the value checks
 /// of its kind. The positional and limit rules are `Sequence`'s.
 pub fn valid(record: &Record<'_>) -> bool {
+    valid_for::<OPS_ALL>(record)
+}
+
+/// [`valid`] for a consumer that admits no ops past `OPS`, as
+/// [`parse_for`] parses for it.
+pub fn valid_for<const OPS: u64>(record: &Record<'_>) -> bool {
     match record {
         Record::Stream(s) => valid_stream(s),
         Record::End | Record::Save | Record::Restore | Record::LayerEnd => true,
@@ -3142,6 +3248,11 @@ pub fn valid(record: &Record<'_>) -> bool {
             current,
             paint,
         } => valid_border(rect, radii, widths, colours, *current, *paint),
+        Record::BorderSides(b) => {
+            !refused::<OPS>(KIND_BORDER_SIDES)
+                && valid_border(&b.rect, &b.radii, &b.widths, &b.colours, b.current, b.paint)
+                && b.corners.iter().all(|c| valid_corner(*c))
+        }
         Record::Pixmap {
             filter, src, dst, ..
         } => valid_sample(*filter, src, dst),
@@ -3202,8 +3313,13 @@ pub fn valid(record: &Record<'_>) -> bool {
             spread,
             ..
         } => valid_shadow(rect, radii, *sigma, *spread),
-        Record::FillArcBand(b) => valid_arc_band(b) && valid_paint(&b.colour, b.current, b.paint),
-        Record::Filter(program) => filter::Program::parse(program.bytes()).is_ok(),
+        Record::FillArcBand(b) => {
+            !refused::<OPS>(KIND_FILL_ARC_BAND)
+                && valid_arc_band(b)
+                && valid_paint(&b.colour, b.current, b.paint)
+        }
+        // A `Program` is made only by `Program::parse`: it is valid.
+        Record::Filter(_) => !refused::<OPS>(KIND_FILTER),
     }
 }
 
@@ -3214,8 +3330,15 @@ pub fn valid(record: &Record<'_>) -> bool {
 /// state; [`valid`]); `out` is then untouched. The checks are the parser's
 /// values, held equal to it by test, so a producer links none of `parse`.
 pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
+    write_for::<OPS_ALL>(out, record)
+}
+
+/// [`write`] for a producer whose consumer admits no ops past `OPS`: a
+/// record [`valid_for`] refuses is `None`, and the code that writes it is
+/// not linked.
+pub fn write_for<const OPS: u64>(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
     let len = payload_len(record);
-    if len > u16::MAX as usize || !valid(record) {
+    if len > u16::MAX as usize || !valid_for::<OPS>(record) {
         return None;
     }
     let total = HEADER + len;
@@ -3379,6 +3502,17 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
                 p[c..c + 4].copy_from_slice(&colours[i]);
             }
         }
+        Record::BorderSides(b) if !refused::<OPS>(KIND_BORDER_SIDES) => {
+            put_flagged(head, KIND_BORDER_SIDES, b.current, b.paint, len);
+            put_rect(p, off::RECT, &b.rect);
+            put_radii(p, off::RADII, &b.radii);
+            for i in 0..4 {
+                le::put_u32(p, off::BORDER_WIDTHS + 4 * i, b.widths[i] as u32);
+                let c = off::BORDER_COLOURS + 4 * i;
+                p[c..c + 4].copy_from_slice(&b.colours[i]);
+            }
+            p[off::BORDER_CORNERS..off::BORDER_CORNERS + 4].copy_from_slice(&b.corners);
+        }
         Record::Pixmap {
             id,
             filter,
@@ -3492,7 +3626,7 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
             put_colour(p, off::SHADOW_COLOUR, colour);
             p[off::SHADOW_INSET] = u8::from(*inset);
         }
-        Record::FillArcBand(b) => {
+        Record::FillArcBand(b) if !refused::<OPS>(KIND_FILL_ARC_BAND) => {
             put_flagged(head, KIND_FILL_ARC_BAND, b.current, b.paint, len);
             for (at, pair) in [
                 (off::ARC_CENTRE, b.centre),
@@ -3506,10 +3640,12 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
             }
             put_colour(p, off::ARC_COLOUR, &b.colour);
         }
-        Record::Filter(program) => {
+        Record::Filter(program) if !refused::<OPS>(KIND_FILTER) => {
             put_header(head, KIND_FILTER, len);
             p.copy_from_slice(program.bytes());
         }
+        // Refused by `valid_for` above.
+        Record::BorderSides(_) | Record::FillArcBand(_) | Record::Filter(_) => return None,
     }
     Some(total)
 }
@@ -3790,8 +3926,12 @@ enum Position {
 /// consumer admits every parsed record through one of these, built over a
 /// resource table and a paint-state stack it owns; after a fault only a
 /// STREAM is admitted.
+///
+/// `OPS` bounds the ops it admits at compile time (`with_ops`): an op
+/// outside it is refused whatever `Limits::ops` says, and the code that
+/// checks the op's records is left out.
 #[derive(Debug)]
-pub struct Sequence<'t> {
+pub struct Sequence<'t, const OPS: u64 = OPS_ALL> {
     limits: Limits,
     resources: &'t mut [Resource],
     stack: &'t mut [Saved],
@@ -3867,7 +4007,20 @@ impl<'t> Sequence<'t> {
     /// Rules for a consumer with `limits`, over its resource table and
     /// paint-state stack. `limits.max_resources` and `limits.max_depth` are
     /// lowered to what the two slices hold.
-    pub fn new(mut limits: Limits, resources: &'t mut [Resource], stack: &'t mut [Saved]) -> Self {
+    pub fn new(limits: Limits, resources: &'t mut [Resource], stack: &'t mut [Saved]) -> Self {
+        Self::with_ops(limits, resources, stack)
+    }
+}
+
+impl<'t, const OPS: u64> Sequence<'t, OPS> {
+    /// [`Sequence::new`] for a consumer that admits no ops past `OPS`;
+    /// `limits.ops` is lowered to them.
+    pub fn with_ops(
+        mut limits: Limits,
+        resources: &'t mut [Resource],
+        stack: &'t mut [Saved],
+    ) -> Self {
+        limits.ops &= OPS;
         limits.max_resources = limits
             .max_resources
             .min(resources.len().min(u16::MAX as usize) as u16);
@@ -4136,8 +4289,9 @@ impl<'t> Sequence<'t> {
         self.filtering = false;
     }
 
+    #[inline(always)]
     fn op(&self, bit: u64) -> Result<(), Fault> {
-        if self.limits.ops & bit == 0 {
+        if OPS & bit == 0 || self.limits.ops & bit == 0 {
             return Err(Fault::NotAdmitted);
         }
         Ok(())
@@ -4755,6 +4909,13 @@ impl<'t> Sequence<'t> {
                 self.axis_aligned()?;
                 self.source(*current, *paint, &Transform::IDENTITY)?;
                 self.placed(rect)?;
+            }
+            Record::BorderSides(b) => {
+                self.drawing(consumed)?;
+                self.op(OP_BORDER_SIDES)?;
+                self.axis_aligned()?;
+                self.source(b.current, b.paint, &Transform::IDENTITY)?;
+                self.placed(&b.rect)?;
             }
             Record::Pixmap {
                 id,

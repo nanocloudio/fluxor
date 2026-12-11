@@ -185,7 +185,10 @@ colours are sRGB `[r][g][b][a]`, not premultiplied.
   is a stream fault: the consumer discards the frame in progress, keeps
   its last committed output, logs the fault and its offset, and skips to
   the next `STREAM`. `video_draw::Sequence` holds the rules, so every
-  consumer refuses the same streams.
+  consumer refuses the same streams. A consumer whose ops are a constant
+  builds it with `Sequence::with_ops` and parses with `parse_for`, so an
+  op it never draws is refused the same way and the code that checks
+  that op's records is left out of the module.
 
 The reference rasteriser is library code (`fluxor_sdk::video::raster`):
 integer arithmetic of stated width and no floating point, so one stream

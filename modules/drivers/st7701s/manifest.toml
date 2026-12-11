@@ -157,7 +157,7 @@ asset = true
 # = 7,680. At the defaults 30,720 + 7,680 + 7,680 = 46,080.
 [[variant]]
 name = "panel"
-features = ["transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "palette", "filter_area"]
+features = ["transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "border_sides", "palette", "filter_area"]
 default = true
 
 [[variant]]
@@ -169,7 +169,7 @@ gradient_stops = 0
 
 [[variant]]
 name = "full"
-features = ["transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "palette", "filter_area", "layer", "mask", "clip_path", "filter"]
+features = ["transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "border_sides", "palette", "filter_area", "layer", "mask", "clip_path", "filter"]
 [variant.capacities]
 heap_per_param = { params = [
     { tag = 32, default = 1, bytes_each = 30720 },
@@ -178,7 +178,7 @@ heap_per_param = { params = [
     { tag = 38, default = 0, bytes_each = 1 },
 ] }
 [variant.ports.draw.facts]
-ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "layer", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "clip_path", "dash", "shadow", "arc_band", "mask", "palette", "filter_area", "filter"]
+ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "layer", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "clip_path", "dash", "shadow", "arc_band", "border_sides", "mask", "palette", "filter_area", "filter"]
 layer_depth = { param = "layer_depth" }
 mask_depth = { param = "mask_depth" }
 clip_paths = { param = "clip_paths" }
@@ -194,7 +194,7 @@ required = false
 # when the picture changes, not once a refresh.
 rate_class_default = "transaction"
 [ports.facts]
-ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "palette", "filter_area"]
+ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "border_sides", "palette", "filter_area"]
 gradient_stops = 16
 pixmap_formats = ["rgba8", "rgb565"]
 glyph_formats = ["a1", "a8", "picture", "rgba8"]

@@ -17,7 +17,9 @@
 # `rgba8` through the core too, its text-colour layers in `current_color`
 # and in palette `palette`; `palettes` appends palettes derived from the
 # font's (`light; 3:0=#ff0000`). `variations` bakes a variable font at an
-# instance (`wght=700,wdth=87.5`), its default one without it.
+# instance (`wght=700,wdth=87.5`), its default one without it. `embolden`
+# grows every outline by ppem / embolden pixels, right and up, and every
+# advance by as much (0 grows none).
 #
 #   assets:
 #     - name: page.txt
@@ -92,6 +94,11 @@ params:
   variations:
     type: string
     default: ""
+  embolden:
+    type: integer
+    default: 0
+    min: 0
+    max: 65535
 
 exports:
   output: font_bake.output
@@ -116,3 +123,4 @@ modules:
     layer_depth: ${param:layer_depth}
     clip_paths: ${param:clip_paths}
     variations: ${param:variations}
+    embolden: ${param:embolden}

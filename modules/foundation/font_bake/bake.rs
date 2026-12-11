@@ -38,7 +38,7 @@ use super::gp;
 use super::options::{self, in_ranges};
 use super::picture::{self, Drawing, Limits, PathSink};
 use super::png;
-use super::raster::{ceil, floor, Bounds, Raster};
+use super::raster::{ceil, floor, Bold, Bounds, Node, Raster};
 use super::ttf::{self, be16, be32, bei16, Font, FontError, Point, Sink, IDENTITY};
 use super::var;
 
@@ -104,6 +104,12 @@ pub struct Options<'a> {
     /// The `variations` param: the instance a variable font is drawn at
     /// (`var::Instance::new`); empty is the default instance.
     pub variations: &'a [u8],
+    /// The `embolden` param: every outline drawn is grown by
+    /// `units_per_em / embolden` font units (`raster::Bold`), `ppem /
+    /// embolden` pixels at each strike, and every advance by that, rounded
+    /// to a whole font unit; 0 grows none. Colour bitmaps are not grown,
+    /// nor the advances of a pack made of them.
+    pub embolden: u16,
 }
 
 /// Working memory the caller provides.
@@ -112,6 +118,9 @@ pub struct Scratch<'a> {
     pub set: &'a mut [u8],
     /// One contour's points.
     pub points: &'a mut [Point],
+    /// One glyph's whole outline twice over, while it is grown
+    /// (`raster::Bold`); empty when `Options::embolden` is 0.
+    pub bold: &'a mut [Node],
     /// Rasterising accumulation; the largest glyph bitmap plus a row.
     pub acc: &'a mut [f32],
     /// The core rasteriser's cells under `RASTER_CORE` (the largest glyph
@@ -1236,6 +1245,7 @@ fn write_colr_strike(
 /// What a strike through the core rasteriser is made with.
 struct CoreWork<'s> {
     points: &'s mut [Point],
+    bold: Bold<'s>,
     cells: &'s mut [i32],
     path: &'s mut [u8],
 }
@@ -1283,7 +1293,8 @@ fn write_core_strike(
         let mut path = Out::new(core.path);
         let header = path.reserve(vpath::HEADER);
         let mut sink = PathSink::new(Some(&mut path), &IDENTITY);
-        font.outline(g, core.points, &mut sink)?;
+        core.bold
+            .outline(font, g, core.points, &IDENTITY, &mut sink)?;
         sink.close();
         let (commands, bad) = (sink.commands, sink.bad);
         sink.finish(header);
@@ -1392,14 +1403,14 @@ fn write_strike(
     if o.raster == RASTER_CORE {
         return write_core_strike(font, o, ppem, set, core, entries, out);
     }
-    let points = &mut *core.points;
+    let (points, bold) = (&mut *core.points, &mut core.bold);
     let mut k = 0;
     for g in 0..set.glyphs {
         if !set.has(g) {
             continue;
         }
         let mut b = Bounds::new();
-        font.outline(g, points, &mut b)?;
+        bold.outline(font, g, points, &IDENTITY, &mut b)?;
         let e = entries + k * gp::STRIKE_ENTRY;
         k += 1;
         out.put_u32(e + 8, (out.len - bits0) as u32);
@@ -1419,7 +1430,7 @@ fn write_strike(
             return Err(BakeError::GlyphTooLarge { glyph: g, ppem });
         }
         let mut r = Raster::new(acc, w, h, scale, left, top);
-        font.outline(g, points, &mut r)?;
+        bold.outline(font, g, points, &IDENTITY, &mut r)?;
         let size = gp::row_bytes(o.format, w as u16) * h;
         let at = out.reserve(size);
         if out.full {
@@ -1492,6 +1503,14 @@ pub fn bake(
     } else {
         None
     };
+    // Emboldening grows every outline drawn, the same in font units at
+    // every strike; a pack of colour bitmaps draws none.
+    let strength = if o.embolden > 0 && bitmaps.is_none() {
+        f32::from(font.units_per_em) / f32::from(o.embolden)
+    } else {
+        0.0
+    };
+    let wider = floor(strength + 0.5) as u16;
     scratch.set[..words].fill(0);
     let mut set = GlyphSet {
         bits: &mut scratch.set[..words],
@@ -1591,6 +1610,10 @@ pub fn bake(
             scratch.points,
             scratch.map,
             &mut scratch.refused,
+            &mut Bold {
+                strength,
+                nodes: &mut *scratch.bold,
+            },
             o.limits,
             o.palettes,
             &mut out,
@@ -1609,6 +1632,10 @@ pub fn bake(
                 scratch.points,
                 scratch.map,
                 &mut scratch.refused,
+                &mut Bold {
+                    strength,
+                    nodes: &mut *scratch.bold,
+                },
                 Limits::MAX,
                 o.palettes,
                 &mut p,
@@ -1660,6 +1687,10 @@ pub fn bake(
     };
     let mut core = CoreWork {
         points: &mut *scratch.points,
+        bold: Bold {
+            strength,
+            nodes: &mut *scratch.bold,
+        },
         cells,
         path: &mut *scratch.path,
     };
@@ -1678,7 +1709,7 @@ pub fn bake(
             gp::TAG_METRICS => out.bytes(&metrics(&font).to_bytes()),
             gp::TAG_HMTX => {
                 for g in 0..font.glyphs {
-                    out.u16(font.advance(g));
+                    out.u16(font.advance(g).saturating_add(wider));
                 }
             }
             gp::TAG_SOURCE_DIGEST => out.bytes(digest),

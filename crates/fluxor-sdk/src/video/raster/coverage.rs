@@ -524,13 +524,16 @@ impl Shape {
         let y0 = i64::from(rect.y) + i64::from(ty);
         let x1 = x0 + i64::from(rect.w.max(0));
         let y1 = y0 + i64::from(rect.h.max(0));
-        let grown = radii.0.map(|r| {
+        let grow = |r: [i32; 2]| {
             if r[0] <= 0 || r[1] <= 0 {
                 [0, 0]
             } else {
-                r.map(|v| clamp_fx((i64::from(v) + by).max(0)))
+                let one = |v: i32| clamp_fx((i64::from(v) + by).max(0));
+                [one(r[0]), one(r[1])]
             }
-        });
+        };
+        let r = &radii.0;
+        let grown = [grow(r[0]), grow(r[1]), grow(r[2]), grow(r[3])];
         Shape::edges(x0 - by, y0 - by, x1 + by, y1 + by).with_radii(&Radii(grown))
     }
 
@@ -584,7 +587,8 @@ impl Shape {
     /// reduced by the insets beside it; a corner an inset reaches is
     /// square. Insets that cross leave an empty shape.
     pub fn inset(&self, insets: &[i32; 4]) -> Shape {
-        let [top, right, bottom, left] = insets.map(|v| i64::from(v.max(0)));
+        let inset = |i: usize| i64::from(insets[i].max(0));
+        let (top, right, bottom, left) = (inset(0), inset(1), inset(2), inset(3));
         let x0 = (i64::from(self.x0) + left).min(i64::from(self.x1));
         let y0 = (i64::from(self.y0) + top).min(i64::from(self.y1));
         let x1 = (i64::from(self.x1) - right).max(x0);
@@ -743,7 +747,8 @@ const ARC_UNIT: i64 = 1 << 14;
 /// 1/2)`, `|d|` rounded down.
 fn arc_unit(d: [i64; 2]) -> [i64; 2] {
     let len = i64::from(isqrt((d[0] * d[0] + d[1] * d[1]) as u64)).max(1);
-    d.map(|v| (2 * v * ARC_UNIT + len).div_by(2 * len))
+    let unit = |v: i64| (2 * v * ARC_UNIT + len).div_by(2 * len);
+    [unit(d[0]), unit(d[1])]
 }
 
 impl ArcBand {

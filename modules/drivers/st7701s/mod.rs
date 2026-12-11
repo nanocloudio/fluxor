@@ -53,7 +53,7 @@
 //!
 //! Each Amendment C operation is a feature of its own (`transform`,
 //! `alpha`, `gradient_linear`, `gradient_radial`, `gradient_sweep`,
-//! `pattern`, `dash`, `shadow`, `arc_band`, `palette`, `filter_area`, `layer`, `mask`,
+//! `pattern`, `dash`, `shadow`, `arc_band`, `border_sides`, `palette`, `filter_area`, `layer`, `mask`,
 //! `clip_path`, `filter`), and the painter is built for exactly the
 //! operations the build's features name (`Painter<OPS>`): a build carries
 //! no code for an operation it does not admit. Three builds
@@ -207,6 +207,7 @@ const OPS_FEATURES: u64 = op_if(cfg!(feature = "transform"), vd::OP_TRANSFORM)
     | op_if(cfg!(feature = "dash"), vd::OP_DASH)
     | op_if(cfg!(feature = "shadow"), vd::OP_SHADOW)
     | op_if(cfg!(feature = "arc_band"), vd::OP_ARC_BAND)
+    | op_if(cfg!(feature = "border_sides"), vd::OP_BORDER_SIDES)
     | op_if(cfg!(feature = "palette"), vd::OP_PALETTE)
     | op_if(cfg!(feature = "filter_area"), vd::OP_FILTER_AREA)
     | op_if(cfg!(feature = "layer"), vd::OP_LAYER)
@@ -427,7 +428,7 @@ pub struct State {
     stack: [raster::Saved; STACK_LEVELS],
     clips: [Shape; MAX_DEPTH],
     paints: [u8; PAINT_BYTES],
-    ingest: Option<Ingest<'static>>,
+    ingest: Option<Ingest<'static, OPS>>,
     painter: Option<Painter<'static, OPS>>,
     surface: Option<Input>,
     own_frame: [u8; OWN_FRAME_BYTES],
@@ -1508,7 +1509,7 @@ pub unsafe extern "C" fn module_new(
     // SAFETY: each slice is a distinct part of this instance's state or
     // heap block, both of which live, unmoved, as long as the instance; the
     // state was zeroed above, and each table is filled before it is read.
-    let sequence = vd::Sequence::new(limits, &mut (*me).resources, &mut (*me).saves);
+    let sequence = vd::Sequence::with_ops(limits, &mut (*me).resources, &mut (*me).saves);
     let store = Store::new(
         &mut (*me).store_slots,
         core::slice::from_raw_parts_mut(arena, parts[3]),

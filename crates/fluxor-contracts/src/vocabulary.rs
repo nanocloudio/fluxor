@@ -739,6 +739,7 @@ pub const DRAW_OPS: &[&str] = &[
     "filter_area",
     "arc_band",
     "filter",
+    "border_sides",
 ];
 
 /// The ops a consumer's `ops` must hold alongside another: `(op, needs)`.

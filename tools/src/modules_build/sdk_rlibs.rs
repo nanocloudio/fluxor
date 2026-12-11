@@ -34,8 +34,8 @@ use fluxor_abi::wire::le;
 use sha2::{Digest, Sha256};
 
 use super::{
-    cfg_abi_args, relocation_refusals, relocation_refusals_in, run_step, AbiSpec, PIC_LLVM_ARGS,
-    PIC_RELOCATION_MODEL,
+    cfg_abi_args, pic_relocation_model, relocation_refusals, relocation_refusals_in, run_step,
+    AbiSpec, PIC_LLVM_ARGS,
 };
 use crate::error::{Error, Result};
 
@@ -265,7 +265,10 @@ fn rlib_flags(spec: &AbiSpec, strict: bool) -> Vec<String> {
     if pic {
         f.extend([
             "-C".into(),
-            format!("relocation-model={PIC_RELOCATION_MODEL}"),
+            format!(
+                "relocation-model={}",
+                pic_relocation_model(spec.module_target)
+            ),
         ]);
         f.extend(PIC_LLVM_ARGS.iter().map(|s| (*s).to_string()));
     }

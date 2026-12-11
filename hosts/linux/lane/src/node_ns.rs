@@ -308,7 +308,13 @@ fn read_byte(fd: &OwnedFd) -> Option<u8> {
 /// The holder: a user namespace, its maps (written by the parent once it
 /// says so), then a mount and a network namespace owned by it; then sleep
 /// until the parent ends. Never returns. Async-signal-safe.
+///
+/// It is forked, not executed, and lives as long as the parent, so it
+/// first closes every descriptor it inherited but its two pipe ends: a copy
+/// it kept of a lane's provider end would hold that lane open after its
+/// provider had gone.
 unsafe fn holder(up: RawFd, go: RawFd) -> ! {
+    close_all_but(up.min(go), up.max(go));
     let say = |b: u8| {
         libc::write(up, [b].as_ptr().cast(), 1);
     };
@@ -341,6 +347,39 @@ unsafe fn holder(up: RawFd, go: RawFd) -> ! {
     loop {
         libc::pause();
     }
+}
+
+/// Close every descriptor from 3 up but `low` and `high` (`low < high`).
+/// Async-signal-safe.
+unsafe fn close_all_but(low: RawFd, high: RawFd) {
+    let close = |from: RawFd, to: RawFd| {
+        if from > to {
+            return;
+        }
+        if libc::syscall(
+            libc::SYS_close_range,
+            from as libc::c_uint,
+            to as libc::c_uint,
+            0 as libc::c_uint,
+        ) == 0
+        {
+            return;
+        }
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
+            return;
+        }
+        let top = lim.rlim_cur.min(libc::c_int::MAX as libc::rlim_t) as RawFd;
+        for fd in from..=to.min(top - 1) {
+            libc::close(fd);
+        }
+    };
+    close(3, low - 1);
+    close(low + 1, high - 1);
+    close(high + 1, libc::c_int::MAX);
 }
 
 fn fluxor_errno() -> i32 {
@@ -390,5 +429,28 @@ mod tests {
         drop(ns);
         // SAFETY: integer arguments.
         assert_ne!(unsafe { libc::kill(holder, 0) }, 0, "the holder ended");
+    }
+    /// The holder keeps none of the descriptors it was forked with: a lane's
+    /// provider end open when the node namespace was made is not held open
+    /// by it, so the lane still sees the provider go.
+    #[test]
+    fn the_holder_keeps_no_descriptor_of_the_process() {
+        let Ok(plan) = plan() else {
+            crate::warn!("skipped: {}", plan().unwrap_err());
+            return;
+        };
+        let (open, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let ns = NodeNamespace::create(plan).expect("the node namespace");
+        let mut held: Vec<i32> = std::fs::read_dir(format!("/proc/{}/fd", ns.holder))
+            .expect("the holder's descriptors")
+            .map(|e| e.unwrap().file_name().to_string_lossy().parse().unwrap())
+            .collect();
+        held.sort_unstable();
+        assert!(held.iter().all(|&fd| fd < 3), "{held:?}");
+        // The peer sees the end of file once this process lets go.
+        drop(open);
+        let mut b = [0u8; 1];
+        use std::io::Read;
+        assert_eq!((&peer).read(&mut b).unwrap(), 0);
     }
 }

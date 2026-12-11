@@ -6,8 +6,10 @@
 //! coverage, clamped to one. Quadratic and cubic curves are flattened first,
 //! by uniform subdivision fine enough to keep every chord within 1/50 pixel
 //! of its curve, well under a pixel's coverage step.
+//!
+//! `Bold` grows an outline before it is drawn, for an emboldened bake.
 
-use super::ttf::Sink;
+use super::ttf::{Font, FontError, Point, Sink, Transform};
 
 pub fn floor(v: f32) -> f32 {
     let t = v as i32 as f32;
@@ -337,5 +339,245 @@ impl Sink for Raster<'_> {
             self.line(self.cur, self.start);
         }
         self.cur = self.start;
+    }
+}
+
+/// A point of an outline held whole to be grown: x, y, and its role
+/// (`N_MOVE`, `N_ON`, `N_OFF`).
+pub type Node = (f32, f32, u8);
+
+/// A contour's first point.
+pub const N_MOVE: u8 = 0;
+/// A point on the curve.
+pub const N_ON: u8 = 1;
+/// A control point: one between two points on the curve is a quadratic's,
+/// two a cubic's.
+pub const N_OFF: u8 = 2;
+
+/// Emboldening: every outline grown by `strength` (in the units of the
+/// outline after its transform) in x and in y before it is drawn.
+///
+/// Each edge of a contour's control polygon moves outward by half the
+/// strength along its normal; each point moves along the bisector of the
+/// normals of its two edges, as far as keeps both edges at that offset
+/// (half the strength over the cosine of half the angle between the
+/// normals), but never further than the whole strength, so a corner
+/// sharper than 60 degrees is blunted rather than spiking out. The whole
+/// outline then moves right and up by half the strength: its left and
+/// bottom edges stay where they were and the growth goes right and up.
+/// Outward is the side the glyph does not fill, read from the outline's
+/// winding (the sign of its area, every contour together): counter-clockwise
+/// (`CFF `) fills on the left, clockwise (`glyf`) on the right, so an
+/// outer contour grows and a counter shrinks. An outline of no area only
+/// moves.
+///
+/// `nodes` holds the outline while it is grown: its first half the
+/// points, its second half their shifts. A strength of 0 draws the outline
+/// as it is.
+pub struct Bold<'b> {
+    pub strength: f32,
+    pub nodes: &'b mut [Node],
+}
+
+impl Bold<'_> {
+    /// Whether outlines are grown.
+    pub fn on(&self) -> bool {
+        self.strength > 0.0
+    }
+
+    /// Draw `glyph`'s outline through `m` into `sink`, grown when `on`;
+    /// when not, the outline goes to `sink` as the font gives it and `m`
+    /// is not read. An outline past `nodes` is `FontError::Points`.
+    pub fn outline<S: Sink>(
+        &mut self,
+        font: &Font,
+        glyph: u16,
+        points: &mut [Point],
+        m: &Transform,
+        sink: &mut S,
+    ) -> Result<(), FontError> {
+        if !self.on() {
+            return font.outline(glyph, points, sink);
+        }
+        let half = self.nodes.len() / 2;
+        let (held, shifts) = self.nodes.split_at_mut(half);
+        let mut hold = Hold {
+            nodes: held,
+            n: 0,
+            m: *m,
+            over: false,
+        };
+        font.outline(glyph, points, &mut hold)?;
+        if hold.over {
+            return Err(FontError::Points { glyph });
+        }
+        let n = hold.n;
+        let nodes = &mut held[..n];
+        grow(nodes, &mut shifts[..n], self.strength);
+        emit_nodes(nodes, sink);
+        Ok(())
+    }
+}
+
+/// An outline held as nodes, through a transform.
+struct Hold<'b> {
+    nodes: &'b mut [Node],
+    n: usize,
+    m: Transform,
+    over: bool,
+}
+
+impl Hold<'_> {
+    fn push(&mut self, x: f32, y: f32, role: u8) {
+        let (x, y) = self.m.apply(x, y);
+        match self.nodes.get_mut(self.n) {
+            Some(slot) => {
+                *slot = (x, y, role);
+                self.n += 1;
+            }
+            None => self.over = true,
+        }
+    }
+}
+
+impl Sink for Hold<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.push(x, y, N_MOVE);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.push(x, y, N_ON);
+    }
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.push(cx, cy, N_OFF);
+        self.push(x, y, N_ON);
+    }
+    fn cubic_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        self.push(c1x, c1y, N_OFF);
+        self.push(c2x, c2y, N_OFF);
+        self.push(x, y, N_ON);
+    }
+    fn close(&mut self) {}
+}
+
+/// The contour starting at `a`: its end, past its last node, and how many
+/// of its nodes are distinct points of its polygon (a last point on the
+/// curve back at the first is the closing edge, left out).
+fn contour(nodes: &[Node], a: usize) -> (usize, usize) {
+    let mut b = a + 1;
+    while b < nodes.len() && nodes[b].2 != N_MOVE {
+        b += 1;
+    }
+    let mut len = b - a;
+    let (first, last) = (nodes[a], nodes[b - 1]);
+    if len > 1 && last.2 == N_ON && last.0 == first.0 && last.1 == first.1 {
+        len -= 1;
+    }
+    (b, len)
+}
+
+/// `(x, y)` scaled to length one; `None` for a zero vector.
+fn unit(x: f32, y: f32) -> Option<(f32, f32)> {
+    let l = sqrt(x * x + y * y);
+    (l > 0.0).then(|| (x / l, y / l))
+}
+
+/// Grow `nodes` by `strength` (`Bold`), using `shifts` (as many) to hold
+/// each point's move until every one is known.
+fn grow(nodes: &mut [Node], shifts: &mut [Node], strength: f32) {
+    let half = strength * 0.5;
+    // The winding: twice the outline's signed area, positive
+    // counter-clockwise.
+    let mut area = 0.0;
+    let mut a = 0;
+    while a < nodes.len() {
+        let (b, len) = contour(nodes, a);
+        for i in 0..len {
+            let p = nodes[a + i];
+            let q = nodes[a + (i + 1) % len];
+            area += p.0 * q.1 - q.0 * p.1;
+        }
+        a = b;
+    }
+    // The outward normal of a direction (dx, dy).
+    let ccw = area > 0.0;
+    let outward = |d: (f32, f32)| if ccw { (d.1, -d.0) } else { (-d.1, d.0) };
+    let mut a = 0;
+    while a < nodes.len() {
+        let (b, len) = contour(nodes, a);
+        for i in 0..len {
+            let p = nodes[a + i];
+            shifts[a + i] = (half, half, 0);
+            if area == 0.0 {
+                continue;
+            }
+            // The nearest distinct points before and after.
+            let distinct = |step: usize| {
+                (1..len)
+                    .map(|k| nodes[a + (i + k * step) % len])
+                    .find(|q| q.0 != p.0 || q.1 != p.1)
+            };
+            let (Some(prev), Some(next)) = (distinct(len - 1), distinct(1)) else {
+                continue;
+            };
+            let (Some(d_in), Some(d_out)) = (
+                unit(p.0 - prev.0, p.1 - prev.1),
+                unit(next.0 - p.0, next.1 - p.1),
+            ) else {
+                continue;
+            };
+            let (n_in, n_out) = (outward(d_in), outward(d_out));
+            let (bx, by) = (n_in.0 + n_out.0, n_in.1 + n_out.1);
+            // Along the bisector, half the strength over the cosine of half
+            // the angle between the normals (|bisector| / 2), at most the
+            // whole strength; where the contour turns back on itself, the
+            // whole strength along the way it came.
+            let (dir, len_shift) = match unit(bx, by) {
+                Some(dir) => {
+                    let lb = sqrt(bx * bx + by * by);
+                    (dir, (2.0 * half / lb).min(strength))
+                }
+                None => (d_in, strength),
+            };
+            shifts[a + i] = (half + dir.0 * len_shift, half + dir.1 * len_shift, 0);
+        }
+        // The closing point left out moves with the first.
+        let first = shifts[a];
+        for s in &mut shifts[a + len..b] {
+            *s = first;
+        }
+        a = b;
+    }
+    for (p, s) in nodes.iter_mut().zip(shifts.iter()) {
+        p.0 += s.0;
+        p.1 += s.1;
+    }
+}
+
+/// Draw `nodes` into `sink`, contour by contour, each closed.
+fn emit_nodes<S: Sink>(nodes: &[Node], sink: &mut S) {
+    let mut a = 0;
+    while a < nodes.len() {
+        let (b, len) = contour(nodes, a);
+        let end = a + len;
+        let at = |k: usize| if k >= end { nodes[a] } else { nodes[k] };
+        sink.move_to(nodes[a].0, nodes[a].1);
+        let mut j = a + 1;
+        while j < end {
+            let p = nodes[j];
+            if p.2 != N_OFF {
+                sink.line_to(p.0, p.1);
+                j += 1;
+            } else if at(j + 1).2 != N_OFF {
+                let q = at(j + 1);
+                sink.quad_to(p.0, p.1, q.0, q.1);
+                j += 2;
+            } else {
+                let (c2, q) = (at(j + 1), at(j + 2));
+                sink.cubic_to(p.0, p.1, c2.0, c2.1, q.0, q.1);
+                j += 3;
+            }
+        }
+        sink.close();
+        a = b;
     }
 }

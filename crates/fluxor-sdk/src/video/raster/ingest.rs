@@ -10,12 +10,12 @@ use super::source::Resources;
 use fluxor_abi::contracts::picture_pack::{self as pp, MODE_STROKE};
 use fluxor_abi::contracts::video_draw::path::Path;
 use fluxor_abi::contracts::video_draw::{
-    compose, parse, picture_transform, resync, Admitted, Fault, Glyphs, Parse, Record, Sequence,
-    Transform, HEADER, RES_PATH, RES_PATH_PACK,
+    compose, parse_for, picture_transform, resync, Admitted, Fault, Glyphs, Parse, Record,
+    Sequence, Transform, HEADER, OPS_ALL, RES_PATH, RES_PATH_PACK,
 };
 
 /// Whether live resource `id` of `sequence` is a path or a path pack.
-fn is_path(sequence: &Sequence<'_>, id: u16) -> bool {
+fn is_path<const OPS: u64>(sequence: &Sequence<'_, OPS>, id: u16) -> bool {
     sequence
         .resource(id)
         .is_some_and(|r| r.kind() == RES_PATH || r.kind() == RES_PATH_PACK)
@@ -23,15 +23,15 @@ fn is_path(sequence: &Sequence<'_>, id: u16) -> bool {
 
 /// Whether live resource `id` of `sequence` is drawn through a picture
 /// pack: a picture pack, or a glyph pack of format `picture`.
-fn is_picture(sequence: &Sequence<'_>, id: u16) -> bool {
+fn is_picture<const OPS: u64>(sequence: &Sequence<'_, OPS>, id: u16) -> bool {
     sequence.resource(id).is_some_and(|r| r.is_pictures())
 }
 
 /// The "on" runs a dashed stroke of `path` cuts, by `pattern`, through
 /// `transform` composed onto the sequence's matrix: `path::dash::count`,
 /// stopping past the consumer's `path_edges`.
-fn dashes(
-    sequence: &Sequence<'_>,
+fn dashes<const OPS: u64>(
+    sequence: &Sequence<'_, OPS>,
     path: &Path<'_>,
     transform: &Transform,
     pattern: Pattern<'_>,
@@ -47,8 +47,8 @@ fn dashes(
 /// Answer `Sequence::dashed` for every dashed stroke layer of `picture`
 /// drawn through `transform`: each is a STROKE_PATH_DASHED of its own,
 /// held to `path_edges`.
-fn picture_dashes(
-    sequence: &mut Sequence<'_>,
+fn picture_dashes<const OPS: u64>(
+    sequence: &mut Sequence<'_, OPS>,
     pack: &pp::Pack<'_>,
     picture: &pp::Entry<'_>,
     transform: &Transform,
@@ -69,8 +69,8 @@ fn picture_dashes(
 
 /// The dashed layers of a run of picture glyphs, each glyph's at its
 /// origin as the painter draws it.
-fn glyph_dashes(
-    sequence: &mut Sequence<'_>,
+fn glyph_dashes<const OPS: u64>(
+    sequence: &mut Sequence<'_, OPS>,
     store: &Store<'_>,
     run: &Glyphs<'_>,
 ) -> Result<(), Fault> {
@@ -122,9 +122,10 @@ pub enum Event {
 /// A draw stream's reader. It keeps a carry buffer, admits every record
 /// through `Sequence`, files resource bytes in a `Store`, and retains two
 /// frames of records: the one being presented, with the index of its
-/// records' rows, and the one arriving.
-pub struct Ingest<'m> {
-    sequence: Sequence<'m>,
+/// records' rows, and the one arriving. `OPS` is its sequence's: built
+/// over `Sequence::with_ops`, it parses with `parse_for` too.
+pub struct Ingest<'m, const OPS: u64 = OPS_ALL> {
+    sequence: Sequence<'m, OPS>,
     store: Store<'m>,
     carry: &'m mut [u8],
     head: usize,
@@ -144,8 +145,8 @@ pub struct Ingest<'m> {
 
 /// File one admitted record: resource bytes into `store`, frame records
 /// (`raw`, the record as it arrived) onto the end of `staging`.
-fn file(
-    sequence: &mut Sequence<'_>,
+fn file<const OPS: u64>(
+    sequence: &mut Sequence<'_, OPS>,
     store: &mut Store<'_>,
     staging: &mut [u8],
     staged: &mut usize,
@@ -245,13 +246,13 @@ fn file(
     Ok(admitted)
 }
 
-impl<'m> Ingest<'m> {
+impl<'m, const OPS: u64> Ingest<'m, OPS> {
     /// A reader over `sequence` and `store`, with a carry buffer (as large
     /// as the largest record the consumer takes), two frame buffers (each
     /// the `frame_bytes` the sequence's limits state) and the index the
     /// retained frame's records are filed in.
     pub fn new(
-        sequence: Sequence<'m>,
+        sequence: Sequence<'m, OPS>,
         store: Store<'m>,
         carry: &'m mut [u8],
         frames: [&'m mut [u8]; 2],
@@ -328,7 +329,7 @@ impl<'m> Ingest<'m> {
             }
             let at = self.offset;
             let buffered = &self.carry[self.head..self.tail];
-            let (record, consumed) = match parse(buffered, self.carry.len()) {
+            let (record, consumed) = match parse_for::<OPS>(buffered, self.carry.len()) {
                 Parse::NeedMore => return Event::NeedMore,
                 Parse::Fault(fault) => return self.fault(fault, at),
                 Parse::Record { record, consumed } => (record, consumed),
@@ -399,7 +400,7 @@ impl<'m> Ingest<'m> {
     /// Make the committed frame the retained one, index its records
     /// (`painter` walks them once), and release the resources the stream
     /// dropped that it does not draw with. Whether a frame was waiting.
-    pub fn present<const OPS: u64>(&mut self, painter: &mut Painter<'_, OPS>) -> bool {
+    pub fn present<const P: u64>(&mut self, painter: &mut Painter<'_, P>) -> bool {
         if !self.pending {
             return false;
         }
@@ -446,7 +447,7 @@ impl<'m> Ingest<'m> {
     }
 
     /// The stream rules in force.
-    pub fn sequence(&self) -> &Sequence<'m> {
+    pub fn sequence(&self) -> &Sequence<'m, OPS> {
         &self.sequence
     }
 
