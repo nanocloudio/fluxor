@@ -85,6 +85,18 @@ active_when_params = ["update_allow"]
 capability = "time.wall"
 when       = { update_durability = ["volatile", "durable"] }
 
+# `dnssec = validate` holds each signed upstream answer while its signature
+# verifies, a step's share of the deadline at a time: the held answers (one
+# on the RP2040, two on the RP2350, eight elsewhere, each the answer and
+# its signed form) and the one job that verifies them, oldest first
+# (`DNSSEC_HEAP_BYTES`, held to the type at build time). `base` is the
+# block's header, rounding and canary (`HEAP_BASE_BYTES`, the declared
+# arena). `dnssec` off takes nothing.
+[capacities]
+heap_per_param = { base = 64, params = [
+    { tag = 16, default = 0, bytes_each = { default = 47608, thumbv8m = 14584, thumbv6m = 10736 } },
+] }
+
 # `full` serves every extension. `resolver` serves neither dynamic update nor
 # DNSSEC validation and holds none of their tables — the two zone generations,
 # the zone file image, the TSIG keys and transaction cache, the trust anchors,

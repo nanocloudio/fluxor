@@ -15,15 +15,19 @@
 
 pub mod crypto {
     //! Hashes, MACs, AEADs, signatures and key agreement.
+    pub mod aead_job;
     pub mod aes_gcm;
     pub mod b64;
     pub mod chacha20;
     pub mod ed25519;
     pub mod hmac;
+    pub mod hmac_job;
     pub mod ml_dsa;
     pub mod p256;
     pub mod p256_m0;
     pub mod p384;
+    pub mod pace;
+    pub mod rfc6979;
     pub mod rsa;
     pub mod seal;
     pub mod sha1;
@@ -59,6 +63,7 @@ pub mod accessibility;
 pub mod cores {
     //! State machines more than one module runs.
     pub mod custody_wrap;
+    pub mod key_share;
     pub mod nat;
     pub mod net_tables;
     pub mod nonce_reservation;

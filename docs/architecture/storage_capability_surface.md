@@ -783,7 +783,12 @@ active_when_params = ["roots"]`), so a target without one refuses the graph.
 Without `roots` the store is an unguarded local
 store: `PRESENT` answers `UNKNOWN_OP` and an op with `handle = -1` is served
 without a grant. The chain is verified in the module, with the SDK's
-SHA-256 and Ed25519; the kernel holds no roots.
+SHA-256 and Ed25519; the kernel holds no roots. Each `PRESENT` call spends a
+provider's share of the caller's step: the store holds the presentation
+(`presents` at once) and answers `RETRY`, and the caller asks again with
+the same bytes, until the signer keys are hashed and every signature
+verified, a unit at a time. Where a core checks a chain whole, the first
+call answers.
 
 `HandleKind::Stream` is the kind issued for either `file.data` reads or
 for an `event.log` subscription (§4).

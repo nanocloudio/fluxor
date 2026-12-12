@@ -550,23 +550,32 @@ and policy, and the handshake pump verifies them one at a time from the
 held Certificate message, with the peer's CertificateVerify checked the
 same way:
 
-- an RSA exponentiation, `rsa_rows_per_step` Montgomery rows per step on
-  one job the instance owns;
-- an ECDSA verification, P-256 or P-384, `ecdh_bits_per_step` ladder bits
-  per step on the session's own ladders;
-- an Ed25519 verification (`modules/foundation/tls/ed25519_job.rs`) on the
-  session's own job: each of the two point decodes takes a setup step and
-  then its square root 32 exponent bits a step, and the joint
-  `[S]B - [k]A` walk takes `ecdh_bits_per_step` bits of both scalars a
-  step. Its verdict is `ed25519_verify`'s: S below the group order,
-  canonical on-curve encodings, small-order keys and R refused, and the
-  cofactorless equation `[S]B = R + [k]A`.
+- an RSA exponentiation on one job the instance owns, metered like the
+  others: its start, the modulus's SHA-256 name a block a unit, the
+  preparation's doublings and each Montgomery row are priced by the
+  modulus's limbs (`rsa_cost`), and `rsa_rows_per_step` caps the units a
+  step runs;
+- an ECDSA verification, P-256 or P-384, or an Ed25519 verification, on
+  the session's own metered job (`fluxor_sdk::crypto::p256`, `p384`,
+  `ed25519`): the job runs in units each priced in instructions for the
+  core, and a step runs as many as the provider's share of the kernel's
+  step deadline pays for (`crypto::pace::Meter`). That share is the whole
+  step's: the agreement, the verifications and the pool refill a step runs
+  spend from one meter in turn, and a vault call that may spend the
+  provider's share (a signature, a key's generation) is made only in a step
+  where nothing has spent from it yet. The sequence of units
+  depends only on the curve, never on the key, signature or message. Each
+  verdict is the one-shot function's: for ECDSA, r and s in [1, n) and an
+  on-curve key; for Ed25519, S below the group order, canonical on-curve
+  encodings, small-order keys and R refused, and the cofactorless equation
+  `[S]B = R + [k]A`.
 
-An ML-DSA link is verified whole when the chain is walked, as is the link
-into an anchor that shares its subject with another anchor (so the walk can
-move to the next candidate). With `ecdh_bits_per_step` at 256, its default,
-each ECDSA or Ed25519 verification runs whole in one step. One handshake
-per instance verifies at a time; the others wait their turn.
+On a host, where the kernel prices no units, a job runs whole in one step,
+unless `ecdh_bits_per_step` is below 256, its default, which paces it at
+one unit a step. An ML-DSA link is verified whole when the chain is walked,
+as is the link into an anchor that shares its subject with another anchor
+(so the walk can move to the next candidate). One handshake per instance
+verifies at a time; the others wait their turn.
 
 Every target verifies the same certificate suites — ECDSA P-256 and P-384,
 Ed25519, ML-DSA-44/65/87 and RSA PKCS#1 v1.5 under SHA-256 or SHA-384 —
@@ -578,23 +587,33 @@ signatures only; a CertificateVerify must use a scheme its key makes
 (RFC 8446 §4.4.3), so a P-256 key answers with `ecdsa_secp256r1_sha256`, an
 Ed25519 key with `ed25519`, an RSA key with RSA-PSS.
 
-A P-384 identity signs `ecdsa_secp384r1_sha384` in the module on the same
-stepped ladder; an ECDSA suite is a curve with its hash, so a P-384 key
+A P-384 identity signs `ecdsa_secp384r1_sha384` in the module on the
+step's meter (`p384::Ecdsa384SignJob`): the RFC 6979 nonce a SHA-384
+compression a unit, the comb walk in units of at most a few field
+multiplications with every outcome chosen under masks, and the two Fermat
+inversions, its bytes those of the one-shot signer; an ECDSA suite is a curve with its hash, so a P-384 key
 signing under SHA-256 is refused as a signature the key does not make, and
 a P-256 authority over a P-384 subject as a downgrade. A signature that
 does not verify fails the session with `CERT_ERR_SIGNATURE` and a log line
-naming the stage. The key exchange is stepped at the same budget: the
-P-256 and X25519 ladders advance `ecdh_bits_per_step` bits per step, and
-the P-256 result's affine conversion is a Fermat inversion folded in
-behind the ladder rather than one call. Verification inverts only public
-values and uses a binary extended Euclid for them.
+naming the stage. The key exchange is stepped too: the P-256 agreement,
+and each pool key minted in the background, is a metered job at the same
+budget as a verification, and the X25519 ladder advances
+`ecdh_bits_per_step` bits per step. A P-256 handshake that finds the
+ephemeral key pool empty waits for the background refill rather than
+minting a key in one step; `ecdh_fallback_keygen` counts those waits. A
+metered P-384 verification inverts by Fermat's little theorem, so its
+schedule stays fixed.
 
 The MCU-class targets run the embedded profile of the module: one session
 (a stream or a datagram one), no continuity shadow, and P-256 as the only key-exchange
 group offered (X25519 is offered on the aarch64 builds). What bounds a
-handshake on such a target is its ladders and walks, which is why the step
-budget is expressed in scalar bits. An RSA chain verifies faster than an
-ECDSA one on that core.
+handshake on such a target is its curve arithmetic, which is why those
+computations are metered against the kernel's step deadline. An RSA chain
+verifies faster than an ECDSA one on that core. On an Armv6-M core a
+P-384 Fermat bit costs more than a call's share of the step deadline, so
+P-384 can be neither verified nor signed there: no module the RP2040 runs
+does either (tls is not built for it, and its dns carries no DNSSEC
+verifier).
 
 ## Entropy
 
@@ -686,14 +705,14 @@ and are described at the top of `modules/foundation/ip/tcp.rs`.
 
 ### Step-split ECDH
 
-The TLS module's P-256 scalar multiplication is broken into chunks so a
-single handshake cannot block a second concurrent handshake for the full
-duration of its ladder. `crates/fluxor-sdk/src/crypto/p256.rs::ScalarMulState`
-tracks the ladder position; the handshake initialises it on first entry,
-advances `bits_per_step` ladder bits per step, and finalises once the
-ladder completes. The `tls` module exposes an
-`ecdh_bits_per_step` parameter (default 256 — full ladder in one call,
-appropriate for bcm2712; drop to 64 on slower silicon).
+The TLS module's P-256 agreement is broken into units so a single
+handshake cannot block a second concurrent handshake for the full duration
+of its ladder. `crates/fluxor-sdk/src/crypto/p256.rs::EcdhJob` holds the
+ladder position; the handshake begins it on first entry, advances it by as
+many units as the step's meter pays for, and takes the shared secret once
+the ladder completes. The X25519 ladder is stepped by the `tls` module's
+`ecdh_bits_per_step` parameter (default 256, the full ladder in one call);
+on a host, a value below 256 also paces the metered jobs at one unit a step.
 
 ### TLS-level retransmit retention
 

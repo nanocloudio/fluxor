@@ -2212,6 +2212,11 @@ pub struct DeferredLinks {
     /// walk finds here is neither verified nor recorded. Kept across
     /// `clear`.
     pub verified: VerifiedLinks,
+    /// The last link recorded must verify before a probing walk goes on
+    /// (`CERT_LINK_DUE`): the link into an anchor that shares its subject
+    /// with another, which decides whether that anchor or the next is the
+    /// candidate.
+    pub probe: bool,
 }
 
 impl DeferredLinks {
@@ -2223,6 +2228,7 @@ impl DeferredLinks {
             anchor: 0,
             generation: 0,
             verified: VerifiedLinks::empty(),
+            probe: false,
         }
     }
 
@@ -2232,6 +2238,7 @@ impl DeferredLinks {
         self.next = 0;
         self.anchor = 0;
         self.generation = 0;
+        self.probe = false;
     }
 
     pub fn pending(&self) -> bool {
@@ -2264,8 +2271,10 @@ struct LinkMode<'a> {
     /// another anchor shares this one's subject: a deferred signature is
     /// recorded against one key and verified later, so the walk could not
     /// tell the two apart and would pick one blindly. Verifying that link
-    /// now is what lets the next candidate be tried.
+    /// before the walk goes on is what lets the next candidate be tried:
+    /// now, or, under `probe`, on the caller's stepped job (`CERT_LINK_DUE`).
     defer_anchor_link: bool,
+    probe: bool,
 }
 
 impl LinkMode<'_> {
@@ -2287,9 +2296,8 @@ impl LinkMode<'_> {
                 subject.suite,
                 suite::RSA_PKCS1_SHA256 | suite::RSA_PKCS1_SHA384
             ));
-        let defer = steppable
-            && self.deferred.is_some()
-            && (issuer_source != LINK_IN_ANCHOR || self.defer_anchor_link);
+        let must_verify = issuer_source == LINK_IN_ANCHOR && !self.defer_anchor_link;
+        let defer = steppable && self.deferred.is_some() && (!must_verify || self.probe);
         // A link this slot verified before, under exactly these bytes, is
         // accepted without a second verification.
         let digest = link_digest(subject.tbs_raw, subject.signature, issuer.public_key);
@@ -2310,8 +2318,11 @@ impl LinkMode<'_> {
         // What the job does not re-derive is checked here: the key is one
         // that makes this signature, and is well formed. The signature's
         // own shape (its width, its DER) is checked when its job begins.
+        // An issuer the peer sent had its key checked when its own link
+        // was; the anchor's is checked here.
         if !suite::key_signs(issuer.key_suite, subject.suite)
-            || !key_is_valid(issuer.key_suite, issuer.public_key)
+            || (issuer_source == LINK_IN_ANCHOR
+                && !key_is_valid(issuer.key_suite, issuer.public_key))
         {
             return CERT_ERR_SIGNATURE;
         }
@@ -2344,6 +2355,7 @@ impl LinkMode<'_> {
             key_len,
         };
         d.len += 1;
+        d.probe = must_verify;
         CERT_OK
     }
 }
@@ -2407,9 +2419,21 @@ pub fn deferred_link_rsa_check(link: &DeferredLink, message: &[u8], em: &[u8]) -
     else {
         return false;
     };
+    let mut digest = [0u8; 48];
     match link.sig_suite {
-        suite::RSA_PKCS1_SHA256 => rsa_pkcs1_v15_check(RsaHash::Sha256, &sha256(tbs), em),
-        suite::RSA_PKCS1_SHA384 => rsa_pkcs1_v15_check(RsaHash::Sha384, &sha384(tbs), em),
+        suite::RSA_PKCS1_SHA256 => digest[..32].copy_from_slice(&sha256(tbs)),
+        suite::RSA_PKCS1_SHA384 => digest = sha384(tbs),
+        _ => return false,
+    }
+    deferred_link_rsa_digest_check(link, &digest, em)
+}
+
+/// As [`deferred_link_rsa_check`], given the tbsCertificate's digest (its
+/// first 32 bytes under SHA-256).
+pub fn deferred_link_rsa_digest_check(link: &DeferredLink, digest: &[u8; 48], em: &[u8]) -> bool {
+    match link.sig_suite {
+        suite::RSA_PKCS1_SHA256 => rsa_pkcs1_v15_check(RsaHash::Sha256, &digest[..32], em),
+        suite::RSA_PKCS1_SHA384 => rsa_pkcs1_v15_check(RsaHash::Sha384, &digest[..48], em),
         _ => false,
     }
 }
@@ -2451,54 +2475,234 @@ pub fn verify_chain_with(
     policy: &ChainPolicy<'_>,
     mut deferred: Option<&mut DeferredLinks>,
 ) -> u32 {
-    if let Some(d) = deferred.as_deref_mut() {
-        d.clear();
-    }
-    if policy.profile == PROFILE_NONE {
-        return CERT_ERR_NO_PROFILE;
-    }
-    if policy.profile == PROFILE_INSECURE_NO_VERIFY {
-        return CERT_OK;
-    }
-    // Only a MATCHING anchor is a candidate, and only a candidate decides
-    // the reason. An anchor the chain never reaches is skipped before
-    // anything about it is judged: were it judged, an anchor of a suite
-    // this build cannot verify would report `unsupported-suite` for every
-    // refusal of a chain that was never its to refuse, a missing EKU and a
-    // wrong name included. With no candidate at all the reason is
-    // `unknown-ca`.
-    let mut reason = CERT_ERR_NO_ANCHOR;
-    let mut i = 0;
-    while i < policy.anchors.len() {
-        if !anchor_matches(cert_msg_body, policy.anchors.get(i), policy.profile) {
-            i += 1;
-            continue;
+    let mut walk = ChainWalk::new();
+    loop {
+        if let Some(rc) = verify_chain_stepped(
+            cert_msg_body,
+            policy,
+            deferred.as_deref_mut(),
+            &mut walk,
+            &mut || true,
+        ) {
+            return rc;
         }
+    }
+}
+
+/// Where a stepped walk of [`verify_chain_stepped`] stands between calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainWalk {
+    started: bool,
+    /// The anchor being tried, by index into the policy's set.
+    anchor: u8,
+    stage: u8,
+    /// The index of the first certificate at and above which the
+    /// certificates sent are the anchor's own (the chain's length when the
+    /// peer did not send the anchor).
+    top: u8,
+    /// The path's next link is the one into certificate `link - 1`; 0 once
+    /// every link is checked.
+    link: u8,
+    defer_anchor_link: bool,
+    /// The link into an anchor that shares its subject with another is
+    /// handed to the caller to verify (`CERT_LINK_DUE`) rather than
+    /// verified in the walk.
+    probe: bool,
+    /// The reason the last candidate refused the chain.
+    reason: u32,
+}
+
+/// What a probing walk (`ChainWalk::probing`) answers when the link it just
+/// recorded must verify before it goes on (`DeferredLinks::probe`): the
+/// caller verifies it, then tells the walk (`probe_verified`,
+/// `probe_failed`) and carries on. Outside the `CERT_ERR_*` codes.
+pub const CERT_LINK_DUE: u32 = u32::MAX - 1;
+
+const WALK_SELECT: u8 = 0;
+const WALK_LEAF: u8 = 1;
+const WALK_TOP: u8 = 2;
+const WALK_LINK: u8 = 3;
+const WALK_NAME: u8 = 4;
+
+impl Default for ChainWalk {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChainWalk {
+    pub const fn new() -> Self {
+        Self {
+            started: false,
+            anchor: 0,
+            stage: WALK_SELECT,
+            top: 0,
+            link: 0,
+            defer_anchor_link: false,
+            probe: false,
+            reason: CERT_ERR_NO_ANCHOR,
+        }
+    }
+
+    /// A walk that hands the caller the link into a shared-subject anchor
+    /// to verify on its own stepped job.
+    pub const fn probing() -> Self {
+        let mut w = Self::new();
+        w.probe = true;
+        w
+    }
+
+    /// The probed link verified: the walk goes on under this anchor.
+    pub fn probe_verified(&mut self, deferred: &mut DeferredLinks) {
+        deferred.probe = false;
+    }
+
+    /// The probed link failed: this anchor refuses the chain for its
+    /// signature, and the walk goes on at the next.
+    pub fn probe_failed(&mut self, deferred: &mut DeferredLinks) {
+        deferred.probe = false;
+        self.refuse(CERT_ERR_SIGNATURE);
+    }
+
+    /// Whether no stage of the walk has run.
+    pub const fn is_fresh(&self) -> bool {
+        !self.started
+    }
+
+    /// The candidate refused the chain for `rc`: on to the next anchor.
+    fn refuse(&mut self, rc: u32) {
+        self.reason = rc;
+        self.anchor = self.anchor.wrapping_add(1);
+        self.stage = WALK_SELECT;
+    }
+}
+
+/// [`verify_chain_with`] in stages: a candidate anchor's match, the leaf's
+/// rules, the path's top, each link of the path, the name rule. One stage
+/// runs, then another for as long as `more` answers true; `None` means the
+/// walk stopped between stages, and the next call with the same message,
+/// policy, `deferred` and `walk` carries on where it stopped. The verdict
+/// and every link deferred are those of `verify_chain_with`, however the
+/// stages fall across calls. `more` is a generic, never a trait object:
+/// a trait object is a vtable of absolute addresses, which a module,
+/// loaded with no relocation applied, cannot call through.
+pub fn verify_chain_stepped(
+    cert_msg_body: &[u8],
+    policy: &ChainPolicy<'_>,
+    mut deferred: Option<&mut DeferredLinks>,
+    walk: &mut ChainWalk,
+    more: &mut impl FnMut() -> bool,
+) -> Option<u32> {
+    if !walk.started {
+        walk.started = true;
         if let Some(d) = deferred.as_deref_mut() {
             d.clear();
         }
-        // The link into an anchor that shares its subject with another
-        // is verified now rather than deferred: deferred, it would be
-        // recorded against this key and fail later, after the walk had
-        // already committed to it.
-        let defer_anchor_link = same_subject_count(&policy.anchors, i) < 2;
-        let rc = verify_chain_against(
-            cert_msg_body,
-            policy,
-            policy.anchors.get(i),
-            defer_anchor_link,
-            deferred.as_deref_mut(),
-        );
-        if rc == CERT_OK {
-            if let Some(d) = deferred {
-                d.anchor = i as u8;
-            }
-            return CERT_OK;
+        if policy.profile == PROFILE_NONE {
+            return Some(CERT_ERR_NO_PROFILE);
         }
-        reason = rc;
-        i += 1;
+        if policy.profile == PROFILE_INSECURE_NO_VERIFY {
+            return Some(CERT_OK);
+        }
     }
-    reason
+    let mut first = true;
+    loop {
+        if !first && !more() {
+            return None;
+        }
+        first = false;
+        let i = walk.anchor as usize;
+        // Only a MATCHING anchor is a candidate, and only a candidate
+        // decides the reason. An anchor the chain never reaches is skipped
+        // before anything about it is judged: were it judged, an anchor of
+        // a suite this build cannot verify would report `unsupported-suite`
+        // for every refusal of a chain that was never its to refuse, a
+        // missing EKU and a wrong name included. With no candidate at all
+        // the reason is `unknown-ca`.
+        if walk.stage == WALK_SELECT {
+            if i >= policy.anchors.len() {
+                return Some(walk.reason);
+            }
+            if !anchor_matches(cert_msg_body, policy.anchors.get(i), policy.profile) {
+                walk.anchor = walk.anchor.wrapping_add(1);
+                continue;
+            }
+            if let Some(d) = deferred.as_deref_mut() {
+                d.clear();
+            }
+            // The link into an anchor that shares its subject with another
+            // is verified now rather than deferred: deferred, it would be
+            // recorded against this key and fail later, after the walk had
+            // already committed to it.
+            walk.defer_anchor_link = same_subject_count(&policy.anchors, i) < 2;
+            walk.stage = WALK_LEAF;
+            continue;
+        }
+        let anchor_der = policy.anchors.get(i);
+        let outcome = match walk.stage {
+            WALK_LEAF => match walk_leaf(cert_msg_body, policy, anchor_der) {
+                Ok(true) => Ok(true),
+                Ok(false) => {
+                    walk.stage = WALK_TOP;
+                    Ok(false)
+                }
+                Err(rc) => Err(rc),
+            },
+            WALK_TOP => match walk_top(cert_msg_body, policy, anchor_der) {
+                Ok(top) => {
+                    walk.top = top as u8;
+                    walk.link = top as u8;
+                    walk.stage = WALK_LINK;
+                    Ok(false)
+                }
+                Err(rc) => Err(rc),
+            },
+            WALK_LINK => {
+                if walk.link == 0 {
+                    walk.stage = WALK_NAME;
+                    Ok(false)
+                } else {
+                    let mut mode = LinkMode {
+                        message: cert_msg_body,
+                        anchor: anchor_der,
+                        deferred: deferred.as_deref_mut(),
+                        defer_anchor_link: walk.defer_anchor_link,
+                        probe: walk.probe,
+                    };
+                    let at = walk.link as usize - 1;
+                    match walk_link(
+                        cert_msg_body,
+                        policy,
+                        anchor_der,
+                        at,
+                        walk.top as usize,
+                        &mut mode,
+                    ) {
+                        Ok(()) => {
+                            walk.link -= 1;
+                            if let Some(d) = deferred.as_deref_mut().filter(|d| d.probe) {
+                                d.anchor = i as u8;
+                                return Some(CERT_LINK_DUE);
+                            }
+                            Ok(false)
+                        }
+                        Err(rc) => Err(rc),
+                    }
+                }
+            }
+            _ => walk_name(cert_msg_body, policy).map(|()| true),
+        };
+        match outcome {
+            Ok(true) => {
+                if let Some(d) = deferred.as_deref_mut() {
+                    d.anchor = i as u8;
+                }
+                return Some(CERT_OK);
+            }
+            Ok(false) => {}
+            Err(rc) => walk.refuse(rc),
+        }
+    }
 }
 
 /// Whether `anchor_der` is a candidate for the chain in `cert_msg_body`:
@@ -2582,40 +2786,28 @@ fn same_subject_count(set: &AnchorSet<'_>, i: usize) -> usize {
     n
 }
 
-/// [`verify_chain_with`] against one anchor. `CERT_ERR_NO_ANCHOR` means the
-/// chain never reached `anchor_der` under the match rule; every other code
-/// is a decision about a chain that did.
-fn verify_chain_against(
+/// The walk's leaf stage against `anchor_der`: the chain's shape, the
+/// suites, the leaf's key and rules. `Ok(true)` when the pin decides
+/// (`PROFILE_PINNED`), `Ok(false)` when the path is next.
+fn walk_leaf(
     cert_msg_body: &[u8],
     policy: &ChainPolicy<'_>,
     anchor_der: &[u8],
-    defer_anchor_link: bool,
-    deferred: Option<&mut DeferredLinks>,
-) -> u32 {
-    let mut mode = LinkMode {
-        message: cert_msg_body,
-        anchor: anchor_der,
-        deferred,
-        defer_anchor_link,
-    };
-
+) -> Result<bool, u32> {
     let mut chain: [&[u8]; MAX_CHAIN_LEN] = [&[]; MAX_CHAIN_LEN];
-    let n = match parse_cert_chain(cert_msg_body, &mut chain) {
-        Ok(n) => n,
-        Err(code) => return code,
-    };
+    let n = parse_cert_chain(cert_msg_body, &mut chain)?;
     if n == 0 {
-        return CERT_ERR_EMPTY_CHAIN;
+        return Err(CERT_ERR_EMPTY_CHAIN);
     }
 
     let anchor = match parse_certificate(anchor_der) {
         Some(c) => c,
-        None => return CERT_ERR_ANCHOR_MALFORMED,
+        None => return Err(CERT_ERR_ANCHOR_MALFORMED),
     };
     let leaf_der = chain[0];
     let leaf = match parse_certificate(leaf_der) {
         Some(c) => c,
-        None => return CERT_ERR_MALFORMED,
+        None => return Err(CERT_ERR_MALFORMED),
     };
     // The suite gate runs before anything reads the key, because what the
     // key bytes MEAN depends on the suite. `key_is_valid` dispatches on
@@ -2624,37 +2816,37 @@ fn verify_chain_against(
     // which is the thing the suite field exists to stop.
     let rc = check_suites(&leaf, policy);
     if rc != CERT_OK {
-        return rc;
+        return Err(rc);
     }
     let rc = check_suites(&anchor, policy);
     if rc != CERT_OK {
-        return rc;
+        return Err(rc);
     }
     if !key_is_valid(leaf.key_suite, leaf.public_key) {
-        return CERT_ERR_BAD_KEY;
+        return Err(CERT_ERR_BAD_KEY);
     }
 
     if policy.profile == PROFILE_PINNED {
         // The pin is the whole policy: no chain, no name, no lifetime.
         if !pubkey_eq(leaf.public_key, anchor.public_key) {
-            return CERT_ERR_PIN_MISMATCH;
+            return Err(CERT_ERR_PIN_MISMATCH);
         }
-        return CERT_OK;
+        return Ok(true);
     }
 
     // --- leaf rules -----------------------------------------------------
     let leaf_exts = parse_extensions(leaf_der, leaf.ext_off, leaf.ext_len);
     if leaf_exts.malformed {
-        return CERT_ERR_MALFORMED;
+        return Err(CERT_ERR_MALFORMED);
     }
     if leaf_exts.unknown_critical || applies_no_critical_constraints(&leaf_exts) {
-        return CERT_ERR_CRITICAL_EXT;
+        return Err(CERT_ERR_CRITICAL_EXT);
     }
     if leaf_exts.bc_present && leaf_exts.bc_is_ca {
-        return CERT_ERR_LEAF_IS_CA;
+        return Err(CERT_ERR_LEAF_IS_CA);
     }
     if leaf_exts.ku_present && leaf_exts.ku_bits & KU_DIGITAL_SIGNATURE == 0 {
-        return CERT_ERR_LEAF_KEY_USAGE;
+        return Err(CERT_ERR_LEAF_KEY_USAGE);
     }
     // Absent extended key usage is a refusal, not a permission: a
     // certificate that does not say what it is for is not authorised for
@@ -2664,13 +2856,24 @@ fn verify_chain_against(
         _ => leaf_exts.eku_server_auth,
     };
     if !leaf_exts.eku_present || !eku_ok {
-        return CERT_ERR_LEAF_EKU;
+        return Err(CERT_ERR_LEAF_EKU);
     }
     let rc = check_validity(&leaf, policy);
     if rc != CERT_OK {
-        return rc;
+        return Err(rc);
     }
 
+    Ok(false)
+}
+
+/// The walk's path stage against `anchor_der`, before its links: where
+/// the anchor stands in what the peer sent and the anchor's own rules.
+/// The index of the top, below which each certificate's link is checked.
+fn walk_top(
+    cert_msg_body: &[u8],
+    policy: &ChainPolicy<'_>,
+    anchor_der: &[u8],
+) -> Result<usize, u32> {
     // --- path -----------------------------------------------------------
     // The walk runs from the anchor down. The peer may have sent the
     // anchor itself — a certificate whose DER is the anchor's — in which
@@ -2682,6 +2885,15 @@ fn verify_chain_against(
     // unauthenticated peer buys at most one signature check with a chain
     // the anchor did not sign, and a sent copy of the anchor never speaks
     // for the anchor's own constraints.
+    let mut chain: [&[u8]; MAX_CHAIN_LEN] = [&[]; MAX_CHAIN_LEN];
+    let n = parse_cert_chain(cert_msg_body, &mut chain)?;
+    if n == 0 {
+        return Err(CERT_ERR_EMPTY_CHAIN);
+    }
+    let anchor = match parse_certificate(anchor_der) {
+        Some(c) => c,
+        None => return Err(CERT_ERR_ANCHOR_MALFORMED),
+    };
     let mut top = n;
     let mut i = 0;
     while i < n {
@@ -2694,81 +2906,121 @@ fn verify_chain_against(
     if top > 0 {
         let below = match parse_certificate(chain[top - 1]) {
             Some(c) => c,
-            None => return CERT_ERR_MALFORMED,
+            None => return Err(CERT_ERR_MALFORMED),
         };
         if !der_bytes_eq(below.issuer_raw, anchor.subject_raw) {
-            return if top == n {
+            return Err(if top == n {
                 CERT_ERR_NO_ANCHOR
             } else {
                 CERT_ERR_ISSUER_MISMATCH
-            };
+            });
         }
         // Certificates between the anchor and the leaf.
         let intermediates = top - 1;
         let rc = check_ca_shape(&anchor, anchor_der, intermediates);
         if rc != CERT_OK {
-            return rc;
+            return Err(rc);
         }
         let rc = check_validity(&anchor, policy);
         if rc != CERT_OK {
-            return rc;
-        }
-        let mut issuer = anchor;
-        let mut issuer_source = LINK_IN_ANCHOR;
-        let mut i = top;
-        while i > 0 {
-            i -= 1;
-            let cur_der = chain[i];
-            let cur = match parse_certificate(cur_der) {
-                Some(c) => c,
-                None => return CERT_ERR_MALFORMED,
-            };
-            if i > 0 {
-                let rc = check_suites(&cur, policy);
-                if rc != CERT_OK {
-                    return rc;
-                }
-                if !key_is_valid(cur.key_suite, cur.public_key) {
-                    return CERT_ERR_BAD_KEY;
-                }
-                if !der_bytes_eq(cur.issuer_raw, issuer.subject_raw) {
-                    return CERT_ERR_ISSUER_MISMATCH;
-                }
-                // `cur` issues the `i` certificates beneath it: `i - 1`
-                // intermediates lie between it and the leaf.
-                let rc = check_ca_shape(&cur, cur_der, i - 1);
-                if rc != CERT_OK {
-                    return rc;
-                }
-                let rc = check_validity(&cur, policy);
-                if rc != CERT_OK {
-                    return rc;
-                }
-            }
-            // The issuer's KEY is what verifies `cur`'s signature, so the
-            // strength of `cur` is capped by it. Compared against the key
-            // being vouched for, not against `cur`'s own signature suite —
-            // those are the same value here, but they will not be once a
-            // chain can mix suites, and the key is the one that matters.
-            if suite::is_downgrade(issuer.key_suite, cur.key_suite) {
-                return CERT_ERR_DOWNGRADE;
-            }
-            let rc = mode.signature(&cur, cur_der, &issuer, issuer_source);
-            if rc != CERT_OK {
-                return rc;
-            }
-            issuer = cur;
-            issuer_source = LINK_IN_MESSAGE;
+            return Err(rc);
         }
     }
+    Ok(top)
+}
 
+/// The walk's stage for the link into certificate `i` (below `top`): its
+/// issuer is the anchor for the topmost link and the certificate above it
+/// otherwise.
+fn walk_link(
+    cert_msg_body: &[u8],
+    policy: &ChainPolicy<'_>,
+    anchor_der: &[u8],
+    i: usize,
+    top: usize,
+    mode: &mut LinkMode<'_>,
+) -> Result<(), u32> {
+    let mut chain: [&[u8]; MAX_CHAIN_LEN] = [&[]; MAX_CHAIN_LEN];
+    let n = parse_cert_chain(cert_msg_body, &mut chain)?;
+    if n == 0 {
+        return Err(CERT_ERR_EMPTY_CHAIN);
+    }
+    let (issuer, issuer_source) = if i + 1 == top {
+        match parse_certificate(anchor_der) {
+            Some(c) => (c, LINK_IN_ANCHOR),
+            None => return Err(CERT_ERR_ANCHOR_MALFORMED),
+        }
+    } else {
+        match chain.get(i + 1).copied().and_then(parse_certificate) {
+            Some(c) => (c, LINK_IN_MESSAGE),
+            None => return Err(CERT_ERR_MALFORMED),
+        }
+    };
+    let cur_der = chain[i];
+    let cur = match parse_certificate(cur_der) {
+        Some(c) => c,
+        None => return Err(CERT_ERR_MALFORMED),
+    };
+    if i > 0 {
+        let rc = check_suites(&cur, policy);
+        if rc != CERT_OK {
+            return Err(rc);
+        }
+        if !key_is_valid(cur.key_suite, cur.public_key) {
+            return Err(CERT_ERR_BAD_KEY);
+        }
+        if !der_bytes_eq(cur.issuer_raw, issuer.subject_raw) {
+            return Err(CERT_ERR_ISSUER_MISMATCH);
+        }
+        // `cur` issues the `i` certificates beneath it: `i - 1`
+        // intermediates lie between it and the leaf.
+        let rc = check_ca_shape(&cur, cur_der, i - 1);
+        if rc != CERT_OK {
+            return Err(rc);
+        }
+        let rc = check_validity(&cur, policy);
+        if rc != CERT_OK {
+            return Err(rc);
+        }
+    }
+    // The issuer's KEY is what verifies `cur`'s signature, so the
+    // strength of `cur` is capped by it. Compared against the key
+    // being vouched for, not against `cur`'s own signature suite —
+    // those are the same value here, but they will not be once a
+    // chain can mix suites, and the key is the one that matters.
+    if suite::is_downgrade(issuer.key_suite, cur.key_suite) {
+        return Err(CERT_ERR_DOWNGRADE);
+    }
+    let rc = mode.signature(&cur, cur_der, &issuer, issuer_source);
+    if rc != CERT_OK {
+        return Err(rc);
+    }
+    Ok(())
+}
+
+/// The walk's name stage: the leaf's identity against the policy's.
+fn walk_name(cert_msg_body: &[u8], policy: &ChainPolicy<'_>) -> Result<(), u32> {
+    let mut chain: [&[u8]; MAX_CHAIN_LEN] = [&[]; MAX_CHAIN_LEN];
+    let n = parse_cert_chain(cert_msg_body, &mut chain)?;
+    if n == 0 {
+        return Err(CERT_ERR_EMPTY_CHAIN);
+    }
+    let leaf_der = chain[0];
+    let leaf = match parse_certificate(leaf_der) {
+        Some(c) => c,
+        None => return Err(CERT_ERR_MALFORMED),
+    };
+    let leaf_exts = parse_extensions(leaf_der, leaf.ext_off, leaf.ext_len);
+    if leaf_exts.malformed {
+        return Err(CERT_ERR_MALFORMED);
+    }
     // --- name rule ------------------------------------------------------
     if policy.profile == PROFILE_CA_URI {
         // A URI SAN satisfying `expected_uri` under `uri_matches`: the name
         // itself, or one strictly under an expectation ending in `/`.
         let rc = uri_rule(leaf_der, leaf_exts.san, policy.expected_uri);
         if rc != CERT_OK {
-            return rc;
+            return Err(rc);
         }
     } else if !policy.expected_ip.is_empty() {
         // Reached by address: only an `iPAddress` SAN equal to the address
@@ -2778,11 +3030,11 @@ fn verify_chain_against(
         if !policy.expected_dns.is_empty()
             || (policy.expected_ip.len() != 4 && policy.expected_ip.len() != 16)
         {
-            return CERT_ERR_NAME_ABSENT;
+            return Err(CERT_ERR_NAME_ABSENT);
         }
         let (san_start, san_len) = match leaf_exts.san {
             Some(v) => v,
-            None => return CERT_ERR_NAME_ABSENT,
+            None => return Err(CERT_ERR_NAME_ABSENT),
         };
         let mut matched = false;
         let any = walk_san_ip(leaf_der, san_start, san_len, &mut |ip| {
@@ -2793,15 +3045,15 @@ fn verify_chain_against(
             false
         });
         if !any {
-            return CERT_ERR_NAME_ABSENT;
+            return Err(CERT_ERR_NAME_ABSENT);
         }
         if !matched {
-            return CERT_ERR_NAME_MISMATCH;
+            return Err(CERT_ERR_NAME_MISMATCH);
         }
     } else if !policy.expected_dns.is_empty() {
         let (san_start, san_len) = match leaf_exts.san {
             Some(v) => v,
-            None => return CERT_ERR_NAME_ABSENT,
+            None => return Err(CERT_ERR_NAME_ABSENT),
         };
         let mut matched = false;
         let any = walk_san_dns(leaf_der, san_start, san_len, &mut |dns| {
@@ -2812,14 +3064,14 @@ fn verify_chain_against(
             false
         });
         if !any {
-            return CERT_ERR_NAME_ABSENT;
+            return Err(CERT_ERR_NAME_ABSENT);
         }
         if !matched {
-            return CERT_ERR_NAME_MISMATCH;
+            return Err(CERT_ERR_NAME_MISMATCH);
         }
     }
 
-    CERT_OK
+    Ok(())
 }
 
 /// This walk applies no name constraints, so a certificate that marks them

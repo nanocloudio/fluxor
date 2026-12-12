@@ -67,7 +67,10 @@
 //! `roots` set (one or two hex Ed25519 keys): every `storage.object` op runs
 //! under a grant `PRESENT` verified against those roots and the trusted
 //! clock, scoped to a key prefix; the namespace surface, which cannot carry
-//! a grant, answers `DENIED`. No `roots`: `PRESENT` is `UNKNOWN_OP`.
+//! a grant, answers `DENIED`. No `roots`: `PRESENT` is `UNKNOWN_OP`. A
+//! chain is checked over calls, each a share of the caller's step: the
+//! store holds the `PRESENT` (`presents` at once) and answers `RETRY` until
+//! its signer keys are hashed and its signatures verified, a unit at a time.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
@@ -85,7 +88,9 @@ use abi::registry::answer::{
 use abi::SyscallTable;
 use fluxor_abi as abi;
 use fluxor_rt::*;
-use fluxor_sdk::crypto::ed25519::ed25519_verify;
+use fluxor_sdk::crypto::ed25519::{Ed25519VerifyJob, Ed25519VerifyStep};
+use fluxor_sdk::crypto::hmac::{DigestJob, HashAlg};
+use fluxor_sdk::crypto::pace::Meter;
 use fluxor_sdk::crypto::sha256::{sha256, Sha256};
 
 include!("engine.rs");
@@ -129,6 +134,11 @@ struct State {
     n_reads: u16,
     n_writes: u16,
     n_grants: u16,
+    /// `PRESENT`s a guarded store checks at once.
+    n_presents: u8,
+    /// Instructions one `PRESENT` call may spend on its held check, below
+    /// the target's share of the caller's step (0: that share).
+    present_budget: u32,
     /// History entries (or relisted keys) one `CHANGES` call walks at most.
     changes_budget: u32,
     roots: [[u8; 32]; MAX_ROOTS],
@@ -157,6 +167,9 @@ struct State {
     reads: *mut ReadSlot,
     writes: *mut WriteSlot,
     grants: *mut Grant,
+    presents: *mut PresentJob,
+    /// The core's clock, for a held check's share of a step.
+    sys_hz: u32,
     sub_pages: [*mut Sub; MAX_SUB_PAGES],
     n_sub_pages: u16,
 
@@ -216,6 +229,12 @@ mod params_def {
 
         12, changes_budget, u32, 1024, range 1..=u32::MAX
             => |s, d, len| { s.changes_budget = p_u32(d, len, 0, 1024); };
+
+        13, presents, u8, 1, range 1..=8
+            => |s, d, len| { s.n_presents = p_u8(d, len, 0, 1); };
+
+        14, present_budget, u32, 0
+            => |s, d, len| { s.present_budget = p_u32(d, len, 0, 0); };
     }
 }
 
@@ -427,6 +446,11 @@ fn construct(s: &mut State) -> i32 {
     s.reads = take_table(s, usize::from(s.n_reads));
     s.writes = take_table(s, usize::from(s.n_writes));
     s.grants = take_table(s, usize::from(s.n_grants));
+    if s.n_roots != 0 {
+        s.presents = take_table(s, usize::from(s.n_presents));
+        // SAFETY: the instance's syscall table.
+        s.sys_hz = unsafe { dev_sys_clock_hz(s.sys()) };
+    }
     if s.durable == DURABLE_ON {
         s.io_buf = heap_take(s, IO_BUF);
     }
@@ -436,6 +460,7 @@ fn construct(s: &mut State) -> i32 {
         || (s.n_reads > 0 && s.reads.is_null())
         || (s.n_writes > 0 && s.writes.is_null())
         || (s.n_grants > 0 && s.grants.is_null())
+        || (s.n_roots != 0 && s.presents.is_null())
         || (s.durable == DURABLE_ON && s.io_buf.is_null())
     {
         return refuse(
@@ -445,6 +470,21 @@ fn construct(s: &mut State) -> i32 {
     }
     for w in writes_mut(s).iter_mut() {
         w.grant = NO_GRANT;
+    }
+    let held = if s.presents.is_null() {
+        0
+    } else {
+        usize::from(s.n_presents)
+    };
+    for j in 0..held {
+        // SAFETY: `presents` holds `n_presents` slots, written here before
+        // any is read.
+        unsafe {
+            let p = s.presents.add(j);
+            core::ptr::addr_of_mut!((*p).phase).write(PRESENT_IDLE);
+            core::ptr::addr_of_mut!((*p).digest).write(DigestJob::Idle);
+            core::ptr::addr_of_mut!((*p).verify).write(Ed25519VerifyJob::empty());
+        }
     }
     s.log_file = -1;
     s.open = Open::new();

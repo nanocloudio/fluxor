@@ -709,6 +709,9 @@ fn generate_config_impl(
     // code runs on the caller's core); one live-added workloads may reach
     // sits in the primary domain.
     validate_provider_domains(config, validation_list, &manifests, target_name)?;
+    // A provider that paces its work to the step it is charged to fits
+    // every step that pays for it.
+    validate_provider_call_deadlines(config, validation_list, &manifests, target_name)?;
     // An edge contract's client and server meet across one edge, in one
     // domain.
     validate_edge_contracts(config, validation_list, &manifests)?;

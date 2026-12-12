@@ -64,15 +64,15 @@ include!("cid_route.rs");
 pub use fluxor_sdk::crypto::chacha20::*;
 pub use fluxor_sdk::crypto::p256::*;
 pub use fluxor_sdk::crypto::p384::*;
+use fluxor_sdk::crypto::pace::Meter;
 pub use fluxor_sdk::crypto::sha3::*;
 // ml_dsa.rs needs sha3.rs's SHAKE in scope; x509.rs needs ml_dsa.rs for
 // post-quantum certificate suites. Order matters for all three.
 pub use fluxor_sdk::crypto::ml_dsa::*;
 pub use fluxor_sdk::crypto::rsa::*;
-// The handshake driver carries the X25519 ladder every transport shares.
+// The handshake driver carries the X25519 ladder every transport shares,
+// and verifies Ed25519 with its metered job.
 pub use fluxor_sdk::crypto::ed25519::*;
-// The TLS driver mounted below steps Ed25519 with this job.
-include!("../tls/ed25519_job.rs");
 
 // Shared TLS / DTLS source — QUIC drives the same TLS 1.3 handshake
 // state machine via CRYPTO frames instead of records. Every signature
@@ -527,12 +527,13 @@ pub(crate) struct QuicState {
     /// name past `ALPN_NAME_MAX` or not printable ASCII): construction
     /// refuses rather than offering a clipped list nobody configured.
     alpn_refused: bool,
-    /// P-256 scalar-multiplication chunking, in ladder bits per step.
+    /// Key-agreement ladder chunking, in ladder bits per step.
     ///
-    /// The handshake does two full 256-bit constant-time ladders — the
-    /// ECDH key agreement and the CertificateVerify signature — and both
-    /// are resumable. This caps how much of one a single `module_step`
-    /// performs, so a handshake cannot monopolise a scheduler tick.
+    /// The ECDH key agreement is a resumable ladder. This caps how much of
+    /// it a single `module_step` performs, so a handshake cannot
+    /// monopolise a scheduler tick. A CertificateVerify signature, P-256
+    /// or P-384, is metered by the target's step budget instead
+    /// (`sign_meter`).
     ///
     /// 256 (the default) means run to completion in one step, which is
     /// right on a host where a millisecond step costs nothing. On a
@@ -546,6 +547,9 @@ pub(crate) struct QuicState {
     /// `ecdh_bits_per_step`, which exists for exactly this reason and
     /// which this module went without.
     ecdh_bits_per_step: u16,
+    /// The core's clock at construction (`dev_sys_clock_hz`; 0 unknown):
+    /// what a metered signature's per-step budget is derived at.
+    sys_hz: u32,
     /// Rows of an RSA product one step may spend on a deferred signature;
     /// 0 means whole. See the tls module's key of the same name.
     rsa_rows_per_step: u16,
@@ -553,6 +557,12 @@ pub(crate) struct QuicState {
     /// connection; `rsa_owner` is the connection holding it, or -1.
     rsa_verify: RsaVerifyJob,
     rsa_owner: i32,
+    /// What is left of this step's crypto budget (`crypto_meter`), set as
+    /// the step begins: every metered computation the step runs (an
+    /// agreement, a verification, a CertificateVerify signature) spends
+    /// from it in turn, and a vault call that may take the provider's share
+    /// is made only while it is untouched (`claim_step_share`).
+    step_meter: Meter,
     /// Connection-migration policy (RFC 9000 §9). 0 (default) = migration
     /// enabled: we do NOT advertise `disable_active_migration`, and we
     /// validate + switch to a new client 4-tuple via PATH_CHALLENGE /
@@ -894,6 +904,7 @@ pub unsafe extern "C" fn module_new(
     s.ecdh_bits_per_step = 256;
     s.rsa_rows_per_step = 16;
     s.rsa_owner = -1;
+    s.step_meter = Meter::instructions(0);
     s.key_update_pkts = 0;
     s.verify_peer = 0;
     s.peer_auth = PROFILE_NONE;
@@ -936,6 +947,7 @@ pub unsafe extern "C" fn module_new(
     }
 
     let sys = &*s.syscalls;
+    s.sys_hz = dev_sys_clock_hz(sys);
     s.net_in = dev_channel_port(sys, 0, 0);
     s.app_in = dev_channel_port(sys, 0, 1);
     s.app_cmd_held = false;
@@ -1855,6 +1867,7 @@ fn ticket_digest(identity: &[u8]) -> [u8; 16] {
 pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     let s = &mut *(state as *mut QuicState);
     let sys = &*s.syscalls;
+    s.step_meter = crypto_meter(s);
     index_live(s);
 
     // Module-scope metrics (~5s cadence): a bounded log beat always, plus the
@@ -5703,13 +5716,13 @@ pub mod test_helpers {
         super::cont_apply(s, msg_type, payload);
     }
 
-    /// Whether a custody ATTEST is still being signed (answered on a later
-    /// step).
+    /// Whether a custody op still waits on the vault (answered on a later
+    /// step): an ATTEST in flight, or a WRAP or UNWRAP held for its job.
     ///
     /// # Safety
     /// `state` points to an initialised `QuicState`.
-    pub unsafe fn custody_attest_pending(state: *const u8) -> bool {
-        super::custody_attest_pending(&*(state as *const QuicState))
+    pub unsafe fn custody_pending(state: *const u8) -> bool {
+        super::custody_pending(&*(state as *const QuicState))
     }
 
     /// Serialize connection `idx`'s checkpoint record into `out`, returning

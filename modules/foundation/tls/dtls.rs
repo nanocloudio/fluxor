@@ -84,6 +84,9 @@ struct FlightMsg {
     /// seals it under the same epoch's keys.
     epoch: u16,
     msg_seq: u16,
+    /// Body bytes of the message this transmission has already put on the
+    /// wire: one that had to wait for a later step goes on from there.
+    done_off: u16,
     sent: bool,
     acked: bool,
 }
@@ -94,6 +97,7 @@ impl FlightMsg {
         len: 0,
         epoch: 0,
         msg_seq: 0,
+        done_off: 0,
         sent: false,
         acked: false,
     };
@@ -378,6 +382,92 @@ unsafe fn dgram_seal_current(
     )
 }
 
+/// Begin sealing the clear side's next message, `len` bytes at the head of
+/// `clear_in`, as the one record a datagram message is, over steps: read
+/// into `tx_stall` (a datagram session never holds a stalled record there),
+/// framed, its record number taken, and the job's first units run on what
+/// the step has left. True: the message is the job's, or was dropped.
+unsafe fn dgram_seal_begin(s: &mut TlsState, idx: usize, len: usize) -> bool {
+    let sys = &*s.syscalls;
+    let sess = &mut s.sessions[idx];
+    (sys.channel_read)(
+        s.clear_in,
+        sess.tx_stall.as_mut_ptr().add(DTLS_UNIFIED_HDR_LEN),
+        len,
+    );
+    sess.wh.clear_total = sess.wh.clear_total.wrapping_add(len as u64);
+    let suite = sess.driver.suite;
+    let key_len = suite.key_len();
+    let epoch = sess.dgram.send_epoch;
+    let begun = if epoch == 0 {
+        None
+    } else {
+        begin_dtls_seal(
+            suite,
+            &mut sess.write_keys,
+            &sess.dgram.sn_write[..key_len],
+            epoch,
+            CT_APPLICATION_DATA,
+            len,
+            &mut sess.tx_stall,
+        )
+    };
+    let Some((mut key, nonce, data_len, total)) = begun else {
+        s.dgram_oversize_dropped = s.dgram_oversize_dropped.wrapping_add(1);
+        return true;
+    };
+    sess.aead = ChaChaPolyJob::start(&key, &nonce, false);
+    zeroize(&mut key);
+    sess.aead_on = AEAD_DGRAM_SEAL;
+    sess.aead_epoch = epoch;
+    sess.aead_text = data_len as u16;
+    sess.aead_total = total as u16;
+    dgram_seal_drive(s, idx);
+    true
+}
+
+/// Continue session `idx`'s datagram seal on what the step has left; the
+/// record, once sealed, goes out. One whose epoch's keys were replaced
+/// meanwhile is lost, as a datagram may be.
+unsafe fn dgram_seal_drive(s: &mut TlsState, idx: usize) {
+    if s.sessions[idx].aead_on != AEAD_DGRAM_SEAL {
+        return;
+    }
+    let sess = &mut s.sessions[idx];
+    let data_len = sess.aead_text as usize;
+    let mut hdr = [0u8; DTLS_UNIFIED_HDR_LEN];
+    hdr.copy_from_slice(&sess.tx_stall[..DTLS_UNIFIED_HDR_LEN]);
+    let text = sess.tx_stall.as_mut_ptr().add(DTLS_UNIFIED_HDR_LEN);
+    let job: *mut ChaChaPolyJob = &mut sess.aead;
+    let step = aead_job_run(s, job, &hdr, text, data_len, &[0u8; 16]);
+    let sess = &mut s.sessions[idx];
+    let tag = match step {
+        AeadStep::Pending => return,
+        AeadStep::Sealed(tag) => tag,
+        AeadStep::Opened | AeadStep::Refused => {
+            sess.aead_on = AEAD_NONE;
+            return;
+        }
+    };
+    sess.aead_on = AEAD_NONE;
+    if sess.dgram.send_epoch != sess.aead_epoch {
+        return;
+    }
+    let suite = sess.driver.suite;
+    let key_len = suite.key_len();
+    end_dtls_seal(suite, &sess.dgram.sn_write[..key_len], data_len, &tag, &mut sess.tx_stall);
+    let total = sess.aead_total as usize;
+    let mut rec = [0u8; WIRE_RECORD_MAX];
+    rec[..total].copy_from_slice(&sess.tx_stall[..total]);
+    if let EmitOutcome::Failed = emit_record(s, idx, rec.as_ptr(), total) {
+        let msg: &[u8] = b"[tls] record not emitted; session->Error";
+        dev_log(&*s.syscalls, 3, msg.as_ptr(), msg.len());
+        s.sessions[idx].state = SessionState::Error;
+        s.sessions[idx].err_site = 3;
+        s.last_err_site = 3;
+    }
+}
+
 /// A plaintext alert at epoch 0 to a peer without a session: the stateless
 /// server's refusal (RFC 9147 §5.1: `illegal_parameter` for a bad cookie).
 unsafe fn dgram_send_plain_alert(s: &mut TlsState, ip: &[u8; 4], port: u16, description: u8) {
@@ -536,6 +626,7 @@ unsafe fn dgram_drain_outbound(s: &mut TlsState, idx: usize) {
             len: total as u16,
             epoch: d.send_epoch,
             msg_seq: d.next_send_msg_seq,
+            done_off: 0,
             sent: false,
             acked: false,
         };
@@ -555,10 +646,12 @@ unsafe fn dgram_drain_outbound(s: &mut TlsState, idx: usize) {
     dgram_emit_flight(s, idx, false);
 }
 
-/// Put the flight's unsent messages (`resend`: every unacknowledged one)
-/// on the wire as fragments, coalesced into datagrams, at most
-/// `DTLS_TX_RECORDS_MAX` records; what does not go this step goes next.
-/// Starts the retransmission timer when anything awaits acknowledgement.
+/// Put the flight's unsent messages (`resend`: every unacknowledged one,
+/// from its start) on the wire as fragments, coalesced into datagrams, at
+/// most `DTLS_TX_RECORDS_MAX` records and, protected, each a unit of the
+/// step's share (`record_unit`); what does not go this step goes on from
+/// there next. Starts the retransmission timer when anything awaits
+/// acknowledgement.
 // Its datagram staging stays off the step's frame until it is called.
 #[inline(never)]
 unsafe fn dgram_emit_flight(s: &mut TlsState, idx: usize, resend: bool) {
@@ -568,25 +661,52 @@ unsafe fn dgram_emit_flight(s: &mut TlsState, idx: usize, resend: bool) {
     let mut dg_len = 0usize;
     let mut records = 0usize;
     let mut sent_any = false;
+    if resend {
+        let d: &mut Dgram = &mut s.sessions[idx].dgram;
+        let mut j = 0;
+        while j < d.flight_len as usize {
+            if !d.flight[j].acked {
+                dgram_forget_records_of(d, j as u8);
+                d.flight[j].sent = false;
+                d.flight[j].done_off = 0;
+            }
+            j += 1;
+        }
+    }
+    let mut waits = false;
     let mut i = 0;
-    while i < s.sessions[idx].dgram.flight_len as usize && records < DTLS_TX_RECORDS_MAX {
+    while i < s.sessions[idx].dgram.flight_len as usize
+        && records < DTLS_TX_RECORDS_MAX
+        && !waits
+    {
         let m = s.sessions[idx].dgram.flight[i];
-        let go = if resend { !m.acked } else { !m.sent };
-        if !go {
+        if m.sent {
             i += 1;
             continue;
-        }
-        if resend {
-            dgram_forget_records_of(&mut s.sessions[idx].dgram, i as u8);
         }
         let msg_type = s.sessions[idx].retx_buf[m.off as usize];
         let body_len = m.len as usize - 4;
         // Within one datagram, and within the peer's record-size limit.
         let frag_max = DTLS_HS_FRAGMENT_MAX.min(s.sessions[idx].hs_fragment_max as usize);
-        let mut frag_off = 0usize;
-        let mut whole = true;
+        let mut frag_off = m.done_off as usize;
         while frag_off < body_len && records < DTLS_TX_RECORDS_MAX {
-            let frag_len = (body_len - frag_off).min(frag_max);
+            // A protected fragment carries what the step's meter can seal
+            // now, the record number's mask a further ChaCha20 block; the
+            // rest of the message goes on a later step.
+            let fits = if m.epoch != 0 {
+                record_content_now(s, DTLS_HS_HEADER_LEN + 64)
+            } else {
+                usize::MAX
+            };
+            let frag_len = (body_len - frag_off).min(frag_max).min(fits);
+            if frag_len == 0
+                || (m.epoch != 0
+                    && record_unit(s, DTLS_HS_HEADER_LEN + frag_len + 1 + 64)
+                        != RecordUnit::Run)
+            {
+                waits = true;
+                break;
+            }
             let hs = HsFrag {
                 msg_type,
                 msg_len: body_len,
@@ -626,14 +746,14 @@ unsafe fn dgram_emit_flight(s: &mut TlsState, idx: usize, resend: bool) {
             frag_off += frag_len;
         }
         if frag_off < body_len {
-            // Out of records for this transmission: the message goes out
-            // whole next time, and nothing of it is marked sent.
-            whole = false;
-            dgram_forget_records_of(&mut s.sessions[idx].dgram, i as u8);
+            // Out of records or of the step's share: the message goes on
+            // from here next time, its records sent so far kept for
+            // acknowledgement.
+            s.sessions[idx].dgram.flight[i].done_off = frag_off as u16;
+            break;
         }
-        if whole {
-            s.sessions[idx].dgram.flight[i].sent = true;
-        }
+        s.sessions[idx].dgram.flight[i].sent = true;
+        s.sessions[idx].dgram.flight[i].done_off = 0;
         i += 1;
     }
     if dg_len > 0 {
@@ -1022,6 +1142,15 @@ unsafe fn dgram_open(
     off: usize,
     len: usize,
 ) -> Open {
+    // The record's text and its record number's mask, a further block:
+    // whole when the step's meter holds it, otherwise a job over steps
+    // (`AEAD_DGRAM_OPEN`) while the record stays at the queue's head.
+    let resumed = s.sessions[idx].aead_on == AEAD_DGRAM_OPEN;
+    let unit = if resumed {
+        RecordUnit::Job
+    } else {
+        record_unit(s, len.saturating_sub(hdr.hdr_len + TAG_LEN) + 64)
+    };
     let sess = &mut s.sessions[idx];
     let suite = sess.driver.suite;
     let key_len = suite.key_len();
@@ -1067,9 +1196,65 @@ unsafe fn dgram_open(
     };
     let recv_high = window.high;
     let rec = &mut sess.recv_buf[off..off + len];
-    let opened = match open_dtls_record(suite, keys, sn, recv_high, hdr, rec) {
-        Some(o) => o,
-        None => return Open::Dropped,
+    let opened = if unit == RecordUnit::Run || suite != CipherSuite::ChaCha20Poly1305 {
+        match open_dtls_record(suite, keys, sn, recv_high, hdr, rec) {
+            Some(o) => o,
+            None => return Open::Dropped,
+        }
+    } else {
+        let body = hdr.hdr_len;
+        if !resumed {
+            let Some((seq, _)) = unmask_dtls_record(suite, keys, sn, recv_high, hdr, rec) else {
+                return Open::Dropped;
+            };
+            let nonce = keys.nonce();
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&keys.key);
+            sess.aead = ChaChaPolyJob::start(&key, &nonce, true);
+            zeroize(&mut key);
+            sess.aead_on = AEAD_DGRAM_OPEN;
+            sess.aead_seq = seq;
+        }
+        let data_end = body + hdr.body_len - TAG_LEN;
+        let mut aad = [0u8; DTLS_UNIFIED_HDR_LEN];
+        aad[..body].copy_from_slice(&rec[..body]);
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&rec[data_end..data_end + TAG_LEN]);
+        let text = rec.as_mut_ptr().add(body);
+        let job: *mut ChaChaPolyJob = &mut sess.aead;
+        let step = aead_job_run(s, job, &aad[..body], text, data_end - body, &tag);
+        let sess = &mut s.sessions[idx];
+        match step {
+            AeadStep::Pending => return Open::Wait,
+            AeadStep::Opened => sess.aead_on = AEAD_NONE,
+            AeadStep::Refused | AeadStep::Sealed(_) => {
+                sess.aead_on = AEAD_NONE;
+                return Open::Dropped;
+            }
+        }
+        let seq = sess.aead_seq;
+        let d: &mut Dgram = &mut sess.dgram;
+        let (keys, window) = if which == 0 {
+            (&mut sess.read_keys, &mut d.window)
+        } else {
+            (&mut d.prev_read_keys, &mut d.prev_window)
+        };
+        keys.seq = seq;
+        let Some((inner_ct, pt_len)) = dtls_inner(&sess.recv_buf[off + body..off + data_end])
+        else {
+            return Open::Dropped;
+        };
+        if !window.is_fresh(seq) {
+            return Open::Dropped;
+        }
+        window.accept(seq);
+        return Open::Record {
+            epoch,
+            seq,
+            inner_ct,
+            pt_off: off + body,
+            pt_len,
+        };
     };
     if !window.is_fresh(opened.seq) {
         return Open::Dropped;

@@ -41,8 +41,8 @@ active_when_params = ["roots"]
 # allocator overhead beside its key and value; keys, values and streamed
 # writes' staged bytes are allocated within `value_bytes`, each charged its
 # allocator overhead. A history entry is 16 bytes, a read slot 32, a
-# streamed-write slot 304, a grant 304. The base holds the replay and copy
-# buffer.
+# streamed-write slot 304, a grant 304, a held `PRESENT` 3,584 (taken only
+# when `roots` is set). The base holds the replay and copy buffer.
 heap_per_param = { base = 8192, params = [
     { tag = 3, default = 512, bytes_each = 64 },
     { tag = 4, default = 262144, bytes_each = 1 },
@@ -50,9 +50,16 @@ heap_per_param = { base = 8192, params = [
     { tag = 7, default = 8, bytes_each = 32 },
     { tag = 8, default = 2, bytes_each = 304 },
     { tag = 9, default = 16, bytes_each = 304 },
+    { tag = 13, default = 1, bytes_each = 3584 },
 ] }
 # One subscription slot, its prefix inline, per planned `store_subs`.
 heap_per_demand = { pool = "store_subs", bytes_each = 288 }
+# The shortest step deadline, in microseconds, a caller presenting a chain
+# may run under: the pacing profile's `min_deadline_us` of the dearest unit
+# of a held check (an Ed25519 verification's, beside the call overhead
+# `fluxor_sdk::crypto::pace` prices). 0 where the core checks a chain
+# whole; the Cortex-M bench holds both figures to the SDK's.
+min_caller_deadline_us = { default = 0, thumbv6m = 1860, thumbv8m = 960 }
 
 [observability]
 exempt = "provider answered inside its consumers' steps; its writes' outcomes are its callers' to report, and its replay states itself in '[store]' log lines"

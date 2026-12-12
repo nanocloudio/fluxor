@@ -39,14 +39,30 @@ pub const LANES: usize = 25;
 /// one block for any of the four functions are sized from this.
 pub const MAX_RATE: usize = 168;
 
+/// Rounds of the permutation in one step of a paced sponge
+/// ([`keccak_f1600_rounds`]): a third of the permutation on a Cortex-M33, a
+/// sixth on a Cortex-M0+, whose 64-bit lanes cost twice the instructions.
+#[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
+pub const ROUNDS_PER_SLICE: u8 = 8;
+#[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
+pub const ROUNDS_PER_SLICE: u8 = 4;
+
 /// The Keccak-f[1600] permutation, 24 rounds of theta-rho-pi-chi-iota.
 pub fn keccak_f1600(a: &mut [u64; LANES]) {
     // §3.2.5 LFSR state, initialised to 1 and carried across all 24
     // rounds — each round consumes seven steps, so the constants come out
     // in the order the standard defines them without a table.
     let mut lfsr: u8 = 1;
+    keccak_f1600_rounds(a, &mut lfsr, 24);
+}
 
-    for _round in 0..24 {
+/// `rounds` rounds of Keccak-f[1600], starting from the round whose §3.2.5
+/// LFSR state is `lfsr` (1 before the first round) and leaving it at the
+/// next round's: a permutation run in slices is the permutation.
+#[inline(always)]
+pub fn keccak_f1600_rounds(a: &mut [u64; LANES], lfsr: &mut u8, rounds: u8) {
+    let mut lfsr_now = *lfsr;
+    for _round in 0..rounds {
         // theta: parity of each column, then fold neighbours in.
         let mut c = [0u64; 5];
         for x in 0..5 {
@@ -93,11 +109,11 @@ pub fn keccak_f1600(a: &mut [u64; LANES]) {
         // at positions 2^j - 1 of lane (0, 0).
         let mut rc = 0u64;
         for j in 0..7 {
-            let bit = lfsr & 1;
-            lfsr = if lfsr & 0x80 != 0 {
-                (lfsr << 1) ^ 0x71
+            let bit = lfsr_now & 1;
+            lfsr_now = if lfsr_now & 0x80 != 0 {
+                (lfsr_now << 1) ^ 0x71
             } else {
-                lfsr << 1
+                lfsr_now << 1
             };
             if bit != 0 {
                 rc |= 1u64 << ((1usize << j) - 1);
@@ -105,6 +121,7 @@ pub fn keccak_f1600(a: &mut [u64; LANES]) {
         }
         a[0] ^= rc;
     }
+    *lfsr = lfsr_now;
 }
 
 /// A Keccak sponge: absorb any number of bytes, pad, then squeeze any
@@ -197,6 +214,125 @@ impl Keccak {
         }
         self.pos = 0;
         self.squeezing = false;
+    }
+}
+
+/// A sponge whose permutations run in slices of [`ROUNDS_PER_SLICE`]
+/// rounds, for a computation paced across calls: absorbing or squeezing
+/// stops where a permutation falls due, [`pending`](Self::pending) says so,
+/// and [`permute_slice`](Self::permute_slice) runs it a slice at a time.
+/// The stream absorbed and squeezed is the one [`Keccak`] gives for the
+/// same calls.
+pub struct PacedSponge {
+    pub k: Keccak,
+    /// The LFSR state of the next round of the pending permutation.
+    lfsr: u8,
+    /// Rounds of the pending permutation still to run; 0: none.
+    rounds: u8,
+}
+
+impl PacedSponge {
+    /// An empty sponge of the given rate and domain-separation byte.
+    pub const fn new(rate: usize, pad: u8) -> Self {
+        Self {
+            k: Keccak {
+                state: [0u64; LANES],
+                rate,
+                pad,
+                pos: 0,
+                squeezing: false,
+            },
+            lfsr: 1,
+            rounds: 0,
+        }
+    }
+
+    /// Whether a permutation is due before the sponge reads or writes on.
+    pub fn pending(&self) -> bool {
+        self.rounds != 0
+    }
+
+    fn due(&mut self) {
+        self.k.pos = 0;
+        self.lfsr = 1;
+        self.rounds = 24;
+    }
+
+    /// Run the next slice of the pending permutation.
+    pub fn permute_slice(&mut self) {
+        let n = if self.rounds < ROUNDS_PER_SLICE {
+            self.rounds
+        } else {
+            ROUNDS_PER_SLICE
+        };
+        keccak_f1600_rounds(&mut self.k.state, &mut self.lfsr, n);
+        self.rounds -= n;
+    }
+
+    /// Absorb from `data` up to the end of the current block: the bytes
+    /// taken. A filled block makes a permutation due.
+    pub fn absorb(&mut self, data: &[u8]) -> usize {
+        let room = self.k.rate - self.k.pos;
+        let n = if data.len() < room { data.len() } else { room };
+        for &byte in &data[..n] {
+            self.k.absorb_byte(self.k.pos, byte);
+            self.k.pos += 1;
+        }
+        if self.k.pos == self.k.rate {
+            self.due();
+        }
+        n
+    }
+
+    /// Pad and switch to squeezing: the padded block's permutation falls
+    /// due.
+    pub fn finish(&mut self) {
+        self.k.absorb_byte(self.k.pos, self.k.pad);
+        self.k.absorb_byte(self.k.rate - 1, 0x80);
+        self.k.squeezing = true;
+        self.due();
+    }
+
+    /// Output bytes left in the current block.
+    pub fn available(&self) -> usize {
+        self.k.rate - self.k.pos
+    }
+
+    /// The next output byte; the caller has checked [`available`](Self::available).
+    pub fn next_byte(&mut self) -> u8 {
+        let b = self.k.state_byte(self.k.pos);
+        self.k.pos += 1;
+        b
+    }
+
+    /// The next block's permutation, once the caller has read this one
+    /// and wants more.
+    pub fn next_block(&mut self) {
+        self.due();
+    }
+
+    /// Squeeze into `out` up to the end of the current block: the bytes
+    /// written. A permutation falls due when the block is spent and `out`
+    /// wants more.
+    pub fn squeeze(&mut self, out: &mut [u8]) -> usize {
+        let room = self.available();
+        let n = if out.len() < room { out.len() } else { room };
+        for slot in out[..n].iter_mut() {
+            *slot = self.next_byte();
+        }
+        if n < out.len() {
+            self.due();
+        }
+        n
+    }
+
+    /// Start again empty.
+    pub fn reset(&mut self, rate: usize, pad: u8) {
+        self.k.zeroize_state();
+        self.k.rate = rate;
+        self.k.pad = pad;
+        self.lfsr = 1;
+        self.rounds = 0;
     }
 }
 

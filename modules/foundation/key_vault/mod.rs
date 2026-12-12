@@ -57,11 +57,13 @@
 //! **Suites** are the variant's: `p256_ed25519` (P-256, Ed25519, HMAC,
 //! ChaCha20-Poly1305 and AES-256-GCM keys, KDF masters), `pq` adds ML-DSA,
 //! `rsa` adds imported RSA identities, `full` both. P-256 signs as a job of
-//! `sign_bits` ladder bits per call (whole by default on aarch64 and the process hosts,
-//! 2 on a microcontroller); RSA and ML-DSA sign as jobs too. On a vault that
-//! signs in bounded calls a P-256 key's public point is derived the same
-//! way, by the vault's own steps: `OPEN` and `OPEN_OR_GENERATE` answer
-//! `RETRY` until it is.
+//! metered units (`fluxor_sdk::crypto::pace`): a call spends the target's
+//! share of its caller's step, derived from the step deadline and clock the
+//! target declares (unbounded on aarch64 and the process hosts, where a
+//! signature fits a step whole), or `sign_bits` comb columns' worth when
+//! the graph sets it. RSA and ML-DSA sign as jobs too. A P-256 key's public
+//! point is derived under the same meter by the vault's own steps: `OPEN`
+//! and `OPEN_OR_GENERATE` answer `RETRY` until it is.
 //!
 //! Parameters: `slots`, `persisted`, `sign_jobs`, `consumed` size the
 //! tables (from the heap the composer sizes for them); `image`,
@@ -78,11 +80,13 @@ use abi::contracts::key_vault as kv;
 use abi::contracts::storage::block as blk;
 use abi::registry::answer::{
     BUSY, DENIED, FAILED, INVALID, IN_PROGRESS, NOT_FOUND, NO_DEVICE, NO_MEMORY, RETRY,
-    SHORT_BUFFER, UNKNOWN_OP,
+    SHORT_BUFFER, TIMED_OUT, UNKNOWN_OP,
 };
 use abi::SyscallTable;
 use fluxor_abi as abi;
 use fluxor_rt::*;
+use fluxor_sdk::cores::custody_wrap;
+use fluxor_sdk::cores::key_share;
 use fluxor_sdk::cores::vault_image as image;
 use fluxor_sdk::cores::vault_record as record;
 use fluxor_sdk::crypto::chacha20::{chacha20_poly1305_decrypt, chacha20_poly1305_encrypt};
@@ -94,6 +98,7 @@ use fluxor_sdk::crypto::ml_dsa;
 use fluxor_sdk::crypto::p256;
 #[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
 use fluxor_sdk::crypto::p256_m0 as p256;
+use fluxor_sdk::crypto::pace::Meter;
 #[cfg(feature = "rsa")]
 use fluxor_sdk::crypto::rsa;
 use fluxor_sdk::crypto::sha256::Sha256;
@@ -101,6 +106,7 @@ use fluxor_sdk::crypto::sha256::Sha256;
 include!("slots.rs");
 include!("suites.rs");
 include!("sign.rs");
+include!("replay.rs");
 include!("persist.rs");
 include!("store.rs");
 include!("ops.rs");
@@ -200,6 +206,14 @@ pub struct State {
     removing: Removal,
     /// A P-256 public key being derived across this vault's steps.
     derive: Derive,
+    /// The replayed op under way (`replay.rs`).
+    tape: Tape,
+    /// The system clock at construction (Hz; 0 unknown), which a call's
+    /// meter is derived at.
+    sys_hz: u32,
+    /// `dev_micros` when the call (or step) under way began: its meter's
+    /// clock counts from here, so the work before its units is charged too.
+    call_start_us: u32,
     // ── The durable store ──
     store: Store,
 }
@@ -348,6 +362,20 @@ fn refuse(s: &State, why: &[u8]) -> i32 {
 fn construct(s: &mut State, blocks: i32) -> i32 {
     // SAFETY: the kernel's table, live for the instance.
     s.seal_in = unsafe { dev_channel_port(s.sys(), 0, 1) };
+    // SAFETY: as above.
+    s.sys_hz = unsafe { dev_sys_clock_hz(s.sys()) };
+    let budget = call_meter(s, fluxor_sdk::crypto::pace::VAULT_CALL_OVERHEAD);
+    if !budget.holds(REPLAY_MAX_UNIT) {
+        // A slower clock than the target's production one, or a shorter
+        // step deadline than its profile holds: a call whose share cannot
+        // hold a job's dearest unit is answered TIMED_OUT, so say so once.
+        log_n(
+            s,
+            1,
+            b"[key_vault] a call's share of this step is below the dearest paced unit; paced ops will answer TIMED_OUT; instructions per call: ",
+            budget.left(),
+        );
+    }
     if s.n_slots == 0 || usize::from(s.n_slots) > MAX_HANDLE_SLOTS {
         return refuse(
             s,
@@ -488,11 +516,11 @@ fn current_custody(s: &State) -> u8 {
 /// `base`, per variant): the allocator's per-table rounding, and the ML-DSA
 /// and RSA scratch of the variants that carry them.
 const HEAP_BASE: usize = 256
-    + if cfg!(feature = "ml_dsa") { 66_816 } else { 0 }
+    + if cfg!(feature = "ml_dsa") { 67_880 } else { 0 }
     + if cfg!(feature = "rsa") { 21_776 } else { 0 };
 const _: () = {
     #[cfg(feature = "ml_dsa")]
-    assert!(core::mem::size_of::<MlScratch>() <= 66_816);
+    assert!(core::mem::size_of::<MlScratch>() <= 67_880);
     #[cfg(feature = "rsa")]
     assert!(core::mem::size_of::<RsaScratch>() <= 21_776);
 };
@@ -544,9 +572,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
     // SAFETY: the kernel passes the block `module_new` initialised.
     let s = unsafe { &mut *(state as *mut State) };
+    // SAFETY: the kernel's table, live for the instance.
+    s.call_start_us = unsafe { dev_micros(s.sys()) } as u32;
     seal_in_step(s);
     store_step(s);
     derive_step(s);
+    ml_wipe_step(s);
     #[cfg(not(target_arch = "arm"))]
     custody_step(s);
     StepReturn::Continue
@@ -579,6 +610,8 @@ pub unsafe extern "C" fn key_vault_dispatch(
     if s.slots.is_null() {
         return UNKNOWN_OP;
     }
+    // SAFETY: the kernel's table, live for the instance.
+    s.call_start_us = unsafe { dev_micros(s.sys()) } as u32;
     let a: &mut [u8] = if arg.is_null() || arg_len == 0 {
         &mut []
     } else {

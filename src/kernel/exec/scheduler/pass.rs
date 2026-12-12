@@ -1062,13 +1062,12 @@ pub(crate) fn step_one_module(
         module_idx as u32,
     );
     note_stack_fence(module_idx);
-    record_step_time(
-        module_idx,
-        step_guard::charged(
-            crate::kernel::sys::hal::now_micros() - module_t0,
-            step_guard::excluded_us(),
-        ) as u32,
-    );
+    let mut returned_at = crate::kernel::sys::hal::now_micros();
+    let call_us = step_guard::charged(returned_at - module_t0, step_guard::excluded_us()) as u32;
+    record_step_time(module_idx, call_us);
+    let mut calls: u16 = 1;
+    let mut step_deadline = deadline;
+    rank_call(sched, domain, module_idx, call_us, deadline, 0);
 
     match outcome {
         Ok(StepOutcome::Continue) => {
@@ -1103,8 +1102,22 @@ pub(crate) fn step_one_module(
             let _ = end_step_guard();
             fault::done(sched, modules, module_idx, active_count, false);
         }
-        Ok(StepOutcome::Burst) => {
-            step_burst(
+        Ok(StepOutcome::Burst) => 'burst: {
+            // The first call is held to the step deadline: a timeout it
+            // reached is read before the burst arms the guard again, which
+            // would clear it.
+            if let Some(kind) = end_step_guard().fault() {
+                fault::fault(
+                    sched,
+                    modules,
+                    module_idx,
+                    kind,
+                    active_count,
+                    FaultSite::Step,
+                );
+                break 'burst;
+            }
+            let burst = step_burst(
                 modules,
                 sched,
                 module_idx,
@@ -1112,6 +1125,11 @@ pub(crate) fn step_one_module(
                 module_t0,
                 active_count,
             );
+            calls = calls.saturating_add(burst.calls);
+            if burst.calls != 0 {
+                returned_at = burst.returned_at;
+                step_deadline = burst.deadline_us;
+            }
         }
         Err(rc) => {
             let kind = end_step_guard().trap().unwrap_or(FaultKind::Error(rc));
@@ -1140,6 +1158,17 @@ pub(crate) fn step_one_module(
     if e > ds.worst_step_us {
         ds.worst_step_us = e;
     }
+    // The window ranks the module's own time: up to its last return, not
+    // the bookkeeping the scheduler did after it.
+    let excluded = step_guard::excluded_us();
+    ds.peaks.step.rank(StepPeak {
+        us: step_guard::charged(returned_at.wrapping_sub(module_t0), excluded) as u32,
+        module: module_idx as ModuleId,
+        calls,
+        deadline_us: step_deadline,
+        allowance_us: step_guard::allowance_us(),
+        excluded_us: excluded,
+    });
     if elapsed > MOD_STEP_HEAVY_US {
         if let Some(sup) = ds.mon_throttle(MonLine::HeavyStep) {
             crate::warn!(
@@ -1156,6 +1185,38 @@ pub(crate) fn step_one_module(
     sched.pass_module_steps[module_idx] = sched.pass_module_steps[module_idx].saturating_add(1);
 }
 
+/// Rank one call into `module_idx`, charged `us`, in its domain's report
+/// window. `excluded_before` is the kernel time the step had already left
+/// out before the call began.
+fn rank_call(
+    sched: &mut SchedulerState,
+    domain: usize,
+    module_idx: usize,
+    us: u32,
+    deadline_us: u32,
+    excluded_before: u32,
+) {
+    let Some(ds) = sched.domains.get_mut(domain) else {
+        return;
+    };
+    ds.peaks.call.rank(StepPeak {
+        us,
+        module: module_idx as ModuleId,
+        calls: 1,
+        deadline_us,
+        allowance_us: step_guard::allowance_us(),
+        excluded_us: step_guard::excluded_us().saturating_sub(excluded_before),
+    });
+}
+
+/// What a burst's re-steps came to: how many calls into the module it made,
+/// when the last returned, and the deadline that held them.
+struct Burst {
+    calls: u16,
+    returned_at: u64,
+    deadline_us: u32,
+}
+
 /// A step returned `Burst`: re-step the module while it keeps bursting, up
 /// to `MAX_BURST_STEPS`, under the burst deadline and within the domain's
 /// budget. Each re-step is recorded as a step.
@@ -1166,17 +1227,22 @@ fn step_burst(
     deadline: u32,
     module_t0: u64,
     active_count: &mut usize,
-) {
+) -> Burst {
     let domain = sched.domain_id[module_idx] as usize;
     if let Some(ds) = sched.domains.get(domain) {
         ds.burst_seen.store(true, Ordering::Relaxed);
         ds.pacer_burst.store(true, Ordering::Relaxed);
     }
-    step_guard::disarm();
+    // The first call's guard was read and disarmed by the caller.
     let burst_deadline = sched.fault_info[module_idx]
         .explicit_burst_deadline_us()
         .unwrap_or_else(|| deadline.saturating_mul(step_guard::BURST_MULTIPLIER));
     step_guard::arm(burst_deadline);
+    let mut burst = Burst {
+        calls: 0,
+        returned_at: 0,
+        deadline_us: burst_deadline,
+    };
 
     // Set once the burst ended the module's step (finalized or faulted), so
     // the closing guard check does not take a second fault.
@@ -1243,13 +1309,22 @@ fn step_burst(
             module_idx as u32,
         );
         note_stack_fence(module_idx);
-        record_step_time(
+        let returned_at = crate::kernel::sys::hal::now_micros();
+        let call_us = step_guard::charged(
+            returned_at - t0,
+            step_guard::excluded_us().saturating_sub(excluded_before),
+        ) as u32;
+        record_step_time(module_idx, call_us);
+        rank_call(
+            sched,
+            domain,
             module_idx,
-            step_guard::charged(
-                crate::kernel::sys::hal::now_micros() - t0,
-                step_guard::excluded_us().saturating_sub(excluded_before),
-            ) as u32,
+            call_us,
+            burst_deadline,
+            excluded_before,
         );
+        burst.calls = burst.calls.saturating_add(1);
+        burst.returned_at = returned_at;
         // A re-step the module trapped out of is its fault, whatever the
         // entry answered with.
         if step_guard::take_panic() {
@@ -1297,7 +1372,7 @@ fn step_burst(
     }
     let guard = end_step_guard();
     if ended {
-        return;
+        return burst;
     }
     if let Some(kind) = guard.fault() {
         fault::fault(
@@ -1309,6 +1384,7 @@ fn step_burst(
             FaultSite::Step,
         );
     }
+    burst
 }
 
 /// A step over this (µs) logs `MON_HEAVY_STEP`; quiet on the fast path.

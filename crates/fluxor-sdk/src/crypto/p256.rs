@@ -81,7 +81,6 @@
 // the base-point comb `G_COMB`), which position-independent code reads
 // relative to the PC.
 
-use crate::crypto::hmac::{hmac, HashAlg};
 pub use crate::crypto::zeroize::zeroize;
 
 /// Load P-256 prime.
@@ -1490,6 +1489,9 @@ pub struct CombMulState {
     /// Next bit of `p - 2` to fold in; `INV_DONE` once all are.
     pub inv_bit: u16,
     pub want_affine: u8,
+    /// Under [`step_unit`](Self::step_unit): the column at `bit_index` is
+    /// doubled (1) and waits for its addition, or not yet (0).
+    pub half: u8,
 }
 
 /// Fermat bits per budget bit of a step: a comb column is a doubling and
@@ -1498,6 +1500,153 @@ pub struct CombMulState {
 /// well under a walk step and the whole inversion inside sixty-four.
 pub const FERMAT_BITS_PER_LADDER_BIT: u16 = 4;
 pub const INV_DONE: u16 = 256;
+
+/// Bits of the inversion of `z` one [`CombMulState::step_unit`] folds.
+pub const FERMAT_UNIT_BITS: u16 = 4;
+
+/// The kinds of unit of a paced P-256 computation ([`SignJob`],
+/// [`PublicKeyState::advance`], [`EcdhJob`]), each priced in [`cost`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    /// One SHA-256 compression of the RFC 6979 nonce.
+    NonceBlock,
+    /// The scalar's decode, the hash's reduction and the walk's set-up.
+    Setup,
+    /// A doubling: a comb column's, a window table entry's or one of a
+    /// window nibble's four.
+    Double,
+    /// A comb column's masked lookup and mixed addition.
+    Add,
+    /// A window table entry's Jacobian addition.
+    TableAdd,
+    /// A window nibble's masked table lookup and Jacobian addition.
+    WindowAdd,
+    /// [`FERMAT_UNIT_BITS`] bits of the inversion of `z` mod p.
+    FermatP,
+    /// `r` from the walk's affine `x`, and `z + r·d` mod n.
+    Fold,
+    /// The nonce into the Montgomery form mod n.
+    InverseStart,
+    /// One bit of the nonce's inversion mod n.
+    FermatN,
+    /// `s`, its low-s normalisation and the encoding.
+    FinishS,
+    /// A derived public key's affine coordinates and encoding.
+    PublicOut,
+    /// The peer point's curve check and the walk's set-up.
+    EcdhCheck,
+    /// The shared secret's affine `x` and encoding.
+    EcdhOut,
+    /// A verified signature's public point: its curve check and the
+    /// table's first entry.
+    VerifyCheck,
+    /// `u2 = r·w`, or then `u1 = z·w`, mod n from the inverse `w` of `s`.
+    VerifyScalars,
+    /// The verification's affine `x`, reduced mod n against `r`.
+    VerifyOut,
+}
+
+impl Unit {
+    /// The unit's figure in [`cost`].
+    pub const fn cost(self) -> u32 {
+        match self {
+            Unit::NonceBlock => cost::NONCE_BLOCK,
+            Unit::Setup => cost::SETUP,
+            Unit::Double => cost::DOUBLE,
+            Unit::Add => cost::ADD,
+            Unit::TableAdd => cost::TABLE_ADD,
+            Unit::WindowAdd => cost::WINDOW_ADD,
+            Unit::FermatP => cost::FERMAT_P,
+            Unit::Fold => cost::FOLD_R,
+            Unit::InverseStart => cost::INVERSE_START,
+            Unit::FermatN => cost::FERMAT_N,
+            Unit::FinishS => cost::FINISH_S,
+            Unit::PublicOut => cost::PUBLIC_OUT,
+            Unit::EcdhCheck => cost::ECDH_CHECK,
+            Unit::EcdhOut => cost::ECDH_OUT,
+            Unit::VerifyCheck => cost::VERIFY_CHECK,
+            Unit::VerifyScalars => cost::VERIFY_SCALARS,
+            Unit::VerifyOut => cost::VERIFY_OUT,
+        }
+    }
+}
+
+/// What each [`Unit`] costs, in Cortex-M33 instructions of the module build
+/// (thumbv8m.main-none-eabi, `opt-level=2`, one codegen unit, ROPI): an
+/// upper bound on the instructions the unit executes, as measured under
+/// QEMU `-icount`, with each figure at most 10% above it. A [`crate::crypto::pace::Meter`]
+/// spends them.
+pub mod cost {
+    /// One SHA-256 compression of the RFC 6979 nonce.
+    pub const NONCE_BLOCK: u32 = 4_700;
+    /// The scalar's decode, the hash's reduction and the walk's set-up.
+    pub const SETUP: u32 = 1_100;
+    /// A doubling.
+    pub const DOUBLE: u32 = 9_700;
+    /// A comb column's masked lookup and mixed addition.
+    pub const ADD: u32 = 21_800;
+    /// A window table entry's Jacobian addition.
+    pub const TABLE_ADD: u32 = 24_800;
+    /// A window nibble's masked table lookup and Jacobian addition.
+    pub const WINDOW_ADD: u32 = 26_800;
+    /// [`super::FERMAT_UNIT_BITS`] bits of the inversion of `z` mod p.
+    pub const FERMAT_P: u32 = 7_300;
+    /// `r` from the walk's affine `x`, and `z + r·d` mod n.
+    pub const FOLD_R: u32 = 20_500;
+    /// The nonce into the Montgomery form mod n.
+    pub const INVERSE_START: u32 = 15_200;
+    /// One bit of the nonce's inversion mod n.
+    pub const FERMAT_N: u32 = 2_300;
+    /// `s`, its low-s normalisation and the encoding.
+    pub const FINISH_S: u32 = 17_400;
+    /// A derived public key's affine coordinates and encoding.
+    pub const PUBLIC_OUT: u32 = 5_700;
+    /// The peer point's curve check and the walk's set-up.
+    pub const ECDH_CHECK: u32 = 9_450;
+    /// The shared secret's affine `x` and encoding.
+    pub const ECDH_OUT: u32 = 8_550;
+    /// A verified signature's public point: its curve check and the
+    /// table's first entry.
+    pub const VERIFY_CHECK: u32 = 6_850;
+    /// `u2 = r·w`, or then `u1 = z·w`, mod n.
+    pub const VERIFY_SCALARS: u32 = 15_900;
+    /// The verification's affine `x`, reduced mod n against `r`.
+    pub const VERIFY_OUT: u32 = 5_800;
+    /// The dearest unit: no budget below it can run a paced computation.
+    pub const MAX_UNIT: u32 = max_of(&[
+        NONCE_BLOCK,
+        SETUP,
+        DOUBLE,
+        ADD,
+        TABLE_ADD,
+        WINDOW_ADD,
+        FERMAT_P,
+        FOLD_R,
+        INVERSE_START,
+        FERMAT_N,
+        FINISH_S,
+        PUBLIC_OUT,
+        ECDH_CHECK,
+        ECDH_OUT,
+        VERIFY_CHECK,
+        VERIFY_SCALARS,
+        VERIFY_OUT,
+    ]);
+
+    const fn max_of(units: &[u32]) -> u32 {
+        let mut m = 0;
+        let mut i = 0;
+        while i < units.len() {
+            if units[i] > m {
+                m = units[i];
+            }
+            i += 1;
+        }
+        m
+    }
+    /// What `sign_bits` counts in: one comb column, both its halves.
+    pub const COLUMN: u32 = DOUBLE + ADD;
+}
 
 impl CombMulState {
     pub const fn empty() -> Self {
@@ -1515,6 +1664,7 @@ impl CombMulState {
             inv_base: ZERO,
             inv_bit: 0,
             want_affine: 0,
+            half: 0,
         }
     }
 
@@ -1597,14 +1747,72 @@ impl CombMulState {
 
     /// Fold the next bits of `p - 2` into the inverse of the result's `z`.
     pub fn step_inverse(&mut self) {
-        if self.want_affine == 0 || self.inv_bit >= INV_DONE {
-            return;
-        }
-        let mut remaining: u16 = if self.bits_per_step == 0 {
+        let bits: u16 = if self.bits_per_step == 0 {
             INV_DONE
         } else {
             (self.bits_per_step as u16).saturating_mul(FERMAT_BITS_PER_LADDER_BIT)
         };
+        self.fold_inverse(bits);
+    }
+
+    /// One priced unit of the multiplication ([`cost`]): the doubling of
+    /// the column at `bit_index`, its masked addition, or
+    /// [`FERMAT_UNIT_BITS`] bits of the inversion of `z`. Every unit of a
+    /// kind costs the same whatever the scalar, so a caller that spends a
+    /// budget unit by unit splits the work at points that depend on the
+    /// budget alone. True once the multiplication is complete.
+    pub fn step_unit(&mut self) -> bool {
+        if self.initialised == 0 {
+            return false;
+        }
+        if self.bit_index >= 0 {
+            if self.half == 0 {
+                self.r0 = self.r0.double();
+                self.half = 1;
+            } else {
+                let idx = comb_index(&self.k, self.bit_index as u32);
+                let (qx, qy) = ct_lookup_comb(idx);
+                let sum = self.r0.add_affine(&qx, &qy);
+                self.r0 = ct_select_point(&sum, &self.r0, ct_eq_u64(idx, 0));
+                self.half = 0;
+                self.bit_index -= 1;
+                if self.bit_index < 0 {
+                    self.inv_base = self.r0.z;
+                    self.inv_result = FP_ONE_MONT;
+                    self.inv_bit = 0;
+                }
+            }
+            return self.complete();
+        }
+        self.fold_inverse(FERMAT_UNIT_BITS);
+        self.complete()
+    }
+
+    /// The unit [`step_unit`](Self::step_unit) runs next.
+    pub fn next_unit(&self) -> Unit {
+        if self.bit_index >= 0 {
+            if self.half == 0 {
+                Unit::Double
+            } else {
+                Unit::Add
+            }
+        } else {
+            Unit::FermatP
+        }
+    }
+
+    /// The instruction cost of the unit [`step_unit`](Self::step_unit) runs
+    /// next.
+    pub fn next_unit_cost(&self) -> u32 {
+        self.next_unit().cost()
+    }
+
+    /// Fold up to `bits` more bits of `p - 2` into the inverse of `z`.
+    fn fold_inverse(&mut self, bits: u16) {
+        if self.want_affine == 0 || self.inv_bit >= INV_DONE {
+            return;
+        }
+        let mut remaining = bits;
         let p_minus_2: U256 = [
             0xFFFFFFFF_FFFFFFFD,
             0x00000000_FFFFFFFF,
@@ -1677,6 +1885,27 @@ impl ScalarMulState {
         s
     }
 
+    /// Stand empty, as [`empty`](Self::empty), written in place: the
+    /// state is too large to build beside itself on a module's stack.
+    pub fn reset(&mut self) {
+        self.core = CombMulState::empty();
+        let mut i = 0;
+        while i < 16 {
+            self.table[i] = JacobianPoint::identity();
+            i += 1;
+        }
+        self.table_len = 0;
+        self.comb = 0;
+    }
+
+    /// [`new`](Self::new), written in place.
+    pub fn init_point(&mut self, k: &U256, px: &U256, py: &U256, bits_per_step: u8) {
+        self.reset();
+        self.core = CombMulState::new_base(k, bits_per_step);
+        self.table[1] = JacobianPoint::from_affine(px, py);
+        self.table_len = 2;
+    }
+
     /// Initialise for `k * G`.
     pub fn new_base(k: &U256, bits_per_step: u8) -> Self {
         let mut s = Self::empty();
@@ -1719,6 +1948,67 @@ impl ScalarMulState {
         let pt = ct_lookup_table_16(&self.table, w);
         self.core.r0 = acc.add_jacobian(&pt);
         self.core.bit_index -= 1;
+    }
+
+    /// One priced unit of the multiplication ([`cost`]): a table entry, one
+    /// of a nibble's four doublings, its masked lookup and addition, or
+    /// [`FERMAT_UNIT_BITS`] bits of the inversion of `z`. The comb's units
+    /// for `k·G`. Every unit of a kind costs the same whatever the scalar.
+    /// True once the multiplication is complete.
+    pub fn step_unit(&mut self) -> bool {
+        if self.comb != 0 {
+            return self.core.step_unit();
+        }
+        if self.core.initialised == 0 {
+            return false;
+        }
+        if self.table_len < 16 {
+            self.build_table_entry();
+            return self.complete();
+        }
+        if self.core.bit_index >= 0 {
+            if self.core.half < 4 {
+                self.core.r0 = self.core.r0.double();
+                self.core.half += 1;
+            } else {
+                let bit_pos = (self.core.bit_index as u32) * 4;
+                let limb = self.core.k[((bit_pos >> 6) & 3) as usize];
+                let w = ((limb >> (bit_pos & 63)) & 0xF) as usize;
+                let pt = ct_lookup_table_16(&self.table, w);
+                self.core.r0 = self.core.r0.add_jacobian(&pt);
+                self.core.half = 0;
+                self.core.bit_index -= 1;
+                if self.core.bit_index < 0 {
+                    self.core.inv_base = self.core.r0.z;
+                    self.core.inv_result = FP_ONE_MONT;
+                    self.core.inv_bit = 0;
+                }
+            }
+            return self.complete();
+        }
+        self.core.fold_inverse(FERMAT_UNIT_BITS);
+        self.complete()
+    }
+
+    /// The unit [`step_unit`](Self::step_unit) runs next.
+    pub fn next_unit(&self) -> Unit {
+        if self.comb != 0 {
+            self.core.next_unit()
+        } else if self.table_len < 16 {
+            if self.table_len & 1 == 0 {
+                Unit::Double
+            } else {
+                Unit::TableAdd
+            }
+        } else if self.core.bit_index >= 0 {
+            if self.core.half < 4 {
+                Unit::Double
+            } else {
+                Unit::WindowAdd
+            }
+        } else {
+            Unit::FermatP
+        }
     }
 
     /// Advance by up to `bits_per_step` budget bits. Returns true when
@@ -1792,6 +2082,152 @@ pub fn ecdh_shared_secret_finalise(state: &ScalarMulState) -> Option<[u8; 32]> {
     }
     let (x, _) = state.affine();
     Some(u256_to_be(&x))
+}
+
+/// A paced ECDH agreement, byte-identical to [`ecdh_shared_secret`]: the
+/// peer point's curve check, the fixed-window walk `k·P` as units of
+/// [`cost`] (table entries, doublings, masked lookups and additions), the
+/// stepped inversion of its `z` and its affine `x`, run by
+/// [`advance`](Self::advance) while a [`crate::crypto::pace::Meter`]
+/// allows. The private scalar is kept in the job until it ends or is
+/// wiped.
+pub struct EcdhJob {
+    phase: u8,
+    /// Before the check, `st.core.k` holds the scalar and `st.table[1]`
+    /// the peer's coordinates in ordinary form.
+    st: ScalarMulState,
+}
+
+/// What an [`EcdhJob::advance`] call came to.
+pub enum EcdhStep {
+    /// More units remain.
+    Pending,
+    /// The shared secret, the agreed point's `x`, big-endian. The job is
+    /// wiped.
+    Done([u8; 32]),
+    /// The private key is not a scalar in `[1, n-1]`, the peer point is
+    /// not a P-256 point, or the agreement is the identity. The job is
+    /// wiped.
+    Invalid,
+}
+
+const ECDH_IDLE: u8 = 0;
+const ECDH_REFUSED: u8 = 1;
+const ECDH_CHECK: u8 = 2;
+const ECDH_WALK: u8 = 3;
+const ECDH_OUT: u8 = 4;
+
+impl EcdhJob {
+    /// No agreement in hand.
+    pub const fn empty() -> Self {
+        Self {
+            phase: ECDH_IDLE,
+            st: ScalarMulState::empty(),
+        }
+    }
+
+    /// An agreement of `private_key` with the encoded `peer` point (as
+    /// [`ecdh_shared_secret`] takes it). The encoding and the scalar's
+    /// range are checked here, the curve equation by the first unit; a
+    /// refused input answers [`EcdhStep::Invalid`] at the first
+    /// [`advance`](Self::advance).
+    pub fn start(private_key: &[u8; 32], peer: &[u8]) -> Self {
+        let mut j = Self::empty();
+        j.begin(private_key, peer);
+        j
+    }
+
+    /// [`start`](Self::start), written into this job in place (wiping any
+    /// agreement it held): the job is too large to build beside itself on
+    /// a module's stack.
+    pub fn begin(&mut self, private_key: &[u8; 32], peer: &[u8]) {
+        self.zeroise();
+        self.phase = ECDH_REFUSED;
+        let Some((x, y)) = decode_public_coordinates(peer) else {
+            return;
+        };
+        let Some(mut k) = decode_private_scalar(private_key) else {
+            return;
+        };
+        self.st.core.k = k;
+        zeroize_u256(&mut k);
+        self.st.table[1].x = x;
+        self.st.table[1].y = y;
+        self.phase = ECDH_CHECK;
+    }
+
+    /// Whether an agreement is in hand.
+    pub fn is_active(&self) -> bool {
+        self.phase != ECDH_IDLE
+    }
+
+    /// The unit [`advance`](Self::advance) runs next: `None` when idle or
+    /// refused, which takes no unit.
+    pub fn next_unit(&self) -> Option<Unit> {
+        match self.phase {
+            ECDH_CHECK => Some(Unit::EcdhCheck),
+            ECDH_WALK => Some(self.st.next_unit()),
+            ECDH_OUT => Some(Unit::EcdhOut),
+            _ => None,
+        }
+    }
+
+    /// Run units of the agreement while `meter` allows.
+    pub fn advance(&mut self, meter: &mut crate::crypto::pace::Meter) -> EcdhStep {
+        if self.phase == ECDH_REFUSED {
+            self.zeroise();
+            return EcdhStep::Invalid;
+        }
+        while let Some(unit) = self.next_unit() {
+            if !meter.take(unit.cost()) {
+                break;
+            }
+            match self.phase {
+                ECDH_CHECK => {
+                    let (x, y) = (self.st.table[1].x, self.st.table[1].y);
+                    if !is_on_curve(&x, &y) {
+                        self.zeroise();
+                        return EcdhStep::Invalid;
+                    }
+                    let mut k = self.st.core.k;
+                    self.st.init_point(&k, &x, &y, 1);
+                    zeroize_u256(&mut k);
+                    self.phase = ECDH_WALK;
+                }
+                ECDH_WALK => {
+                    if self.st.step_unit() {
+                        self.phase = ECDH_OUT;
+                    }
+                }
+                _ => {
+                    let out = ecdh_shared_secret_finalise(&self.st);
+                    self.zeroise();
+                    return match out {
+                        Some(x) => EcdhStep::Done(x),
+                        None => EcdhStep::Invalid,
+                    };
+                }
+            }
+        }
+        EcdhStep::Pending
+    }
+
+    /// Wipe the scalar, the walk and the inversion, and stand idle.
+    pub fn zeroise(&mut self) {
+        self.st.zeroise_scalar();
+        let mut i = 0;
+        while i < 16 {
+            zeroize_u256(&mut self.st.table[i].x);
+            zeroize_u256(&mut self.st.table[i].y);
+            zeroize_u256(&mut self.st.table[i].z);
+            i += 1;
+        }
+        zeroize_u256(&mut self.st.core.r0.x);
+        zeroize_u256(&mut self.st.core.r0.y);
+        zeroize_u256(&mut self.st.core.r0.z);
+        self.st.reset();
+        self.phase = ECDH_IDLE;
+    }
 }
 
 // ============================================================================
@@ -1885,6 +2321,173 @@ pub fn ecdsa_sign_init(
         z,
         initialised: 1,
     })
+}
+
+/// A paced ECDSA P-256 signature: the RFC 6979 nonce, the walk, the
+/// inversions and the scalar arithmetic as units of [`cost`], run by
+/// [`advance`](Self::advance) while a [`Meter`] allows. The private key and
+/// the digest are given again to every call rather than kept; the job keeps
+/// only what it has computed, and [`zeroise`](Self::zeroise) wipes all of
+/// it.
+///
+/// [`Meter`]: crate::crypto::pace::Meter
+pub struct SignJob {
+    phase: u8,
+    nonce: crate::crypto::rfc6979::Rfc6979,
+    st: EcdsaSignState,
+    /// After the fold, `st.d` holds `r` and `st.z` holds `z + r·d` mod n:
+    /// neither the key nor the bare hash is needed again.
+    inv: ScalarInverseState,
+}
+
+/// What a [`SignJob::advance`] call came to.
+pub enum SignStep {
+    /// More units remain: call again with the same key and digest.
+    Pending,
+    /// The signature `r || s`, big-endian, low-s. The job is wiped.
+    Done([u8; 64]),
+    /// The private key is not a scalar in `[1, n-1]`. The job is wiped.
+    Invalid,
+}
+
+const JOB_IDLE: u8 = 0;
+const JOB_NONCE: u8 = 1;
+const JOB_SETUP: u8 = 2;
+const JOB_WALK: u8 = 3;
+const JOB_FOLD: u8 = 4;
+const JOB_INVERSE_START: u8 = 5;
+const JOB_INVERSE: u8 = 6;
+const JOB_FINISH: u8 = 7;
+
+impl SignJob {
+    /// No signature in hand.
+    pub const fn empty() -> Self {
+        Self {
+            phase: JOB_IDLE,
+            nonce: crate::crypto::rfc6979::Rfc6979::new(),
+            st: EcdsaSignState::empty(),
+            inv: ScalarInverseState::empty(),
+        }
+    }
+
+    /// A signature from its first unit.
+    pub const fn start() -> Self {
+        let mut j = Self::empty();
+        j.phase = JOB_NONCE;
+        j
+    }
+
+    /// Whether a signature is in hand.
+    pub fn is_active(&self) -> bool {
+        self.phase != JOB_IDLE
+    }
+
+    /// The unit [`advance`](Self::advance) runs next.
+    pub fn next_unit(&self) -> Option<Unit> {
+        Some(match self.phase {
+            JOB_IDLE => return None,
+            JOB_NONCE => Unit::NonceBlock,
+            JOB_SETUP => Unit::Setup,
+            JOB_WALK => self.st.scalar_mul.next_unit(),
+            JOB_FOLD => Unit::Fold,
+            JOB_INVERSE_START => Unit::InverseStart,
+            JOB_INVERSE => Unit::FermatN,
+            _ => Unit::FinishS,
+        })
+    }
+
+    /// Run units of the signature of `digest` under `private_key` while
+    /// `meter` allows.
+    pub fn advance(
+        &mut self,
+        private_key: &[u8; 32],
+        digest: &[u8],
+        meter: &mut crate::crypto::pace::Meter,
+    ) -> SignStep {
+        while let Some(unit) = self.next_unit() {
+            if !meter.take(unit.cost()) {
+                break;
+            }
+            match self.phase {
+                JOB_NONCE => {
+                    let h1 = crate::crypto::rfc6979::Rfc6979::h1(digest);
+                    if let Some(mut candidate) = self.nonce.step(private_key, &h1) {
+                        let k = u256_from_be(&candidate);
+                        zeroize(&mut candidate);
+                        if !u256_is_zero(&k) && u256_gte(&k, &load_n()) == 0 {
+                            self.st.k = k;
+                            self.nonce.zeroise();
+                            self.phase = JOB_SETUP;
+                        } else {
+                            self.nonce.reject();
+                        }
+                    }
+                }
+                JOB_SETUP => {
+                    let Some(d) = decode_private_scalar(private_key) else {
+                        self.zeroise();
+                        return SignStep::Invalid;
+                    };
+                    let mut z = [0u8; 32];
+                    let n = digest.len().min(32);
+                    z[32 - n..].copy_from_slice(&digest[..n]);
+                    self.st.d = d;
+                    self.st.z = mod_n_reduce(&u256_from_be(&z));
+                    self.st.scalar_mul = CombMulState::new_base(&self.st.k, 1);
+                    self.st.initialised = 1;
+                    self.phase = JOB_WALK;
+                }
+                JOB_WALK => {
+                    if self.st.scalar_mul.step_unit() {
+                        self.phase = JOB_FOLD;
+                    }
+                }
+                JOB_FOLD => {
+                    let (rx, _) = self.st.scalar_mul.affine();
+                    let r = mod_n_reduce(&rx);
+                    let rd = fn_mul(&r, &self.st.d);
+                    self.st.z = fn_add(&self.st.z, &rd);
+                    self.st.d = r;
+                    self.phase = JOB_INVERSE_START;
+                }
+                JOB_INVERSE_START => {
+                    self.inv = self.st.nonce_inverse();
+                    self.phase = JOB_INVERSE;
+                }
+                JOB_INVERSE => {
+                    if self.inv.step(1) {
+                        self.phase = JOB_FINISH;
+                    }
+                }
+                _ => {
+                    let mut k_inv = self.inv.result();
+                    let mut s = fn_mul(&k_inv, &self.st.z);
+                    zeroize_u256(&mut k_inv);
+                    let n_half = load_n_half();
+                    let (ns, _) = u256_sub(&load_n(), &s);
+                    s = ct_select_u256(&s, &ns, u256_gte(&s, &n_half).wrapping_neg());
+                    let mut sig = [0u8; 64];
+                    sig[..32].copy_from_slice(&u256_to_be(&self.st.d));
+                    sig[32..].copy_from_slice(&u256_to_be(&s));
+                    self.zeroise();
+                    return SignStep::Done(sig);
+                }
+            }
+        }
+        SignStep::Pending
+    }
+
+    /// Wipe the nonce generator, the key copy, the nonce, the walk and the
+    /// inversion, and stand idle.
+    pub fn zeroise(&mut self) {
+        self.nonce.zeroise();
+        self.st.zeroise_secrets();
+        // `z + r·d` once folded: with `r` and the digest, the key.
+        zeroize_u256(&mut self.st.z);
+        self.st = EcdsaSignState::empty();
+        self.inv.zeroise();
+        self.phase = JOB_IDLE;
+    }
 }
 
 /// Finalise resumable ECDSA signing. Callers must drive
@@ -2116,6 +2719,16 @@ pub fn is_on_curve(x: &U256, y: &U256) -> bool {
 ///   - it is therefore in the prime-order group, since P-256 has
 ///     cofactor 1 and every on-curve non-identity point generates it.
 pub fn decode_public_point(encoded: &[u8]) -> Option<(U256, U256)> {
+    let (x, y) = decode_public_coordinates(encoded)?;
+    if !is_on_curve(&x, &y) {
+        return None;
+    }
+    Some((x, y))
+}
+
+/// The encoding checks of [`decode_public_point`], the curve equation
+/// aside: the length and prefix, canonical coordinates and not `(0, 0)`.
+fn decode_public_coordinates(encoded: &[u8]) -> Option<(U256, U256)> {
     let offset = if encoded.len() == 65 {
         if encoded[0] != 0x04 {
             return None;
@@ -2138,9 +2751,6 @@ pub fn decode_public_point(encoded: &[u8]) -> Option<(U256, U256)> {
     if x == ZERO && y == ZERO {
         return None;
     }
-    if !is_on_curve(&x, &y) {
-        return None;
-    }
     Some((x, y))
 }
 
@@ -2151,6 +2761,41 @@ pub fn decode_public_point(encoded: &[u8]) -> Option<(U256, U256)> {
 /// through rather than deep inside a scalar multiplication.
 pub fn public_point_is_valid(encoded: &[u8]) -> bool {
     decode_public_point(encoded).is_some()
+}
+
+/// [`public_point_is_valid`] in units a meter spends: the encoding at
+/// [`start`](Self::start), then the curve equation, one unit on this core.
+pub struct PointCheck {
+    x: U256,
+    y: U256,
+}
+
+impl PointCheck {
+    /// The check of `encoded`; `None` when its encoding is refused.
+    pub fn start(encoded: &[u8]) -> Option<Self> {
+        let (x, y) = decode_public_coordinates(encoded)?;
+        Some(Self { x, y })
+    }
+
+    /// The units [`step`](Self::step) takes.
+    pub const STEPS: u32 = 1;
+
+    /// One unit; whether the point is on the curve once the last has run.
+    pub fn step(&mut self) -> Option<bool> {
+        Some(is_on_curve(&self.x, &self.y))
+    }
+}
+
+/// Whether `private_key` is a scalar in `[1, n-1]`, the keys
+/// [`SignJob`] signs with.
+pub fn private_key_is_valid(private_key: &[u8; 32]) -> bool {
+    match decode_private_scalar(private_key) {
+        Some(mut d) => {
+            zeroize_u256(&mut d);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Decode a private scalar `d` supplied at the standalone API
@@ -2196,6 +2841,33 @@ impl PublicKeyState {
     /// Advance by one step's budget; true once the key is computed.
     pub fn step(&mut self) -> bool {
         self.mul.step()
+    }
+
+    /// Run units of the derivation ([`cost`]) while `meter` allows: the
+    /// encoded key once the last unit, its affine conversion and encoding
+    /// included, has run. The state's `bits_per_step` plays no part.
+    pub fn advance(&mut self, meter: &mut crate::crypto::pace::Meter) -> Option<[u8; 65]> {
+        while let Some(unit) = self.next_unit() {
+            if !meter.take(unit.cost()) {
+                return None;
+            }
+            if unit == Unit::PublicOut {
+                return Some(self.public_key());
+            }
+            self.mul.step_unit();
+        }
+        None
+    }
+
+    /// The unit [`advance`](Self::advance) runs next.
+    pub fn next_unit(&self) -> Option<Unit> {
+        if !self.mul.is_initialised() {
+            None
+        } else if self.mul.complete() {
+            Some(Unit::PublicOut)
+        } else {
+            Some(self.mul.next_unit())
+        }
     }
 
     /// The uncompressed key (0x04 || X || Y), once complete.
@@ -2267,113 +2939,17 @@ pub fn ecdh_shared_secret(my_private: &[u8; 32], peer_pub: &[u8]) -> Option<[u8;
 /// HMAC-DRBG over (private_key, message_hash), eliminating any dependency
 /// on runtime randomness for signing and making signatures reproducible.
 pub fn rfc6979_nonce(private_key: &[u8; 32], hash: &[u8]) -> U256 {
-    let _hash_len = 32usize;
-
-    // Truncate/pad hash to 32 bytes
-    let mut h1 = [0u8; 32];
-    if hash.len() >= 32 {
-        // SAFETY: pointer arithmetic over fixed-size P-256 field elements
-        // (32 bytes / 8 u32 limbs); offsets bounded by loop invariant.
-        unsafe {
-            core::ptr::copy_nonoverlapping(hash.as_ptr(), h1.as_mut_ptr(), 32);
-        }
-    } else {
-        let offset = 32 - hash.len();
-        // SAFETY: pointer arithmetic over fixed-size P-256 field elements
-        // (32 bytes / 8 u32 limbs); offsets bounded by loop invariant.
-        unsafe {
-            core::ptr::copy_nonoverlapping(hash.as_ptr(), h1.as_mut_ptr().add(offset), hash.len());
-        }
-    }
-
-    // Step a: h1 = Hash(message) — already have it
-    // Step b: V = 0x01 0x01 ... 0x01 (32 bytes)
-    let mut v = [0x01u8; 32];
-    // Step c: K = 0x00 0x00 ... 0x00 (32 bytes)
-    let mut k_hmac = [0x00u8; 32];
-
-    // Step d: K = HMAC(K, V || 0x00 || private_key || h1)
-    let mut msg_d = [0u8; 32 + 1 + 32 + 32]; // V(32) + 0x00(1) + x(32) + h1(32) = 97
-                                             // SAFETY: pointer arithmetic over fixed-size P-256 field elements
-                                             // (32 bytes / 8 u32 limbs); offsets bounded by loop invariant.
-    unsafe {
-        core::ptr::copy_nonoverlapping(v.as_ptr(), msg_d.as_mut_ptr(), 32);
-    }
-    msg_d[32] = 0x00;
-    // SAFETY: pointer arithmetic over fixed-size P-256 field elements
-    // (32 bytes / 8 u32 limbs); offsets bounded by loop invariant.
-    unsafe {
-        core::ptr::copy_nonoverlapping(private_key.as_ptr(), msg_d.as_mut_ptr().add(33), 32);
-        core::ptr::copy_nonoverlapping(h1.as_ptr(), msg_d.as_mut_ptr().add(65), 32);
-    }
-    {
-        let mut tmp = [0u8; 32];
-        hmac(HashAlg::Sha256, &k_hmac, &msg_d[..97], &mut tmp);
-        k_hmac = tmp;
-    }
-
-    // Step e: V = HMAC(K, V)
-    {
-        let mut tmp = [0u8; 32];
-        hmac(HashAlg::Sha256, &k_hmac, &v, &mut tmp);
-        v = tmp;
-    }
-
-    // Step f: K = HMAC(K, V || 0x01 || private_key || h1)
-    // SAFETY: pointer arithmetic over fixed-size P-256 field elements
-    // (32 bytes / 8 u32 limbs); offsets bounded by loop invariant.
-    unsafe {
-        core::ptr::copy_nonoverlapping(v.as_ptr(), msg_d.as_mut_ptr(), 32);
-    }
-    msg_d[32] = 0x01;
-    // private_key and h1 already in place
-    {
-        let mut tmp = [0u8; 32];
-        hmac(HashAlg::Sha256, &k_hmac, &msg_d[..97], &mut tmp);
-        k_hmac = tmp;
-    }
-
-    // Step g: V = HMAC(K, V)
-    {
-        let mut tmp = [0u8; 32];
-        hmac(HashAlg::Sha256, &k_hmac, &v, &mut tmp);
-        v = tmp;
-    }
-
-    // Step h: Loop until valid k is found
+    let h1 = crate::crypto::rfc6979::Rfc6979::h1(hash);
+    let mut gen = crate::crypto::rfc6979::Rfc6979::new();
     loop {
-        // V = HMAC(K, V) — generates candidate
-        {
-            let mut tmp = [0u8; 32];
-            hmac(HashAlg::Sha256, &k_hmac, &v, &mut tmp);
-            v = tmp;
-        }
-
-        let candidate = u256_from_be(&v);
-        // k must be in [1, n-1]
-        let n = load_n();
-        if !u256_is_zero(&candidate) && u256_gte(&candidate, &n) == 0 {
-            zeroize(&mut k_hmac);
-            return candidate;
-        }
-
-        // Retry: K = HMAC(K, V || 0x00), V = HMAC(K, V)
-        let mut retry = [0u8; 33];
-        // SAFETY: pointer arithmetic over fixed-size P-256 field elements
-        // (32 bytes / 8 u32 limbs); offsets bounded by loop invariant.
-        unsafe {
-            core::ptr::copy_nonoverlapping(v.as_ptr(), retry.as_mut_ptr(), 32);
-        }
-        retry[32] = 0x00;
-        {
-            let mut tmp = [0u8; 32];
-            hmac(HashAlg::Sha256, &k_hmac, &retry[..33], &mut tmp);
-            k_hmac = tmp;
-        }
-        {
-            let mut tmp = [0u8; 32];
-            hmac(HashAlg::Sha256, &k_hmac, &v, &mut tmp);
-            v = tmp;
+        if let Some(mut candidate) = gen.step(private_key, &h1) {
+            let k = u256_from_be(&candidate);
+            zeroize(&mut candidate);
+            if !u256_is_zero(&k) && u256_gte(&k, &load_n()) == 0 {
+                gen.zeroise();
+                return k;
+            }
+            gen.reject();
         }
     }
 }
@@ -2475,7 +3051,34 @@ pub struct EcdsaVerifyJob {
     pub window: i16,
     pub bits_per_step: u8,
     pub initialised: u8,
+    /// Under [`advance`](Self::advance): where the metered verification
+    /// stands (`VERIFY_*`), and which of a nibble's six units is next
+    /// (four doublings, the `Q` addition, the `G` addition).
+    phase: u8,
+    half: u8,
+    /// The inversion of `s` mod n.
+    inv: ScalarInverseState,
+    /// The walk's result and the stepped inversion of its `z` mod p.
+    fin: CombMulState,
 }
+
+/// What an [`EcdsaVerifyJob::advance`] call came to.
+pub enum VerifyStep {
+    /// More units remain.
+    Pending,
+    /// Whether the signature verifies. The job stands idle.
+    Done(bool),
+}
+
+const VERIFY_IDLE: u8 = 0;
+const VERIFY_CHECK: u8 = 1;
+const VERIFY_INV_START: u8 = 2;
+const VERIFY_INV: u8 = 3;
+const VERIFY_SCALARS: u8 = 4;
+const VERIFY_TABLE: u8 = 5;
+const VERIFY_WALK: u8 = 6;
+const VERIFY_FERMAT: u8 = 7;
+const VERIFY_OUT: u8 = 8;
 
 impl EcdsaVerifyJob {
     pub const fn empty() -> Self {
@@ -2489,11 +3092,204 @@ impl EcdsaVerifyJob {
             window: -1,
             bits_per_step: 0,
             initialised: 0,
+            phase: VERIFY_IDLE,
+            half: 0,
+            inv: ScalarInverseState::empty(),
+            fin: CombMulState::empty(),
         }
     }
 
     pub fn is_initialised(&self) -> bool {
         self.initialised != 0
+    }
+
+    /// Begin verifying `sig` (raw `r || s`) over `hash` under `pub_key`,
+    /// metered: the input's encoding and the range of `r` and `s` are
+    /// checked here, everything else is a unit of [`cost`] that
+    /// [`advance`](Self::advance) runs, the curve check of the point
+    /// first. Admits exactly what [`ecdsa_verify_init`] admits. Written in
+    /// place: the job is too large to build beside itself on a module's
+    /// stack. False for an input refused here; the job then stands idle.
+    pub fn begin(&mut self, pub_key: &[u8], hash: &[u8], sig: &[u8]) -> bool {
+        self.zeroise();
+        if sig.len() < 64 {
+            return false;
+        }
+        let Some((qx, qy)) = decode_public_coordinates(pub_key) else {
+            return false;
+        };
+        let r = u256_from_be(&sig[..32]);
+        let s = u256_from_be(&sig[32..64]);
+        let n = load_n();
+        if u256_is_zero(&r) || u256_is_zero(&s) || u256_gte(&r, &n) != 0 || u256_gte(&s, &n) != 0 {
+            return false;
+        }
+        let mut buf = [0u8; 32];
+        let take = hash.len().min(32);
+        buf[32 - take..].copy_from_slice(&hash[..take]);
+        // Before the scalars: `u1` holds `z` and `u2` holds `s`.
+        self.u1 = mod_n_reduce(&u256_from_be(&buf));
+        self.u2 = s;
+        self.r = r;
+        self.table[1].x = qx;
+        self.table[1].y = qy;
+        self.phase = VERIFY_CHECK;
+        true
+    }
+
+    /// The unit [`advance`](Self::advance) runs next: `None` when idle.
+    pub fn next_unit(&self) -> Option<Unit> {
+        Some(match self.phase {
+            VERIFY_CHECK => Unit::VerifyCheck,
+            VERIFY_INV_START => Unit::InverseStart,
+            VERIFY_INV => Unit::FermatN,
+            VERIFY_SCALARS => Unit::VerifyScalars,
+            VERIFY_TABLE => {
+                if self.table_len & 1 == 0 {
+                    Unit::Double
+                } else {
+                    Unit::TableAdd
+                }
+            }
+            VERIFY_WALK => match self.half {
+                0..=3 => Unit::Double,
+                4 => Unit::TableAdd,
+                _ => Unit::Add,
+            },
+            VERIFY_FERMAT => Unit::FermatP,
+            VERIFY_OUT => Unit::VerifyOut,
+            _ => return None,
+        })
+    }
+
+    /// Run units of the verification while `meter` allows. Every unit of a
+    /// kind is priced the same whatever the inputs; a zero nibble's
+    /// addition is skipped but its unit is still spent, so the schedule
+    /// is fixed.
+    pub fn advance(&mut self, meter: &mut crate::crypto::pace::Meter) -> VerifyStep {
+        while let Some(unit) = self.next_unit() {
+            if !meter.take(unit.cost()) {
+                break;
+            }
+            match self.phase {
+                VERIFY_CHECK => {
+                    let (x, y) = (self.table[1].x, self.table[1].y);
+                    if !is_on_curve(&x, &y) {
+                        self.zeroise();
+                        return VerifyStep::Done(false);
+                    }
+                    self.table[1] = JacobianPoint::from_affine(&x, &y);
+                    self.table_len = 2;
+                    self.phase = VERIFY_INV_START;
+                }
+                VERIFY_INV_START => {
+                    self.inv = ScalarInverseState::new(&self.u2);
+                    self.phase = VERIFY_INV;
+                }
+                VERIFY_INV => {
+                    if self.inv.step(1) {
+                        self.phase = VERIFY_SCALARS;
+                    }
+                }
+                VERIFY_SCALARS => {
+                    let w = self.inv.result();
+                    if self.half == 0 {
+                        self.u2 = fn_mul(&self.r, &w);
+                        self.half = 1;
+                    } else {
+                        self.u1 = fn_mul(&self.u1, &w);
+                        self.half = 0;
+                        self.window = 63;
+                        self.phase = VERIFY_TABLE;
+                    }
+                }
+                VERIFY_TABLE => {
+                    let i = self.table_len as usize;
+                    self.table[i] = if i & 1 == 0 {
+                        self.table[i / 2].double()
+                    } else {
+                        self.table[i - 1].add_jacobian(&self.table[1])
+                    };
+                    self.table_len += 1;
+                    if self.table_len >= 16 {
+                        self.half = 0;
+                        self.phase = VERIFY_WALK;
+                    }
+                }
+                VERIFY_WALK => {
+                    let bit_pos = (self.window as u32) * 4;
+                    let limb = (bit_pos / 64) as usize;
+                    let off = bit_pos % 64;
+                    match self.half {
+                        0..=3 => self.acc = self.acc.double(),
+                        4 => {
+                            let w2 = ((self.u2[limb] >> off) & 0xF) as usize;
+                            if w2 != 0 {
+                                self.acc = self.acc.add_jacobian(&self.table[w2]);
+                            }
+                        }
+                        _ => {
+                            let w1 = ((self.u1[limb] >> off) & 0xF) as usize;
+                            if w1 != 0 {
+                                let e = &G_WINDOW[w1];
+                                self.acc = self.acc.add_affine(
+                                    &[e[0], e[1], e[2], e[3]],
+                                    &[e[4], e[5], e[6], e[7]],
+                                );
+                            }
+                        }
+                    }
+                    if self.half < 5 {
+                        self.half += 1;
+                    } else {
+                        self.half = 0;
+                        self.window -= 1;
+                        if self.window < 0 {
+                            if self.acc.is_identity() {
+                                self.zeroise();
+                                return VerifyStep::Done(false);
+                            }
+                            self.fin.r0 = self.acc;
+                            self.fin.inv_base = self.acc.z;
+                            self.fin.inv_result = FP_ONE_MONT;
+                            self.fin.inv_bit = 0;
+                            self.fin.want_affine = 1;
+                            self.fin.bit_index = -1;
+                            self.fin.initialised = 1;
+                            self.phase = VERIFY_FERMAT;
+                        }
+                    }
+                }
+                VERIFY_FERMAT => {
+                    self.fin.fold_inverse(FERMAT_UNIT_BITS);
+                    if self.fin.inv_bit >= INV_DONE {
+                        self.phase = VERIFY_OUT;
+                    }
+                }
+                _ => {
+                    let (rx, _) = self.fin.affine();
+                    let ok = mod_n_reduce(&rx) == self.r;
+                    self.zeroise();
+                    return VerifyStep::Done(ok);
+                }
+            }
+        }
+        VerifyStep::Pending
+    }
+
+    /// Stand idle. Every input of a verification is public, so nothing
+    /// needs wiping; the walk and the table are left to be overwritten.
+    pub fn zeroise(&mut self) {
+        self.phase = VERIFY_IDLE;
+        self.half = 0;
+        self.initialised = 0;
+        self.window = -1;
+        self.table_len = 0;
+        self.acc = JacobianPoint::identity();
+        self.inv = ScalarInverseState::empty();
+        self.fin.initialised = 0;
+        self.fin.want_affine = 0;
+        self.fin.inv_bit = INV_DONE;
     }
 
     /// Advance by up to `bits_per_step` budget bits. True once the walk is

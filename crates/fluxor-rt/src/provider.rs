@@ -252,6 +252,25 @@ pub unsafe fn dev_sys_clock_hz(sys: &SyscallTable) -> u32 {
     }
 }
 
+/// The step deadline the step guard enforces on the step being charged, in
+/// microseconds (kernel query `STEP_DEADLINE`): for a provider serving a
+/// call, its caller's. 0 when unanswered.
+#[inline(always)]
+pub unsafe fn dev_step_deadline_us(sys: &SyscallTable) -> u32 {
+    let mut buf = [0u8; 4];
+    let r = (sys.provider_query)(
+        -1,
+        abi::kernel_abi::query_key::STEP_DEADLINE,
+        buf.as_mut_ptr(),
+        4,
+    );
+    if r == 4 {
+        u32::from_le_bytes(buf)
+    } else {
+        0
+    }
+}
+
 /// Query stream time via `provider_query(-1, kernel_abi::STREAM_TIME)`.
 /// Returns the first active PIO stream's (consumed_units, queued_units,
 /// units_per_sec_q16, t0_micros), or zeros if no stream is active.

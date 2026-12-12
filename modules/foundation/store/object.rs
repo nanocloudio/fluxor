@@ -272,14 +272,28 @@ fn read_fence(s: &State, handle: i32, a: &mut [u8]) -> i32 {
 
 // ── grants ────────────────────────────────────────────────────────────
 
-struct Crypto;
+/// The digests a held check already computed, a unit each, answering the
+/// chain's byte checks (`ChainCheck::new`) with no hashing in the call: a
+/// signer key's SHA-256 is looked up among the chain's signers. Asked for
+/// any other input, it hashes it whole.
+struct Digested<'a> {
+    keys: &'a [[u8; 32]],
+    digests: &'a [[u8; 32]],
+}
 
-impl cap::CapCrypto for Crypto {
+impl cap::CapCrypto for Digested<'_> {
     fn sha256(&self, data: &[u8]) -> [u8; 32] {
+        for (k, d) in self.keys.iter().zip(self.digests) {
+            if data == &k[..] {
+                return *d;
+            }
+        }
         sha256(data)
     }
-    fn ed25519_verify(&self, key: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
-        ed25519_verify(key, msg, sig)
+    /// Never asked: a chain's signatures are verified by its held check
+    /// ([`PresentJob`]), a unit at a time.
+    fn ed25519_verify(&self, _: &[u8; 32], _: &[u8], _: &[u8; 64]) -> bool {
+        false
     }
 }
 
@@ -299,33 +313,294 @@ fn grant_live(s: &State, i: usize) -> bool {
     }
 }
 
+/// A held check's phases: its scope's object hashed, a block or so a unit;
+/// its signer keys hashed, a unit each; the chain's byte checks, first in a
+/// call; then its signatures, leaf first.
+const PRESENT_IDLE: u8 = 0;
+const PRESENT_SCOPE: u8 = 4;
+const PRESENT_HASH: u8 = 1;
+const PRESENT_CHECK: u8 = 2;
+const PRESENT_VERIFY: u8 = 3;
+
+/// The bytes of a scope's object hashed a unit: at most three SHA-256
+/// blocks, within a Cortex-M0+ call's share.
+const SCOPE_DIGEST_CHUNK: usize = 64;
+
+/// A held check its caller has not asked after for this long is dropped,
+/// its slot free for another `PRESENT`.
+const PRESENT_IDLE_MS: u64 = 2_000;
+
+/// One `PRESENT` held while its chain is checked across calls, each call a
+/// share of the caller's step (`Meter::for_call`, held to the clock): the
+/// signer keys' SHA-256 (`DigestJob`), the byte checks, then one
+/// `Ed25519VerifyJob` a link. Between calls the store answers `RETRY` and
+/// the caller asks again with the same bytes; a different `PRESENT` waits
+/// for a free slot. Every input is public.
+#[repr(C)]
+struct PresentJob {
+    phase: u8,
+    /// Keys hashed, then links verified.
+    done: u8,
+    links: u8,
+    scope_len: u8,
+    chain_len: u16,
+    module: [u8; 8],
+    last_ms: u64,
+    grant: cap::Grant,
+    /// The scope's object (`grant::scope_object`), once hashed.
+    object: cap::ObjectId,
+    scope: [u8; obj_op::grant::SCOPE_MAX],
+    chain: [u8; cap::MAX_CHAIN_BYTES],
+    keys: [[u8; 32]; cap::MAX_CHAIN_LINKS],
+    digests: [[u8; 32]; cap::MAX_CHAIN_LINKS],
+    digest: DigestJob,
+    verify: Ed25519VerifyJob,
+}
+
+/// The heap a held check takes: the manifest's `presents` figure.
+const PRESENT_JOB_BYTES: usize = 3_584;
+const _: () = assert!(core::mem::size_of::<PresentJob>() <= PRESENT_JOB_BYTES);
+
+fn presents(s: &mut State) -> &mut [PresentJob] {
+    if s.presents.is_null() {
+        return &mut [];
+    }
+    // SAFETY: `construct` took `n_presents` slots, zeroed.
+    unsafe { core::slice::from_raw_parts_mut(s.presents, usize::from(s.n_presents)) }
+}
+
+/// What one call may spend on a held check: a provider's share of the
+/// caller's step at this core's clock, no more than `present_budget` when
+/// the graph sets it, held to the wall clock.
+fn present_meter(s: &State, start_us: u32) -> Meter {
+    // SAFETY: the kernel's table, live for the instance.
+    let deadline = unsafe { dev_step_deadline_us(s.sys()) };
+    let meter = Meter::for_call(
+        fluxor_sdk::crypto::pace::VAULT_CALL_OVERHEAD,
+        deadline,
+        s.sys_hz,
+    );
+    let meter = if s.present_budget == 0 {
+        meter
+    } else {
+        meter.capped(s.present_budget)
+    };
+    // SAFETY: `syscalls` is the kernel's table, which outlives the call.
+    unsafe {
+        meter.on_clock(
+            clock_us,
+            s.syscalls as *const u8,
+            start_us,
+            fluxor_sdk::crypto::pace::VAULT_CALL_OVERHEAD,
+            s.sys_hz,
+        )
+    }
+}
+
+/// Microseconds now, from the kernel table at `ctx`.
+unsafe fn clock_us(ctx: *const u8) -> u32 {
+    // SAFETY: `present_meter` passes the kernel's table.
+    unsafe { dev_micros(&*(ctx as *const SyscallTable)) as u32 }
+}
+
+/// The slot of the held check for this caller's `scope` and `chain`, a free
+/// one (claimed for them), or `None` while every slot holds another.
+fn present_slot(s: &mut State, module: [u8; 8], scope: &[u8], chain: &[u8]) -> Option<usize> {
+    // SAFETY: the instance's syscall table.
+    let now = unsafe { dev_millis(s.sys()) };
+    let n = presents(s).len();
+    for i in 0..n {
+        let j = &presents(s)[i];
+        if j.phase != PRESENT_IDLE
+            && j.module == module
+            && &j.scope[..usize::from(j.scope_len)] == scope
+            && &j.chain[..usize::from(j.chain_len)] == chain
+        {
+            return Some(i);
+        }
+    }
+    for i in 0..n {
+        let (phase, m, last) = {
+            let j = &presents(s)[i];
+            (j.phase, j.module, j.last_ms)
+        };
+        if phase != PRESENT_IDLE
+            && now.saturating_sub(last) <= PRESENT_IDLE_MS
+            && module_live(s, &m)
+        {
+            continue;
+        }
+        let j = &mut presents(s)[i];
+        j.phase = PRESENT_SCOPE;
+        j.done = 0;
+        j.module = module;
+        j.scope_len = scope.len() as u8;
+        j.scope[..scope.len()].copy_from_slice(scope);
+        j.chain_len = chain.len() as u16;
+        j.chain[..chain.len()].copy_from_slice(chain);
+        return Some(i);
+    }
+    None
+}
+
 /// `PRESENT`: verify the chain in `chain` over the scope `arg` names and
-/// mint a grant. The first byte of `arg` receives the refusal.
+/// mint a grant. The first byte of `arg` receives the refusal. A chain is
+/// checked over calls (`PresentJob`), `RETRY` between them.
 fn present(s: &mut State, arg: &mut [u8], chain: &[u8]) -> i32 {
+    // SAFETY: the instance's syscall table.
+    let start_us = unsafe { dev_micros(s.sys()) } as u32;
     let Some(scope) = obj_op::grant::parse_present(arg) else {
         return INVALID;
     };
+    if !obj_op::grant::valid_scope(scope) {
+        return INVALID;
+    }
     let mut sc = [0u8; obj_op::grant::SCOPE_MAX];
     let sl = scope.len().min(sc.len());
     sc[..sl].copy_from_slice(&scope[..sl]);
-    let Some(object) = obj_op::grant::scope_object(&Crypto, &sc[..sl]) else {
-        return INVALID;
-    };
-    let roots = &s.roots[..usize::from(s.n_roots)];
-    let verdict = cap::verify(&Crypto, chain, roots, trusted_clock(s), None).and_then(|g| {
-        if g.object_id == object {
-            Ok(g)
-        } else {
-            Err(cap::Refusal::ObjectMismatch)
-        }
-    });
-    let g = match verdict {
-        Ok(g) => g,
+    // Framing first, before a slot is taken: a malformed chain costs nothing.
+    let links = match cap::Chain::parse(chain) {
+        Ok(c) => c.len(),
         Err(r) => {
             arg[obj_op::grant::REFUSAL_AT] = r as u8;
             return DENIED;
         }
     };
+    let module = caller_module(s);
+    let Some(i) = present_slot(s, module, &sc[..sl], chain) else {
+        return RETRY;
+    };
+    let mut meter = present_meter(s, start_us);
+    let verdict = present_advance(s, i, links, &mut meter);
+    if verdict.is_some() {
+        presents(s)[i].phase = PRESENT_IDLE;
+    } else {
+        // SAFETY: the instance's syscall table.
+        presents(s)[i].last_ms = unsafe { dev_millis(s.sys()) };
+    }
+    let g = match verdict {
+        None => return RETRY,
+        Some(Ok(g)) => g,
+        Some(Err(r)) => {
+            arg[obj_op::grant::REFUSAL_AT] = r as u8;
+            return DENIED;
+        }
+    };
+    mint_grant(s, g, &sc[..sl])
+}
+
+/// Run held check `i` while `meter` allows: `None` while units remain,
+/// then the grant or the refusal.
+fn present_advance(
+    s: &mut State,
+    i: usize,
+    links: usize,
+    meter: &mut Meter,
+) -> Option<Result<cap::Grant, cap::Refusal>> {
+    let roots = s.roots;
+    let n_roots = usize::from(s.n_roots);
+    let clock = trusted_clock(s);
+    let j = &mut presents(s)[i];
+    j.links = links as u8;
+    loop {
+        match j.phase {
+            PRESENT_SCOPE => {
+                // `grant::scope_object`, a block or so a unit.
+                let dl = obj_op::grant::SCOPE_DOMAIN.len();
+                let sl = usize::from(j.scope_len);
+                let mut buf = [0u8; obj_op::grant::SCOPE_DOMAIN.len() + obj_op::grant::SCOPE_MAX];
+                buf[..dl].copy_from_slice(obj_op::grant::SCOPE_DOMAIN);
+                buf[dl..dl + sl].copy_from_slice(&j.scope[..sl]);
+                if j.digest.is_idle() {
+                    j.digest.begin(HashAlg::Sha256);
+                }
+                let d = j
+                    .digest
+                    .advance_by(&buf[..dl + sl], meter, SCOPE_DIGEST_CHUNK)?;
+                j.object.copy_from_slice(&d[..16]);
+                j.digest = DigestJob::Idle;
+                j.phase = PRESENT_HASH;
+            }
+            PRESENT_HASH => {
+                let k = usize::from(j.done);
+                if k == links {
+                    j.phase = PRESENT_CHECK;
+                    continue;
+                }
+                if j.digest.is_idle() {
+                    let c = cap::Chain::parse(&j.chain[..usize::from(j.chain_len)]).ok()?;
+                    j.keys[k] = c.signer(k);
+                    j.digest.begin(HashAlg::Sha256);
+                }
+                let key = j.keys[k];
+                let d = j.digest.advance(&key, meter)?;
+                j.digests[k].copy_from_slice(&d[..32]);
+                j.digest = DigestJob::Idle;
+                j.done += 1;
+            }
+            PRESENT_CHECK => {
+                // The byte checks hash nothing (`Digested`) but compare
+                // every link: they open a call, in its overhead.
+                if meter.started() && !meter.is_unbounded() {
+                    return None;
+                }
+                let bytes = &j.chain[..usize::from(j.chain_len)];
+                let crypto = Digested {
+                    keys: &j.keys[..links],
+                    digests: &j.digests[..links],
+                };
+                let check =
+                    match cap::ChainCheck::new(&crypto, bytes, &roots[..n_roots], clock, None) {
+                        Ok(c) => c,
+                        Err(r) => return Some(Err(r)),
+                    };
+                let g = check.grant();
+                if g.object_id != j.object {
+                    return Some(Err(cap::Refusal::ObjectMismatch));
+                }
+                j.grant = g;
+                j.done = 0;
+                j.phase = PRESENT_VERIFY;
+                if !begin_link(j, 0) {
+                    return Some(Err(cap::Refusal::Signature));
+                }
+            }
+            PRESENT_VERIFY => {
+                let c = cap::Chain::parse(&j.chain[..usize::from(j.chain_len)]).ok()?;
+                let msg = cap::signed_message(&c.token_bytes(usize::from(j.done))[..cap::BODY_LEN]);
+                match j.verify.advance(&msg, meter) {
+                    Ed25519VerifyStep::Pending => return None,
+                    Ed25519VerifyStep::Done(false) => return Some(Err(cap::Refusal::Signature)),
+                    Ed25519VerifyStep::Done(true) => {
+                        j.done += 1;
+                        if usize::from(j.done) == links {
+                            return Some(Ok(j.grant));
+                        }
+                        if !begin_link(j, usize::from(j.done)) {
+                            return Some(Err(cap::Refusal::Signature));
+                        }
+                    }
+                }
+            }
+            _ => return Some(Err(cap::Refusal::Malformed)),
+        }
+    }
+}
+
+/// Begin verifying link `k`'s signature: `false` when it cannot verify
+/// (`S` not below the group order).
+fn begin_link(j: &mut PresentJob, k: usize) -> bool {
+    let Ok(c) = cap::Chain::parse(&j.chain[..usize::from(j.chain_len)]) else {
+        return false;
+    };
+    let tb = c.token_bytes(k);
+    let mut sig = [0u8; 64];
+    sig.copy_from_slice(&tb[cap::BODY_LEN..cap::TOKEN_LEN]);
+    j.verify.begin(&c.signer(k), &sig)
+}
+
+/// Mint grant `g` over `scope` for the calling module.
+fn mint_grant(s: &mut State, g: cap::Grant, scope: &[u8]) -> i32 {
     let i = match grants(s).iter().position(|g| g.in_use == 0) {
         Some(i) => i,
         None => {
@@ -346,13 +621,14 @@ fn present(s: &mut State, arg: &mut [u8], chain: &[u8]) -> i32 {
         }
     };
     let module = caller_module(s);
+    let sl = scope.len();
     let gr = &mut grants_mut(s)[i];
     gr.in_use = 1;
     gr.module = module;
     gr.permissions = g.permissions;
     gr.not_after = g.not_after;
     gr.scope_len = sl as u8;
-    gr.scope[..sl].copy_from_slice(&sc[..sl]);
+    gr.scope[..sl].copy_from_slice(scope);
     GRANT_SLOT_BASE + i as i32
 }
 

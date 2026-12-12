@@ -253,13 +253,13 @@ pub struct ContinuityState {
     signer: i32,
     signer_pub: [u8; sc::custody::PUB_LEN],
     signer_open: bool,
-    /// The ATTEST being signed, and an ATTEST that arrived meanwhile, held
+    /// The ATTEST in flight, and an ATTEST that arrived meanwhile, held
     /// whole (`attest_held_len` bytes, 0 for none) until it is answered.
     attest: CustodyAttest,
     attest_held: [u8; CUSTODY_ATTEST_CMD_LEN],
     attest_held_len: u8,
     /// A command waiting for the vault to make the continuity master
-    /// durable (`hold_for_vault`), held whole (`vault_held_len` bytes, 0
+    /// durable, or for a vault job of its own (`hold_for_vault`), held whole (`vault_held_len` bytes, 0
     /// for none, of command `vault_held_type`) since `vault_held_since`
     /// (ms, 0 when none is held).
     vault_held: [u8; VAULT_HELD_MAX],
@@ -1795,7 +1795,7 @@ unsafe fn cont_apply_cut_export(s: &mut QuicState, payload: &[u8]) {
     // The sealing key first: a master the vault has just made is not
     // handed out until it is durable, and the cut waits for it.
     if cont_vault_key(s, &flow, epoch) == answer::RETRY
-        && hold_for_vault(s, sc::CMD_SC_CUT_EXPORT, payload)
+        && hold_for_vault(s, sc::CMD_SC_CUT_EXPORT, payload, CONT_VAULT_MS)
     {
         return;
     }
@@ -3113,7 +3113,7 @@ unsafe fn cont_pump(s: &mut QuicState) {
     }
     let sys = &*s.syscalls;
     let mut budget = 0;
-    // An ATTEST held behind the one being signed, or a command waiting on
+    // An ATTEST held behind the one in flight, or a command waiting on
     // the vault, stops the drain: the commands after it stay unread, in
     // order, until it is handled.
     let mut buf = [0u8; NET_FRAME_HDR + CONT_IN_PAYLOAD_MAX];

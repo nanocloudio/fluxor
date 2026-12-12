@@ -460,6 +460,64 @@ impl Throttle {
     };
 }
 
+/// One step a report window ranks: how long it was charged, the module it
+/// was and what its guard held it to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepPeak {
+    /// Microseconds charged: wall clock less the kernel's own time inside.
+    pub us: u32,
+    /// The module stepped; `NO_MODULE` while the window has seen no step.
+    pub module: ModuleId,
+    /// Calls into the module the step made: 1, or more for a burst.
+    pub calls: u16,
+    /// The deadline its guard was armed with for the call ranked.
+    pub deadline_us: u32,
+    /// What the platform let that call run past its deadline (the refill of
+    /// a cache a flash write emptied).
+    pub allowance_us: u32,
+    /// The kernel's own time inside it, left out of `us`.
+    pub excluded_us: u32,
+}
+
+impl StepPeak {
+    pub const NONE: StepPeak = StepPeak {
+        us: 0,
+        module: NO_MODULE,
+        calls: 0,
+        deadline_us: 0,
+        allowance_us: 0,
+        excluded_us: 0,
+    };
+
+    /// Keep `other` if it was charged longer.
+    pub fn rank(&mut self, other: StepPeak) {
+        if other.us > self.us || self.module == NO_MODULE {
+            *self = other;
+        }
+    }
+
+    /// Whether a step was ranked.
+    pub fn seen(&self) -> bool {
+        self.module != NO_MODULE
+    }
+}
+
+/// A domain's report window: its longest single call into a module (the
+/// unit a step deadline holds) and its longest step, a burst's calls
+/// together. Taken and cleared by the report that prints it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepPeaks {
+    pub call: StepPeak,
+    pub step: StepPeak,
+}
+
+impl StepPeaks {
+    pub const NONE: StepPeaks = StepPeaks {
+        call: StepPeak::NONE,
+        step: StepPeak::NONE,
+    };
+}
+
 /// What one execution domain's pass engine owns. Touched by that domain's
 /// loop only (its own core on bcm2712), except the atomics, which other
 /// cores and the step-effect syscall read or set.
@@ -486,6 +544,8 @@ pub(crate) struct DomainState {
     /// Decaying peak-hold of the worst single step, µs: the adaptive floor's
     /// input. Raised by every step, decayed once per pass.
     pub(crate) worst_step_us: u32,
+    /// The report window's longest call and step ([`take_step_peaks`]).
+    pub(crate) peaks: StepPeaks,
     /// The domain's modules (`take_wake_in_mask`, the idle decision).
     pub(crate) module_mask: ModuleMask,
     /// Entries in `domain_exec_order[d]`.
@@ -525,6 +585,7 @@ impl DomainState {
             budget_consumed_us: 0,
             budget_overruns: 0,
             worst_step_us: 0,
+            peaks: StepPeaks::NONE,
             module_mask: ModuleMask::EMPTY,
             module_count: 0,
             exec_offset: 0,
@@ -1186,6 +1247,21 @@ pub fn domain_worst_step_us(domain_id: usize) -> u32 {
         unsafe { SCHED.domains[domain_id].worst_step_us }
     } else {
         0
+    }
+}
+
+/// The domain's longest call into a module and its longest step since the
+/// last take, cleared by the take. Read on the domain's own core.
+pub fn take_step_peaks(domain_id: usize) -> StepPeaks {
+    if domain_id < MAX_DOMAINS {
+        // SAFETY: scheduler-thread-only access on the domain's core;
+        // domain_id bounded.
+        unsafe {
+            let d = &mut *core::ptr::addr_of_mut!(SCHED.domains[domain_id]);
+            core::mem::replace(&mut d.peaks, StepPeaks::NONE)
+        }
+    } else {
+        StepPeaks::NONE
     }
 }
 

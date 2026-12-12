@@ -2021,6 +2021,26 @@ struct IpState {
     // Step counter for timers
     step_count: u32,
 
+    /// When this step began (`dev_micros`), and the time into it past which
+    /// it starts no further frame, command or report line (0: no gate): a
+    /// quarter of the deadline the kernel enforces on the step. One item
+    /// from cold code is dear on an execute-in-place core (a connect, about
+    /// 1.1 ms on rp2350; a received segment, up to 0.6 ms), so the gate
+    /// leaves the dearest item, begun just inside it, room to end inside
+    /// the deadline.
+    step_began_us: u64,
+    item_gate_us: u32,
+    /// The gate held work back this step; the next step takes it up.
+    gated: bool,
+    /// Items this step has taken up: the gate never stops the first, so
+    /// every step makes progress.
+    step_items: u16,
+    /// The gate closed before a lane's command was taken (`starved`), so
+    /// the next step takes commands before frames (`first`): received
+    /// frames that keep a step busy to its gate never shut commands out.
+    commands_starved: bool,
+    commands_first: bool,
+
     /// Wallclock millis at which `step_tcp_timers` last advanced.
     /// `retransmit_timer` / `timewait_timer` thresholds are defined
     /// in 50 ms ticks; gating on wallclock keeps them meaningful
@@ -5406,6 +5426,7 @@ pub unsafe extern "C" fn module_new(
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut IpState);
     s.step_count = s.step_count.wrapping_add(1);
+    open_item_gate(s);
 
     // Snapshot rx/tx/bp counters so we can decide at end-of-step
     // whether *anything* moved (= work happened) or this was an
@@ -5623,7 +5644,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     if s.step_count.is_multiple_of(IP_TLM_PERIOD) {
         s.report_line = 1;
     }
-    if s.report_line != 0 {
+    if s.report_line != 0 && !item_gate_closed(s) {
         emit_report_line(s);
     }
 
@@ -5634,6 +5655,12 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         dev_report_step_effect(&*s.syscalls, step_effect::WORK_DONE);
     }
 
+    // Frames or commands the gate held back are ready now: keep the cadence
+    // tight without an immediate re-step, as for a held TX frame.
+    if s.gated {
+        dev_report_step_effect(&*s.syscalls, step_effect::RUNNABLE_BACKLOG);
+    }
+
     // Signal Ready once IP is configured (DHCP bound or static)
     if s.ip_configured && !s.signaled_ready {
         s.signaled_ready = true;
@@ -5641,6 +5668,37 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     }
 
     StepReturn::Continue
+}
+
+/// Start this step's clock: the gate closes a quarter of the step deadline
+/// in ([`item_gate_closed`]).
+unsafe fn open_item_gate(s: &mut IpState) {
+    let sys = &*s.syscalls;
+    s.item_gate_us = dev_step_deadline_us(sys) / 4;
+    s.step_began_us = if s.item_gate_us != 0 {
+        dev_micros(sys)
+    } else {
+        0
+    };
+    s.gated = false;
+    s.step_items = 0;
+    s.commands_first = s.commands_starved;
+    s.commands_starved = false;
+}
+
+/// Whether this step is past its gate, so it starts no further item; noted
+/// in `gated` so that the step says it left work behind. False for the
+/// step's first item. An item that goes ahead is counted.
+unsafe fn item_gate_closed(s: &mut IpState) -> bool {
+    if s.item_gate_us != 0 && s.step_items != 0 {
+        let spent = dev_micros(&*s.syscalls).saturating_sub(s.step_began_us);
+        if spent >= u64::from(s.item_gate_us) {
+            s.gated = true;
+            return true;
+        }
+    }
+    s.step_items = s.step_items.saturating_add(1);
+    false
 }
 
 /// One line of the periodic `[ip]` report, and which one is `s.report_line`.
@@ -5907,11 +5965,18 @@ unsafe fn process_rx_frames(s: &mut IpState) {
     // the segmentation path supplied with credit.
     let mut count = 0;
     while count < 32 {
+        if s.commands_first {
+            s.gated = true;
+            break;
+        }
         // No lane's queue pauses receive: a lane whose queue is full
         // refuses its own events (an accept is refused, data is held
         // unacknowledged) and holds up no one else.
         let poll = (sys.channel_poll)(s.in_chan, POLL_IN);
         if poll <= 0 || (poll as u32 & POLL_IN) == 0 {
+            break;
+        }
+        if item_gate_closed(s) {
             break;
         }
 
@@ -12241,6 +12306,13 @@ unsafe fn service_net_channel(s: &mut IpState) {
         }
         let (msg_type, plen) = net_peek_frame(sys, s.net_in_chan, frame.as_mut_ptr(), frame.len());
         if msg_type == 0 {
+            break;
+        }
+        // Peeked, not taken: a command the gate holds back stays queued.
+        if item_gate_closed(s) {
+            if count == 0 {
+                s.commands_starved = true;
+            }
             break;
         }
         let buf = &frame[NET_FRAME_HDR..];

@@ -569,6 +569,10 @@ route = "class"
   op = 0x0d
 
   [[contract.op]]
+  name = "QUERY_STEP_DEADLINE"
+  op = 0x0e
+
+  [[contract.op]]
   name = "SIGNAL_CORE"
   grant = "kernel.signal_core"
   op = 0x52

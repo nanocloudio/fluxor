@@ -126,7 +126,14 @@ fn attest_key(s: &mut State, subject: i32, args: &[u8], out: &mut [u8]) -> i32 {
     // A local, not a promoted constant: a table of slices in `.rodata`
     // would carry absolute pointers.
     let label: &[u8] = a::COMMITMENT_LABEL;
-    let commitment = hmac_sha256(&sl.data[..usize::from(sl.key_len)], &[label]);
+    let mut key = [0u8; MAX_KEY_BYTES];
+    let key_len = usize::from(sl.key_len);
+    key[..key_len].copy_from_slice(&sl.data[..key_len]);
+    let commitment = op_hmac(s, &key[..key_len], label, label);
+    zeroize(&mut key);
+    let Some(commitment) = commitment else {
+        return FAILED;
+    };
     record[a::R_COMMITMENT..a::R_COMMITMENT + 32].copy_from_slice(&commitment);
     let pub_len = suite_public_len(sl.suite);
     if pub_len != 0 && pub_len <= 65 && sl.permits(kv::usage::EXPORT_PUBLIC) {
@@ -134,9 +141,10 @@ fn attest_key(s: &mut State, subject: i32, args: &[u8], out: &mut [u8]) -> i32 {
         if !write_public(s, i, &mut p[..pub_len]) {
             return FAILED;
         }
-        let mut h = Sha256::new();
-        h.update(&p[..pub_len]);
-        record[a::R_THUMBPRINT..a::R_THUMBPRINT + 32].copy_from_slice(&h.finalize());
+        let Some(t) = op_sha256(s, &p[..pub_len]) else {
+            return FAILED;
+        };
+        record[a::R_THUMBPRINT..a::R_THUMBPRINT + 32].copy_from_slice(&t);
     } else if pub_len > 65 && sl.permits(kv::usage::EXPORT_PUBLIC) {
         let Some(t) = wide_public_thumbprint(s, i) else {
             return FAILED;
@@ -165,25 +173,26 @@ fn attest_record_out(
 }
 
 /// The SHA-256 of an ML-DSA key's public half, derived in the ML-DSA
-/// scratch.
+/// scratch: by the vault's steps where the meter is bounded (a replay
+/// waits for it), whole where it is not.
 fn wide_public_thumbprint(s: &mut State, idx: usize) -> Option<[u8; 32]> {
     #[cfg(feature = "ml_dsa")]
     {
-        let sl = slots(s)[idx];
-        let set = ml_dsa_set_for(sl.suite)?;
+        let set = ml_dsa_set_for(slots(s)[idx].suite)?;
         let n = set.params().pk_len;
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&sl.data[..32]);
-        let m = ml(s);
-        let ok = ml_dsa::ml_dsa_public_key(set, &seed, &mut m.ws, &mut m.pk[..n]).is_ok();
-        m.ws.zeroize();
-        zeroize(&mut seed);
-        if !ok {
-            return None;
+        match derive_begin(s, idx) {
+            Ok(()) => {}
+            Err(RETRY) if s.tape.live => {
+                tape_pending(s);
+                return None;
+            }
+            Err(_) => return None,
         }
-        let mut h = Sha256::new();
-        h.update(&m.pk[..n]);
-        Some(h.finalize())
+        // SAFETY: the ML-DSA scratch, taken at construction and live for
+        // the instance; `op_sha256` touches the tape and the meter, never
+        // the scratch, so the key it reads is not written meanwhile.
+        let pk = unsafe { core::slice::from_raw_parts((*s.ml).pk.as_ptr(), n) };
+        op_sha256(s, pk)
     }
     #[cfg(not(feature = "ml_dsa"))]
     {

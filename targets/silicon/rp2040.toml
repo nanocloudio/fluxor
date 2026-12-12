@@ -274,6 +274,12 @@ kernel_stack_reserve_kb = 12
 # profile is offered for this die. USB needs exactly 48 MHz.
 sys_hz = 125000000
 usb_hz = 48000000
+# The step guard's default deadline. A provider call is charged to its
+# caller's step, so a provider that works on a caller's behalf (the key
+# vault's paced P-256) sizes a call's work from this and `sys_hz`
+# (`fluxor_sdk::crypto::pace`, whose profile a Cortex-M bench holds to
+# this file).
+step_deadline_us = 2000
 # The fastest system clock the default core voltage supports: RP2040 requires
 # V1_15 beyond 133 MHz, which the kernel does not program, so it refuses a
 # faster clock rather than run out of spec.

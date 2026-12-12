@@ -2404,6 +2404,116 @@ pub fn validate_provider_domains(
     Ok(())
 }
 
+/// The deadline the step guard holds `module`'s steps to on target
+/// `target`, as the kernel answers it (`query_key::STEP_DEADLINE`): its
+/// `step_deadline_us`, else the target's (`[kernel] step_deadline_us`, a
+/// board's over its silicon's), else the kernel default; or its declared
+/// `step_deadline_burst_us` when that is shorter. With what set it.
+fn guard_deadline_us(module: &Value, name: &str, target: &str) -> Result<(u32, &'static str)> {
+    let step = match yaml_u32_setting(module, "step_deadline_us", name)? {
+        Some(d) if d > 0 => (d, "its `step_deadline_us`"),
+        _ => {
+            let stated = crate::target::catalog_target(target)
+                .and_then(|t| t.value("kernel", "step_deadline_us"))
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0);
+            (
+                stated.unwrap_or(DEFAULT_STEP_DEADLINE_US),
+                "the target's step deadline",
+            )
+        }
+    };
+    Ok(
+        match yaml_u32_setting(module, "step_deadline_burst_us", name)? {
+            Some(b) if b > 0 && b < step.0 => (b, "its `step_deadline_burst_us`"),
+            _ => step,
+        },
+    )
+}
+
+/// Refuse a graph in which a module provider's paced work cannot fit the
+/// steps it is charged to.
+///
+/// A provider call runs in its caller's step and the step guard charges it
+/// there; a provider that paces heavy work (a key vault's signature, a
+/// public key's derivation) spends a share of that step derived from the
+/// deadline the guard enforces, and refuses a call whose share cannot hold
+/// its dearest unit (`TIMED_OUT`). Such a provider states the least
+/// deadline that holds it, per module ABI, as `[capacities]
+/// min_caller_deadline_us`. Every module that calls it, by a claim its
+/// configuration exercises, and the provider itself (its own steps pace the
+/// same work) must run under a guard deadline at least that: the step
+/// deadline, a shorter declared burst deadline, or the target's default.
+pub fn validate_provider_call_deadlines(
+    config: &Value,
+    modules: &[Value],
+    manifests: &HashMap<String, Manifest>,
+    target: &str,
+) -> Result<()> {
+    let placed: Vec<(&str, &Manifest, &Value)> = modules
+        .iter()
+        .filter_map(|m| {
+            let name = m.get("name").and_then(Value::as_str)?;
+            Some((name, manifests.get(name)?, m))
+        })
+        .collect();
+    for &(provider, pm, p_entry) in &placed {
+        let min = pm
+            .capacities
+            .get(crate::manifest::MIN_CALLER_DEADLINE_KEY)
+            .copied()
+            .unwrap_or(0);
+        if min == 0 {
+            continue;
+        }
+        let (own, why) = guard_deadline_us(p_entry, provider, target)?;
+        if own < min {
+            return Err(Error::Config(format!(
+                "module '{provider}' paces its work to the step it runs in, and on target \
+                 '{target}' needs a step deadline of at least {min} us for its dearest unit \
+                 (`[capacities] {key}`); its own steps run under {own} us ({why}). Raise its \
+                 `step_deadline_us`, and any `step_deadline_burst_us`, to {min} or more.",
+                key = crate::manifest::MIN_CALLER_DEADLINE_KEY,
+            )));
+        }
+        for contract in &pm.provides {
+            if !crate::manifest::provider_contracts().contains(&contract.as_str()) {
+                continue;
+            }
+            let Ok(id) = crate::manifest::contract_id_from_name(contract) else {
+                continue;
+            };
+            for &(caller, cm, entry) in &placed {
+                let calls = cm.resources.iter().any(|r| {
+                    r.device_class == id
+                        && r.exercised_by(|p| {
+                            entry_str_param(config, entry, p)
+                                .or_else(|| entry_structured_param(entry, p))
+                        })
+                });
+                if caller == provider || !calls {
+                    continue;
+                }
+                let (deadline, why) = guard_deadline_us(entry, caller, target)?;
+                if deadline < min {
+                    return Err(Error::Config(format!(
+                        "module '{caller}' calls `{contract}` on '{provider}', which paces \
+                         each call to the step it is charged to and on target '{target}' \
+                         needs a step deadline of at least {min} us for its dearest unit \
+                         (`[capacities] {key}`). '{caller}' runs under {deadline} us ({why}), \
+                         so every paced call would answer TIMED_OUT. Raise its \
+                         `step_deadline_us`, and any `step_deadline_burst_us`, to {min} or \
+                         more.",
+                        key = crate::manifest::MIN_CALLER_DEADLINE_KEY,
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a graph whose edge contracts do not meet across their edges.
 ///
 /// A port that reaches an edge contract (`contract = "storage.block"`) binds

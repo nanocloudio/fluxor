@@ -3712,6 +3712,141 @@ mod continuity_tests {
         check(&graph(Some("io"), Some("io"), json!({})), "rp2350").unwrap();
     }
 
+    /// The key vault and a caller of it, the vault's manifest resolved for
+    /// module ABI `abi`.
+    fn vault_and_caller(abi: &str) -> HashMap<String, Manifest> {
+        use crate::manifest::ResourceClaim;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let vault = Manifest::from_toml_for_target(
+            &root.join("modules/foundation/key_vault/manifest.toml"),
+            Some(abi),
+        )
+        .expect("key_vault manifest");
+        let caller = Manifest {
+            resources: vec![ResourceClaim {
+                device_class: fluxor_abi::registry::key_vault::ID as u8,
+                access_mode: 0,
+                instance: 0xFF,
+                selector: crate::manifest::ClaimSelector::Default,
+                active_when_params: Vec::new(),
+                optional: false,
+                variants: Vec::new(),
+                when: Vec::new(),
+                claim: fluxor_abi::wire::fmod::claim::REQUIRED,
+            }],
+            ..Manifest::default()
+        };
+        [("vault".to_string(), vault), ("tls".to_string(), caller)].into()
+    }
+
+    fn check_call_deadlines(
+        m: &HashMap<String, Manifest>,
+        vault: Value,
+        tls: Value,
+        target: &str,
+    ) -> Result<()> {
+        let cfg = json!({ "modules": [vault, tls] });
+        let list = cfg["modules"].as_array().unwrap().clone();
+        validate_provider_call_deadlines(&cfg, &list, m, target)
+    }
+
+    /// On a core that paces, the key vault states the least deadline its
+    /// dearest unit fits; a caller, or the vault, under a shorter guard
+    /// deadline (a declared step deadline, or a shorter burst deadline) is
+    /// refused, naming the module, the vault and the figure. The target's
+    /// own deadline, which a module that declares none runs under, holds it.
+    #[test]
+    fn a_vault_caller_runs_under_a_deadline_the_vault_fits() {
+        let key = crate::manifest::MIN_CALLER_DEADLINE_KEY;
+        for (abi, target) in [("thumbv8m", "rp2350"), ("thumbv6m", "rp2040")] {
+            let m = vault_and_caller(abi);
+            let min = m["vault"].capacities.get(key).copied().unwrap_or(0);
+            assert!(min > 0, "{abi}: the vault states no {key}");
+            let vault = json!({"name": "vault", "seal": "none"});
+            check_call_deadlines(&m, vault.clone(), json!({"name": "tls"}), target)
+                .unwrap_or_else(|e| panic!("{target}: the target's deadline: {e}"));
+            check_call_deadlines(
+                &m,
+                vault.clone(),
+                json!({"name": "tls", "step_deadline_us": min}),
+                target,
+            )
+            .unwrap_or_else(|e| panic!("{target}: {min} us: {e}"));
+            let short = min - 1;
+            let e = check_call_deadlines(
+                &m,
+                vault.clone(),
+                json!({"name": "tls", "step_deadline_us": short}),
+                target,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                e.contains("'tls'")
+                    && e.contains("`key_vault`")
+                    && e.contains("'vault'")
+                    && e.contains(&format!("at least {min} us"))
+                    && e.contains(&format!("under {short} us"))
+                    && e.contains("`step_deadline_us`")
+                    && e.contains("TIMED_OUT"),
+                "{e}"
+            );
+            // A shorter declared burst deadline is what the guard holds.
+            let e = check_call_deadlines(
+                &m,
+                vault.clone(),
+                json!({"name": "tls", "step_deadline_us": 4000, "step_deadline_burst_us": short}),
+                target,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("`step_deadline_burst_us`)"), "{e}");
+            // A longer one changes nothing.
+            check_call_deadlines(
+                &m,
+                vault.clone(),
+                json!({"name": "tls", "step_deadline_us": min, "step_deadline_burst_us": 8000}),
+                target,
+            )
+            .unwrap();
+            // The vault's own steps pace the same work.
+            let e = check_call_deadlines(
+                &m,
+                json!({"name": "vault", "seal": "none", "step_deadline_us": short}),
+                json!({"name": "tls"}),
+                target,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("'vault'") && e.contains("its own steps"), "{e}");
+        }
+    }
+
+    /// A core that signs whole states no minimum, so no deadline is refused
+    /// for it; a module that calls nothing paced is never read.
+    #[test]
+    fn a_vault_that_signs_whole_bounds_no_caller() {
+        let key = crate::manifest::MIN_CALLER_DEADLINE_KEY;
+        let m = vault_and_caller("aarch64");
+        assert_eq!(m["vault"].capacities.get(key).copied().unwrap_or(0), 0);
+        check_call_deadlines(
+            &m,
+            json!({"name": "vault", "step_deadline_us": 100}),
+            json!({"name": "tls", "step_deadline_us": 100}),
+            "bcm2712",
+        )
+        .unwrap();
+        let mut m = vault_and_caller("thumbv8m");
+        m.get_mut("tls").unwrap().resources.clear();
+        check_call_deadlines(
+            &m,
+            json!({"name": "vault", "seal": "none"}),
+            json!({"name": "tls", "step_deadline_us": 100}),
+            "rp2350",
+        )
+        .unwrap();
+    }
+
     /// `ip` serves `net.policy` to `pkt_filter`: a provider call runs `ip`'s
     /// code on the caller's core, so a graph splitting them across domains is
     /// refused at build, and `ip`'s tables are only ever touched from its own.

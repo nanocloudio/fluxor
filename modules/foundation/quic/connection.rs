@@ -1242,6 +1242,11 @@ pub struct QuicConnection {
     pub original_dcid_len: u8,
 
     pub driver: HandshakeDriver,
+    /// The CertificateVerify signature under a P-256 identity, metered
+    /// across steps, and the digest it signs (the key is read from the
+    /// instance's identity on every call, never kept here).
+    pub cv_job: SignJob,
+    pub cv_digest: [u8; 32],
     pub initial: PnSpace,
     pub handshake: PnSpace,
     pub one_rtt: PnSpace,
@@ -2356,6 +2361,8 @@ impl QuicConnection {
             original_dcid: [0; MAX_CID_LEN],
             original_dcid_len: 0,
             driver: HandshakeDriver::empty(),
+            cv_job: SignJob::empty(),
+            cv_digest: [0; 32],
             initial: PnSpace::new(),
             handshake: PnSpace::new(),
             one_rtt: PnSpace::new(),
@@ -2554,6 +2561,7 @@ impl QuicConnection {
     }
 
     pub fn reset(&mut self) {
+        self.cv_job.zeroise();
         *self = Self::new();
     }
 

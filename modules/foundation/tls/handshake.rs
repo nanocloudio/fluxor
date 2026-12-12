@@ -200,31 +200,68 @@ pub enum HandshakeState {
     Error,
 }
 
-/// Transcript hasher — maintains running hash of handshake messages
+/// Transcript hasher — maintains running hash of handshake messages.
+///
+/// A transcript opened before the cipher suite is chosen (a client's
+/// first ClientHello) runs both hashes until [`Transcript::set_alg`]
+/// names the suite's; one opened for a known suite runs that hash alone.
 pub struct Transcript {
     sha256: Sha256,
     sha384: Sha384,
     alg: HashAlg,
+    undecided: bool,
 }
 
 impl Transcript {
+    /// A transcript under the known hash `alg`.
     pub fn new(alg: HashAlg) -> Self {
         Self {
             sha256: Sha256::new(),
             sha384: Sha384::new(),
             alg,
+            undecided: false,
+        }
+    }
+
+    /// A transcript begun before the suite is known: both hashes run
+    /// until `set_alg`, and `current_hash` reads SHA-256 until then.
+    pub fn undecided() -> Self {
+        Self {
+            sha256: Sha256::new(),
+            sha384: Sha384::new(),
+            alg: HashAlg::Sha256,
+            undecided: true,
+        }
+    }
+
+    /// The transcript of a ClientHello offering `suites`: undecided only
+    /// when the offer spans both hashes, otherwise under SHA-256, the hash
+    /// of every suite but `TLS_AES_256_GCM_SHA384`.
+    pub fn for_offer(suites: &[u16]) -> Self {
+        if suites.contains(&0x1302) {
+            Self::undecided()
+        } else {
+            Self::new(HashAlg::Sha256)
         }
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        // Always update both hashers — cipher suite may not be known yet
-        self.sha256.update(data);
-        self.sha384.update(data);
+        if self.undecided || self.alg == HashAlg::Sha256 {
+            self.sha256.update(data);
+        }
+        if self.undecided || self.alg == HashAlg::Sha384 {
+            self.sha384.update(data);
+        }
     }
 
-    /// Switch the active hash algorithm (e.g., after cipher suite negotiation)
+    /// Name the hash the negotiated suite uses. On an undecided transcript
+    /// the other hash stops running; a decided one keeps its hash, which
+    /// is the suite's.
     pub fn set_alg(&mut self, alg: HashAlg) {
-        self.alg = alg;
+        if self.undecided {
+            self.alg = alg;
+            self.undecided = false;
+        }
     }
 
     pub fn current_hash(&self) -> [u8; 48] {

@@ -592,7 +592,12 @@ struct CryptState {
     other_epoch: u32,
     /// The record in `share_set` is one for the rotation to take.
     share_set_ready: u8,
-    _pad7: [u8; 3],
+    /// The share set's envelopes `SHARE_COMBINE` has answered (0 or 1), and
+    /// whether the call under way has answered `RETRY` or `BUSY` (a vault
+    /// job: the next envelope waits for the next step).
+    combine_at: u8,
+    combine_waited: u8,
+    _pad7: u8,
     /// The last background step's result, logged when it changes.
     rotate_err: i32,
     /// The `status` output (-1 when unwired). `status_cur` is the latest
@@ -2364,7 +2369,9 @@ unsafe fn run_mount(s: &mut CryptState, f: &mut Frame) -> Act {
 
 // ── Attachment ──────────────────────────────────────────────────────────
 
-/// Make the fresh recipient key and announce its public key.
+/// Make the fresh recipient key and announce its public key. `RETRY` while
+/// the vault's `GENERATE` is a job under way or waits on another: the
+/// identical call is made again at a later step.
 unsafe fn attach_recipient(s: &mut CryptState) -> i32 {
     let mut public = [0u8; kv::share::P256_PUB_LEN];
     let mut arg = kv::generate::encode(
@@ -2380,6 +2387,9 @@ unsafe fn attach_recipient(s: &mut CryptState) -> i32 {
         public.as_mut_ptr(),
         public.len(),
     );
+    if h == abi::answer::BUSY {
+        return answer::RETRY;
+    }
     if h < 0 {
         return h;
     }
@@ -2430,6 +2440,8 @@ unsafe fn attach_finish(s: &mut CryptState, rc: i32) -> i32 {
     s.share_set.fill(0);
     s.share_set_len = 0;
     s.share_set_ready = 0;
+    s.combine_at = 0;
+    s.combine_waited = 0;
     rc
 }
 
@@ -2465,22 +2477,24 @@ fn attach_wanting(s: &CryptState) -> bool {
 /// Reconstruct the master the share set holds, bound to `resource` and
 /// `epoch`, into a new handle (or a negative answer): the share set's two
 /// envelopes, one `SHARE_COMBINE` each, both opened by the recipient key.
-/// The recipient key and the share set are spent whatever the outcome.
+/// `RETRY` while the vault's call is a job under way or waits on another:
+/// the caller comes back at a later step, and the identical call is made
+/// again (the envelope `combine_at` names, from the share set kept). An
+/// envelope answered after waiting leaves the next to the next step. Once
+/// answered, the recipient key and the share set are spent whatever the
+/// outcome.
 unsafe fn share_combine(s: &mut CryptState, resource: &[u8; 16], epoch: u32) -> i32 {
     use kv::share as sh;
+    if s.recipient < 0 {
+        return attach_finish(s, answer::INVALID);
+    }
     let arg = sh::combine::encode(kv::suite::KDF_KEY, kv::usage::DERIVE, resource, epoch);
-    let mut h = if s.recipient >= 0 {
-        abi::answer::IN_PROGRESS
-    } else {
-        answer::INVALID
-    };
     let mut env = [0u8; sh::P256_LEN];
-    let mut i = 0;
-    while i < 2 && h == abi::answer::IN_PROGRESS {
-        let at = 8 + i * sh::P256_LEN;
+    loop {
+        let at = 8 + usize::from(s.combine_at & 1) * sh::P256_LEN;
         env.copy_from_slice(&s.share_set[at..at + sh::P256_LEN]);
         let mut a = arg;
-        h = (s.sys().provider_call)(
+        let h = (s.sys().provider_call)(
             s.recipient,
             kv::SHARE_COMBINE,
             a.as_mut_ptr(),
@@ -2488,13 +2502,26 @@ unsafe fn share_combine(s: &mut CryptState, resource: &[u8; 16], epoch: u32) -> 
             env.as_mut_ptr(),
             env.len(),
         );
-        i += 1;
+        env.fill(0);
+        if h == answer::RETRY || h == abi::answer::BUSY {
+            s.combine_waited = 1;
+            return answer::RETRY;
+        }
+        if h == abi::answer::IN_PROGRESS && s.combine_at == 0 {
+            s.combine_at = 1;
+            if s.combine_waited != 0 {
+                s.combine_waited = 0;
+                return answer::RETRY;
+            }
+            continue;
+        }
+        let h = if h == abi::answer::IN_PROGRESS {
+            answer::INVALID
+        } else {
+            h
+        };
+        return attach_finish(s, h);
     }
-    env.fill(0);
-    if h == abi::answer::IN_PROGRESS {
-        h = answer::INVALID;
-    }
-    attach_finish(s, h)
 }
 
 /// On a device with no container: the master from the share set, bound to the
@@ -2682,6 +2709,11 @@ unsafe fn rot_ask_share_set(s: &mut CryptState) -> i32 {
         return answer::INVALID;
     };
     let rc = attach_recipient(s);
+    if rc == answer::RETRY {
+        // The recipient is made at a later step (`rot_recipient_owed`).
+        s.rot_want = next;
+        return 0;
+    }
     if rc != 0 {
         attach_finish(s, 0);
         s.rot_want = 0;
@@ -2689,6 +2721,12 @@ unsafe fn rot_ask_share_set(s: &mut CryptState) -> i32 {
     }
     s.rot_want = next;
     0
+}
+
+/// A rotation asked for its share set before its recipient key was made:
+/// the rotation's next step makes it.
+fn rot_recipient_owed(s: &CryptState) -> bool {
+    s.attach == 1 && s.rot_want != 0 && s.recipient < 0
 }
 
 /// An attached volume's rotation. The next epoch's master comes from its
@@ -2703,6 +2741,9 @@ unsafe fn rot_prepare_attached(s: &mut CryptState, f: &mut Frame) -> Act {
         let is_share_set = s.share_set_ready != 0;
         s.share_set_ready = 0;
         if !is_share_set {
+            if rot_recipient_owed(s) && s.sb.rotation == ROT_STEADY {
+                return Act::Done(rot_ask_share_set(s));
+            }
             if s.sb.rotation != ROT_STEADY || s.rot_want != 0 {
                 // Under way, or already asked: the recipient announced stands.
                 return Act::Done(0);
@@ -2721,6 +2762,12 @@ unsafe fn rot_prepare_attached(s: &mut CryptState, f: &mut Frame) -> Act {
             // A share set not for this volume, epoch or recipient.
             attach_finish(s, abi::answer::DENIED)
         };
+        if h == answer::RETRY {
+            // The vault's job is under way: the share set stays for the
+            // rotation's next step to take.
+            s.share_set_ready = 1;
+            return Act::Done(0);
+        }
         if h < 0 {
             let rc = rot_ask_share_set(s);
             return Act::Done(if rc != 0 { rc } else { h });
@@ -3683,7 +3730,14 @@ unsafe fn run_step(s: &mut CryptState) -> StepReturn {
     // request waiting, one phase of a rotation per step: starting one
     // is a step.
     if s.phase == PHASE_READY && s.depth == 0 && !upper_waiting(s) {
-        let kind = poll_control(s);
+        // A share set the vault is still combining, or a recipient key a
+        // rotation still owes, is taken up again before the control input
+        // is read: the share set's record would be read over.
+        let kind = if s.share_set_ready != 0 || rot_recipient_owed(s) {
+            i32::from(K_ROT_PREPARE)
+        } else {
+            poll_control(s)
+        };
         if kind > 0 {
             start_background(s, kind as u8);
         } else if kind == 0 && s.sb.rotation != ROT_STEADY {

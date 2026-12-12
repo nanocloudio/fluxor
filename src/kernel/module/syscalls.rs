@@ -2104,6 +2104,17 @@ fn kernel_query_dispatch(handle: i32, key: u32, out: &mut [u8]) -> i32 {
                 &crate::kernel::module::provider::encode_owner_record(authority),
             )
         }
+        dev_query_key::STEP_DEADLINE => {
+            if out.len() < 4 {
+                return answer::INVALID;
+            }
+            // The step being charged is the stepped module's, whatever
+            // provider frame is running inside it; outside a guarded step,
+            // the module the context names.
+            let idx = crate::kernel::exec::step_guard::guarded_module()
+                .unwrap_or_else(scheduler::current_module_index);
+            query_record(out, &scheduler::module_guard_deadline_us(idx).to_le_bytes())
+        }
         // `out` holds the occupancy to test on entry.
         dev_query_key::MODULE_LIVE => {
             let Some(rec) = out.get(..8) else {

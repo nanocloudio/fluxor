@@ -283,7 +283,9 @@ unsafe fn custody_reply(
     let _ = cont_reply(s, flow, epoch, sc::CR_CUSTODY, status, &body[..2 + n]);
 }
 
-/// This host's custody identity and its public key, opened on first use.
+/// This host's custody identity and its public key, opened on first use:
+/// its handle, `RETRY` or `BUSY` while the vault is still answering it
+/// (the identical call is made again at the next step), else `FAILED`.
 unsafe fn custody_signer(s: &mut QuicState) -> i32 {
     if s.continuity.signer_open {
         return s.continuity.signer;
@@ -297,6 +299,9 @@ unsafe fn custody_signer(s: &mut QuicState) -> i32 {
         CUSTODY_ID_LABEL,
         &mut pubk,
     );
+    if h == answer::RETRY || h == abi::answer::BUSY {
+        return h;
+    }
     if h < 0 {
         return abi::answer::FAILED;
     }
@@ -328,8 +333,9 @@ unsafe fn handle_custody(s: &mut QuicState, p: &[u8]) {
         _ => Err((sc::STATUS_UNSUPPORTED, 0)),
     };
     let r = match r {
-        Err(VAULT_PENDING) if hold_for_vault(s, sc::CMD_SC_CUSTODY, p) => return,
-        Err(VAULT_PENDING) => Err((sc::STATUS_NO_CAPACITY, cu::why::VAULT)),
+        Err(VAULT_PENDING) if hold_for_vault(s, sc::CMD_SC_CUSTODY, p, CONT_VAULT_MS) => return,
+        Err(VAULT_JOB) if hold_for_vault(s, sc::CMD_SC_CUSTODY, p, CUSTODY_VAULT_MS) => return,
+        Err(VAULT_PENDING) | Err(VAULT_JOB) => Err((sc::STATUS_NO_CAPACITY, cu::why::VAULT)),
         r => r,
     };
     if let Err((status, reason)) = r {
@@ -339,8 +345,14 @@ unsafe fn handle_custody(s: &mut QuicState, p: &[u8]) {
 
 type CustodyResult = Result<(), (u8, u8)>;
 
-/// A custody op waiting on the vault (`hold_for_vault`); never answered.
+/// A custody op waiting on the vault to make the continuity master durable
+/// (`hold_for_vault`); never answered.
 const VAULT_PENDING: (u8, u8) = (sc::STATUS_NOT_READY, sc::custody::why::VAULT);
+
+/// A custody op whose vault call is a job under way, or waits on another
+/// (`RETRY`, `BUSY`): the command is held and made again, identically, at
+/// the next step (`hold_for_vault`); never answered.
+const VAULT_JOB: (u8, u8) = (sc::STATUS_NOT_READY, 0);
 
 /// Milliseconds a command may wait for the vault to make the continuity
 /// master durable before it is refused (`ContinuityState::vault_held`):
@@ -353,17 +365,16 @@ const CONT_VAULT_MS: u64 = 5_000;
 pub const VAULT_HELD_MAX: usize =
     sc::FLOW_HEADER_LEN + 1 + 32 + sc::custody::PUB_LEN + sc::custody::EVIDENCE_MAX;
 
-/// A command whose flow key the vault cannot answer yet (`RETRY`) is
-/// held whole and handled again at the next step, the commands behind it
-/// unread. False once it has waited `CONT_VAULT_MS`: it is answered as
-/// refused.
-unsafe fn hold_for_vault(s: &mut QuicState, msg_type: u8, p: &[u8]) -> bool {
+/// A command the vault cannot answer yet (`RETRY`, `BUSY`) is held whole
+/// and handled again at the next step, the commands behind it unread.
+/// False once it has waited `limit_ms`: it is answered as refused.
+unsafe fn hold_for_vault(s: &mut QuicState, msg_type: u8, p: &[u8], limit_ms: u64) -> bool {
     let now = dev_millis(&*s.syscalls).max(1);
     let c = &mut s.continuity;
     if c.vault_held_since == 0 {
         c.vault_held_since = now;
     }
-    if p.len() > VAULT_HELD_MAX || now.wrapping_sub(c.vault_held_since) > CONT_VAULT_MS {
+    if p.len() > VAULT_HELD_MAX || now.wrapping_sub(c.vault_held_since) > limit_ms {
         return false;
     }
     c.vault_held[..p.len()].copy_from_slice(p);
@@ -372,54 +383,88 @@ unsafe fn hold_for_vault(s: &mut QuicState, msg_type: u8, p: &[u8]) -> bool {
     true
 }
 
-/// A custody ATTEST whose record the custody identity is signing
-/// (`ContinuityState::attest`). The vault signs as a job of several calls,
-/// so the SIGN is issued once a step (`custody_attest_step`) and the
-/// evidence answered when the signature arrives.
+/// A custody ATTEST in flight (`ContinuityState::attest`): four vault
+/// calls in turn — the custody identity opened, the recipient made, its
+/// record taken over the challenge, the record signed. A vault that bounds
+/// its calls runs each as a job of several, so each is issued once a step,
+/// the identical call each time (`custody_attest_step`), and the evidence
+/// is answered when the signature arrives.
 #[derive(Clone, Copy)]
 pub struct CustodyAttest {
-    /// The recipient the record attests; -1 when no ATTEST is in flight.
+    /// The vault call the ATTEST waits on (`ATTEST_*`); `ATTEST_IDLE` when
+    /// none is in flight.
+    phase: u8,
+    /// The phase's call has answered `RETRY` or `BUSY`: it ran as a vault
+    /// job, and the phase after it starts at the next step.
+    waited: bool,
+    /// The recipient the record attests; -1 until it is made.
     recipient: i32,
     name: [u8; CONT_FLOW_ID_BYTES],
     epoch: u32,
     /// When the ATTEST arrived (`dev_millis`).
     since_ms: u64,
+    /// The transfer's challenge: the input every `ATTEST_KEY` repeats.
+    challenge: [u8; 32],
     rpub: [u8; sc::custody::PUB_LEN],
     record: [u8; sc::custody::RECORD_LEN],
     /// The record's SHA-256: the input every SIGN of the job repeats.
     digest: [u8; 32],
 }
 
+/// No ATTEST in flight.
+const ATTEST_IDLE: u8 = 0;
+/// Opening the custody identity (`OPEN_OR_GENERATE`).
+const ATTEST_SIGNER: u8 = 1;
+/// Making the recipient (`GENERATE`).
+const ATTEST_RECIPIENT: u8 = 2;
+/// Taking the recipient's record over the challenge (`ATTEST_KEY`).
+const ATTEST_RECORD: u8 = 3;
+/// Signing the record's digest with the custody identity (`SIGN`).
+const ATTEST_SIGN: u8 = 4;
+
 pub const NO_CUSTODY_ATTEST: CustodyAttest = CustodyAttest {
+    phase: ATTEST_IDLE,
+    waited: false,
     recipient: -1,
     name: [0; CONT_FLOW_ID_BYTES],
     epoch: 0,
     since_ms: 0,
+    challenge: [0; 32],
     rpub: [0; sc::custody::PUB_LEN],
     record: [0; sc::custody::RECORD_LEN],
     digest: [0; 32],
 };
 
 /// An ATTEST command's payload: the flow header, the op and the challenge.
-/// One that arrives while another is being signed is held whole until
-/// that one is answered (`ContinuityState::attest_held`).
+/// One that arrives while another is in flight is held whole until that
+/// one is answered (`ContinuityState::attest_held`).
 pub const CUSTODY_ATTEST_CMD_LEN: usize = sc::FLOW_HEADER_LEN + 1 + 32;
 
-/// Milliseconds the custody identity's signature may take before the
-/// ATTEST is refused. Wall-clock, not steps: how many steps the vault's
-/// job needs depends on the target, how many a second holds on the
-/// graph's tick. Generous against the slowest target's P-256 signature, so
-/// only a vault that has stopped answering is given up on.
-const CUSTODY_SIGN_MS: u64 = 30_000;
+/// Milliseconds a custody op's vault work may take before it is refused:
+/// an ATTEST's calls together, a WRAP's or an UNWRAP's one. Wall-clock, not
+/// steps: how many steps the vault's jobs need depends on the target, how
+/// many a second holds on the graph's tick. Generous against the slowest
+/// target's P-256 work, so only a vault that has stopped answering is
+/// given up on.
+const CUSTODY_VAULT_MS: u64 = 30_000;
 
-/// Whether an ATTEST is being signed.
+/// Whether an ATTEST is in flight.
 fn custody_attest_pending(s: &QuicState) -> bool {
-    s.continuity.attest.recipient >= 0
+    s.continuity.attest.phase != ATTEST_IDLE
+}
+
+/// Whether a custody op waits on the vault: an ATTEST in flight, or a WRAP
+/// or UNWRAP held for its job (`hold_for_vault`).
+#[cfg(feature = "host-test")]
+fn custody_pending(s: &QuicState) -> bool {
+    custody_attest_pending(s)
+        || (s.continuity.vault_held_len != 0 && s.continuity.vault_held_type == sc::CMD_SC_CUSTODY)
 }
 
 /// ATTEST `[challenge:32]`: a fresh recipient under `name`, its record
-/// taken from the vault and handed to the custody identity to sign; the
-/// evidence is answered by `custody_attest_step` when the signature arrives.
+/// taken from the vault and signed by the custody identity, a vault call a
+/// phase (`custody_attest_step`); the evidence is answered when the
+/// signature arrives.
 unsafe fn custody_attest(
     s: &mut QuicState,
     name: &[u8; CONT_FLOW_ID_BYTES],
@@ -427,108 +472,164 @@ unsafe fn custody_attest(
     body: &[u8],
 ) -> CustodyResult {
     use sc::custody as cu;
-    let vault = (sc::STATUS_NO_CAPACITY, cu::why::VAULT);
     if body.len() != 32 {
         return Err((sc::STATUS_CORRUPT, cu::why::EVIDENCE));
-    }
-    if custody_signer(s) < 0 {
-        return Err(vault);
     }
     // A later ATTEST under the same name replaces the recipient.
     if let Some(i) = cont_key_find(s, &[KEY_RECIPIENT], name, epoch) {
         cont_key_free(s, i);
     }
-    let sys = &*s.syscalls;
     let mut job = NO_CUSTODY_ATTEST;
-    let mut g = kv::generate::encode(
-        kv::suite::P256,
-        kv::usage::AGREE | kv::usage::EXPORT_PUBLIC,
-        0,
-    );
-    let recipient = (sys.provider_call)(
-        -1,
-        kv::GENERATE,
-        g.as_mut_ptr(),
-        g.len(),
-        job.rpub.as_mut_ptr(),
-        job.rpub.len(),
-    );
-    if recipient < 0 || kv::generate::len(&g) != Some(cu::PUB_LEN) {
-        cont_vault_destroy(sys, recipient);
-        return Err(vault);
-    }
-    // The vault's record of the recipient over the challenge, which the
-    // custody identity signs (P-256: ECDSA over the record's SHA-256).
-    let mut a = [0u8; kv::attest_key::ARG_LEN];
-    a.copy_from_slice(body);
-    let rc = (sys.provider_call)(
-        recipient,
-        kv::ATTEST_KEY,
-        a.as_mut_ptr(),
-        a.len(),
-        job.record.as_mut_ptr(),
-        cu::RECORD_LEN,
-    );
-    if rc != cu::RECORD_LEN as i32 {
-        cont_vault_destroy(sys, recipient);
-        return Err(vault);
-    }
-    job.digest = sha256(&job.record);
-    job.recipient = recipient;
+    job.phase = ATTEST_SIGNER;
+    job.challenge.copy_from_slice(body);
     job.name = *name;
     job.epoch = epoch;
-    job.since_ms = dev_millis(sys);
+    job.since_ms = dev_millis(&*s.syscalls);
     s.continuity.attest = job;
+    custody_attest_step(s);
     Ok(())
 }
 
-/// Advance the ATTEST in flight: one SIGN of the custody identity's job a
-/// step, the identical call each time, until it answers the signature —
-/// then the recipient is kept under its name and the evidence answered —
-/// or refuses, or outlasts `CUSTODY_SIGN_MS`. An ATTEST held meanwhile is
-/// handled once this one is answered.
-unsafe fn custody_attest_step(s: &mut QuicState) {
+/// The ATTEST's call for its phase, made from what the job holds so every
+/// repeat is the identical call; an answer that completes the phase is
+/// taken into the job, a signature into `sig`. The vault's answer.
+unsafe fn custody_attest_call(s: &mut QuicState, sig: &mut [u8; sc::custody::SIG_MAX]) -> i32 {
     use sc::custody as cu;
+    // Every phase is paced work in the vault, on the step's share.
+    if !claim_step_share(s) {
+        return abi::answer::RETRY;
+    }
+    let sys = &*s.syscalls;
+    match s.continuity.attest.phase {
+        ATTEST_SIGNER => custody_signer(s),
+        ATTEST_RECIPIENT => {
+            let mut rpub = [0u8; cu::PUB_LEN];
+            let mut g = kv::generate::encode(
+                kv::suite::P256,
+                kv::usage::AGREE | kv::usage::EXPORT_PUBLIC,
+                0,
+            );
+            let h = (sys.provider_call)(
+                -1,
+                kv::GENERATE,
+                g.as_mut_ptr(),
+                g.len(),
+                rpub.as_mut_ptr(),
+                rpub.len(),
+            );
+            if h >= 0 {
+                if kv::generate::len(&g) != Some(cu::PUB_LEN) {
+                    cont_vault_destroy(sys, h);
+                    return abi::answer::FAILED;
+                }
+                s.continuity.attest.recipient = h;
+                s.continuity.attest.rpub = rpub;
+            }
+            h
+        }
+        ATTEST_RECORD => {
+            // The vault's record of the recipient over the challenge, which
+            // the custody identity signs (P-256: ECDSA over the record's
+            // SHA-256).
+            let mut record = [0u8; cu::RECORD_LEN];
+            let mut a = [0u8; kv::attest_key::ARG_LEN];
+            a.copy_from_slice(&s.continuity.attest.challenge);
+            let rc = (sys.provider_call)(
+                s.continuity.attest.recipient,
+                kv::ATTEST_KEY,
+                a.as_mut_ptr(),
+                a.len(),
+                record.as_mut_ptr(),
+                record.len(),
+            );
+            if rc >= 0 {
+                if rc != cu::RECORD_LEN as i32 {
+                    return abi::answer::FAILED;
+                }
+                s.continuity.attest.record = record;
+                s.continuity.attest.digest = sha256(&record);
+            }
+            rc
+        }
+        _ => {
+            sig.fill(0);
+            sig[..32].copy_from_slice(&s.continuity.attest.digest);
+            let mut arg = kv::sign::encode(kv::sign_mode::DIGEST, 32);
+            let rc = (sys.provider_call)(
+                s.continuity.signer,
+                kv::SIGN,
+                arg.as_mut_ptr(),
+                arg.len(),
+                sig.as_mut_ptr(),
+                sig.len(),
+            );
+            if rc >= 0 && rc != cu::SIG_MAX as i32 {
+                return abi::answer::FAILED;
+            }
+            rc
+        }
+    }
+}
+
+/// Advance the ATTEST in flight: its phase's vault call, the identical
+/// call each step while it answers `RETRY` or `BUSY`, until every phase has
+/// answered — then the recipient is kept under its name and the evidence
+/// answered — or one refuses, or the whole outlasts `CUSTODY_VAULT_MS`. A
+/// phase answered on its first call goes on to the next in the same step;
+/// one that ran as a vault job leaves the next to the next step, so a step
+/// spends one job's share of the vault. An ATTEST held meanwhile is handled
+/// once this one is answered.
+unsafe fn custody_attest_step(s: &mut QuicState) {
     if !custody_attest_pending(s) {
         return;
     }
-    let sys = &*s.syscalls;
-    let job = s.continuity.attest;
-    let mut sig = [0u8; cu::SIG_MAX];
-    sig[..32].copy_from_slice(&job.digest);
-    let mut arg = kv::sign::encode(kv::sign_mode::DIGEST, 32);
-    let rc = (sys.provider_call)(
-        s.continuity.signer,
-        kv::SIGN,
-        arg.as_mut_ptr(),
-        arg.len(),
-        sig.as_mut_ptr(),
-        sig.len(),
-    );
-    let sig_len = if rc == answer::RETRY || rc == abi::answer::BUSY {
-        if dev_millis(sys).wrapping_sub(job.since_ms) <= CUSTODY_SIGN_MS {
+    let mut sig = [0u8; sc::custody::SIG_MAX];
+    loop {
+        let rc = custody_attest_call(s, &mut sig);
+        if rc == answer::RETRY || rc == abi::answer::BUSY {
+            let since = s.continuity.attest.since_ms;
+            if dev_millis(&*s.syscalls).wrapping_sub(since) > CUSTODY_VAULT_MS {
+                custody_attest_end(s, false, &sig);
+            } else {
+                s.continuity.attest.waited = true;
+            }
             return;
         }
-        0
-    } else if rc == cu::SIG_MAX as i32 {
-        cu::SIG_MAX
-    } else {
-        0
-    };
+        if rc < 0 {
+            custody_attest_end(s, false, &sig);
+            return;
+        }
+        if s.continuity.attest.phase == ATTEST_SIGN {
+            custody_attest_end(s, true, &sig);
+            return;
+        }
+        s.continuity.attest.phase += 1;
+        if s.continuity.attest.waited {
+            s.continuity.attest.waited = false;
+            return;
+        }
+    }
+}
+
+/// End the ATTEST in flight: `signed`, with the custody identity's
+/// signature `sig` over its record, keep the recipient under its name and
+/// answer the evidence; unsigned, or with no key entry to keep it in,
+/// destroy the recipient and answer the refusal. Then handle an ATTEST held
+/// behind it.
+unsafe fn custody_attest_end(s: &mut QuicState, signed: bool, sig: &[u8; sc::custody::SIG_MAX]) {
+    use sc::custody as cu;
+    let job = s.continuity.attest;
     s.continuity.attest = NO_CUSTODY_ATTEST;
-    let slot = if sig_len == 0 {
-        None
-    } else {
-        cont_key_alloc(s)
-    };
+    let slot = if signed { cont_key_alloc(s) } else { None };
     match slot {
         Some(slot) => {
+            let sig_len = cu::SIG_MAX;
             let mut ev = [0u8; cu::EVIDENCE_MAX];
             ev[..cu::RECORD_LEN].copy_from_slice(&job.record);
             ev[cu::RECIPIENT..cu::RECIPIENT + cu::PUB_LEN].copy_from_slice(&job.rpub);
             ev[cu::SIGNER..cu::SIGNER + cu::PUB_LEN].copy_from_slice(&s.continuity.signer_pub);
             ev[cu::SIG_LEN..cu::SIG_LEN + 2].copy_from_slice(&(sig_len as u16).to_le_bytes());
-            ev[cu::SIG..cu::SIG + sig_len].copy_from_slice(&sig[..sig_len]);
+            ev[cu::SIG..cu::SIG + sig_len].copy_from_slice(sig);
             cont_key_put(s, slot, KEY_RECIPIENT, &job.name, job.epoch, job.recipient);
             custody_reply(
                 s,
@@ -664,6 +765,9 @@ unsafe fn custody_wrap(
         blob.as_mut_ptr(),
         blob.len(),
     );
+    if rc == answer::RETRY || rc == abi::answer::BUSY {
+        return Err(VAULT_JOB);
+    }
     if rc != cu::WRAPPED_LEN as i32 {
         return Err((sc::STATUS_NO_CAPACITY, cu::why::VAULT));
     }
@@ -690,6 +794,8 @@ unsafe fn custody_unwrap(
     };
     let recipient = s.continuity.keys[ri].handle;
     let sys = &*s.syscalls;
+    // Unwrapped over a copy, so a repeat of the call sends the held
+    // command's bytes again.
     let mut u = [0u8; cu::WRAPPED_LEN];
     u.copy_from_slice(blob);
     let key = (sys.provider_call)(
@@ -700,6 +806,9 @@ unsafe fn custody_unwrap(
         u.as_mut_ptr(),
         u.len(),
     );
+    if key == answer::RETRY || key == abi::answer::BUSY {
+        return Err(VAULT_JOB);
+    }
     if key < 0 {
         return Err((sc::STATUS_CORRUPT, cu::why::VAULT));
     }

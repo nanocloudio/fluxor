@@ -26,10 +26,16 @@
 // validator, and must not call the result `Secure`.
 
 /// Record types DNSSEC adds (RFC 4034 §2–4, RFC 5155).
-use crate::crypto::ed25519::ed25519_verify;
-use crate::crypto::p256::ecdsa_verify;
-use crate::crypto::p384::ecdsa384_verify;
-use crate::crypto::rsa::{rsa_pkcs1_v15_check, rsa_public_decrypt, RsaHash, RsaVerifyJob};
+use crate::crypto::ed25519::{Ed25519VerifyJob, Ed25519VerifyStep};
+use crate::crypto::hmac::{DigestJob, HashAlg, DIGEST_CHUNK, MAX_HASH_LEN};
+#[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
+use crate::crypto::p256::{EcdsaVerifyJob, VerifyStep};
+#[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
+use crate::crypto::p256_m0::{VerifyJob as EcdsaVerifyJob, VerifyStep};
+#[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
+use crate::crypto::p384::{Ecdsa384VerifyJob, Verify384Step};
+use crate::crypto::pace::Meter;
+use crate::crypto::rsa::{rsa_pkcs1_v15_check, RsaHash, RsaStep, RsaVerifyJob};
 use crate::crypto::sha1::sha1;
 use crate::crypto::sha256::sha256;
 use crate::crypto::sha384::sha384;
@@ -521,7 +527,7 @@ pub fn rdata_needs_name_lowering(rtype: u16) -> bool {
     )
 }
 
-/// Verify one RRSIG against one DNSKEY.
+/// Verify one RRSIG against one DNSKEY, whole.
 ///
 /// `signed` is what [`rrsig_signed_data`] produced. The DNSKEY's RDATA is
 /// `key_rdata`; its public key begins after the four fixed bytes. The
@@ -532,91 +538,394 @@ pub fn rdata_needs_name_lowering(rtype: u16) -> bool {
 /// False is the answer to a signature that did not verify AND to an
 /// algorithm with no verifier in this build; the two are not distinguished
 /// in the return, so a caller that wants to report Indeterminate for the
-/// second must test the algorithm itself.
+/// second must test the algorithm itself ([`rrsig_algorithm_verifiable`]).
+///
+/// This is [`RrsigVerifyJob`] run on an unbounded meter, the job on the
+/// stack: for a core whose step holds a verification whole. A paced caller
+/// keeps the job in its own memory and advances it a step at a time.
 pub fn verify_rrsig_with_key(
     algorithm: u8,
     key_rdata: &[u8],
     signed: &[u8],
     signature: &[u8],
 ) -> bool {
-    if key_rdata.len() < 5 {
+    let mut job = RrsigVerifyJob::new();
+    if !job.begin(algorithm, key_rdata, signature) {
         return false;
     }
-    let key = &key_rdata[4..];
+    let mut meter = Meter::unbounded();
+    match job.advance(key_rdata, signed, signature, &mut meter) {
+        RrsigStep::Done(ok) => ok,
+        RrsigStep::Pending => false,
+    }
+}
+
+/// Whether this build verifies RRSIGs of `algorithm`, each unit of the
+/// verification within the share of a step its meter grants
+/// (`crypto::pace`). Armv6-M verifies no ECDSAP384SHA384: one modular
+/// inversion unit of P-384 there costs more than the whole share of the
+/// RP2040's step, so the verification cannot be paced and is not built.
+pub const fn rrsig_algorithm_verifiable(algorithm: u8) -> bool {
     match algorithm {
-        ALG_ECDSAP256SHA256 => {
-            // RFC 6605: the key is the raw 64-byte point, the signature raw
-            // r||s. The verifier wants an uncompressed point.
-            if key.len() != 64 || signature.len() != 64 {
-                return false;
-            }
-            let mut point = [0u8; 65];
-            point[0] = 0x04;
-            point[1..].copy_from_slice(key);
-            let digest = sha256(signed);
-            ecdsa_verify(&point, &digest, signature)
-        }
-        ALG_ECDSAP384SHA384 => {
-            if key.len() != 96 || signature.len() != 96 {
-                return false;
-            }
-            let mut point = [0u8; 97];
-            point[0] = 0x04;
-            point[1..].copy_from_slice(key);
-            let digest = sha384(signed);
-            ecdsa384_verify(&point, &digest, signature)
-        }
-        ALG_ED25519 => {
-            if key.len() != 32 || signature.len() != 64 {
-                return false;
-            }
-            let mut pk = [0u8; 32];
-            pk.copy_from_slice(key);
-            let mut sig = [0u8; 64];
-            sig.copy_from_slice(signature);
-            ed25519_verify(&pk, signed, &sig)
-        }
-        ALG_RSASHA256 => verify_rsa(key, signed, signature),
-        // No verifier: not a failure of the signature, a limit of this
-        // build — and false either way, so never Secure.
+        ALG_RSASHA256 | ALG_ECDSAP256SHA256 | ALG_ED25519 => true,
+        ALG_ECDSAP384SHA384 => P384_VERIFIES,
         _ => false,
     }
 }
 
-/// RSA in DNSKEY form (RFC 3110): `[exp_len:u8][exponent][modulus]`, or
-/// `[0][exp_len:u16][exponent][modulus]` when the exponent is long.
-pub fn verify_rsa(key: &[u8], signed: &[u8], signature: &[u8]) -> bool {
-    if key.is_empty() {
-        return false;
+/// Whether this build carries the P-384 verification (see
+/// [`rrsig_algorithm_verifiable`]).
+pub const P384_VERIFIES: bool = !cfg!(all(target_arch = "arm", not(target_has_atomic = "ptr")));
+
+/// What an [`RrsigVerifyJob::advance`] call came to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RrsigStep {
+    /// More units remain: call again with the same key, signed form and
+    /// signature.
+    Pending,
+    /// Whether the signature verifies. The job stands idle.
+    Done(bool),
+}
+
+/// The curve verification under way in an [`RrsigVerifyJob`]: one at a
+/// time, so the three jobs share one slot.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "an RRSIG check runs one curve at a time, so the P-256, P-384 and Ed25519 jobs share one slot in the resolver's fixed state; module code cannot box"
+)]
+pub enum RrsigCurveJob {
+    Idle,
+    P256(EcdsaVerifyJob),
+    #[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
+    P384(Ecdsa384VerifyJob),
+    Ed25519(Ed25519VerifyJob),
+}
+
+/// Bytes of the signed form one digest unit hashes. Where a step's meter
+/// prices the units, half a SHA-384 block: the dearest unit, the last
+/// with the padding, is then charged two SHA-384 compressions (28,000
+/// instructions on Armv8-M) or three SHA-256 ones (20,700 on Armv6-M),
+/// within the RP2350's 37,500 and the RP2040's 31,250. A [`DIGEST_CHUNK`]
+/// unit is charged up to four SHA-384 compressions, past the RP2350's.
+const RRSIG_DIGEST_CHUNK: usize = if cfg!(target_arch = "arm") {
+    64
+} else {
+    DIGEST_CHUNK
+};
+
+const RV_IDLE: u8 = 0;
+/// Hashing the signed form ([`DigestJob`]): ECDSA and RSA verify a digest.
+const RV_DIGEST: u8 = 1;
+/// Beginning the verification of the digest.
+const RV_START: u8 = 2;
+/// The curve job's units.
+const RV_CURVE: u8 = 3;
+/// The RSA job's units, then the PKCS #1 v1.5 check of its message.
+const RV_RSA: u8 = 4;
+
+/// One RRSIG verified against one DNSKEY as a job: the same verdict as
+/// [`verify_rrsig_with_key`], every unit of it spent through a
+/// [`Meter`] — the signed form's digest a [`DigestJob`] unit at a time
+/// (`RRSIG_DIGEST_CHUNK` bytes each), then the units of the algorithm's
+/// verification job (`p256::EcdsaVerifyJob`, on Armv6-M
+/// `p256_m0::VerifyJob`; `Ecdsa384VerifyJob`; [`Ed25519VerifyJob`];
+/// [`RsaVerifyJob`]), Ed25519 hashing the signed form itself.
+///
+/// Kilobytes: a caller keeps one in its own memory and never builds it on
+/// a small stack ([`new`](Self::new) by value is for a host's). Every
+/// [`advance`](Self::advance) is given the same key RDATA, signed form and
+/// signature as [`begin`](Self::begin) was.
+pub struct RrsigVerifyJob {
+    stage: u8,
+    algorithm: u8,
+    digest: DigestJob,
+    hash: [u8; MAX_HASH_LEN],
+    curve: RrsigCurveJob,
+    rsa: RsaVerifyJob,
+}
+
+impl Default for RrsigVerifyJob {
+    fn default() -> Self {
+        Self::new()
     }
-    let (exp_len, exp_at) = if key[0] == 0 {
-        if key.len() < 3 {
+}
+
+impl RrsigVerifyJob {
+    pub const fn new() -> Self {
+        Self {
+            stage: RV_IDLE,
+            algorithm: 0,
+            digest: DigestJob::Idle,
+            hash: [0; MAX_HASH_LEN],
+            curve: RrsigCurveJob::Idle,
+            rsa: RsaVerifyJob::new(),
+        }
+    }
+
+    /// Make the memory at `job` an idle job in place, never building one on
+    /// the stack.
+    ///
+    /// # Safety
+    /// `job` is valid for writes of an `RrsigVerifyJob`, aligned, and its
+    /// bytes are zeroed: zeroed memory is a valid RSA job (integers,
+    /// arrays and flags), and the fields that are not are written here.
+    pub unsafe fn init_in_place(job: *mut Self) {
+        // SAFETY: the caller's contract; each write is to one field.
+        unsafe {
+            core::ptr::addr_of_mut!((*job).stage).write(RV_IDLE);
+            core::ptr::addr_of_mut!((*job).algorithm).write(0);
+            core::ptr::addr_of_mut!((*job).digest).write(DigestJob::Idle);
+            core::ptr::addr_of_mut!((*job).curve).write(RrsigCurveJob::Idle);
+        }
+    }
+
+    /// Whether a verification is under way.
+    pub const fn is_active(&self) -> bool {
+        self.stage != RV_IDLE
+    }
+
+    /// Stand the job idle, whatever it was doing.
+    pub fn cancel(&mut self) {
+        self.stage = RV_IDLE;
+        self.digest = DigestJob::Idle;
+        self.curve = RrsigCurveJob::Idle;
+    }
+
+    /// Begin verifying `signature` under the DNSKEY RDATA `key_rdata` with
+    /// `algorithm`: the key's and signature's lengths for the algorithm are
+    /// checked here, everything else is a unit [`advance`](Self::advance)
+    /// runs. False — the signature does not verify, and the job stands
+    /// idle — for an algorithm this build does not verify
+    /// ([`rrsig_algorithm_verifiable`]) or an input it refuses.
+    pub fn begin(&mut self, algorithm: u8, key_rdata: &[u8], signature: &[u8]) -> bool {
+        self.cancel();
+        let Some(key) = key_rdata.get(4..) else {
+            return false;
+        };
+        if !rrsig_algorithm_verifiable(algorithm) {
             return false;
         }
-        (usize::from(u16::from_be_bytes([key[1], key[2]])), 3)
+        self.algorithm = algorithm;
+        match algorithm {
+            ALG_ECDSAP256SHA256 => {
+                // RFC 6605: the key is the raw 64-byte point, the signature
+                // raw r||s.
+                if key.len() != 64 || signature.len() != 64 {
+                    return false;
+                }
+                self.digest.begin(HashAlg::Sha256);
+                self.stage = RV_DIGEST;
+            }
+            ALG_ECDSAP384SHA384 => {
+                if key.len() != 96 || signature.len() != 96 {
+                    return false;
+                }
+                self.digest.begin(HashAlg::Sha384);
+                self.stage = RV_DIGEST;
+            }
+            ALG_ED25519 => {
+                // RFC 8080: the key is 32 bytes, the signature 64; the job
+                // hashes the signed form itself.
+                if !start_ed25519(&mut self.curve, key, signature) {
+                    self.curve = RrsigCurveJob::Idle;
+                    return false;
+                }
+                self.stage = RV_CURVE;
+            }
+            _ => {
+                // RSASHA256 (RFC 5702): the key in RFC 3110 form, the
+                // signature exactly the modulus long.
+                let Some((_, n)) = rsa_dnskey(key) else {
+                    return false;
+                };
+                if signature.len() != n.len() {
+                    return false;
+                }
+                self.digest.begin(HashAlg::Sha256);
+                self.stage = RV_DIGEST;
+            }
+        }
+        true
+    }
+
+    /// Run units of the verification while `meter` allows.
+    pub fn advance(
+        &mut self,
+        key_rdata: &[u8],
+        signed: &[u8],
+        signature: &[u8],
+        meter: &mut Meter,
+    ) -> RrsigStep {
+        let key = key_rdata.get(4..).unwrap_or(&[]);
+        loop {
+            match self.stage {
+                RV_DIGEST => match self.digest.advance_by(signed, meter, RRSIG_DIGEST_CHUNK) {
+                    None => return RrsigStep::Pending,
+                    Some(d) => {
+                        self.hash = d;
+                        self.digest = DigestJob::Idle;
+                        self.stage = RV_START;
+                    }
+                },
+                RV_START => {
+                    let started = match self.algorithm {
+                        ALG_ECDSAP256SHA256 => {
+                            start_p256(&mut self.curve, key, &self.hash, signature)
+                        }
+                        ALG_ECDSAP384SHA384 => {
+                            start_p384(&mut self.curve, key, &self.hash, signature)
+                        }
+                        _ => {
+                            let Some((e, n)) = rsa_dnskey(key) else {
+                                return self.finish(false);
+                            };
+                            if !meter.take(RsaVerifyJob::start_cost(n)) {
+                                return RrsigStep::Pending;
+                            }
+                            if !self.rsa.start(n, e, signature) {
+                                return self.finish(false);
+                            }
+                            self.stage = RV_RSA;
+                            continue;
+                        }
+                    };
+                    if !started {
+                        return self.finish(false);
+                    }
+                    self.stage = RV_CURVE;
+                }
+                RV_CURVE => {
+                    let verdict = match &mut self.curve {
+                        RrsigCurveJob::Idle => Some(false),
+                        RrsigCurveJob::P256(job) => match job.advance(meter) {
+                            VerifyStep::Pending => None,
+                            VerifyStep::Done(ok) => Some(ok),
+                        },
+                        #[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
+                        RrsigCurveJob::P384(job) => match job.advance(meter) {
+                            Verify384Step::Pending => None,
+                            Verify384Step::Done(ok) => Some(ok),
+                        },
+                        RrsigCurveJob::Ed25519(job) => match job.advance(signed, meter) {
+                            Ed25519VerifyStep::Pending => None,
+                            Ed25519VerifyStep::Done(ok) => Some(ok),
+                        },
+                    };
+                    return match verdict {
+                        None => RrsigStep::Pending,
+                        Some(ok) => self.finish(ok),
+                    };
+                }
+                RV_RSA => {
+                    if self.rsa.advance(meter, usize::MAX) == RsaStep::Pending {
+                        return RrsigStep::Pending;
+                    }
+                    let digest = self.hash.get(..32).unwrap_or(&[]);
+                    let ok =
+                        rsa_pkcs1_v15_check(RsaHash::Sha256, digest, self.rsa.encoded_message());
+                    return self.finish(ok);
+                }
+                _ => return RrsigStep::Done(false),
+            }
+        }
+    }
+
+    fn finish(&mut self, ok: bool) -> RrsigStep {
+        self.cancel();
+        RrsigStep::Done(ok)
+    }
+}
+
+// The jobs' starts, each out of line and writing its job into the slot in
+// place: the SDK's jobs are kilobytes, and built beside the slot they would
+// sit in the caller's frame twice.
+
+#[inline(never)]
+fn start_ed25519(slot: &mut RrsigCurveJob, key: &[u8], sig: &[u8]) -> bool {
+    let (Ok(key), Ok(signature)) = (<&[u8; 32]>::try_from(key), <&[u8; 64]>::try_from(sig)) else {
+        return false;
+    };
+    if !matches!(slot, RrsigCurveJob::Ed25519(_)) {
+        *slot = RrsigCurveJob::Ed25519(Ed25519VerifyJob::empty());
+    }
+    let RrsigCurveJob::Ed25519(job) = slot else {
+        return false;
+    };
+    job.begin(key, signature)
+}
+
+/// The uncompressed SEC 1 point `04 || key` of a DNSKEY's raw point.
+fn sec1_point<const N: usize>(key: &[u8]) -> Option<[u8; N]> {
+    if key.len() + 1 != N {
+        return None;
+    }
+    let mut point = [0x04u8; N];
+    for (d, b) in point.iter_mut().skip(1).zip(key) {
+        *d = *b;
+    }
+    Some(point)
+}
+
+#[inline(never)]
+fn start_p256(slot: &mut RrsigCurveJob, key: &[u8], hash: &[u8], sig: &[u8]) -> bool {
+    let Some(point) = sec1_point::<65>(key) else {
+        return false;
+    };
+    if !matches!(slot, RrsigCurveJob::P256(_)) {
+        *slot = RrsigCurveJob::P256(EcdsaVerifyJob::empty());
+    }
+    let RrsigCurveJob::P256(job) = slot else {
+        return false;
+    };
+    job.begin(&point, hash.get(..32).unwrap_or(&[]), sig)
+}
+
+#[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
+#[inline(never)]
+fn start_p384(slot: &mut RrsigCurveJob, key: &[u8], hash: &[u8], sig: &[u8]) -> bool {
+    let Some(point) = sec1_point::<97>(key) else {
+        return false;
+    };
+    if !matches!(slot, RrsigCurveJob::P384(_)) {
+        *slot = RrsigCurveJob::P384(Ecdsa384VerifyJob::empty());
+    }
+    let RrsigCurveJob::P384(job) = slot else {
+        return false;
+    };
+    job.begin(&point, hash.get(..48).unwrap_or(&[]), sig)
+}
+
+#[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
+fn start_p384(_: &mut RrsigCurveJob, _: &[u8], _: &[u8], _: &[u8]) -> bool {
+    false
+}
+
+/// An RSA DNSKEY's public key in RFC 3110 form, `[exp_len:u8][exponent]
+/// [modulus]` or `[0][exp_len:u16][exponent][modulus]` when the exponent
+/// is long: `(e, n)`, for an exponent of at most 32 bits.
+fn rsa_dnskey(key: &[u8]) -> Option<(u32, &[u8])> {
+    let first = *key.first()?;
+    let (exp_len, exp_at) = if first == 0 {
+        let hi = *key.get(1)?;
+        let lo = *key.get(2)?;
+        (usize::from(u16::from_be_bytes([hi, lo])), 3)
     } else {
-        (usize::from(key[0]), 1)
+        (usize::from(first), 1)
     };
     if exp_len == 0 || exp_len > 4 || exp_at + exp_len >= key.len() {
-        return false;
+        return None;
     }
     let mut e: u32 = 0;
     let mut i = 0usize;
     while i < exp_len {
-        e = (e << 8) | u32::from(key[exp_at + i]);
+        e = (e << 8) | u32::from(*key.get(exp_at + i)?);
         i += 1;
     }
-    let n = &key[exp_at + exp_len..];
-    if n.is_empty() || signature.len() != n.len() {
-        return false;
+    let n = key.get(exp_at + exp_len..)?;
+    if n.is_empty() {
+        return None;
     }
-    let digest = sha256(signed);
-    let mut job = RsaVerifyJob::new();
-    let mut em = [0u8; 512];
-    let Some(len) = rsa_public_decrypt(&mut job, n, e, signature, &mut em) else {
-        return false;
-    };
-    rsa_pkcs1_v15_check(RsaHash::Sha256, &digest, &em[..len])
+    Some((e, n))
 }
 
 /// Whether a DS record's digest matches a DNSKEY (RFC 4034 §5.1.4): the

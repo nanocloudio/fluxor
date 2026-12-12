@@ -107,9 +107,13 @@ struct LabelIdentity {
     /// `identity_subject` was longer than `IDENTITY_SUBJECT_MAX` or not
     /// printable; construction refuses.
     subject_bad: u8,
-    /// The signed request, once built (`csr_len` > 0); one per key.
+    /// The signed request, once built (`csr_len` > 0); one per key. Before
+    /// then, its unsigned info (`csr_info_len` > 0) while the vault signs
+    /// `csr_digest`, built once rather than on every call of the signature.
     csr: [u8; ID_CSR_MAX],
     csr_len: u16,
+    csr_info_len: u16,
+    csr_digest: [u8; 32],
     /// The vault refused to sign the request; said once.
     csr_refused: u8,
     /// One `identity_cert` frame: its net_proto header, then the chain
@@ -117,6 +121,10 @@ struct LabelIdentity {
     /// `identity_cert` (`carve_tables`); empty otherwise, so a frame cannot
     /// arrive into it.
     inbox: HeapTable<u8>,
+    /// `trust_issuer`: the issuer path of the chain in `inbox`, checked a
+    /// link at a time over steps. Taken from the heap only where
+    /// `trust_issuer` is set (`carve_tables`).
+    issuer: HeapTable<IssuerCheck>,
 }
 
 impl LabelIdentity {
@@ -246,27 +254,42 @@ pub fn csr_finish(info: &[u8], sig: &[u8; 64], out: &mut [u8]) -> Option<usize> 
     der_put(out, at, &ecdsa[..n])
 }
 
-/// Build and sign this key's request through the vault. `Some(true)` once
-/// held, `Some(false)` when the vault is busy (asked again next step),
-/// `None` when it refused.
+/// Build and sign this key's request through the vault, one stage a step:
+/// the info and its digest on one, then the vault's signature, one call a
+/// step, so the vault's share of a step is never added to the building.
+/// `Some(true)` once held, `Some(false)` while under way (asked again next
+/// step), `None` when the info could not be built or the vault refused.
 unsafe fn identity_build_csr(s: &mut TlsState) -> Option<bool> {
-    let mut info = [0u8; ID_CSR_MAX];
-    let n = (s.label_id.subject_len as usize).min(IDENTITY_SUBJECT_MAX);
-    let mut subject = [0u8; IDENTITY_SUBJECT_MAX];
-    subject[..n].copy_from_slice(&s.label_id.subject[..n]);
-    let point = s.label_id.point;
-    let info_len = csr_info(&point, &subject[..n], &mut info)?;
-    let digest = sha256(&info[..info_len]);
+    if s.label_id.csr_info_len == 0 {
+        let n = (s.label_id.subject_len as usize).min(IDENTITY_SUBJECT_MAX);
+        let mut subject = [0u8; IDENTITY_SUBJECT_MAX];
+        subject[..n].copy_from_slice(&s.label_id.subject[..n]);
+        let point = s.label_id.point;
+        let info_len = csr_info(&point, &subject[..n], &mut s.label_id.csr)?;
+        s.label_id.csr_digest = sha256(&s.label_id.csr[..info_len]);
+        s.label_id.csr_info_len = info_len as u16;
+        return Some(false);
+    }
     // DIGEST, because this IS the digest; resumable, so the identical call
     // is made again next step while the vault's job runs.
+    if !claim_step_share(s) {
+        return Some(false);
+    }
+    let digest = s.label_id.csr_digest;
     let mut sig = [0u8; 64];
     match vault_sign_digest(s, &digest, &mut sig) {
         VaultSign::Done(64) => {}
         VaultSign::Pending => return Some(false),
-        _ => return None,
+        _ => {
+            s.label_id.csr_info_len = 0;
+            return None;
+        }
     }
+    let info_len = s.label_id.csr_info_len as usize;
     let mut csr = [0u8; ID_CSR_MAX];
-    let len = csr_finish(&info[..info_len], &sig, &mut csr)?;
+    let len = csr_finish(&s.label_id.csr[..info_len], &sig, &mut csr);
+    s.label_id.csr_info_len = 0;
+    let len = len?;
     s.label_id.csr[..len].copy_from_slice(&csr[..len]);
     s.label_id.csr_len = len as u16;
     Some(true)
@@ -345,6 +368,10 @@ unsafe fn identity_open(s: &mut TlsState, now: u64) -> bool {
     let Some(alen) = kv::open::encode(&mut arg, &req) else {
         return false;
     };
+    // A generation is paced work in the vault, on the step's share.
+    if !claim_step_share(s) {
+        return false;
+    }
     let rc = (sys.provider_call)(
         -1,
         kv::OPEN_OR_GENERATE,
@@ -393,6 +420,15 @@ unsafe fn identity_open(s: &mut TlsState, now: u64) -> bool {
 
 /// Take a chain off `identity_cert` if it certifies this key.
 unsafe fn identity_take_chain(s: &mut TlsState, now: u64) -> bool {
+    // A chain whose issuer path is being checked holds the inbox: no frame
+    // is taken until it has its verdict.
+    if s.label_id
+        .issuer
+        .first()
+        .is_some_and(|c| c.phase != IC_IDLE)
+    {
+        return issuer_check_step(s, now);
+    }
     let sys = &*s.syscalls;
     let port = s.identity_cert_in;
     let cap = s.label_id.inbox.len();
@@ -411,25 +447,44 @@ unsafe fn identity_take_chain(s: &mut TlsState, now: u64) -> bool {
         _ => 0,
     };
     let leaf = parse_certificate(core::slice::from_raw_parts(chain.as_ptr(), leaf_len));
-    let (ok, lifetime) = match leaf {
-        Some(c) => (
-            c.public_key == s.label_id.point,
-            c.not_after.saturating_sub(c.not_before),
-        ),
-        None => (false, 0),
-    };
+    let ok = leaf.is_some_and(|c| c.public_key == s.label_id.point);
     if !ok {
         s.label_id.refused = s.label_id.refused.wrapping_add(1);
         let msg = b"[tls] identity: dropped a chain that does not certify this key";
         dev_log(sys, 1, msg.as_ptr(), msg.len());
         return true;
     }
-    if s.label_id.trust_issuer != 0 && !identity_adopt_issuer(s, chain) {
-        s.label_id.refused = s.label_id.refused.wrapping_add(1);
-        let msg = b"[tls] identity: dropped a chain that is not a path to an issuer that can be an anchor";
-        dev_log(sys, 1, msg.as_ptr(), msg.len());
+    if s.label_id.trust_issuer != 0 {
+        if !issuer_check_begin(s, pl) {
+            identity_drop_unpathed(s);
+        }
         return true;
     }
+    identity_accept_chain(s, pl, now);
+    true
+}
+
+/// Count and say a chain dropped because it is not a certification path
+/// to an issuer that can be an anchor.
+unsafe fn identity_drop_unpathed(s: &mut TlsState) {
+    let sys = &*s.syscalls;
+    s.label_id.refused = s.label_id.refused.wrapping_add(1);
+    let msg =
+        b"[tls] identity: dropped a chain that is not a path to an issuer that can be an anchor";
+    dev_log(sys, 1, msg.as_ptr(), msg.len());
+}
+
+/// Hold the `pl`-byte chain in the inbox as this key's certificate, and
+/// time its renewal.
+unsafe fn identity_accept_chain(s: &mut TlsState, pl: usize, now: u64) {
+    let sys = &*s.syscalls;
+    let chain = core::slice::from_raw_parts(s.label_id.inbox.as_ptr().add(NET_FRAME_HDR), pl);
+    let leaf_len = match der_tlv(chain, 0) {
+        Some((_, _, consumed)) if consumed > 0 && consumed <= pl => consumed,
+        _ => 0,
+    };
+    let lifetime = parse_certificate(&chain[..leaf_len])
+        .map_or(0, |c| c.not_after.saturating_sub(c.not_before));
     core::ptr::copy_nonoverlapping(chain.as_ptr(), s.cert.as_mut_ptr(), pl);
     s.cert_len = pl;
     s.label_id.state = ID_CERTIFIED;
@@ -448,70 +503,326 @@ unsafe fn identity_take_chain(s: &mut TlsState, now: u64) -> bool {
     w += fmt_u32_raw(l.add(w), (lifetime * 2 / 3).min(u32::MAX as u64) as u32);
     w = id_put(l, w, b" s");
     dev_log(sys, 3, l, w);
-    true
 }
 
-/// The span of the last certificate of `chain` (concatenated DER, leaf
-/// first) when the chain is a certification path up to it, else `None`.
-///
-/// Each certificate must name the next as its issuer and carry that
-/// issuer's signature, and every certificate above the leaf must be a CA
-/// permitted to sign certificates within its path-length constraint (RFC
-/// 5280 §4.2.1.3, §4.2.1.9) and no weaker than what it signs. Lifetimes are
-/// left to the peers' walks, which judge the anchor's under their own clock
-/// policy. The signatures are verified whole, within the step: a renewal
-/// is rare and its chain is the node's own, short and of the issuer's suite.
-fn identity_issuer_path(chain: &[u8]) -> Option<(usize, usize)> {
-    let mut spans = [(0usize, 0usize); MAX_CHAIN_LEN];
+/// An issuer-path check's phases: a link's shape (names, CA constraints,
+/// suites), checked first in a step; its tbsCertificate's digest, a unit
+/// at a time; its signature, on a metered job (the handshake's
+/// `VerifyJob`, or the instance's RSA job).
+const IC_IDLE: u8 = 0;
+const IC_SHAPE: u8 = 1;
+const IC_DIGEST: u8 = 2;
+const IC_VERIFY: u8 = 3;
+const IC_RSA: u8 = 4;
+
+/// The `rsa_owner` of the instance's RSA job while an issuer path's RSA
+/// signature runs on it.
+const RSA_OWNER_ISSUER: i32 = i32::MAX;
+
+/// `trust_issuer`'s check of a chain held in the inbox: each certificate
+/// must name the next as its issuer and carry that issuer's signature, and
+/// every certificate above the leaf must be a CA permitted to sign
+/// certificates within its path-length constraint (RFC 5280 §4.2.1.3,
+/// §4.2.1.9) and no weaker than what it signs. Lifetimes are left to the
+/// peers' walks, which judge the anchor's under their own clock policy.
+/// The signatures run on the step's meter, a link at a time, as the
+/// handshake's chain links do.
+pub struct IssuerCheck {
+    phase: u8,
+    link: u8,
+    count: u8,
+    chain_len: u16,
+    spans: [(u16, u16); MAX_CHAIN_LEN],
+    /// The link in hand, from its shape check: the subject's signature
+    /// suite, and its tbsCertificate, signature and issuer key as spans of
+    /// the chain.
+    suite: u16,
+    tbs: (u16, u16),
+    sig: (u16, u16),
+    key: (u16, u16),
+    digest: DigestJob,
+    hash: [u8; MAX_HASH_LEN],
+    verify: VerifyJob,
+}
+
+impl IssuerCheck {
+    /// No check in hand.
+    const fn idle() -> Self {
+        Self {
+            phase: IC_IDLE,
+            link: 0,
+            count: 0,
+            chain_len: 0,
+            spans: [(0, 0); MAX_CHAIN_LEN],
+            suite: 0,
+            tbs: (0, 0),
+            sig: (0, 0),
+            key: (0, 0),
+            digest: DigestJob::Idle,
+            hash: [0; MAX_HASH_LEN],
+            verify: VerifyJob::Idle,
+        }
+    }
+}
+
+/// Begin checking the issuer path of the `pl`-byte chain in the inbox:
+/// false, and nothing held, unless it frames as two to `MAX_CHAIN_LEN`
+/// certificates.
+unsafe fn issuer_check_begin(s: &mut TlsState, pl: usize) -> bool {
+    let chain = core::slice::from_raw_parts(s.label_id.inbox.as_ptr().add(NET_FRAME_HDR), pl);
+    let Some(c) = s.label_id.issuer.first_mut() else {
+        return false;
+    };
     let (mut pos, mut count) = (0usize, 0usize);
     while pos < chain.len() {
-        let (_, _, total) = der_tlv(chain, pos)?;
+        let Some((_, _, total)) = der_tlv(chain, pos) else {
+            return false;
+        };
         if total == 0 || pos + total > chain.len() || count >= MAX_CHAIN_LEN {
-            return None;
+            return false;
         }
-        spans[count] = (pos, total);
+        c.spans[count] = (pos as u16, total as u16);
         count += 1;
         pos += total;
     }
     if count < 2 {
-        return None;
+        return false;
     }
-    let mut i = 0;
-    while i + 1 < count {
-        let (sa, sl) = spans[i];
-        let (ia, il) = spans[i + 1];
-        let subject_der = &chain[sa..sa + sl];
-        let issuer_der = &chain[ia..ia + il];
-        let subject = parse_certificate(subject_der)?;
-        let issuer = parse_certificate(issuer_der)?;
-        if !der_bytes_eq(subject.issuer_raw, issuer.subject_raw)
-            || check_ca_shape(&issuer, issuer_der, i) != CERT_OK
-            || !suite::is_implemented(issuer.key_suite)
-            || suite::is_downgrade(issuer.key_suite, subject.key_suite)
-            || !verify_cert_signature(subject_der, issuer.key_suite, issuer.public_key)
-        {
-            return None;
-        }
-        i += 1;
-    }
-    Some(spans[count - 1])
+    c.count = count as u8;
+    c.chain_len = pl as u16;
+    c.link = 0;
+    c.digest = DigestJob::Idle;
+    c.phase = IC_SHAPE;
+    true
 }
 
-/// `trust_issuer`: make the last certificate of `chain` (its issuer) the
-/// trust anchor after the configured ones, replacing one an earlier chain
-/// adopted. An authority minted at runtime — a node's own — is what the
-/// instance's peers chain to, and the graph could not name it. False, and
-/// nothing changed, unless the chain is a certification path from its leaf
-/// up to that issuer ([`identity_issuer_path`]) and the issuer fits a slot.
-unsafe fn identity_adopt_issuer(s: &mut TlsState, chain: &[u8]) -> bool {
-    let Some((at, len)) = identity_issuer_path(chain) else {
-        return false;
+/// One step of the held issuer-path check, on the step's meter. True when
+/// it did anything; on its verdict the chain is taken (its issuer the
+/// adopted anchor) or dropped.
+unsafe fn issuer_check_step(s: &mut TlsState, now: u64) -> bool {
+    meter_on_clock(s);
+    let mut meter = s.step_meter;
+    let verdict = issuer_check_run(s, &mut meter);
+    s.step_meter = meter;
+    let Some(ok) = verdict else {
+        return true;
     };
+    let pl = usize::from(s.label_id.issuer[0].chain_len);
+    s.label_id.issuer[0].phase = IC_IDLE;
+    s.label_id.issuer[0].verify = VerifyJob::Idle;
+    s.label_id.issuer[0].digest = DigestJob::Idle;
+    if s.rsa_owner == RSA_OWNER_ISSUER {
+        s.rsa_owner = -1;
+    }
+    if ok && identity_adopt_issuer(s, pl) {
+        identity_accept_chain(s, pl, now);
+    } else {
+        identity_drop_unpathed(s);
+    }
+    true
+}
+
+/// The span of `part`, a subslice of `chain`, as offsets into it.
+fn span_in(chain: &[u8], part: &[u8]) -> (u16, u16) {
+    let at = (part.as_ptr() as usize).wrapping_sub(chain.as_ptr() as usize);
+    (at as u16, part.len() as u16)
+}
+
+fn at_span(chain: &[u8], (at, len): (u16, u16)) -> &[u8] {
+    chain
+        .get(usize::from(at)..usize::from(at) + usize::from(len))
+        .unwrap_or(&[])
+}
+
+/// Run the held check while `meter` allows: `None` while units remain,
+/// then whether the chain is a certification path to its last certificate.
+unsafe fn issuer_check_run(s: &mut TlsState, meter: &mut Meter) -> Option<bool> {
+    let rows = rsa_rows(s);
+    let rsa_free =
+        s.rsa_owner < 0 || s.rsa_owner == RSA_OWNER_ISSUER || !rsa_holder_verifying(s, s.rsa_owner);
+    let inbox = s.label_id.inbox.as_ptr().add(NET_FRAME_HDR);
+    let rsa: *mut [RsaVerifyJob] = &mut s.rsa_verify[..];
+    let owner: *mut i32 = &mut s.rsa_owner;
+    let c = &mut s.label_id.issuer[0];
+    let chain = core::slice::from_raw_parts(inbox, usize::from(c.chain_len));
+    loop {
+        let i = usize::from(c.link);
+        if i + 1 >= usize::from(c.count) {
+            return Some(true);
+        }
+        match c.phase {
+            IC_SHAPE => {
+                // Two certificates parsed and compared: a step's opening
+                // work, before any unit spends the share.
+                if meter.started() && !meter.is_unbounded() {
+                    return None;
+                }
+                let subject_der = at_span(chain, c.spans[i]);
+                let issuer_der = at_span(chain, c.spans[i + 1]);
+                let (Some(subject), Some(issuer)) = (
+                    parse_certificate(subject_der),
+                    parse_certificate(issuer_der),
+                ) else {
+                    return Some(false);
+                };
+                if !der_bytes_eq(subject.issuer_raw, issuer.subject_raw)
+                    || check_ca_shape(&issuer, issuer_der, i) != CERT_OK
+                    || !suite::is_implemented(issuer.key_suite)
+                    || suite::is_downgrade(issuer.key_suite, subject.key_suite)
+                    || !suite::key_signs(issuer.key_suite, subject.suite)
+                    || !key_is_valid(issuer.key_suite, issuer.public_key)
+                {
+                    return Some(false);
+                }
+                c.suite = subject.suite;
+                c.tbs = span_in(chain, subject.tbs_raw);
+                c.sig = span_in(chain, subject.signature);
+                c.key = span_in(chain, issuer.public_key);
+                match subject.suite {
+                    suite::ED25519 => {
+                        if subject.sig_alg != OID_ED25519
+                            || !start_ed25519_verify(
+                                &mut c.verify,
+                                issuer.public_key,
+                                subject.signature,
+                            )
+                        {
+                            return Some(false);
+                        }
+                        c.phase = IC_VERIFY;
+                    }
+                    suite::ECDSA_P256_SHA256 => {
+                        if subject.sig_alg != OID_ECDSA_SHA256 {
+                            return Some(false);
+                        }
+                        c.digest.begin(HashAlg::Sha256);
+                        c.phase = IC_DIGEST;
+                    }
+                    suite::ECDSA_P384_SHA384 => {
+                        if subject.sig_alg != OID_ECDSA_SHA384 {
+                            return Some(false);
+                        }
+                        c.digest.begin(HashAlg::Sha384);
+                        c.phase = IC_DIGEST;
+                    }
+                    suite::RSA_PKCS1_SHA256 if X509_RSA => {
+                        c.digest.begin(HashAlg::Sha256);
+                        c.phase = IC_DIGEST;
+                    }
+                    suite::RSA_PKCS1_SHA384 if X509_RSA => {
+                        c.digest.begin(HashAlg::Sha384);
+                        c.phase = IC_DIGEST;
+                    }
+                    // ML-DSA verifies whole: only where the meter is
+                    // unbounded, the builds that carry it.
+                    _ if meter.is_unbounded() => {
+                        if !verify_cert_signature(subject_der, issuer.key_suite, issuer.public_key)
+                        {
+                            return Some(false);
+                        }
+                        c.link += 1;
+                    }
+                    _ => return Some(false),
+                }
+            }
+            IC_DIGEST => {
+                let d = c
+                    .digest
+                    .advance_by(at_span(chain, c.tbs), meter, LINK_DIGEST_CHUNK)?;
+                c.hash = d;
+                let key = at_span(chain, c.key);
+                let sig = at_span(chain, c.sig);
+                match c.suite {
+                    suite::ECDSA_P256_SHA256 => {
+                        if !start_ecdsa_verify(&mut c.verify, key, &d[..32], sig) {
+                            return Some(false);
+                        }
+                        c.phase = IC_VERIFY;
+                    }
+                    suite::ECDSA_P384_SHA384 => {
+                        if !start_ecdsa384_verify(&mut c.verify, key, &d[..48], sig) {
+                            return Some(false);
+                        }
+                        c.phase = IC_VERIFY;
+                    }
+                    _ => {
+                        // RSA, on the instance's job once no handshake is
+                        // verifying on it; the digest stays in hand
+                        // (`Done`) until the job starts.
+                        if !rsa_free {
+                            return None;
+                        }
+                        let Some(job) = (*rsa).first_mut() else {
+                            return Some(false);
+                        };
+                        let Some(pk) = rsa_public_key_parse(key) else {
+                            return Some(false);
+                        };
+                        if !meter.take(RsaVerifyJob::start_cost(pk.n)) {
+                            return None;
+                        }
+                        if !job.start(pk.n, pk.e, sig) {
+                            return Some(false);
+                        }
+                        *owner = RSA_OWNER_ISSUER;
+                        c.phase = IC_RSA;
+                    }
+                }
+                c.digest = DigestJob::Idle;
+            }
+            IC_VERIFY => {
+                let msg: &[u8] = if c.suite == suite::ED25519 {
+                    at_span(chain, c.tbs)
+                } else {
+                    &[]
+                };
+                if !c.verify.step(meter, msg)? {
+                    return Some(false);
+                }
+                c.verify = VerifyJob::Idle;
+                c.link += 1;
+                c.phase = IC_SHAPE;
+            }
+            IC_RSA => {
+                let Some(job) = (*rsa).first_mut() else {
+                    return Some(false);
+                };
+                if job.advance(meter, rows) == RsaStep::Pending {
+                    return None;
+                }
+                let ok = if c.suite == suite::RSA_PKCS1_SHA256 {
+                    rsa_pkcs1_v15_check(RsaHash::Sha256, &c.hash[..32], job.encoded_message())
+                } else {
+                    rsa_pkcs1_v15_check(RsaHash::Sha384, &c.hash[..48], job.encoded_message())
+                };
+                *owner = -1;
+                if !ok {
+                    return Some(false);
+                }
+                c.link += 1;
+                c.phase = IC_SHAPE;
+            }
+            _ => return Some(false),
+        }
+    }
+}
+
+/// `trust_issuer`: make the last certificate of the `pl`-byte chain in the
+/// inbox (its issuer, its path checked by [`IssuerCheck`]) the trust anchor
+/// after the configured ones, replacing one an earlier chain adopted. An
+/// authority minted at runtime — a node's own — is what the instance's
+/// peers chain to, and the graph could not name it. False, and nothing
+/// changed, unless the issuer fits a slot.
+unsafe fn identity_adopt_issuer(s: &mut TlsState, pl: usize) -> bool {
+    let c = &s.label_id.issuer[0];
+    let (at, len) = c.spans[usize::from(c.count) - 1];
+    let (at, len) = (usize::from(at), usize::from(len));
     let base = s.label_id.static_anchors as usize;
-    if len > MAX_CERT_LEN || base >= s.anchors.len() {
+    if at + len > pl || len > MAX_CERT_LEN || base >= s.anchors.len() {
         return false;
     }
-    let issuer = &chain[at..at + len];
+    let issuer =
+        core::slice::from_raw_parts(s.label_id.inbox.as_ptr().add(NET_FRAME_HDR + at), len);
     // A session still stepping links read from the slot fails them on the
     // generation, never on bytes of the replacement.
     s.label_id.adopted_generation = s.label_id.adopted_generation.wrapping_add(1);
@@ -583,10 +894,9 @@ unsafe fn identity_step(s: &mut TlsState) -> bool {
         if now < s.label_id.next_at {
             return false;
         }
-        if !identity_open(s, now) {
-            return false;
-        }
-        did = true;
+        // The open (a key's generation and its persisting, on a first
+        // boot) is this step's vault call; the request starts on the next.
+        return identity_open(s, now);
     }
     if s.identity_cert_in >= 0 && identity_take_chain(s, now) {
         did = true;

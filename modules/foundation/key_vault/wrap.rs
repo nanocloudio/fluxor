@@ -21,8 +21,10 @@ fn key_wrap(s: &mut State, idx: usize, arg: &mut [u8], buf: &mut [u8]) -> i32 {
     dest_pub.copy_from_slice(dest);
     let mut attest = [0u8; 32];
     attest.copy_from_slice(attest_in);
-    if !p256::public_point_is_valid(&dest_pub) {
-        return INVALID;
+    match op_point_valid(s, &dest_pub) {
+        Some(true) => {}
+        Some(false) => return INVALID,
+        None => return FAILED,
     }
     let key_len = usize::from(sl.key_len);
     let need = w::SEALED_OFF + w::SEALED_PREFIX + key_len + w::TAG_LEN;
@@ -34,21 +36,22 @@ fn key_wrap(s: &mut State, idx: usize, arg: &mut [u8], buf: &mut [u8]) -> i32 {
     let Some(mut eph) = random_p256_scalar(s) else {
         return FAILED;
     };
-    let Some(eph_pub) = p256::public_key_from_scalar(&eph) else {
+    let Some(eph_pub) = op_p256_public(s, &eph) else {
         zeroize(&mut eph);
         return FAILED;
     };
-    let shared = p256::ecdh_shared_secret(&eph, &dest_pub);
+    let shared = op_ecdh(s, &eph, &dest_pub);
     zeroize(&mut eph);
     let Some(mut shared) = shared else {
         return INVALID;
     };
     let mut nonce = [0u8; 12];
-    if !random(s, &mut nonce) {
+    if !op_random(s, &mut nonce) {
         zeroize(&mut shared);
         return FAILED;
     }
-    let sealed = cw::kw_seal(
+    let sealed = op_kw_seal(
+        s,
         &shared,
         &eph_pub,
         &dest_pub,
@@ -101,8 +104,8 @@ fn key_unwrap(s: &mut State, idx: usize, blob: &[u8]) -> i32 {
     };
     let mut my_priv = [0u8; 32];
     my_priv.copy_from_slice(&sl.data[..32]);
-    let shared = p256::ecdh_shared_secret(&my_priv, eph_pub);
-    let my_pub = p256::public_key_from_scalar(&my_priv);
+    let shared = op_ecdh(s, &my_priv, eph_pub);
+    let my_pub = op_p256_public(s, &my_priv);
     zeroize(&mut my_priv);
     let Some(mut shared) = shared else {
         return INVALID;
@@ -112,9 +115,9 @@ fn key_unwrap(s: &mut State, idx: usize, blob: &[u8]) -> i32 {
         return FAILED;
     };
     let mut key = [0u8; MAX_KEY_BYTES];
-    let opened = cw::kw_open(&shared, &my_pub, &attest, blob, &mut key);
+    let opened = op_kw_open(s, &shared, &my_pub, &attest, blob, &mut key);
     zeroize(&mut shared);
-    let Ok(opened) = opened else {
+    let Some(Ok(opened)) = opened else {
         zeroize(&mut key);
         return INVALID;
     };

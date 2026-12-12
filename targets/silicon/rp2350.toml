@@ -336,6 +336,12 @@ kernel_stack_reserve_kb = 14
 sys_hz = 150000000
 overclock_sys_hz = 240000000
 usb_hz = 48000000
+# The step guard's default deadline. A provider call is charged to its
+# caller's step, so a provider that works on a caller's behalf (the key
+# vault's paced P-256) sizes a call's work from this and `sys_hz`
+# (`fluxor_sdk::crypto::pace`, whose profile a Cortex-M bench holds to
+# this file).
+step_deadline_us = 2000
 # The fastest system clock the default core voltage supports: RP2350 has no
 # documented support for other voltages or clocks, so the kernel refuses a
 # faster clock rather than run out of spec.

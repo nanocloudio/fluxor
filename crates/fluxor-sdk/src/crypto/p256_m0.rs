@@ -1,14 +1,21 @@
 //! P-256 (secp256r1) ECDH and ECDSA sized for Armv6-M (RP2040): a quarter
 //! the size of [`crate::crypto::p256`], which every other target links, and
-//! the only P-256 an RP2040 module image has room for. Signing resumes
-//! across calls through [`ScalarMulState`]'s `step()`/`complete()`, as the
-//! wider implementation's does.
+//! the only P-256 an RP2040 module image has room for. A signature, a
+//! public key's derivation and an ECDH agreement each run as metered units
+//! ([`SignJob`], [`PublicKeyState::advance`], [`EcdhJob`]) no larger than
+//! one field multiplication, so every unit fits an RP2040 call's budget.
 //!
 //! Pure Rust, no_std, no heap. Field arithmetic over
 //! p = 2^256 - 2^224 + 2^192 + 2^96 - 1. Jacobian coordinates for point
 //! ops, a per-bit Montgomery ladder for scalar multiplication, RFC 6979
 //! deterministic nonces for ECDSA signing, low-s normalisation, volatile
 //! zeroisation of intermediate secrets.
+//!
+//! The ladder is a program of field operations ([`LADDER`]) that a small
+//! interpreter (`Machine`) runs one operation per unit over a register
+//! file kept between calls: a ladder bit is a conditional swap, the
+//! doubling of `R0`, the generic addition `R0 + R1` (whose doubling case
+//! reuses that doubling) and the masked choice between the outcomes.
 //!
 //! # Timing
 //!
@@ -21,19 +28,20 @@
 //!      correction unconditionally and select it with
 //!      `ct_select_u256` on a carry/borrow mask. `fp_reduce` applies a
 //!      fixed five masked additions then eight masked subtractions
-//!      instead of correcting in value-dependent loops, and
-//!      `fn_reduce_wide` folds a fixed sixteen passes. A field multiply
+//!      instead of correcting in value-dependent loops, and `mont_n`
+//!      is a Montgomery multiplication on 32-bit limbs with fixed trip
+//!      counts and one masked final subtraction. A field multiply
 //!      therefore costs the same whatever it multiplies.
-//!   2. Point arithmetic — constant-time. `double` has no exceptional
-//!      case to branch on, and `add_jacobian`/`add_affine` compute the
-//!      generic add, the doubling and the identity outcomes and choose
-//!      between them with masked selects, at the cost of one extra
-//!      doubling per addition.
-//!   3. Inversion — constant-time. `fp_inv` and `fn_inv` are
+//!   2. Point arithmetic — constant-time. The ladder program has no
+//!      exceptional case to branch on: it computes the doubling, the
+//!      generic addition and the identity outcomes and chooses between
+//!      them with masked selects. The interpreter dispatches on the
+//!      program's bytes, which are constants.
+//!   3. Inversion — constant-time. Inversions mod p and mod n are
 //!      square-and-multiply over the public exponents p-2 and n-2, so
-//!      the schedule was never secret, and each of their ~512
-//!      multiplies is fixed-cost per (1). `fn_inv` is applied to
-//!      the ECDSA nonce `k`.
+//!      the schedule (which units square and which multiply) is public,
+//!      and each multiply is fixed-cost per (1). The ECDSA nonce `k` is
+//!      inverted mod n.
 //!
 //! This matters because the key vault drives these primitives from its
 //! `SIGN` and `ECDH` ops over a long-lived slot key, on behalf of callers
@@ -41,15 +49,13 @@
 //!
 //! Named exceptions, none of them in the arithmetic stack:
 //!
-//!   - `rfc6979_nonce` retries when a candidate falls outside [1, n-1],
-//!     so its duration reveals how many candidates were rejected. That
-//!     is the RFC 6979 construction itself, and the retry probability
-//!     is about 2^-32 per attempt.
+//!   - The RFC 6979 generator retries when a candidate falls outside
+//!     [1, n-1], so its duration reveals how many candidates were
+//!     rejected. That is the RFC 6979 construction itself, and the retry
+//!     probability is about 2^-32 per attempt.
 //!   - `decode_private_scalar` and `decode_public_point` branch on
 //!     whether an input is admissible. That decision is reported to the
 //!     caller regardless.
-//!   - The low-s normalisation in `ecdsa_sign` branches on `s`, which
-//!     is half of the signature it is about to publish.
 //!   - ECDSA *verification* is deliberately variable-time; it handles
 //!     only public inputs.
 //!
@@ -57,18 +63,26 @@
 //! are source-level properties — no `black_box`-style barriers are
 //! placed against an optimiser reintroducing a branch, and nothing in
 //! the tree measures cycle counts.
-//!
-//! ECDSA signing uses RFC 6979 deterministic nonces and normalises
-//! signatures to low-s form. Intermediate secrets are zeroised via
-//! volatile writes before returning from each primitive.
 
-use crate::crypto::hmac::{hmac, HashAlg};
+use crate::crypto::pace::Meter;
+use crate::crypto::rfc6979::Rfc6979;
 
 /// Load P-256 prime.
 #[inline(never)]
 fn load_p() -> U256 {
     [
         0xFFFFFFFF_FFFFFFFF,
+        0x00000000_FFFFFFFF,
+        0x00000000_00000000,
+        0xFFFFFFFF_00000001,
+    ]
+}
+
+/// p - 2, the exponent of an inversion mod p.
+#[inline(never)]
+fn load_p_minus_2() -> U256 {
+    [
+        0xFFFFFFFF_FFFFFFFD,
         0x00000000_FFFFFFFF,
         0x00000000_00000000,
         0xFFFFFFFF_00000001,
@@ -96,6 +110,42 @@ fn load_n() -> U256 {
         0xFFFFFFFF_00000000,
     ]
 }
+
+/// n - 2, the exponent of an inversion mod n.
+#[inline(never)]
+fn load_n_minus_2() -> U256 {
+    [
+        0xF3B9CAC2_FC63254F,
+        0xBCE6FAAD_A7179E84,
+        0xFFFFFFFF_FFFFFFFF,
+        0xFFFFFFFF_00000000,
+    ]
+}
+
+/// `R mod n`, R = 2^256: one, in the Montgomery form mod n.
+#[inline(never)]
+pub fn load_r_mod_n() -> U256 {
+    [
+        0x0C46353D_039CDAAF,
+        0x43190552_58E8617B,
+        0x00000000_00000000,
+        0x00000000_FFFFFFFF,
+    ]
+}
+
+/// `R² mod n`: a multiplication by it enters the Montgomery form mod n.
+#[inline(never)]
+pub fn load_r2_mod_n() -> U256 {
+    [
+        0x83244C95_BE79EEA2,
+        0x4699799C_49BD6FA6,
+        0x2845B239_2B6BEC59,
+        0x66E12D94_F3D95620,
+    ]
+}
+
+/// `-n⁻¹ mod 2³²`, the Montgomery constant of arithmetic mod n.
+pub const N0INV32: u32 = 0xEE00BC4F;
 
 /// Load generator point Gx.
 #[inline(never)]
@@ -175,17 +225,7 @@ fn u256_sub(a: &U256, b: &U256) -> (U256, u64) {
 
 /// Compare: returns 1 if a >= b, 0 otherwise. Constant-time.
 fn u256_gte(a: &U256, b: &U256) -> u64 {
-    // Compute a - b with borrow tracking across all 4 limbs.
-    // If no borrow out, a >= b.
-    let mut borrow: u64 = 0;
-    let mut i = 0;
-    while i < 4 {
-        let (diff, b1) = a[i].overflowing_sub(b[i]);
-        let (_, b2) = diff.overflowing_sub(borrow);
-        borrow = (b1 as u64) | (b2 as u64);
-        i += 1;
-    }
-    // borrow is 1 if a < b, 0 if a >= b
+    let (_, borrow) = u256_sub(a, b);
     1 - borrow
 }
 
@@ -252,10 +292,9 @@ fn u256_mul_wide(a: &U256, b: &U256) -> [u64; 8] {
     out
 }
 
-/// Barrett-like reduction mod p for P-256
-/// Uses the special form of P-256 prime for fast reduction
+/// Reduction mod p of a 512-bit product by the NIST method (FIPS 186-4,
+/// D.2.3), which the special form of the P-256 prime allows.
 fn fp_reduce(t: &[u64; 8]) -> U256 {
-    // P-256 reduction using the NIST method (FIPS 186-4, D.2.3)
     // p = 2^256 - 2^224 + 2^192 + 2^96 - 1
     // Split 512-bit t into 32-bit words for NIST reduction
     let mut s = [0u32; 16];
@@ -266,7 +305,6 @@ fn fp_reduce(t: &[u64; 8]) -> U256 {
         i += 1;
     }
 
-    // NIST reduction for P-256
     // s1 = (s7, s6, s5, s4, s3, s2, s1, s0)
     // s2 = (s15, s14, s13, s12, s11, 0, 0, 0)   * 2
     // s3 = (0, s15, s14, s13, s12, 0, 0, 0)     * 2
@@ -416,7 +454,9 @@ fn fp_reduce(t: &[u64; 8]) -> U256 {
     result
 }
 
-/// Modular multiplication: (a * b) mod p
+/// Modular multiplication: (a * b) mod p. One copy, which every caller
+/// shares.
+#[inline(never)]
 fn fp_mul(a: &U256, b: &U256) -> U256 {
     let t = u256_mul_wide(a, b);
     fp_reduce(&t)
@@ -427,43 +467,13 @@ fn fp_sqr(a: &U256) -> U256 {
     fp_mul(a, a)
 }
 
-/// Modular inversion using Fermat's little theorem: a^(p-2) mod p
-fn fp_inv(a: &U256) -> U256 {
-    // p-2 = 2^256 - 2^224 + 2^192 + 2^96 - 3
-    // Use square-and-multiply with optimized addition chain
-    let mut result = ONE;
-    let mut base = *a;
-
-    // Simple right-to-left binary method on p-2
-    let p_minus_2: U256 = [
-        0xFFFFFFFF_FFFFFFFD,
-        0x00000000_FFFFFFFF,
-        0x00000000_00000000,
-        0xFFFFFFFF_00000001,
-    ];
-
-    let mut i = 0;
-    while i < 4 {
-        let mut j = 0;
-        while j < 64 {
-            if (p_minus_2[i] >> j) & 1 == 1 {
-                result = fp_mul(&result, &base);
-            }
-            base = fp_sqr(&base);
-            j += 1;
-        }
-        i += 1;
-    }
-    result
-}
-
 // ============================================================================
 // Modular arithmetic mod n (curve order).
 //
 // Constant-time in its operands, on the same terms as the mod-p
 // section: masked corrections instead of conditional ones, and a
-// fixed-trip-count fold in `fn_reduce_wide`. This layer carries the
-// ECDSA nonce and the KEY_VAULT slot scalar.
+// Montgomery multiplication with fixed trip counts. This layer carries
+// the ECDSA nonce and the KEY_VAULT slot scalar.
 // ============================================================================
 
 /// Reduce mod n, for `a < 2n`. Since `n > 2^255`, any 256-bit input
@@ -482,73 +492,111 @@ fn fn_add(a: &U256, b: &U256) -> U256 {
     ct_select_u256(&sum, &corrected, need.wrapping_neg())
 }
 
-fn fn_mul(a: &U256, b: &U256) -> U256 {
-    let t = u256_mul_wide(a, b);
-    // Use general Barrett reduction for mod n
-    // For simplicity, use repeated subtraction from wide result
-    fn_reduce_wide(&t)
+/// `a·b` as 64 bits. Armv6-M multiplies 32 by 32 into 32 bits only, so the
+/// product is four 16-bit partial products; elsewhere it is the core's
+/// widening multiply.
+#[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
+#[inline(always)]
+fn mul32(a: u32, b: u32) -> u64 {
+    let (al, ah) = (a & 0xFFFF, a >> 16);
+    let (bl, bh) = (b & 0xFFFF, b >> 16);
+    let mid = (al * bh) as u64 + (ah * bl) as u64;
+    (al * bl) as u64 + (mid << 16) + (((ah * bh) as u64) << 32)
 }
 
-/// Reduce a 512-bit value mod n.
+#[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
+#[inline(always)]
+fn mul32(a: u32, b: u32) -> u64 {
+    (a as u64) * (b as u64)
+}
+
+/// The eight 32-bit limbs of `a`, least significant first.
+#[inline(always)]
+fn limbs32(a: &U256) -> [u32; 8] {
+    [
+        a[0] as u32,
+        (a[0] >> 32) as u32,
+        a[1] as u32,
+        (a[1] >> 32) as u32,
+        a[2] as u32,
+        (a[2] >> 32) as u32,
+        a[3] as u32,
+        (a[3] >> 32) as u32,
+    ]
+}
+
+/// Montgomery product mod n, `a·b·2^-256 mod n` (CIOS on 32-bit limbs),
+/// for `b < n` and any 256-bit `a`.
 ///
-/// Constant-time: the fold runs a fixed 16 passes whatever the value.
-/// A pass whose high half is already zero multiplies by zero and adds
-/// the low half back unchanged, so running the full count is
-/// idempotent once the value has converged — the cost is fixed rather
-/// than data-dependent. `fn_inv` reduces the ECDSA nonce here.
-fn fn_reduce_wide(t: &[u64; 8]) -> U256 {
-    // Reduce 512-bit value t mod n using iterative: t_hi * R + t_lo
-    // R = 2^256 - n (small, ~128 bits)
-    let r_mod: U256 = [
-        0x0C46353D_039CDAAF,
-        0x43190552_58E8617B,
-        0x00000000_00000000,
-        0x00000000_FFFFFFFF,
-    ];
-
-    let mut acc = [0u64; 8];
-    // SAFETY: both `t` and `acc` are `[u64; 8]`; 8 u64 elements = 64 bytes,
-    // identical layout, disjoint stack locations.
-    unsafe {
-        core::ptr::copy_nonoverlapping(t.as_ptr(), acc.as_mut_ptr(), 8);
-    }
-
-    // Each iteration: acc = acc_lo + acc_hi * R.
-    //
-    // R = 2^256 - n is just under 2^224, so one pass takes a value of
-    // bit length B to about B - 31. Sixteen passes therefore carry any
-    // 512-bit input down below 2^256 with margin, and passes beyond
-    // convergence are no-ops (acc_hi = 0 ⇒ the product is 0 and acc_lo
-    // is copied back). The loop is unconditional so the trip count
-    // does not depend on the value.
-    let mut iters = 0;
-    while iters < 16 {
-        let lo: U256 = [acc[0], acc[1], acc[2], acc[3]];
-        let hi: U256 = [acc[4], acc[5], acc[6], acc[7]];
-        let prod = u256_mul_wide(&hi, &r_mod);
-
-        let mut carry = 0u128;
-        let mut i = 0;
-        while i < 4 {
-            let s = prod[i] as u128 + lo[i] as u128 + carry;
-            acc[i] = s as u64;
-            carry = s >> 64;
-            i += 1;
+/// Constant-time: fixed trip counts, and the final reduction from
+/// `[0, 2n)` is a masked subtraction.
+#[inline(never)]
+pub fn mont_n(a: &U256, b: &U256) -> U256 {
+    let a = limbs32(a);
+    let b = limbs32(b);
+    let n = limbs32(&load_n());
+    let mut t = [0u32; 10];
+    let mut i = 0;
+    while i < 8 {
+        // t += a[i]·b
+        let ai = a[i];
+        let mut c = 0u64;
+        let mut j = 0;
+        while j < 8 {
+            let s = t[j] as u64 + mul32(ai, b[j]) + c;
+            t[j] = s as u32;
+            c = s >> 32;
+            j += 1;
         }
-        while i < 8 {
-            let s = prod[i] as u128 + carry;
-            acc[i] = s as u64;
-            carry = s >> 64;
-            i += 1;
+        let s = t[8] as u64 + c;
+        t[8] = s as u32;
+        t[9] = (s >> 32) as u32;
+        // t = (t + q·n) / 2^32, with q chosen so the low limb cancels.
+        let q = t[0].wrapping_mul(N0INV32);
+        let s = t[0] as u64 + mul32(q, n[0]);
+        let mut c = s >> 32;
+        let mut j = 1;
+        while j < 8 {
+            let s = t[j] as u64 + mul32(q, n[j]) + c;
+            t[j - 1] = s as u32;
+            c = s >> 32;
+            j += 1;
         }
-        iters += 1;
+        let s = t[8] as u64 + c;
+        t[7] = s as u32;
+        t[8] = t[9] + (s >> 32) as u32;
+        i += 1;
     }
-
-    mod_n_reduce(&[acc[0], acc[1], acc[2], acc[3]])
+    // t < 2n: subtract n unless t was already below it.
+    let mut d = [0u32; 8];
+    let mut borrow = 0u64;
+    let mut j = 0;
+    while j < 8 {
+        let s = (t[j] as u64).wrapping_sub(n[j] as u64).wrapping_sub(borrow);
+        d[j] = s as u32;
+        borrow = (s >> 63) & 1;
+        j += 1;
+    }
+    let keep = ((borrow as u32) & (t[8] ^ 1)).wrapping_neg();
+    let mut r = ZERO;
+    let mut j = 0;
+    while j < 4 {
+        let lo = (t[2 * j] & keep) | (d[2 * j] & !keep);
+        let hi = (t[2 * j + 1] & keep) | (d[2 * j + 1] & !keep);
+        r[j] = (lo as u64) | ((hi as u64) << 32);
+        j += 1;
+    }
+    r
 }
 
-/// Modular inverse mod n using Fermat's little theorem, in one call:
-/// [`ScalarInverseState`] run to completion.
+/// `a·b mod n`: a Montgomery product, then one by `R²` to leave the
+/// Montgomery form, for `b < n`.
+pub fn fn_mul(a: &U256, b: &U256) -> U256 {
+    mont_n(&mont_n(a, b), &load_r2_mod_n())
+}
+
+/// Modular inverse mod n, in one call: [`ScalarInverseState`] run to
+/// completion.
 fn fn_inv(a: &U256) -> U256 {
     let mut st = ScalarInverseState::new(a);
     st.step(0);
@@ -557,61 +605,105 @@ fn fn_inv(a: &U256) -> U256 {
     inv
 }
 
-/// Exponent bits of an inversion mod n.
-const INV_BITS: u16 = 256;
+// ============================================================================
+// Inversion by Fermat's little theorem, one multiplication a unit
+// ============================================================================
 
-/// Fermat bits a stepped inversion folds per ladder bit of its caller's
-/// budget: a ladder bit is an addition and a doubling, a Fermat bit at most
-/// two multiplications, so four keep an inversion step near a ladder step.
-pub const FERMAT_BITS_PER_LADDER_BIT: u16 = 4;
+/// The field an inversion works in.
+const FIELD_P: u8 = 0;
+const FIELD_N: u8 = 1;
 
-/// `a⁻¹ mod n` by Fermat's little theorem, `a^(n-2)`, a bounded number of
-/// exponent bits per [`step`](Self::step). The exponent is public, so the
-/// schedule is fixed.
-pub struct ScalarInverseState {
+/// Exponent bits of an inversion.
+const EXP_BITS: u16 = 256;
+
+/// `a^(m-2)` for the prime `m` of [`FIELD_P`] or [`FIELD_N`], right to
+/// left, one multiplication a [`unit`](Self::unit): the multiply of a set
+/// exponent bit, or the squaring that moves to the next bit. The exponent
+/// is public, so which units multiply and which square is fixed; the last
+/// bit's squaring, which nothing reads, is not made.
+///
+/// Mod p the values are plain; mod n they are in the Montgomery form, so
+/// the input is `a·R` and the result `a⁻¹·R`.
+#[derive(Clone, Copy)]
+struct Fermat {
     result: U256,
     base: U256,
-    /// Next exponent bit, 0 up to `INV_BITS`.
+    /// Next exponent bit, 0 up to [`EXP_BITS`].
     bit: u16,
+    /// The current bit's multiply is made (1) or not yet (0).
+    mul_done: u8,
+    field: u8,
 }
 
-impl ScalarInverseState {
-    /// No inversion: complete, with nothing in it.
-    pub const fn empty() -> Self {
+impl Fermat {
+    const fn empty() -> Self {
         Self {
             result: ZERO,
             base: ZERO,
-            bit: INV_BITS,
+            bit: EXP_BITS,
+            mul_done: 0,
+            field: FIELD_P,
         }
     }
 
-    /// Start inverting `a`.
-    pub fn new(a: &U256) -> Self {
+    /// `a⁻¹ mod p`; 0 for 0.
+    fn mod_p(a: &U256) -> Self {
         Self {
             result: ONE,
             base: *a,
             bit: 0,
+            mul_done: 0,
+            field: FIELD_P,
         }
     }
 
-    pub fn complete(&self) -> bool {
-        self.bit >= INV_BITS
+    /// `a⁻¹·R mod n` from `a·R mod n`.
+    fn mod_n(a_mont: &U256) -> Self {
+        Self {
+            result: load_r_mod_n(),
+            base: *a_mont,
+            bit: 0,
+            mul_done: 0,
+            field: FIELD_N,
+        }
     }
 
-    /// Fold up to `bits` more exponent bits (0: every one left). True once
-    /// the inversion is complete.
-    pub fn step(&mut self, bits: u16) -> bool {
-        let n = load_n();
-        let n_minus_2: U256 = [n[0] - 2, n[1], n[2], n[3]];
-        let mut left = if bits == 0 { INV_BITS } else { bits };
-        while left > 0 && self.bit < INV_BITS {
-            let j = self.bit as usize;
-            if (n_minus_2[j >> 6] >> (j & 63)) & 1 == 1 {
-                self.result = fn_mul(&self.result, &self.base);
+    fn complete(&self) -> bool {
+        self.bit >= EXP_BITS
+    }
+
+    fn mul(&self, a: &U256, b: &U256) -> U256 {
+        if self.field == FIELD_P {
+            fp_mul(a, b)
+        } else {
+            mont_n(a, b)
+        }
+    }
+
+    /// One multiplication; true once the inversion is complete.
+    fn unit(&mut self) -> bool {
+        if self.complete() {
+            return true;
+        }
+        let e = if self.field == FIELD_P {
+            load_p_minus_2()
+        } else {
+            load_n_minus_2()
+        };
+        let j = self.bit;
+        let set = (e[usize::from(j >> 6) & 3] >> (j & 63)) & 1 == 1;
+        if set && self.mul_done == 0 {
+            self.result = self.mul(&self.result, &self.base);
+            self.mul_done = 1;
+            if j == EXP_BITS - 1 {
+                self.bit = EXP_BITS;
             }
-            self.base = fn_mul(&self.base, &self.base);
+        } else {
+            if j < EXP_BITS - 1 {
+                self.base = self.mul(&self.base, &self.base);
+            }
             self.bit += 1;
-            left -= 1;
+            self.mul_done = 0;
         }
         if self.complete() {
             zeroize_u256(&mut self.base);
@@ -619,16 +711,71 @@ impl ScalarInverseState {
         self.complete()
     }
 
+    /// Run units to the end.
+    fn run(&mut self) -> U256 {
+        while !self.unit() {}
+        self.result
+    }
+
+    fn zeroise(&mut self) {
+        zeroize_u256(&mut self.result);
+        zeroize_u256(&mut self.base);
+        self.bit = EXP_BITS;
+        self.mul_done = 0;
+    }
+}
+
+/// Fermat bits a stepped inversion folds per ladder bit of its caller's
+/// budget.
+pub const FERMAT_BITS_PER_LADDER_BIT: u16 = 4;
+
+/// `a⁻¹ mod n` by Fermat's little theorem, `a^(n-2)`, a bounded number of
+/// exponent bits per [`step`](Self::step). The exponent is public, so the
+/// schedule is fixed. The value enters the Montgomery form mod n when the
+/// state is made and leaves it in [`result`](Self::result).
+pub struct ScalarInverseState {
+    f: Fermat,
+}
+
+impl ScalarInverseState {
+    /// No inversion: complete, with nothing in it.
+    pub const fn empty() -> Self {
+        Self { f: Fermat::empty() }
+    }
+
+    /// Start inverting `a`.
+    pub fn new(a: &U256) -> Self {
+        Self {
+            f: Fermat::mod_n(&mont_n(a, &load_r2_mod_n())),
+        }
+    }
+
+    pub fn complete(&self) -> bool {
+        self.f.complete()
+    }
+
+    /// Fold up to `bits` more exponent bits (0: every one left). True once
+    /// the inversion is complete.
+    pub fn step(&mut self, bits: u16) -> bool {
+        let until = if bits == 0 {
+            EXP_BITS
+        } else {
+            self.f.bit.saturating_add(bits)
+        };
+        while !self.f.complete() && self.f.bit < until {
+            self.f.unit();
+        }
+        self.f.complete()
+    }
+
     /// The inverse, once [`complete`](Self::complete).
     pub fn result(&self) -> U256 {
-        self.result
+        mont_n(&self.f.result, &ONE)
     }
 
     /// Wipe the value and the inverse.
     pub fn zeroise(&mut self) {
-        zeroize_u256(&mut self.result);
-        zeroize_u256(&mut self.base);
-        self.bit = INV_BITS;
+        self.f.zeroise();
     }
 }
 
@@ -664,16 +811,6 @@ fn zeroize_u256(v: &mut U256) {
     }
 }
 
-// ============================================================================
-// Point operations (Jacobian coordinates: X, Y, Z where x = X/Z^2, y = Y/Z^3)
-// ============================================================================
-
-struct JacobianPoint {
-    x: U256,
-    y: U256,
-    z: U256,
-}
-
 /// Constant-time u64 equality: returns `0xFFFF_FFFF_FFFF_FFFF` if
 /// `a == b`, else 0. No data-dependent branch.
 #[inline(always)]
@@ -706,211 +843,379 @@ fn ct_is_zero_u256(a: &U256) -> u64 {
     ct_eq_u64(a[0] | a[1] | a[2] | a[3], 0)
 }
 
-/// Constant-time select on a whole Jacobian point.
-#[inline(always)]
-fn ct_select_point(a: &JacobianPoint, b: &JacobianPoint, mask: u64) -> JacobianPoint {
-    JacobianPoint {
-        x: ct_select_u256(&a.x, &b.x, mask),
-        y: ct_select_u256(&a.y, &b.y, mask),
-        z: ct_select_u256(&a.z, &b.z, mask),
-    }
-}
+// ============================================================================
+// The ladder: a register machine running a program of field operations
+// ============================================================================
 
-/// Constant-time conditional swap: swap a and b if condition == 1, no-op if 0.
-/// Branchless: uses arithmetic masking.
-fn ct_swap(a: &mut JacobianPoint, b: &mut JacobianPoint, condition: u8) {
-    let mask = (condition as u64).wrapping_neg(); // 0x0000... or 0xFFFF...
+/// One operation: `[op, a, b, c]`.
+///
+/// - `MUL`/`ADD`/`SUB d a b`: `reg[d] = reg[a] ∘ reg[b]` mod p.
+/// - `ISZ m r`: `mask[m]` = all ones when `reg[r]` is zero.
+/// - `AND m a b`: `mask[m] = mask[a] & mask[b]`.
+/// - `SELID p m`: the point at `reg[p..p+3]` becomes the identity
+///   `(0, 1, 0)` under `mask[m]`.
+/// - `SELP p q m`: the point at `p` becomes the point at `q` under
+///   `mask[m]`.
+/// - `COPYP p q`: the point at `p` becomes the point at `q`.
+/// - `MOV d a`: `reg[d] = reg[a]`.
+/// - `CSWAP`: `R0` and `R1` swap under the ladder's current scalar bit.
+type Op = [u8; 4];
+
+const OP_MUL: u8 = 0;
+const OP_ADD: u8 = 1;
+const OP_SUB: u8 = 2;
+const OP_ISZ: u8 = 3;
+const OP_AND: u8 = 4;
+const OP_SELID: u8 = 5;
+const OP_SELP: u8 = 6;
+const OP_COPYP: u8 = 7;
+const OP_MOV: u8 = 8;
+const OP_CSWAP: u8 = 9;
+
+/// The registers: `R0`, `R1`, the doubling `D` (each a Jacobian point,
+/// x, y, z), then temporaries.
+const X0: u8 = 0;
+const Y0: u8 = 1;
+const Z0: u8 = 2;
+const X1: u8 = 3;
+const Y1: u8 = 4;
+const Z1: u8 = 5;
+const XD: u8 = 6;
+const YD: u8 = 7;
+const ZD: u8 = 8;
+const T0: u8 = 9;
+const T1: u8 = 10;
+const T2: u8 = 11;
+const T3: u8 = 12;
+const T4: u8 = 13;
+const T5: u8 = 14;
+const T6: u8 = 15;
+const NREG: usize = 16;
+
+/// The masks.
+const M_HZ: u8 = 0;
+const M_RZ: u8 = 1;
+const M_SID: u8 = 2;
+const M_OID: u8 = 3;
+const NMASK: usize = 4;
+
+/// Operations of one ladder bit.
+pub const LADDER_OPS: usize = 60;
+
+/// One ladder bit: `(R0, R1) = (2·R0, R0 + R1)` between two swaps by the
+/// scalar bit. The doubling is dbl-2001-b (a = -3); the addition is the
+/// generic Jacobian addition into `G = (T4, T5, T6)`, its doubling case
+/// (`h == 0 && r == 0`, the same point twice) being `D`. Its outcomes are
+/// chosen under masks: the identity for inverse points (`h == 0`), `D`
+/// for the same point, `R1` when `R0` is the identity and `R0` when `R1`
+/// is, the last overriding the rest. Operations 1 to 58 alone are the
+/// addition `R1 = R0 + R1`.
+pub const LADDER: [Op; LADDER_OPS] = [
+    [OP_CSWAP, 0, 0, 0],
+    // D = 2·R0.
+    [OP_MUL, T0, Y0, Y0], // s = y²
+    [OP_MUL, T1, X0, X0], // x²
+    [OP_ADD, T2, T1, T1],
+    [OP_ADD, T1, T2, T1], // 3x²
+    [OP_MUL, T2, Z0, Z0], // z²
+    [OP_MUL, T2, T2, T2], // z⁴
+    [OP_ADD, T3, T2, T2],
+    [OP_ADD, T2, T3, T2], // 3z⁴
+    [OP_SUB, T1, T1, T2], // m = 3x² - 3z⁴
+    [OP_MUL, T2, X0, T0], // x·s
+    [OP_ADD, T2, T2, T2],
+    [OP_ADD, T2, T2, T2], // t = 4x·s
+    [OP_MUL, T3, T1, T1], // m²
+    [OP_ADD, T4, T2, T2], // 2t
+    [OP_SUB, XD, T3, T4], // x3 = m² - 2t
+    [OP_ADD, T0, T0, T0], // 2s
+    [OP_MUL, T0, T0, T0], // 4s²
+    [OP_ADD, T0, T0, T0], // 8s²
+    [OP_SUB, T2, T2, XD], // t - x3
+    [OP_MUL, T2, T1, T2], // m·(t - x3)
+    [OP_SUB, YD, T2, T0], // y3
+    [OP_ADD, T3, Y0, Y0], // 2y
+    [OP_MUL, ZD, T3, Z0], // z3 = 2y·z
+    // G = R0 + R1, generic.
+    [OP_MUL, T0, Z0, Z0], // z1²
+    [OP_MUL, T1, Z1, Z1], // z2²
+    [OP_MUL, T2, X0, T1], // u1 = x1·z2²
+    [OP_MUL, T3, X1, T0], // u2 = x2·z1²
+    [OP_MUL, T1, Z1, T1], // z2³
+    [OP_MUL, T1, Y0, T1], // s1 = y1·z2³
+    [OP_MUL, T0, Z0, T0], // z1³
+    [OP_MUL, T0, Y1, T0], // s2 = y2·z1³
+    [OP_SUB, T3, T3, T2], // h = u2 - u1
+    [OP_SUB, T0, T0, T1], // r = s2 - s1
+    [OP_ISZ, M_HZ, T3, 0],
+    [OP_ISZ, M_RZ, T0, 0],
+    [OP_MUL, T4, T3, T3], // h²
+    [OP_MUL, T5, T3, T4], // h³
+    [OP_MUL, T4, T2, T4], // v = u1·h²
+    [OP_MUL, T2, T0, T0], // r²
+    [OP_SUB, T2, T2, T5], // r² - h³
+    [OP_ADD, T6, T4, T4], // 2v
+    [OP_SUB, T2, T2, T6], // x3
+    [OP_SUB, T6, T4, T2], // v - x3
+    [OP_MUL, T6, T0, T6], // r·(v - x3)
+    [OP_MUL, T5, T1, T5], // s1·h³
+    [OP_SUB, T5, T6, T5], // y3
+    [OP_MUL, T6, Z0, Z1], // z1·z2
+    [OP_MUL, T6, T6, T3], // z3 = z1·z2·h
+    [OP_MOV, T4, T2, 0],
+    // The outcome.
+    [OP_ISZ, M_SID, Z0, 0],
+    [OP_ISZ, M_OID, Z1, 0],
+    [OP_SELID, T4, M_HZ, 0],
+    [OP_AND, M_RZ, M_HZ, M_RZ],
+    [OP_SELP, T4, XD, M_RZ],
+    [OP_SELP, T4, X1, M_SID],
+    [OP_SELP, T4, X0, M_OID],
+    [OP_COPYP, X1, T4, 0],
+    [OP_COPYP, X0, XD, 0],
+    [OP_CSWAP, 0, 0, 0],
+];
+
+/// Every register and mask the program names is in its file, the points'
+/// three coordinates included.
+const _: () = {
     let mut i = 0;
-    while i < 4 {
-        let tx = mask & (a.x[i] ^ b.x[i]);
-        a.x[i] ^= tx;
-        b.x[i] ^= tx;
-        let ty = mask & (a.y[i] ^ b.y[i]);
-        a.y[i] ^= ty;
-        b.y[i] ^= ty;
-        let tz = mask & (a.z[i] ^ b.z[i]);
-        a.z[i] ^= tz;
-        b.z[i] ^= tz;
+    while i < LADDER_OPS {
+        let [op, a, b, c] = LADDER[i];
+        let (a, b, c) = (a as usize, b as usize, c as usize);
+        let ok = match op {
+            OP_MUL | OP_ADD | OP_SUB => a < NREG && b < NREG && c < NREG,
+            OP_ISZ => a < NMASK && b < NREG,
+            OP_AND => a < NMASK && b < NMASK && c < NMASK,
+            OP_SELID => a + 2 < NREG && b < NMASK,
+            OP_SELP => a + 2 < NREG && b + 2 < NREG && c < NMASK,
+            OP_COPYP => a + 2 < NREG && b + 2 < NREG,
+            OP_MOV => a < NREG && b < NREG,
+            _ => op == OP_CSWAP,
+        };
+        assert!(ok);
         i += 1;
     }
+};
+
+/// The ladder's state: the register file, the masks, the scalar and the
+/// program counter, kept between units.
+struct Machine {
+    regs: [U256; NREG],
+    masks: [u64; NMASK],
+    k: U256,
+    /// The ladder bit in hand, 255 down to 0; -1 once done.
+    bit: i16,
+    /// The next operation of the bit.
+    pc: u8,
 }
 
-impl JacobianPoint {
-    const fn identity() -> Self {
+impl Machine {
+    const fn empty() -> Self {
         Self {
-            x: ZERO,
-            y: ONE,
-            z: ZERO,
+            regs: [ZERO; NREG],
+            masks: [0; NMASK],
+            k: ZERO,
+            bit: -1,
+            pc: 0,
         }
     }
 
-    fn is_identity(&self) -> bool {
-        u256_is_zero(&self.z)
+    /// `k·(px, py)` from its first operation.
+    fn start(&mut self, k: &U256, px: &U256, py: &U256) {
+        self.regs[0] = ZERO;
+        self.regs[1] = ONE;
+        self.regs[2] = ZERO;
+        self.regs[3] = *px;
+        self.regs[4] = *py;
+        self.regs[5] = ONE;
+        self.k = *k;
+        self.bit = 255;
+        self.pc = 0;
     }
 
-    fn from_affine(x: &U256, y: &U256) -> Self {
-        Self {
-            x: *x,
-            y: *y,
-            z: ONE,
+    fn done(&self) -> bool {
+        self.bit < 0
+    }
+
+    fn reg(&self, i: u8) -> U256 {
+        match self.regs.get(usize::from(i)) {
+            Some(r) => *r,
+            None => ZERO,
         }
     }
 
-    fn to_affine(&self) -> (U256, U256) {
-        if self.is_identity() {
-            return (ZERO, ZERO);
-        }
-        let z_inv = fp_inv(&self.z);
-        let z_inv2 = fp_sqr(&z_inv);
-        let z_inv3 = fp_mul(&z_inv2, &z_inv);
-        let x = fp_mul(&self.x, &z_inv2);
-        let y = fp_mul(&self.y, &z_inv3);
-        (x, y)
-    }
-
-    /// Point doubling in Jacobian coordinates.
-    ///
-    /// No identity short-circuit: the dbl-2001-b formulas produce
-    /// `z3 = 2yz = 0` from `z = 0`, so an identity input yields a
-    /// semantically-identity output whatever x3/y3 carry. The routine
-    /// therefore has no data-dependent branch.
-    fn double(&self) -> Self {
-        // Using "dbl-2001-b" formulas (faster for a = -3)
-        let s = fp_mul(&self.y, &self.y);
-        let mut m = fp_mul(&self.x, &self.x);
-        m = fp_add(&fp_add(&m, &m), &m); // 3 * x^2
-                                         // For P-256, a = -3, so add a*z^4
-        let z2 = fp_sqr(&self.z);
-        let z4 = fp_sqr(&z2);
-        // -3 * z^4 = p - 3*z^4
-        let three_z4 = fp_add(&fp_add(&z4, &z4), &z4);
-        m = fp_sub(&m, &three_z4);
-
-        let xy2 = fp_mul(&self.x, &s);
-        let t = fp_add(&xy2, &xy2); // 2 * x * y^2
-        let t2 = fp_add(&t, &t); // 4 * x * y^2
-
-        let x3 = fp_sub(&fp_sqr(&m), &fp_add(&t2, &t2)); // m^2 - 8*x*y^2
-
-        let y2_4 = fp_add(&s, &s); // 2*y^2
-        let y4_8 = fp_sqr(&y2_4); // 4*y^4
-        let y4_8_2 = fp_add(&y4_8, &y4_8); // 8*y^4
-
-        let y3 = fp_sub(&fp_mul(&m, &fp_sub(&t2, &x3)), &y4_8_2);
-
-        let z3 = fp_mul(&fp_add(&self.y, &self.y), &self.z);
-
-        JacobianPoint {
-            x: x3,
-            y: y3,
-            z: z3,
+    fn set(&mut self, i: u8, v: &U256) {
+        if let Some(r) = self.regs.get_mut(usize::from(i)) {
+            *r = *v;
         }
     }
 
-    /// Point addition (mixed: Q is affine with Z=1).
-    ///
-    /// Exception-free by evaluation rather than by formula: the generic
-    /// add and the doubling are both computed unconditionally, and the
-    /// four outcomes — P is identity, `h == 0 && r == 0` (doubling),
-    /// `h == 0 && r != 0` (inverse points, result is identity), and the
-    /// generic case — are chosen between with masked selects. No input
-    /// value selects a control-flow edge or a load address, so the
-    /// duration of the call does not reveal which case the inputs fell
-    /// into. The cost is one extra doubling per addition.
-    fn add_affine(&self, qx: &U256, qy: &U256) -> Self {
-        let z1z1 = fp_sqr(&self.z);
-        let u2 = fp_mul(qx, &z1z1);
-        let s2 = fp_mul(qy, &fp_mul(&self.z, &z1z1));
-
-        let h = fp_sub(&u2, &self.x);
-        let r = fp_sub(&s2, &self.y);
-
-        let hh = fp_sqr(&h);
-        let hhh = fp_mul(&h, &hh);
-        let v = fp_mul(&self.x, &hh);
-
-        let x3 = fp_sub(&fp_sub(&fp_sqr(&r), &hhh), &fp_add(&v, &v));
-        let y3 = fp_sub(&fp_mul(&r, &fp_sub(&v, &x3)), &fp_mul(&self.y, &hhh));
-        let z3 = fp_mul(&self.z, &h);
-        let generic = JacobianPoint {
-            x: x3,
-            y: y3,
-            z: z3,
-        };
-
-        let h_zero = ct_is_zero_u256(&h);
-        let r_zero = ct_is_zero_u256(&r);
-        let self_id = ct_is_zero_u256(&self.z);
-
-        // h == 0, r != 0 → P and Q are inverses → identity.
-        let out = ct_select_point(&generic, &JacobianPoint::identity(), h_zero);
-        // h == 0, r == 0 → P == Q → doubling.
-        let out = ct_select_point(&out, &self.double(), h_zero & r_zero);
-        // P is the identity → the result is Q, whatever the above said.
-        ct_select_point(&out, &JacobianPoint::from_affine(qx, qy), self_id)
+    fn mask(&self, i: u8) -> u64 {
+        match self.masks.get(usize::from(i)) {
+            Some(m) => *m,
+            None => 0,
+        }
     }
 
-    /// Full Jacobian-Jacobian point addition (both points in Jacobian
-    /// coords). Required for the Montgomery ladder.
-    ///
-    /// Exception-free on the same terms as `add_affine`, with a second
-    /// identity test on the right-hand operand. All five outcomes are
-    /// computed and selected under masks, so the leading zero bits of
-    /// the ladder scalar — which leave `r0` at the identity — take the
-    /// same path as the rest.
-    fn add_jacobian(&self, other: &JacobianPoint) -> Self {
-        let z1z1 = fp_sqr(&self.z);
-        let z2z2 = fp_sqr(&other.z);
-        let u1 = fp_mul(&self.x, &z2z2);
-        let u2 = fp_mul(&other.x, &z1z1);
-        let s1 = fp_mul(&self.y, &fp_mul(&other.z, &z2z2));
-        let s2 = fp_mul(&other.y, &fp_mul(&self.z, &z1z1));
+    fn set_mask(&mut self, i: u8, m: u64) {
+        if let Some(r) = self.masks.get_mut(usize::from(i)) {
+            *r = m;
+        }
+    }
 
-        let h = fp_sub(&u2, &u1);
-        let r = fp_sub(&s2, &s1);
+    /// The point at `p` becomes the point at `q` where `mask` is set.
+    fn select_point(&mut self, p: u8, q: u8, mask: u64) {
+        let mut i = 0;
+        while i < 3 {
+            let v = ct_select_u256(&self.reg(p + i), &self.reg(q + i), mask);
+            self.set(p + i, &v);
+            i += 1;
+        }
+    }
 
-        let hh = fp_sqr(&h);
-        let hhh = fp_mul(&h, &hh);
-        let v = fp_mul(&u1, &hh);
+    fn exec(&mut self, op: Op) {
+        let [code, a, b, c] = op;
+        match code {
+            OP_MUL => {
+                let v = fp_mul(&self.reg(b), &self.reg(c));
+                self.set(a, &v);
+            }
+            OP_ADD => {
+                let v = fp_add(&self.reg(b), &self.reg(c));
+                self.set(a, &v);
+            }
+            OP_SUB => {
+                let v = fp_sub(&self.reg(b), &self.reg(c));
+                self.set(a, &v);
+            }
+            OP_ISZ => self.set_mask(a, ct_is_zero_u256(&self.reg(b))),
+            OP_AND => self.set_mask(a, self.mask(b) & self.mask(c)),
+            OP_SELID => {
+                let m = self.mask(b);
+                let x = ct_select_u256(&self.reg(a), &ZERO, m);
+                let y = ct_select_u256(&self.reg(a + 1), &ONE, m);
+                let z = ct_select_u256(&self.reg(a + 2), &ZERO, m);
+                self.set(a, &x);
+                self.set(a + 1, &y);
+                self.set(a + 2, &z);
+            }
+            OP_SELP => self.select_point(a, b, self.mask(c)),
+            OP_COPYP => self.select_point(a, b, u64::MAX),
+            OP_MOV => {
+                let v = self.reg(b);
+                self.set(a, &v);
+            }
+            _ => {
+                let b = self.bit as u16;
+                let word = self.k[usize::from(b >> 6) & 3];
+                let mask = ((word >> (b & 63)) & 1).wrapping_neg();
+                let mut i = 0;
+                while i < 3 {
+                    let mut l = 0;
+                    while l < 4 {
+                        let t = mask & (self.regs[i][l] ^ self.regs[3 + i][l]);
+                        self.regs[i][l] ^= t;
+                        self.regs[3 + i][l] ^= t;
+                        l += 1;
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
 
-        let x3 = fp_sub(&fp_sub(&fp_sqr(&r), &hhh), &fp_add(&v, &v));
-        let y3 = fp_sub(&fp_mul(&r, &fp_sub(&v, &x3)), &fp_mul(&s1, &hhh));
-        let z3 = fp_mul(&fp_mul(&self.z, &other.z), &h);
-        let generic = JacobianPoint {
-            x: x3,
-            y: y3,
-            z: z3,
-        };
+    fn op(pc: u8) -> Op {
+        match LADDER.get(usize::from(pc)) {
+            Some(op) => *op,
+            None => [OP_CSWAP, 0, 0, 0],
+        }
+    }
 
-        let h_zero = ct_is_zero_u256(&h);
-        let r_zero = ct_is_zero_u256(&r);
-        let self_id = ct_is_zero_u256(&self.z);
-        let other_id = ct_is_zero_u256(&other.z);
+    /// The unit the next operation is.
+    fn next_unit(&self) -> Unit {
+        match Self::op(self.pc)[0] {
+            OP_MUL => Unit::FpMul,
+            OP_ADD | OP_SUB => Unit::FpAdd,
+            _ => Unit::Misc,
+        }
+    }
 
-        // h == 0, r != 0 → inverse points → identity.
-        let out = ct_select_point(&generic, &JacobianPoint::identity(), h_zero);
-        // h == 0, r == 0 → the same point → doubling.
-        let out = ct_select_point(&out, &self.double(), h_zero & r_zero);
-        // Either operand being the identity overrides all of the above.
-        // `other_id` is applied last so that identity + identity yields
-        // the identity rather than a copy of `other`'s coordinates.
-        let out = ct_select_point(&out, other, self_id);
-        ct_select_point(&out, self, other_id)
+    /// One operation; true once the product is done.
+    fn step_unit(&mut self) -> bool {
+        if self.bit < 0 {
+            return true;
+        }
+        self.exec(Self::op(self.pc));
+        self.pc += 1;
+        if usize::from(self.pc) >= LADDER_OPS {
+            self.pc = 0;
+            self.bit -= 1;
+        }
+        self.bit < 0
+    }
+
+    /// The rest of the ladder bit in hand; true once the product is done.
+    fn step_bit(&mut self) -> bool {
+        loop {
+            let last = usize::from(self.pc) + 1 >= LADDER_OPS;
+            if self.step_unit() || last {
+                return self.done();
+            }
+        }
+    }
+
+    /// `R1 = R0 + R1`, whole.
+    fn add(&mut self) {
+        let mut pc = 1;
+        while pc < LADDER_OPS as u8 - 1 {
+            self.exec(Self::op(pc));
+            pc += 1;
+        }
+    }
+
+    /// `R0`'s affine coordinates, whole: `(0, 0)` for the identity.
+    fn affine(&self) -> (U256, U256) {
+        affine(&self.regs[0], &self.regs[1], &self.regs[2])
+    }
+
+    fn zeroise(&mut self) {
+        let mut i = 0;
+        while i < NREG {
+            zeroize_u256(&mut self.regs[i]);
+            i += 1;
+        }
+        let mut i = 0;
+        while i < NMASK {
+            // SAFETY: `i < NMASK` indexes inside `masks`.
+            unsafe { core::ptr::write_volatile(self.masks.as_mut_ptr().add(i), 0) };
+            i += 1;
+        }
+        zeroize_u256(&mut self.k);
+        self.bit = -1;
+        self.pc = 0;
     }
 }
 
-/// Scalar multiplication via a per-bit Montgomery ladder: R0 and R1 are
-/// both updated on every bit, and the swap is branchless.
+/// The affine coordinates of the Jacobian `(x, y, z)`, whole: `(0, 0)` for
+/// the identity, whose inverse `z` is 0.
+fn affine(x: &U256, y: &U256, z: &U256) -> (U256, U256) {
+    let z_inv = Fermat::mod_p(z).run();
+    let z_inv2 = fp_sqr(&z_inv);
+    let z_inv3 = fp_mul(&z_inv2, &z_inv);
+    (fp_mul(x, &z_inv2), fp_mul(y, &z_inv3))
+}
+
+/// Scalar multiplication on the ladder, whole: `k·(px, py)`.
 ///
 /// # Timing
 ///
-/// Constant-time in the scalar. The ladder is regular — one add and
-/// one double per bit whatever the bit is — [`ct_swap`] masks and XORs
-/// all three coordinate limbs unconditionally, [`JacobianPoint::double`]
-/// and [`JacobianPoint::add_jacobian`] have no exceptional-case
-/// branches, and the `fp_*`/`fn_*` layers underneath have fixed trip
-/// counts with masked corrections. No scalar bit selects a
-/// control-flow edge or a load address anywhere beneath this function.
+/// Constant-time in the scalar. The ladder is regular — the same
+/// operations every bit whatever the bit is — the swap masks and XORs
+/// every coordinate limb unconditionally, the program has no
+/// exceptional-case branch, and the `fp_*` layer underneath has fixed trip
+/// counts with masked corrections. No scalar bit selects a control-flow
+/// edge or a load address.
 ///
 /// That property is load-bearing rather than hygiene: for ECDSA the
 /// multiplied scalar is the per-signature nonce `k`, partial knowledge
@@ -918,47 +1223,11 @@ impl JacobianPoint {
 /// hidden-number-problem lattice recovery of the long-term key, and for
 /// ECDH it is the vault's private key itself, measured again on every
 /// agreement.
-///
-/// What is still not covered: the compiler and the microarchitecture.
-/// This file states what the source does, not what a given optimiser
-/// emits, and no test in the tree measures cycle counts.
-fn scalar_mul_ct(k: &U256, px: &U256, py: &U256) -> JacobianPoint {
-    let p_jac = JacobianPoint::from_affine(px, py);
-    let mut r0 = JacobianPoint::identity();
-    let mut r1 = JacobianPoint {
-        x: p_jac.x,
-        y: p_jac.y,
-        z: p_jac.z,
-    };
-
-    let mut i: i32 = 3;
-    while i >= 0 {
-        let word = k[i as usize];
-        let mut j: i32 = 63;
-        while j >= 0 {
-            let bit = ((word >> j as u32) & 1) as u8;
-            ct_swap(&mut r0, &mut r1, bit);
-            r1 = r0.add_jacobian(&r1);
-            r0 = r0.double();
-            ct_swap(&mut r0, &mut r1, bit);
-            j -= 1;
-        }
-        i -= 1;
-    }
-
-    r0
-}
-
-/// Scalar multiplication: k * G.
-fn scalar_mul_base(k: &U256) -> JacobianPoint {
-    let gx = load_gx();
-    let gy = load_gy();
-    scalar_mul_ct(k, &gx, &gy)
-}
-
-/// Scalar multiplication: k * P (arbitrary point).
-fn scalar_mul(k: &U256, px: &U256, py: &U256) -> JacobianPoint {
-    scalar_mul_ct(k, px, py)
+fn scalar_mul_ct(k: &U256, px: &U256, py: &U256) -> Machine {
+    let mut m = Machine::empty();
+    m.start(k, px, py);
+    while !m.step_unit() {}
+    m
 }
 
 // ============================================================================
@@ -1000,6 +1269,15 @@ fn u256_to_be(a: &U256) -> [u8; 32] {
     out
 }
 
+/// The uncompressed encoding `0x04 || x || y`.
+fn encode_point(x: &U256, y: &U256) -> [u8; 65] {
+    let mut pk = [0u8; 65];
+    pk[0] = 0x04;
+    pk[1..33].copy_from_slice(&u256_to_be(x));
+    pk[33..65].copy_from_slice(&u256_to_be(y));
+    pk
+}
+
 // ============================================================================
 // Public API
 // ============================================================================
@@ -1014,9 +1292,12 @@ fn u256_to_be(a: &U256) -> [u8; 32] {
 /// long-lived and reachable from module code, so the point must be
 /// pinned to P-256 before any scalar multiplication touches it.
 pub fn is_on_curve(x: &U256, y: &U256) -> bool {
-    let y_sq = fp_sqr(y);
-    let x_sq = fp_sqr(x);
-    let x_cubed = fp_mul(&x_sq, x);
+    on_curve_with(x, &fp_sqr(y), &fp_sqr(x))
+}
+
+/// [`is_on_curve`] given `y²` and `x²`.
+fn on_curve_with(x: &U256, y_sq: &U256, x_sq: &U256) -> bool {
+    let x_cubed = fp_mul(x_sq, x);
     let two_x = fp_add(x, x);
     let three_x = fp_add(&two_x, x);
     let rhs = fp_add(&fp_sub(&x_cubed, &three_x), &load_b());
@@ -1028,6 +1309,33 @@ pub fn is_on_curve(x: &U256, y: &U256) -> bool {
         i += 1;
     }
     diff == 0
+}
+
+/// The encoding checks of [`decode_public_point`], the curve equation
+/// aside: the length and prefix, canonical coordinates and not `(0, 0)`.
+fn decode_public_coordinates(encoded: &[u8]) -> Option<(U256, U256)> {
+    let offset = if encoded.len() == 65 {
+        if encoded[0] != 0x04 {
+            return None;
+        }
+        1
+    } else if encoded.len() == 64 {
+        0
+    } else {
+        return None;
+    };
+
+    let x = u256_from_be(&encoded[offset..offset + 32]);
+    let y = u256_from_be(&encoded[offset + 32..offset + 64]);
+
+    let p = load_p();
+    if u256_gte(&x, &p) != 0 || u256_gte(&y, &p) != 0 {
+        return None;
+    }
+    if x == ZERO && y == ZERO {
+        return None;
+    }
+    Some((x, y))
 }
 
 /// The single decode-and-validate gate for every P-256 public point that
@@ -1050,27 +1358,7 @@ pub fn is_on_curve(x: &U256, y: &U256) -> bool {
 ///   - it is therefore in the prime-order group, P-256 having cofactor
 ///     1 and every on-curve non-identity point generating it.
 fn decode_public_point(encoded: &[u8]) -> Option<(U256, U256)> {
-    let offset = if encoded.len() == 65 {
-        if encoded[0] != 0x04 {
-            return None;
-        }
-        1
-    } else if encoded.len() == 64 {
-        0
-    } else {
-        return None;
-    };
-
-    let x = u256_from_be(&encoded[offset..offset + 32]);
-    let y = u256_from_be(&encoded[offset + 32..offset + 64]);
-
-    let p = load_p();
-    if u256_gte(&x, &p) != 0 || u256_gte(&y, &p) != 0 {
-        return None;
-    }
-    if x == ZERO && y == ZERO {
-        return None;
-    }
+    let (x, y) = decode_public_coordinates(encoded)?;
     if !is_on_curve(&x, &y) {
         return None;
     }
@@ -1083,6 +1371,56 @@ fn decode_public_point(encoded: &[u8]) -> Option<(U256, U256)> {
 /// rather than inside a scalar multiplication.
 pub fn public_point_is_valid(encoded: &[u8]) -> bool {
     decode_public_point(encoded).is_some()
+}
+
+/// [`public_point_is_valid`] in units a meter spends: the encoding at
+/// [`start`](Self::start), then `y²` and `x²`, then the curve equation.
+pub struct PointCheck {
+    x: U256,
+    y: U256,
+    y_sq: U256,
+    x_sq: U256,
+    squared: bool,
+}
+
+impl PointCheck {
+    /// The check of `encoded`; `None` when its encoding is refused.
+    pub fn start(encoded: &[u8]) -> Option<Self> {
+        let (x, y) = decode_public_coordinates(encoded)?;
+        Some(Self {
+            x,
+            y,
+            y_sq: [0; 4],
+            x_sq: [0; 4],
+            squared: false,
+        })
+    }
+
+    /// The units [`step`](Self::step) takes.
+    pub const STEPS: u32 = 2;
+
+    /// One unit; whether the point is on the curve once the last has run.
+    pub fn step(&mut self) -> Option<bool> {
+        if !self.squared {
+            self.y_sq = fp_sqr(&self.y);
+            self.x_sq = fp_sqr(&self.x);
+            self.squared = true;
+            return None;
+        }
+        Some(on_curve_with(&self.x, &self.y_sq, &self.x_sq))
+    }
+}
+
+/// Whether `private_key` is a scalar in `[1, n-1]`, the keys
+/// [`SignJob`] signs with.
+pub fn private_key_is_valid(private_key: &[u8; 32]) -> bool {
+    match decode_private_scalar(private_key) {
+        Some(mut d) => {
+            zeroize_u256(&mut d);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Decode a private scalar `d` supplied at an API boundary. `d` must lie
@@ -1106,16 +1444,12 @@ fn decode_private_scalar(private_key: &[u8; 32]) -> Option<U256> {
 ///
 /// Returns None when the scalar is outside `[1, n-1]`.
 pub fn public_key_from_scalar(private_key: &[u8; 32]) -> Option<[u8; 65]> {
-    let d = decode_private_scalar(private_key)?;
-    let point = scalar_mul_base(&d);
-    let (x, y) = point.to_affine();
-    let mut pk = [0u8; 65];
-    pk[0] = 0x04;
-    let xb = u256_to_be(&x);
-    let yb = u256_to_be(&y);
-    pk[1..33].copy_from_slice(&xb);
-    pk[33..65].copy_from_slice(&yb);
-    Some(pk)
+    let mut d = decode_private_scalar(private_key)?;
+    let mut m = scalar_mul_ct(&d, &load_gx(), &load_gy());
+    zeroize_u256(&mut d);
+    let (x, y) = m.affine();
+    m.zeroise();
+    Some(encode_point(&x, &y))
 }
 
 /// ECDH shared secret: scalar_mult(my_private, peer_public).x
@@ -1130,14 +1464,14 @@ pub fn public_key_from_scalar(private_key: &[u8; 32]) -> Option<[u8; 65]> {
 pub fn ecdh_shared_secret(my_private: &[u8; 32], peer_pub: &[u8]) -> Option<[u8; 32]> {
     let (px, py) = decode_public_point(peer_pub)?;
     let mut k = decode_private_scalar(my_private)?;
-
-    let result = scalar_mul(&k, &px, &py);
+    let mut m = scalar_mul_ct(&k, &px, &py);
     zeroize_u256(&mut k);
-
-    if result.is_identity() {
+    if u256_is_zero(&m.regs[2]) {
+        m.zeroise();
         return None;
     }
-    let (x, _) = result.to_affine();
+    let (x, _) = m.affine();
+    m.zeroise();
     Some(u256_to_be(&x))
 }
 
@@ -1145,120 +1479,33 @@ pub fn ecdh_shared_secret(my_private: &[u8; 32], peer_pub: &[u8]) -> Option<[u8;
 /// HMAC-DRBG over (private_key, message_hash), eliminating any dependency
 /// on runtime randomness for signing and making signatures reproducible.
 fn rfc6979_nonce(private_key: &[u8; 32], hash: &[u8]) -> U256 {
-    let _hash_len = 32usize;
-
-    // Truncate/pad hash to 32 bytes
-    let mut h1 = [0u8; 32];
-    if hash.len() >= 32 {
-        // SAFETY: `hash.len() >= 32` (branch condition); `h1` is 32 bytes.
-        unsafe {
-            core::ptr::copy_nonoverlapping(hash.as_ptr(), h1.as_mut_ptr(), 32);
-        }
-    } else {
-        let offset = 32 - hash.len();
-        // SAFETY: `offset + hash.len() = 32`; right-pad into the trailing
-        // bytes of `h1`.
-        unsafe {
-            core::ptr::copy_nonoverlapping(hash.as_ptr(), h1.as_mut_ptr().add(offset), hash.len());
-        }
-    }
-
-    // Step a: h1 = Hash(message) — already have it
-    // Step b: V = 0x01 0x01 ... 0x01 (32 bytes)
-    let mut v = [0x01u8; 32];
-    // Step c: K = 0x00 0x00 ... 0x00 (32 bytes)
-    let mut k_hmac = [0x00u8; 32];
-
-    // Step d: K = HMAC(K, V || 0x00 || private_key || h1)
-    let mut msg_d = [0u8; 32 + 1 + 32 + 32]; // V(32) + 0x00(1) + x(32) + h1(32) = 97
-                                             // SAFETY: V is 32 bytes, msg_d is 97 bytes; in-bounds.
-    unsafe {
-        core::ptr::copy_nonoverlapping(v.as_ptr(), msg_d.as_mut_ptr(), 32);
-    }
-    msg_d[32] = 0x00;
-    // SAFETY: 32+1+32 = 65 < 97; 65+32 = 97 = msg_d.len(); both copies in-bounds.
-    unsafe {
-        core::ptr::copy_nonoverlapping(private_key.as_ptr(), msg_d.as_mut_ptr().add(33), 32);
-        core::ptr::copy_nonoverlapping(h1.as_ptr(), msg_d.as_mut_ptr().add(65), 32);
-    }
-    {
-        let mut tmp = [0u8; 32];
-        hmac(HashAlg::Sha256, &k_hmac, &msg_d[..97], &mut tmp);
-        k_hmac = tmp;
-    }
-
-    // Step e: V = HMAC(K, V)
-    {
-        let mut tmp = [0u8; 32];
-        hmac(HashAlg::Sha256, &k_hmac, &v, &mut tmp);
-        v = tmp;
-    }
-
-    // Step f: K = HMAC(K, V || 0x01 || private_key || h1)
-    // SAFETY: V is 32 bytes; msg_d[..32] in-bounds.
-    unsafe {
-        core::ptr::copy_nonoverlapping(v.as_ptr(), msg_d.as_mut_ptr(), 32);
-    }
-    msg_d[32] = 0x01;
-    // private_key and h1 already in place
-    {
-        let mut tmp = [0u8; 32];
-        hmac(HashAlg::Sha256, &k_hmac, &msg_d[..97], &mut tmp);
-        k_hmac = tmp;
-    }
-
-    // Step g: V = HMAC(K, V)
-    {
-        let mut tmp = [0u8; 32];
-        hmac(HashAlg::Sha256, &k_hmac, &v, &mut tmp);
-        v = tmp;
-    }
-
-    // Step h: Loop until valid k is found
+    let h1 = Rfc6979::h1(hash);
+    let mut gen = Rfc6979::new();
     loop {
-        // V = HMAC(K, V) — generates candidate
-        {
-            let mut tmp = [0u8; 32];
-            hmac(HashAlg::Sha256, &k_hmac, &v, &mut tmp);
-            v = tmp;
-        }
-
-        let candidate = u256_from_be(&v);
-        // k must be in [1, n-1]
-        let n = load_n();
-        if !u256_is_zero(&candidate) && u256_gte(&candidate, &n) == 0 {
-            zeroize(&mut k_hmac);
-            return candidate;
-        }
-
-        // Retry: K = HMAC(K, V || 0x00), V = HMAC(K, V)
-        let mut retry = [0u8; 33];
-        // SAFETY: V is 32 bytes; retry[..32] in-bounds.
-        unsafe {
-            core::ptr::copy_nonoverlapping(v.as_ptr(), retry.as_mut_ptr(), 32);
-        }
-        retry[32] = 0x00;
-        {
-            let mut tmp = [0u8; 32];
-            hmac(HashAlg::Sha256, &k_hmac, &retry[..33], &mut tmp);
-            k_hmac = tmp;
-        }
-        {
-            let mut tmp = [0u8; 32];
-            hmac(HashAlg::Sha256, &k_hmac, &v, &mut tmp);
-            v = tmp;
+        if let Some(mut candidate) = gen.step(private_key, &h1) {
+            let k = u256_from_be(&candidate);
+            zeroize(&mut candidate);
+            if !u256_is_zero(&k) && u256_gte(&k, &load_n()) == 0 {
+                gen.zeroise();
+                return k;
+            }
+            gen.reject();
         }
     }
+}
+
+/// `z`: the digest's leading 32 bytes (left-padded when shorter), mod n.
+fn digest_scalar(digest: &[u8]) -> U256 {
+    let mut z = [0u8; 32];
+    let n = digest.len().min(32);
+    z[32 - n..].copy_from_slice(&digest[..n]);
+    mod_n_reduce(&u256_from_be(&z))
 }
 
 /// `k·G` on the ladder of [`scalar_mul_ct`], a bounded number of bits per
 /// [`ScalarMulState::step`], so a signature can be spread across calls.
 pub struct ScalarMulState {
-    r0: JacobianPoint,
-    r1: JacobianPoint,
-    k: U256,
-    /// Next ladder bit, 255 down to 0; -1 once done.
-    bit: i16,
+    m: Machine,
     /// Bits one step covers; 0 runs to completion.
     bits_per_step: u8,
 }
@@ -1266,26 +1513,20 @@ pub struct ScalarMulState {
 impl ScalarMulState {
     pub const fn empty() -> Self {
         Self {
-            r0: JacobianPoint::identity(),
-            r1: JacobianPoint::identity(),
-            k: ZERO,
-            bit: -1,
+            m: Machine::empty(),
             bits_per_step: 0,
         }
     }
 
     fn new_base(k: &U256, bits_per_step: u8) -> Self {
-        Self {
-            r0: JacobianPoint::identity(),
-            r1: JacobianPoint::from_affine(&load_gx(), &load_gy()),
-            k: *k,
-            bit: 255,
-            bits_per_step,
-        }
+        let mut s = Self::empty();
+        s.m.start(k, &load_gx(), &load_gy());
+        s.bits_per_step = bits_per_step;
+        s
     }
 
     pub fn complete(&self) -> bool {
-        self.bit < 0
+        self.m.done()
     }
 
     /// Advance up to `bits_per_step` bits; true once the product is done.
@@ -1295,14 +1536,8 @@ impl ScalarMulState {
         } else {
             self.bits_per_step as i16
         };
-        while left > 0 && self.bit >= 0 {
-            let b = self.bit as u32;
-            let bit = ((self.k[(b >> 6) as usize] >> (b & 63)) & 1) as u8;
-            ct_swap(&mut self.r0, &mut self.r1, bit);
-            self.r1 = self.r0.add_jacobian(&self.r1);
-            self.r0 = self.r0.double();
-            ct_swap(&mut self.r0, &mut self.r1, bit);
-            self.bit -= 1;
+        while left > 0 && !self.m.done() {
+            self.m.step_bit();
             left -= 1;
         }
         self.complete()
@@ -1328,11 +1563,17 @@ impl EcdsaSignState {
         }
     }
 
-    /// Zeroise the key, the nonce and the ladder's copy of it.
+    /// Zeroise the key, the nonce and the ladder.
     pub fn zeroise_secrets(&mut self) {
         zeroize_u256(&mut self.d);
         zeroize_u256(&mut self.k);
-        zeroize_u256(&mut self.scalar_mul.k);
+        self.scalar_mul.m.zeroise();
+    }
+
+    /// The inversion of the nonce a signature needs, to be stepped after
+    /// the ladder and handed to [`ecdsa_sign_finalise_with`].
+    pub fn nonce_inverse(&self) -> ScalarInverseState {
+        ScalarInverseState::new(&self.k)
     }
 }
 
@@ -1348,16 +1589,11 @@ pub fn ecdsa_sign_init(
 ) -> Option<EcdsaSignState> {
     let d = decode_private_scalar(private_key)?;
     let k = rfc6979_nonce(private_key, hash);
-    // z = hash (truncated to order bit length if needed)
-    let mut buf = [0u8; 32];
-    let n = hash.len().min(32);
-    buf[32 - n..].copy_from_slice(&hash[..n]);
-    let z = mod_n_reduce(&u256_from_be(&buf));
     Some(EcdsaSignState {
         scalar_mul: ScalarMulState::new_base(&k, bits_per_step),
         d,
         k,
-        z,
+        z: digest_scalar(hash),
     })
 }
 
@@ -1370,82 +1606,163 @@ pub fn ecdsa_sign_finalise(state: EcdsaSignState) -> [u8; 64] {
     sig
 }
 
-impl EcdsaSignState {
-    /// The inversion of the nonce a signature needs, to be stepped after
-    /// the ladder and handed to [`ecdsa_sign_finalise_with`].
-    pub fn nonce_inverse(&self) -> ScalarInverseState {
-        ScalarInverseState::new(&self.k)
-    }
+/// `n - s` when `s > n/2`, chosen under a mask.
+fn low_s(s: &U256) -> U256 {
+    let (ns, _) = u256_sub(&load_n(), s);
+    ct_select_u256(s, &ns, u256_gte(s, &load_n_half()).wrapping_neg())
+}
+
+/// `r || s`, big-endian.
+fn encode_signature(r: &U256, s: &U256) -> [u8; 64] {
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(&u256_to_be(r));
+    sig[32..].copy_from_slice(&u256_to_be(s));
+    sig
 }
 
 /// [`ecdsa_sign_finalise`] with the nonce's inverse already computed
 /// (`state.nonce_inverse()` stepped to completion, its `result()`).
 pub fn ecdsa_sign_finalise_with(mut state: EcdsaSignState, k_inv: &U256) -> [u8; 64] {
     // r = (k * G).x mod n
-    let (rx, _) = state.scalar_mul.r0.to_affine();
+    let (rx, _) = state.scalar_mul.m.affine();
     let r = mod_n_reduce(&rx);
     // s = k^-1 * (z + r * d) mod n
     let rd = fn_mul(&r, &state.d);
-    let z_rd = fn_add(&state.z, &rd);
+    let mut z_rd = fn_add(&state.z, &rd);
     let mut s = fn_mul(k_inv, &z_rd);
-    // Low-s normalisation: if s > n/2 replace with n - s.
-    let n_half = load_n_half();
-    if u256_gte(&s, &n_half) != 0 {
-        let n = load_n();
-        let (ns, _) = u256_sub(&n, &s);
-        s = ns;
-    }
+    zeroize_u256(&mut z_rd);
+    s = low_s(&s);
     state.zeroise_secrets();
-    let mut sig = [0u8; 64];
-    sig[..32].copy_from_slice(&u256_to_be(&r));
-    sig[32..].copy_from_slice(&u256_to_be(&s));
-    sig
+    encode_signature(&r, &s)
 }
 
 /// The public key of a private scalar, `d·G` on the ladder, a bounded
 /// number of bits per [`step`](Self::step): [`public_key_from_scalar`]
-/// spread across calls. The affine conversion is one inversion, made by
-/// [`public_key`](Self::public_key).
+/// spread across calls, or run as metered units by
+/// [`advance`](Self::advance).
 pub struct PublicKeyState {
-    mul: ScalarMulState,
-    initialised: bool,
+    m: Machine,
+    inv: Fermat,
+    phase: u8,
+    bits_per_step: u8,
 }
+
+const PK_IDLE: u8 = 0;
+const PK_LADDER: u8 = 1;
+const PK_INVERSE: u8 = 2;
+/// `z⁻²`, `z⁻³`, `x` and `y`, one multiplication each.
+const PK_AFFINE: u8 = 3;
+const PK_DONE: u8 = 7;
+
+/// Where a derivation keeps `z⁻¹`'s powers and the affine result: the
+/// ladder's temporaries, free once it is done.
+const A_ZI2: u8 = T0;
+const A_ZI3: u8 = T1;
+const A_X: u8 = T2;
+const A_Y: u8 = T3;
 
 impl PublicKeyState {
     pub const fn empty() -> Self {
         Self {
-            mul: ScalarMulState::empty(),
-            initialised: false,
+            m: Machine::empty(),
+            inv: Fermat::empty(),
+            phase: PK_IDLE,
+            bits_per_step: 0,
         }
     }
 
     pub fn is_initialised(&self) -> bool {
-        self.initialised
+        self.phase != PK_IDLE
     }
 
+    /// Whether the product is computed.
     pub fn complete(&self) -> bool {
-        self.initialised && self.mul.complete()
+        self.phase != PK_IDLE && self.m.done()
     }
 
-    /// Advance by one step's budget; true once the product is computed.
+    /// Advance by one step's budget of ladder bits; true once the product
+    /// is computed.
     pub fn step(&mut self) -> bool {
-        self.initialised && self.mul.step()
+        if self.phase != PK_LADDER {
+            return self.complete();
+        }
+        let mut left: i16 = if self.bits_per_step == 0 {
+            i16::MAX
+        } else {
+            self.bits_per_step as i16
+        };
+        while left > 0 && !self.m.done() {
+            self.m.step_bit();
+            left -= 1;
+        }
+        self.complete()
     }
 
     /// The uncompressed key (0x04 || X || Y), once complete.
     pub fn public_key(&self) -> [u8; 65] {
-        let (x, y) = self.mul.r0.to_affine();
-        let mut pk = [0u8; 65];
-        pk[0] = 0x04;
-        pk[1..33].copy_from_slice(&u256_to_be(&x));
-        pk[33..65].copy_from_slice(&u256_to_be(&y));
-        pk
+        let (x, y) = self.m.affine();
+        encode_point(&x, &y)
+    }
+
+    /// The unit [`advance`](Self::advance) runs next.
+    pub fn next_unit(&self) -> Option<Unit> {
+        match self.phase {
+            PK_IDLE => None,
+            PK_LADDER => Some(self.m.next_unit()),
+            PK_INVERSE => Some(Unit::FermatP),
+            PK_DONE => Some(Unit::PublicOut),
+            _ => Some(Unit::Affine),
+        }
+    }
+
+    /// Run units of the derivation ([`cost`]) while `meter` allows: the
+    /// encoded key once the last unit, its affine conversion and encoding
+    /// included, has run, and again on every call after.
+    pub fn advance(&mut self, meter: &mut Meter) -> Option<[u8; 65]> {
+        loop {
+            if self.phase == PK_LADDER && self.m.done() {
+                self.inv = Fermat::mod_p(&self.m.regs[2]);
+                self.phase = PK_INVERSE;
+            }
+            let unit = self.next_unit()?;
+            if !meter.take(unit.cost()) {
+                return None;
+            }
+            match self.phase {
+                PK_LADDER => {
+                    self.m.step_unit();
+                }
+                PK_INVERSE => {
+                    if self.inv.unit() {
+                        self.phase = PK_AFFINE;
+                    }
+                }
+                PK_DONE => {
+                    return Some(encode_point(&self.m.reg(A_X), &self.m.reg(A_Y)));
+                }
+                _ => {
+                    let (d, a, b) = match self.phase - PK_AFFINE {
+                        0 => (A_ZI2, 0xFF, 0xFF),
+                        1 => (A_ZI3, A_ZI2, 0xFF),
+                        2 => (A_X, X0, A_ZI2),
+                        _ => (A_Y, Y0, A_ZI3),
+                    };
+                    let zi = self.inv.result;
+                    let a = if a == 0xFF { zi } else { self.m.reg(a) };
+                    let b = if b == 0xFF { zi } else { self.m.reg(b) };
+                    let v = fp_mul(&a, &b);
+                    self.m.set(d, &v);
+                    self.phase += 1;
+                }
+            }
+        }
     }
 
     /// Wipe the private scalar and the ladder.
     pub fn zeroise(&mut self) {
-        zeroize_u256(&mut self.mul.k);
-        *self = Self::empty();
+        self.m.zeroise();
+        self.inv.zeroise();
+        self.phase = PK_IDLE;
     }
 }
 
@@ -1453,12 +1770,757 @@ impl PublicKeyState {
 /// per step (0: one step), or `None` when the scalar is outside `[1, n-1]`.
 pub fn public_key_init(private_key: &[u8; 32], bits_per_step: u8) -> Option<PublicKeyState> {
     let mut d = decode_private_scalar(private_key)?;
-    let st = PublicKeyState {
-        mul: ScalarMulState::new_base(&d, bits_per_step),
-        initialised: true,
-    };
+    let mut st = PublicKeyState::empty();
+    st.m.start(&d, &load_gx(), &load_gy());
+    st.phase = PK_LADDER;
+    st.bits_per_step = bits_per_step;
     zeroize_u256(&mut d);
     Some(st)
+}
+
+/// The kinds of unit of a paced P-256 computation ([`SignJob`],
+/// [`PublicKeyState::advance`], [`EcdhJob`]), each priced in [`cost`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    /// One SHA-256 compression of the RFC 6979 nonce.
+    NonceBlock,
+    /// The scalar's decode, the hash's reduction and the ladder's set-up.
+    Setup,
+    /// A ladder multiplication mod p.
+    FpMul,
+    /// A ladder addition or subtraction mod p.
+    FpAdd,
+    /// A ladder swap, zero test, mask, select or copy.
+    Misc,
+    /// One multiplication of an inversion mod p.
+    FermatP,
+    /// One multiplication of an affine conversion.
+    Affine,
+    /// `r` from the affine `x`, and `z + r·d` mod n.
+    Fold,
+    /// The nonce into the Montgomery form mod n.
+    InverseStart,
+    /// One multiplication of the nonce's inversion mod n.
+    FermatN,
+    /// `s`, its low-s normalisation and the encoding.
+    FinishS,
+    /// A derived public key's encoding.
+    PublicOut,
+    /// Half the peer point's curve check (two multiplications, or one and
+    /// the comparison) and, after the second, the ladder's set-up.
+    EcdhCheck,
+    /// The shared secret's identity check and encoding.
+    EcdhOut,
+}
+
+impl Unit {
+    /// The unit's figure in [`cost`].
+    pub const fn cost(self) -> u32 {
+        match self {
+            Unit::NonceBlock => cost::NONCE_BLOCK,
+            Unit::Setup => cost::SETUP,
+            Unit::FpMul => cost::FP_MUL,
+            Unit::FpAdd => cost::FP_ADD,
+            Unit::Misc => cost::MISC,
+            Unit::FermatP => cost::FERMAT_P,
+            Unit::Affine => cost::AFFINE,
+            Unit::Fold => cost::FOLD_R,
+            Unit::InverseStart => cost::INVERSE_START,
+            Unit::FermatN => cost::FERMAT_N,
+            Unit::FinishS => cost::FINISH_S,
+            Unit::PublicOut => cost::PUBLIC_OUT,
+            Unit::EcdhCheck => cost::ECDH_CHECK,
+            Unit::EcdhOut => cost::ECDH_OUT,
+        }
+    }
+}
+
+/// What each [`Unit`] costs, in instructions of the thumbv6m module build
+/// (`opt-level=2`, one codegen unit, ROPI): an upper bound on the
+/// instructions the unit executes, as measured on a Cortex-M0 under QEMU
+/// `-icount`, with each figure at most 10% above it. No unit is larger than one field multiplication (two
+/// Montgomery products mod n for the fold), so every one fits an RP2040
+/// call's budget beside the vault's overhead.
+pub mod cost {
+    /// One SHA-256 compression of the RFC 6979 nonce.
+    pub const NONCE_BLOCK: u32 = 8_700;
+    /// The scalar's decode, the hash's reduction and the ladder's set-up.
+    pub const SETUP: u32 = 950;
+    /// A ladder multiplication mod p.
+    pub const FP_MUL: u32 = 7_600;
+    /// A ladder addition or subtraction mod p.
+    pub const FP_ADD: u32 = 700;
+    /// A ladder swap, zero test, mask, select or copy.
+    pub const MISC: u32 = 750;
+    /// One multiplication of an inversion mod p.
+    pub const FERMAT_P: u32 = 7_600;
+    /// One multiplication of an affine conversion.
+    pub const AFFINE: u32 = 7_500;
+    /// `r` from the affine `x`, and `z + r·d` mod n: two Montgomery
+    /// products.
+    pub const FOLD_R: u32 = 11_300;
+    /// The nonce into the Montgomery form mod n.
+    pub const INVERSE_START: u32 = 5_700;
+    /// One Montgomery product of the nonce's inversion mod n.
+    pub const FERMAT_N: u32 = 5_700;
+    /// `s` (one Montgomery product), its low-s normalisation and the
+    /// encoding.
+    pub const FINISH_S: u32 = 7_100;
+    /// A derived public key's encoding.
+    pub const PUBLIC_OUT: u32 = 850;
+    /// Half the peer point's curve check.
+    pub const ECDH_CHECK: u32 = 14_600;
+    /// The shared secret's identity check and encoding.
+    pub const ECDH_OUT: u32 = 950;
+    /// The dearest unit.
+    pub const MAX_UNIT: u32 = max_of(&[
+        NONCE_BLOCK,
+        SETUP,
+        FP_MUL,
+        FP_ADD,
+        MISC,
+        FERMAT_P,
+        AFFINE,
+        FOLD_R,
+        INVERSE_START,
+        FERMAT_N,
+        FINISH_S,
+        PUBLIC_OUT,
+        ECDH_CHECK,
+        ECDH_OUT,
+    ]);
+
+    const fn max_of(units: &[u32]) -> u32 {
+        let mut m = 0;
+        let mut i = 0;
+        while i < units.len() {
+            if units[i] > m {
+                m = units[i];
+            }
+            i += 1;
+        }
+        m
+    }
+    /// What `sign_bits` counts in: the dearest unit, so a call given
+    /// `sign_bits` of `N` runs at least `N` of the largest units (about
+    /// `N` field multiplications) and never fewer than one unit.
+    pub const COLUMN: u32 = MAX_UNIT;
+}
+
+/// A paced ECDSA P-256 signature, as [`crate::crypto::p256::SignJob`]: the
+/// nonce (one SHA-256 compression a unit), the ladder (one field operation
+/// a unit), the inversions (one multiplication a unit) and the scalar
+/// arithmetic, run by [`advance`](Self::advance) while a [`Meter`] allows.
+/// The private key and the digest are given again to every call rather
+/// than kept.
+pub struct SignJob {
+    phase: u8,
+    nonce: Rfc6979,
+    m: Machine,
+    inv: Fermat,
+    /// The key; `r` once folded.
+    d: U256,
+    /// The digest mod n; `z + r·d` once folded.
+    z: U256,
+}
+
+/// What a [`SignJob::advance`] call came to.
+pub enum SignStep {
+    /// More units remain: call again with the same key and digest.
+    Pending,
+    /// The signature `r || s`, big-endian, low-s. The job is wiped.
+    Done([u8; 64]),
+    /// The private key is not a scalar in `[1, n-1]`. The job is wiped.
+    Invalid,
+}
+
+const JOB_IDLE: u8 = 0;
+const JOB_NONCE: u8 = 1;
+const JOB_SETUP: u8 = 2;
+const JOB_LADDER: u8 = 3;
+const JOB_INV_P: u8 = 4;
+/// `z⁻²`.
+const JOB_AFFINE_Z: u8 = 5;
+/// `x = X·z⁻²`.
+const JOB_AFFINE_X: u8 = 6;
+const JOB_FOLD: u8 = 7;
+const JOB_INVERSE_START: u8 = 8;
+const JOB_INVERSE: u8 = 9;
+const JOB_FINISH: u8 = 10;
+
+impl SignJob {
+    /// No signature in hand.
+    pub const fn empty() -> Self {
+        Self {
+            phase: JOB_IDLE,
+            nonce: Rfc6979::new(),
+            m: Machine::empty(),
+            inv: Fermat::empty(),
+            d: ZERO,
+            z: ZERO,
+        }
+    }
+
+    /// A signature from its first unit.
+    pub const fn start() -> Self {
+        let mut j = Self::empty();
+        j.phase = JOB_NONCE;
+        j
+    }
+
+    /// Whether a signature is in hand.
+    pub fn is_active(&self) -> bool {
+        self.phase != JOB_IDLE
+    }
+
+    /// The unit [`advance`](Self::advance) runs next.
+    pub fn next_unit(&self) -> Option<Unit> {
+        Some(match self.phase {
+            JOB_IDLE => return None,
+            JOB_NONCE => Unit::NonceBlock,
+            JOB_SETUP => Unit::Setup,
+            JOB_LADDER => self.m.next_unit(),
+            JOB_INV_P => Unit::FermatP,
+            JOB_AFFINE_Z | JOB_AFFINE_X => Unit::Affine,
+            JOB_FOLD => Unit::Fold,
+            JOB_INVERSE_START => Unit::InverseStart,
+            JOB_INVERSE => Unit::FermatN,
+            _ => Unit::FinishS,
+        })
+    }
+
+    /// Run units of the signature of `digest` under `private_key` while
+    /// `meter` allows.
+    pub fn advance(
+        &mut self,
+        private_key: &[u8; 32],
+        digest: &[u8],
+        meter: &mut Meter,
+    ) -> SignStep {
+        while let Some(unit) = self.next_unit() {
+            if !meter.take(unit.cost()) {
+                break;
+            }
+            match self.phase {
+                JOB_NONCE => {
+                    let h1 = Rfc6979::h1(digest);
+                    if let Some(mut candidate) = self.nonce.step(private_key, &h1) {
+                        let k = u256_from_be(&candidate);
+                        zeroize(&mut candidate);
+                        if !u256_is_zero(&k) && u256_gte(&k, &load_n()) == 0 {
+                            self.m.k = k;
+                            self.nonce.zeroise();
+                            self.phase = JOB_SETUP;
+                        } else {
+                            self.nonce.reject();
+                        }
+                    }
+                }
+                JOB_SETUP => {
+                    let Some(d) = decode_private_scalar(private_key) else {
+                        self.zeroise();
+                        return SignStep::Invalid;
+                    };
+                    self.d = d;
+                    self.z = digest_scalar(digest);
+                    let k = self.m.k;
+                    self.m.start(&k, &load_gx(), &load_gy());
+                    self.phase = JOB_LADDER;
+                }
+                JOB_LADDER => {
+                    if self.m.step_unit() {
+                        self.inv = Fermat::mod_p(&self.m.regs[2]);
+                        self.phase = JOB_INV_P;
+                    }
+                }
+                JOB_INV_P => {
+                    if self.inv.unit() {
+                        self.phase = JOB_AFFINE_Z;
+                    }
+                }
+                JOB_AFFINE_Z => {
+                    let zi2 = fp_sqr(&self.inv.result);
+                    self.m.set(A_ZI2, &zi2);
+                    self.phase = JOB_AFFINE_X;
+                }
+                JOB_AFFINE_X => {
+                    let x = fp_mul(&self.m.reg(X0), &self.m.reg(A_ZI2));
+                    self.m.set(A_X, &x);
+                    self.phase = JOB_FOLD;
+                }
+                JOB_FOLD => {
+                    let r = mod_n_reduce(&self.m.reg(A_X));
+                    let mut rd = fn_mul(&r, &self.d);
+                    self.z = fn_add(&self.z, &rd);
+                    zeroize_u256(&mut rd);
+                    self.d = r;
+                    self.phase = JOB_INVERSE_START;
+                }
+                JOB_INVERSE_START => {
+                    self.inv = Fermat::mod_n(&mont_n(&self.m.k, &load_r2_mod_n()));
+                    self.phase = JOB_INVERSE;
+                }
+                JOB_INVERSE => {
+                    if self.inv.unit() {
+                        self.phase = JOB_FINISH;
+                    }
+                }
+                _ => {
+                    // `k⁻¹·R` against `z + r·d`: the product leaves the
+                    // Montgomery form.
+                    let s = low_s(&mont_n(&self.inv.result, &self.z));
+                    let sig = encode_signature(&self.d, &s);
+                    self.zeroise();
+                    return SignStep::Done(sig);
+                }
+            }
+        }
+        SignStep::Pending
+    }
+
+    /// Wipe the nonce generator, the key copy, the nonce, the ladder and the
+    /// inversion, and stand idle.
+    pub fn zeroise(&mut self) {
+        self.nonce.zeroise();
+        self.m.zeroise();
+        self.inv.zeroise();
+        zeroize_u256(&mut self.d);
+        // `z + r·d` once folded: with `r` and the digest, the key.
+        zeroize_u256(&mut self.z);
+        self.phase = JOB_IDLE;
+    }
+}
+
+/// A paced ECDH agreement: the peer point's curve check, the ladder `k·P`
+/// (one field operation a unit), the inversion of its `z` and its affine
+/// `x`, run by [`advance`](Self::advance) while a [`Meter`] allows. The
+/// private scalar is kept in the job until it ends or is wiped.
+pub struct EcdhJob {
+    phase: u8,
+    m: Machine,
+    inv: Fermat,
+}
+
+/// What an [`EcdhJob::advance`] call came to.
+pub enum EcdhStep {
+    /// More units remain.
+    Pending,
+    /// The shared secret, the agreed point's `x`, big-endian. The job is
+    /// wiped.
+    Done([u8; 32]),
+    /// The private key is not a scalar in `[1, n-1]`, the peer point is
+    /// not a P-256 point, or the agreement is the identity. The job is
+    /// wiped.
+    Invalid,
+}
+
+const ECDH_IDLE: u8 = 0;
+const ECDH_REFUSED: u8 = 1;
+/// `y²` and `x²`.
+const ECDH_CHECK_SQ: u8 = 2;
+/// `x³ - 3x + b == y²`, then the ladder's set-up.
+const ECDH_CHECK: u8 = 3;
+const ECDH_LADDER: u8 = 4;
+const ECDH_INV_P: u8 = 5;
+const ECDH_AFFINE_Z: u8 = 6;
+const ECDH_AFFINE_X: u8 = 7;
+const ECDH_OUT: u8 = 8;
+
+impl EcdhJob {
+    /// No agreement in hand.
+    pub const fn empty() -> Self {
+        Self {
+            phase: ECDH_IDLE,
+            m: Machine::empty(),
+            inv: Fermat::empty(),
+        }
+    }
+
+    /// An agreement of `private_key` with the encoded `peer` point (as
+    /// [`ecdh_shared_secret`] takes it). The encoding and the scalar's
+    /// range are checked here, the curve equation by the first units; a
+    /// refused input answers [`EcdhStep::Invalid`] at the first
+    /// [`advance`](Self::advance).
+    pub fn start(private_key: &[u8; 32], peer: &[u8]) -> Self {
+        let mut j = Self::empty();
+        j.phase = ECDH_REFUSED;
+        let Some((x, y)) = decode_public_coordinates(peer) else {
+            return j;
+        };
+        let Some(mut k) = decode_private_scalar(private_key) else {
+            return j;
+        };
+        j.m.k = k;
+        zeroize_u256(&mut k);
+        j.m.regs[X1 as usize] = x;
+        j.m.regs[Y1 as usize] = y;
+        j.phase = ECDH_CHECK_SQ;
+        j
+    }
+
+    /// [`start`](Self::start), written into this job (wiping any agreement
+    /// it held).
+    pub fn begin(&mut self, private_key: &[u8; 32], peer: &[u8]) {
+        self.zeroise();
+        *self = Self::start(private_key, peer);
+    }
+
+    /// Whether an agreement is in hand.
+    pub fn is_active(&self) -> bool {
+        self.phase != ECDH_IDLE
+    }
+
+    /// The unit [`advance`](Self::advance) runs next: `None` when idle or
+    /// refused, which takes no unit.
+    pub fn next_unit(&self) -> Option<Unit> {
+        Some(match self.phase {
+            ECDH_IDLE | ECDH_REFUSED => return None,
+            ECDH_CHECK_SQ | ECDH_CHECK => Unit::EcdhCheck,
+            ECDH_LADDER => self.m.next_unit(),
+            ECDH_INV_P => Unit::FermatP,
+            ECDH_AFFINE_Z | ECDH_AFFINE_X => Unit::Affine,
+            _ => Unit::EcdhOut,
+        })
+    }
+
+    /// Run units of the agreement while `meter` allows.
+    pub fn advance(&mut self, meter: &mut Meter) -> EcdhStep {
+        if self.phase == ECDH_REFUSED {
+            self.zeroise();
+            return EcdhStep::Invalid;
+        }
+        while let Some(unit) = self.next_unit() {
+            if !meter.take(unit.cost()) {
+                break;
+            }
+            match self.phase {
+                ECDH_CHECK_SQ => {
+                    let y_sq = fp_sqr(&self.m.reg(Y1));
+                    let x_sq = fp_sqr(&self.m.reg(X1));
+                    self.m.set(T0, &y_sq);
+                    self.m.set(T1, &x_sq);
+                    self.phase = ECDH_CHECK;
+                }
+                ECDH_CHECK => {
+                    let (x, y) = (self.m.reg(X1), self.m.reg(Y1));
+                    if !on_curve_with(&x, &self.m.reg(T0), &self.m.reg(T1)) {
+                        self.zeroise();
+                        return EcdhStep::Invalid;
+                    }
+                    let k = self.m.k;
+                    self.m.start(&k, &x, &y);
+                    self.phase = ECDH_LADDER;
+                }
+                ECDH_LADDER => {
+                    if self.m.step_unit() {
+                        self.inv = Fermat::mod_p(&self.m.regs[2]);
+                        self.phase = ECDH_INV_P;
+                    }
+                }
+                ECDH_INV_P => {
+                    if self.inv.unit() {
+                        self.phase = ECDH_AFFINE_Z;
+                    }
+                }
+                ECDH_AFFINE_Z => {
+                    let zi2 = fp_sqr(&self.inv.result);
+                    self.m.set(A_ZI2, &zi2);
+                    self.phase = ECDH_AFFINE_X;
+                }
+                ECDH_AFFINE_X => {
+                    let x = fp_mul(&self.m.reg(X0), &self.m.reg(A_ZI2));
+                    self.m.set(A_X, &x);
+                    self.phase = ECDH_OUT;
+                }
+                _ => {
+                    let identity = u256_is_zero(&self.m.regs[2]);
+                    let x = u256_to_be(&self.m.reg(A_X));
+                    self.zeroise();
+                    if identity {
+                        return EcdhStep::Invalid;
+                    }
+                    return EcdhStep::Done(x);
+                }
+            }
+        }
+        EcdhStep::Pending
+    }
+
+    /// Wipe the scalar, the ladder and the inversion, and stand idle.
+    pub fn zeroise(&mut self) {
+        self.m.zeroise();
+        self.inv.zeroise();
+        self.phase = ECDH_IDLE;
+    }
+}
+
+/// A paced ECDSA P-256 verification for this build, as
+/// [`crate::crypto::p256::EcdsaVerifyJob`] is for the Armv8-M one, reaching
+/// the verdict [`ecdsa_verify`] reaches by the same steps: the public
+/// point's curve check, `w = s⁻¹ mod n` (one multiplication a unit),
+/// `u1 = z·w` and `u2 = r·w`, the ladders `u1·G` and `u2·Q` (one field
+/// operation a unit), their sum by the ladder's own addition, its affine
+/// `x` (one multiplication a unit) and the comparison with `r`. Every unit
+/// is one of [`Unit`]'s kinds at its figure in [`cost`], so a
+/// [`Meter`] sized for an RP2040 call holds each.
+///
+/// Every input is public; the ladders are the constant-time ones all the
+/// same, so the schedule is fixed.
+pub struct VerifyJob {
+    phase: u8,
+    m: Machine,
+    inv: Fermat,
+    /// `u1·G` while `u2·Q` is walked.
+    p1: [U256; 3],
+    z: U256,
+    r: U256,
+    s: U256,
+    u2: U256,
+}
+
+/// What a [`VerifyJob::advance`] call came to.
+pub enum VerifyStep {
+    /// More units remain.
+    Pending,
+    /// Whether the signature verifies. The job stands idle.
+    Done(bool),
+}
+
+const VER_IDLE: u8 = 0;
+/// `y²` and `x²` of the public point.
+const VER_CHECK_SQ: u8 = 1;
+/// The curve equation.
+const VER_CHECK: u8 = 2;
+/// `s` into the Montgomery form mod n.
+const VER_INV_START: u8 = 3;
+const VER_INV: u8 = 4;
+/// `w` out of the Montgomery form.
+const VER_W: u8 = 5;
+/// `u2 = r·w`, then `u1 = z·w`.
+const VER_U2: u8 = 6;
+const VER_U1: u8 = 7;
+/// The ladder `u1·G`, from its set-up.
+const VER_LADDER1_START: u8 = 8;
+const VER_LADDER1: u8 = 9;
+/// The ladder `u2·Q`, from its set-up.
+const VER_LADDER2_START: u8 = 10;
+const VER_LADDER2: u8 = 11;
+/// `R0 = u1·G`, `R1 = u2·Q`.
+const VER_SUM_START: u8 = 12;
+/// `R1 = R0 + R1`, the ladder's addition one operation a unit.
+const VER_SUM: u8 = 13;
+const VER_INV_P: u8 = 14;
+const VER_AFFINE_Z: u8 = 15;
+const VER_AFFINE_X: u8 = 16;
+/// `x mod n` against `r`.
+const VER_OUT: u8 = 17;
+
+/// The ladder operations that are its addition, `R1 = R0 + R1`.
+const SUM_FIRST_OP: u8 = 1;
+const SUM_END_OP: u8 = LADDER_OPS as u8 - 1;
+
+impl VerifyJob {
+    pub const fn empty() -> Self {
+        Self {
+            phase: VER_IDLE,
+            m: Machine::empty(),
+            inv: Fermat::empty(),
+            p1: [ZERO; 3],
+            z: ZERO,
+            r: ZERO,
+            s: ZERO,
+            u2: ZERO,
+        }
+    }
+
+    /// Whether a verification is under way.
+    pub fn is_active(&self) -> bool {
+        self.phase != VER_IDLE
+    }
+
+    /// Begin verifying `sig` (raw `r || s`) over `hash` under `pub_key`
+    /// (as [`ecdsa_verify`] takes them): the encodings and the ranges of
+    /// `r` and `s` are checked here, everything else is a unit
+    /// [`advance`](Self::advance) runs, the curve check first. Written in
+    /// place. False for an input refused here; the job then stands idle.
+    pub fn begin(&mut self, pub_key: &[u8], hash: &[u8], sig: &[u8]) -> bool {
+        self.zeroise();
+        if sig.len() < 64 {
+            return false;
+        }
+        let Some((qx, qy)) = decode_public_coordinates(pub_key) else {
+            return false;
+        };
+        let r = u256_from_be(&sig[..32]);
+        let s = u256_from_be(&sig[32..64]);
+        let n = load_n();
+        if u256_is_zero(&r) || u256_is_zero(&s) || u256_gte(&r, &n) != 0 || u256_gte(&s, &n) != 0 {
+            return false;
+        }
+        self.z = digest_scalar(hash);
+        self.r = r;
+        self.s = s;
+        self.m.regs[X1 as usize] = qx;
+        self.m.regs[Y1 as usize] = qy;
+        self.phase = VER_CHECK_SQ;
+        true
+    }
+
+    /// The unit [`advance`](Self::advance) runs next: `None` when idle.
+    pub fn next_unit(&self) -> Option<Unit> {
+        Some(match self.phase {
+            VER_IDLE => return None,
+            VER_CHECK_SQ | VER_CHECK => Unit::EcdhCheck,
+            VER_INV_START => Unit::InverseStart,
+            VER_INV | VER_W => Unit::FermatN,
+            VER_U2 | VER_U1 | VER_OUT => Unit::Fold,
+            VER_LADDER1_START | VER_LADDER2_START => Unit::Setup,
+            VER_LADDER1 | VER_LADDER2 => self.m.next_unit(),
+            VER_SUM_START => Unit::Misc,
+            VER_SUM => match Machine::op(self.m.pc)[0] {
+                OP_MUL => Unit::FpMul,
+                OP_ADD | OP_SUB => Unit::FpAdd,
+                _ => Unit::Misc,
+            },
+            VER_INV_P => Unit::FermatP,
+            _ => Unit::Affine,
+        })
+    }
+
+    /// Run units of the verification while `meter` allows.
+    pub fn advance(&mut self, meter: &mut Meter) -> VerifyStep {
+        while let Some(unit) = self.next_unit() {
+            if !meter.take(unit.cost()) {
+                break;
+            }
+            match self.phase {
+                VER_CHECK_SQ => {
+                    let y_sq = fp_sqr(&self.m.reg(Y1));
+                    let x_sq = fp_sqr(&self.m.reg(X1));
+                    self.m.set(T0, &y_sq);
+                    self.m.set(T1, &x_sq);
+                    self.phase = VER_CHECK;
+                }
+                VER_CHECK => {
+                    let x = self.m.reg(X1);
+                    if !on_curve_with(&x, &self.m.reg(T0), &self.m.reg(T1)) {
+                        return self.finish(false);
+                    }
+                    self.phase = VER_INV_START;
+                }
+                VER_INV_START => {
+                    self.inv = Fermat::mod_n(&mont_n(&self.s, &load_r2_mod_n()));
+                    self.phase = VER_INV;
+                }
+                VER_INV => {
+                    if self.inv.unit() {
+                        self.phase = VER_W;
+                    }
+                }
+                VER_W => {
+                    // `w` itself, out of the Montgomery form, kept in `s`.
+                    self.s = mont_n(&self.inv.result, &ONE);
+                    self.phase = VER_U2;
+                }
+                VER_U2 => {
+                    self.u2 = fn_mul(&self.r, &self.s);
+                    self.phase = VER_U1;
+                }
+                VER_U1 => {
+                    self.z = fn_mul(&self.z, &self.s);
+                    self.phase = VER_LADDER1_START;
+                }
+                VER_LADDER1_START => {
+                    // `Q` waits in `p1` while `u1·G` is walked.
+                    self.p1[0] = self.m.reg(X1);
+                    self.p1[1] = self.m.reg(Y1);
+                    let u1 = self.z;
+                    self.m.start(&u1, &load_gx(), &load_gy());
+                    self.phase = VER_LADDER1;
+                }
+                VER_LADDER1 => {
+                    if self.m.step_unit() {
+                        self.phase = VER_LADDER2_START;
+                    }
+                }
+                VER_LADDER2_START => {
+                    let (qx, qy) = (self.p1[0], self.p1[1]);
+                    self.p1 = [self.m.reg(X0), self.m.reg(Y0), self.m.reg(Z0)];
+                    let u2 = self.u2;
+                    self.m.start(&u2, &qx, &qy);
+                    self.phase = VER_LADDER2;
+                }
+                VER_LADDER2 => {
+                    if self.m.step_unit() {
+                        self.phase = VER_SUM_START;
+                    }
+                }
+                VER_SUM_START => {
+                    let mut i = 0u8;
+                    while i < 3 {
+                        let v = self.m.reg(X0 + i);
+                        self.m.set(X1 + i, &v);
+                        self.m.set(X0 + i, &self.p1[usize::from(i)]);
+                        i += 1;
+                    }
+                    self.m.pc = SUM_FIRST_OP;
+                    self.phase = VER_SUM;
+                }
+                VER_SUM => {
+                    self.m.exec(Machine::op(self.m.pc));
+                    self.m.pc += 1;
+                    if self.m.pc >= SUM_END_OP {
+                        if u256_is_zero(&self.m.reg(Z1)) {
+                            return self.finish(false);
+                        }
+                        self.inv = Fermat::mod_p(&self.m.reg(Z1));
+                        self.phase = VER_INV_P;
+                    }
+                }
+                VER_INV_P => {
+                    if self.inv.unit() {
+                        self.phase = VER_AFFINE_Z;
+                    }
+                }
+                VER_AFFINE_Z => {
+                    let zi2 = fp_sqr(&self.inv.result);
+                    self.m.set(A_ZI2, &zi2);
+                    self.phase = VER_AFFINE_X;
+                }
+                VER_AFFINE_X => {
+                    let x = fp_mul(&self.m.reg(X1), &self.m.reg(A_ZI2));
+                    self.m.set(A_X, &x);
+                    self.phase = VER_OUT;
+                }
+                _ => {
+                    let ok = mod_n_reduce(&self.m.reg(A_X)) == self.r;
+                    return self.finish(ok);
+                }
+            }
+        }
+        VerifyStep::Pending
+    }
+
+    fn finish(&mut self, ok: bool) -> VerifyStep {
+        self.zeroise();
+        VerifyStep::Done(ok)
+    }
+
+    /// Stand idle, the state wiped.
+    pub fn zeroise(&mut self) {
+        self.m.zeroise();
+        self.inv.zeroise();
+        let mut i = 0;
+        while i < 3 {
+            zeroize_u256(&mut self.p1[i]);
+            i += 1;
+        }
+        zeroize_u256(&mut self.z);
+        zeroize_u256(&mut self.r);
+        zeroize_u256(&mut self.s);
+        zeroize_u256(&mut self.u2);
+        self.phase = VER_IDLE;
+    }
 }
 
 /// ECDSA sign over a message hash, in one call. The nonce is derived
@@ -1500,41 +2562,25 @@ pub fn ecdsa_verify(pub_key: &[u8], hash: &[u8], sig: &[u8]) -> bool {
         return false;
     }
 
-    let z = if hash.len() >= 32 {
-        u256_from_be(&hash[..32])
-    } else {
-        let mut buf = [0u8; 32];
-        // SAFETY: `hash.len() < 32` (else branch); right-pad into buf's
-        // trailing `hash.len()` bytes.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                hash.as_ptr(),
-                buf.as_mut_ptr().add(32 - hash.len()),
-                hash.len(),
-            );
-        }
-        u256_from_be(&buf)
-    };
-    let z = mod_n_reduce(&z);
-
+    let z = digest_scalar(hash);
     let s_inv = fn_inv(&s);
     let u1 = fn_mul(&z, &s_inv);
     let u2 = fn_mul(&r, &s_inv);
 
     // u1 * G + u2 * Q
-    let p1 = scalar_mul_base(&u1);
-    let p2 = scalar_mul(&u2, &qx, &qy);
-
-    // Add p1 + p2
-    let (p2x, p2y) = p2.to_affine();
-    let sum = p1.add_affine(&p2x, &p2y);
-
-    if sum.is_identity() {
+    let p1 = scalar_mul_ct(&u1, &load_gx(), &load_gy());
+    let mut sum = scalar_mul_ct(&u2, &qx, &qy);
+    let mut i = 0;
+    while i < 3 {
+        sum.regs[3 + i] = sum.regs[i];
+        sum.regs[i] = p1.regs[i];
+        i += 1;
+    }
+    sum.add();
+    // The sum is in R1.
+    if u256_is_zero(&sum.regs[5]) {
         return false;
     }
-    let (rx, _) = sum.to_affine();
-    let rx_mod_n = mod_n_reduce(&rx);
-
-    // Check r == rx mod n
-    rx_mod_n == r
+    let (rx, _) = affine(&sum.regs[3], &sum.regs[4], &sum.regs[5]);
+    mod_n_reduce(&rx) == r
 }

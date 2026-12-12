@@ -219,6 +219,16 @@ impl TrafficKeys {
         self.aead_kind = AeadKind::None;
     }
 
+    /// Traffic keys for `suite` from their derived key and IV.
+    pub fn from_parts(suite: CipherSuite, key: &[u8], iv: &[u8; 12]) -> Self {
+        let mut keys = Self::empty();
+        keys.key_len = suite.key_len();
+        keys.key[..keys.key_len].copy_from_slice(&key[..keys.key_len]);
+        keys.iv = *iv;
+        keys.expand_aead(suite);
+        keys
+    }
+
     /// Derive traffic keys from a traffic secret under the TLS 1.3 prefix.
     pub fn from_secret(suite: CipherSuite, secret: &[u8]) -> Self {
         Self::from_secret_for(suite, false, secret)
@@ -486,7 +496,14 @@ pub fn decrypt_record(
     if !ok {
         return None;
     }
+    opened_record(keys, data)
+}
 
+/// The rest of a TLS 1.3 record's open once its tag has verified and
+/// `data` (its text, tag excluded) is decrypted: the read sequence
+/// advanced, and the inner content type found behind the zero padding.
+/// On success, returns (plaintext_len, inner_content_type).
+pub fn opened_record(keys: &mut TrafficKeys, data: &mut [u8]) -> Option<(usize, u8)> {
     // MAC verified — now advance sequence counter. RFC 8446 §5.3:
     // refuse to decrypt past 2^64-1; signal to the caller (None ≡
     // bad MAC) so the session is torn down rather than reusing

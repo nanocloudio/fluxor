@@ -626,9 +626,24 @@ fn rp_run_domain_loop(module_count: usize) -> bool {
             if due {
                 // SAFETY: as above.
                 unsafe { NEXT_WORST_MS = now_ms.saturating_add(5000) };
+                // The window's longest call into a module, the unit a step
+                // deadline holds, and its longest step (a burst's calls
+                // together), each named with the deadline its guard was
+                // armed with, what the platform let it run past that, and
+                // the kernel's own time left out of it.
+                let peaks = scheduler::take_step_peaks(0);
                 crate::info!(
-                    "[sched] worst_us={} tick_us={} guard_stray={}",
-                    scheduler::domain_worst_step_us(0),
+                    "[sched] worst_us={} module={} deadline_us={} allowance_us={} excluded_us={} \
+                     step_us={} step_module={} calls={} step_deadline_us={} tick_us={} guard_stray={}",
+                    peaks.call.us,
+                    PeakModule(&peaks.call),
+                    peaks.call.deadline_us,
+                    peaks.call.allowance_us,
+                    peaks.call.excluded_us,
+                    peaks.step.us,
+                    PeakModule(&peaks.step),
+                    peaks.step.calls,
+                    peaks.step.deadline_us,
                     scheduler::tick_us(),
                     crate::platform::rp::step_guard::stray_count()
                 );
@@ -815,6 +830,20 @@ fn report_core1() {
         crate::error!(
             "[core1] kernel reached {entry} B under a module; its reserve is {reserve} B"
         );
+    }
+}
+
+/// A ranked step's module as `<slot>:<type>`, or `none` for a window that
+/// stepped nothing.
+struct PeakModule<'a>(&'a scheduler::StepPeak);
+
+impl core::fmt::Display for PeakModule<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if !self.0.seen() {
+            return f.write_str("none");
+        }
+        let idx = usize::from(self.0.module);
+        write!(f, "{idx}:{}", scheduler::module_type_name(idx))
     }
 }
 

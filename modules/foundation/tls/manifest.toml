@@ -173,7 +173,8 @@ omit_capabilities = ["transport.anchor.stream.secure"]
 # The count is the module scope's.
 [variant.capacities]
 heap_per_param = { params = [
-    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 36198, aarch64 = 67902 } },
+    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 38030, aarch64 = 69766 } },
+    { tag = 20, default = 0, bytes_each = 3496 },
 ] }
 
 # The ip-facing input. `retains_send`: tls keeps every record it sends on a
@@ -300,15 +301,18 @@ content_type = "OctetStream"
 # with its pre-computed ephemeral key and its cleartext-passthrough entry
 # (`SESSION_HEAP_BYTES`); `anchors` (tag 31) an anchor slot with its length
 # and, where credentials rotate (aarch64), its staging slot
-# (`ANCHOR_HEAP_BYTES`). Each figure is held to the types in mod.rs at compile
-# time, per target, and to this file by the harness (`tls_capacities`). A
+# (`ANCHOR_HEAP_BYTES`); `trust_issuer` (tag 20, 0 or 1) the issuer-path
+# check of a renewed chain (`ISSUER_CHECK_HEAP_BYTES`). Each figure is held
+# to the types in mod.rs at compile time, per target, and to this file by
+# the harness (`tls_capacities`). A
 # graph that seats more sessions or holds more anchors sets the parameter
 # and pays for it; an instance whose heap cannot hold its tables refuses to
 # construct.
 [capacities]
 heap_per_param = { base = 256, params = [
-    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 37806, aarch64 = 69622 } },
+    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 39654, aarch64 = 71502 } },
     { tag = 31, default = { default = 2, aarch64 = 8 }, bytes_each = { default = 2050, aarch64 = 4098 } },
+    { tag = 20, default = 0, bytes_each = 3496 },
 ] }
 # The continuity surface, only when a graph wires it: its frame scratch and
 # inbox, the checkpoint record under construction, the redeliveries of an
@@ -319,7 +323,7 @@ heap_per_param = { base = 256, params = [
 # chain frame (`ID_INBOX_HEAP_BYTES`), exists only where a graph wires the
 # chain in.
 heap_when_wired = [
-    { port = "cont_in", bytes = { default = 26864, aarch64 = 629168 }, params = [{ tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 8324, aarch64 = 8236 } }] },
+    { port = "cont_in", bytes = { default = 26864, aarch64 = 629168 }, params = [{ tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 8324, aarch64 = 8236, thumbv8m = 8896, thumbv6m = 8896 } }] },
     { port = "identity_cert", bytes = 3075 },
 ]
 

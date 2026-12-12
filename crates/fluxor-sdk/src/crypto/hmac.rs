@@ -316,3 +316,126 @@ pub fn derive_secret_prefixed(
 ) {
     hkdf_expand_label_prefixed(alg, prefix, secret, label, transcript_hash, out);
 }
+
+/// What the steps of a TLS 1.3 key schedule cost, in instructions of the
+/// module build (opt-level 2, one codegen unit, ROPI) on the RP2350's
+/// Cortex-M33 or, on Armv6-M, the RP2040's Cortex-M0+: an upper bound on
+/// what each executes as measured under QEMU `-icount`, within 10% of it.
+/// A caller that paces its work (`crate::crypto::pace`) spends these.
+pub mod hkdf_cost {
+    #[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
+    mod figures {
+        /// One HKDF-Extract, or one HKDF-Expand-Label of one output block,
+        /// under SHA-256 with a key of at most 32 bytes and an input of at
+        /// most [`super::super::HKDF_OP_MAX_INPUT`] bytes.
+        pub const HKDF_OP: u32 = 20_000;
+        /// One 64-byte block of a SHA-256 `update`; a `finalize` runs
+        /// within two.
+        pub const SHA256_BLOCK: u32 = 3_200;
+    }
+    #[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
+    mod figures {
+        pub const HKDF_OP: u32 = 38_500;
+        pub const SHA256_BLOCK: u32 = 6_900;
+    }
+    pub use figures::*;
+    /// One 128-byte block of a SHA-384 `update`: the SHA-512 compression,
+    /// measured as [`crate::crypto::ed25519::ed25519_cost::HASH_BLOCK`].
+    pub const SHA384_BLOCK: u32 = crate::crypto::ed25519::ed25519_cost::HASH_BLOCK;
+}
+
+/// The bytes a [`DigestJob`] hashes a unit.
+pub const DIGEST_CHUNK: usize = 256;
+
+/// A digest of a message hashed [`DIGEST_CHUNK`] bytes a unit, each unit
+/// spent through a meter at its blocks' figure (`hkdf_cost`), the last with
+/// the `finalize`. Every call is given the same message.
+pub enum DigestJob {
+    Idle,
+    Sha256(Sha256, u32),
+    Sha384(Sha384, u32),
+    /// The digest, its first `digest_len` bytes.
+    Done([u8; MAX_HASH_LEN]),
+}
+
+impl DigestJob {
+    /// Begin a digest under `alg`.
+    pub fn begin(&mut self, alg: HashAlg) {
+        *self = match alg {
+            HashAlg::Sha256 => DigestJob::Sha256(Sha256::new(), 0),
+            HashAlg::Sha384 => DigestJob::Sha384(Sha384::new(), 0),
+        };
+    }
+
+    pub const fn is_idle(&self) -> bool {
+        matches!(self, DigestJob::Idle)
+    }
+
+    /// Hash `message` while `meter` holds a unit; the digest once all of
+    /// it is hashed, `None` while some remains.
+    pub fn advance(
+        &mut self,
+        message: &[u8],
+        meter: &mut crate::crypto::pace::Meter,
+    ) -> Option<[u8; MAX_HASH_LEN]> {
+        self.advance_by(message, meter, DIGEST_CHUNK)
+    }
+
+    /// [`advance`](Self::advance) hashing at most `chunk` bytes a unit
+    /// (at least one), for a caller whose meter holds less than a
+    /// [`DIGEST_CHUNK`] unit: a unit of `n` bytes is charged
+    /// `n / block + 1` blocks, and the last `n / block + 2`.
+    pub fn advance_by(
+        &mut self,
+        message: &[u8],
+        meter: &mut crate::crypto::pace::Meter,
+        chunk: usize,
+    ) -> Option<[u8; MAX_HASH_LEN]> {
+        let chunk = if chunk == 0 { 1 } else { chunk };
+        loop {
+            let (at, block, block_cost) = match self {
+                DigestJob::Idle => return None,
+                DigestJob::Done(d) => return Some(*d),
+                DigestJob::Sha256(_, at) => (*at as usize, 64, hkdf_cost::SHA256_BLOCK),
+                DigestJob::Sha384(_, at) => (*at as usize, 128, hkdf_cost::SHA384_BLOCK),
+            };
+            let n = message.len().saturating_sub(at).min(chunk);
+            let last = at + n >= message.len();
+            let blocks = (n / block) as u32 + if last { 2 } else { 1 };
+            if !meter.take(blocks * block_cost) {
+                return None;
+            }
+            let chunk = message.get(at..at + n).unwrap_or(&[]);
+            let mut out = [0u8; MAX_HASH_LEN];
+            match self {
+                DigestJob::Sha256(h, done) => {
+                    h.update(chunk);
+                    *done = (at + n) as u32;
+                    if last {
+                        let mut d = [0u8; 32];
+                        core::mem::take(h).finalize_into(&mut d);
+                        out[..32].copy_from_slice(&d);
+                    }
+                }
+                DigestJob::Sha384(h, done) => {
+                    h.update(chunk);
+                    *done = (at + n) as u32;
+                    if last {
+                        let mut d = [0u8; 48];
+                        core::mem::take(h).finalize_into(&mut d);
+                        out.copy_from_slice(&d);
+                    }
+                }
+                _ => {}
+            }
+            if last {
+                *self = DigestJob::Done(out);
+            }
+        }
+    }
+}
+
+/// The longest input (HKDF-Extract's key material, or an HkdfLabel) an
+/// operation priced at [`hkdf_cost::HKDF_OP`] takes: a TLS 1.3 label of 12
+/// bytes under its 6-byte prefix and a 48-byte context.
+pub const HKDF_OP_MAX_INPUT: usize = 2 + 1 + 6 + 12 + 1 + 48;

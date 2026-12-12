@@ -14,12 +14,20 @@ use abi::contracts::key_vault as kv;
 const USAGE: u32 = kv::usage::SIGN | kv::usage::EXPORT_PUBLIC | kv::usage::PERSIST;
 const MAX_LABEL: usize = 64;
 const REPORT_MS: u64 = 5000;
+/// The bytes signed: a P-256 digest, an Ed25519 message.
+const SIGNED: [u8; 32] = [0x5a; 32];
 
 #[repr(C)]
 struct State {
     syscalls: *const SyscallTable,
     label: [u8; MAX_LABEL],
     label_len: u8,
+    suite: u16,
+    signs: u8,
+    signed: u8,
+    handle: i32,
+    opened: u8,
+    sign_calls: u32,
     done: u8,
     custody: u8,
     persisted: u8,
@@ -41,6 +49,12 @@ mod params_def {
                 while i < len { *s.label.as_mut_ptr().add(i) = *d.add(i); i += 1; }
                 s.label_len = len as u8;
             };
+
+        2, suite, u16, 2
+            => |s, d, len| { s.suite = p_u16(d, len, 0, 2); };
+
+        3, signs, u8, 0
+            => |s, d, len| { s.signs = p_u8(d, len, 0, 0); };
     }
 }
 
@@ -133,6 +147,14 @@ unsafe fn report(s: &State) {
     n = put_dec(p, n, u64::from(s.custody));
     n = put(p, n, b" persisted=");
     n = put_dec(p, n, u64::from(s.persisted));
+    if s.signs != 0 {
+        n = put(p, n, b" suite=");
+        n = put_dec(p, n, u64::from(s.suite));
+        n = put(p, n, b" signed=");
+        n = put_dec(p, n, u64::from(s.signed));
+        n = put(p, n, b" calls=");
+        n = put_dec(p, n, u64::from(s.sign_calls));
+    }
     dev_log(sys, 3, p, n);
 }
 
@@ -152,11 +174,15 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         }
         return StepReturn::Continue;
     }
+    if s.opened != 0 {
+        sign_step(s);
+        return StepReturn::Continue;
+    }
     let ll = s.label_len as usize;
     let mut arg = [0u8; kv::open::MAX_ARG];
-    let mut pub_out = [0u8; 64];
+    let mut pub_out = [0u8; 128];
     let req = kv::open::Request {
-        suite: kv::suite::ED25519,
+        suite: s.suite,
         usage: USAGE,
         flags: 0,
         label: &s.label[..ll],
@@ -179,9 +205,9 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         s.waits = s.waits.wrapping_add(1);
         return StepReturn::Continue;
     }
-    s.done = 1;
-    s.last_report_ms = dev_millis(sys);
     if h < 0 {
+        s.done = 1;
+        s.last_report_ms = dev_millis(sys);
         s.rc = h;
         report(s);
         return StepReturn::Continue;
@@ -206,8 +232,56 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             s.persisted = described.persisted;
         }
     }
-    report(s);
+    if s.signs == 0 {
+        s.done = 1;
+        s.last_report_ms = dev_millis(sys);
+        report(s);
+    } else {
+        s.handle = h;
+        s.opened = 1;
+    }
     StepReturn::Continue
+}
+
+/// One `SIGN` call on the opened key, asked again while the vault answers
+/// RETRY; `signs` signatures, then the report.
+unsafe fn sign_step(s: &mut State) {
+    let sys = &*s.syscalls;
+    let mode = if s.suite == kv::suite::P256 {
+        kv::sign_mode::DIGEST
+    } else {
+        kv::sign_mode::RAW
+    };
+    let mut arg = kv::sign::encode(mode, SIGNED.len() as u32);
+    let mut data = [0u8; 128];
+    let mut i = 0usize;
+    while i < SIGNED.len() {
+        data[i] = SIGNED[i];
+        i += 1;
+    }
+    s.sign_calls = s.sign_calls.wrapping_add(1);
+    let rc = (sys.provider_call)(
+        s.handle,
+        kv::SIGN,
+        arg.as_mut_ptr(),
+        arg.len(),
+        data.as_mut_ptr(),
+        data.len(),
+    );
+    if rc == answer::RETRY {
+        return;
+    }
+    if rc < 0 {
+        s.rc = rc;
+    } else {
+        s.signed = s.signed.wrapping_add(1);
+        if s.signed < s.signs {
+            return;
+        }
+    }
+    s.done = 1;
+    s.last_report_ms = dev_millis(sys);
+    report(s);
 }
 
 fluxor_rt::wasm_entry!();

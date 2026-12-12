@@ -30,23 +30,32 @@
 //   writes the length it needs there. Nothing is consumed or minted by a
 //   call answered `SHORT_BUFFER`.
 //
-// ## Resumable `SIGN`
+// ## Resumable ops
 //
-// A suite whose signature is not cheap to compute inside one caller step
-// (P-256, RSA, ML-DSA: [`describe_suite::flags::RESUMABLE_SIGN`]) signs as
-// a job the vault keeps against the key:
+// A vault that bounds its calls (a microcontroller's, whose step deadline
+// leaves a provider call a fixed share) runs every op whose answer needs a
+// curve operation in pieces: `SIGN` (P-256, Ed25519, RSA, ML-DSA:
+// [`describe_suite::flags::RESUMABLE_SIGN`]), `ECDH`, `GENERATE`, `PUBLIC`,
+// `ATTEST_COMPOSITION`, `ATTEST_KEY`, `KEY_WRAP`, `KEY_UNWRAP` and the share
+// ops. Such an op is a job the vault keeps:
 //
-// 1. The call that starts the job answers `RETRY`, always.
+// 1. The call that starts the job answers `RETRY`.
 // 2. The caller repeats the IDENTICAL call — same handle, same `arg`, same
 //    input bytes at the head of `data` — once per step. Each answers
-//    `RETRY` until the last, which writes the signature over `data` and
-//    returns its length.
-// 3. A different `SIGN` on a key whose job is under way answers `BUSY` and
-//    starts nothing; the caller asks again later. A job not advanced for
-//    [`sign::JOB_IDLE_MS`] is abandoned, and the next call on the key
+//    `RETRY` until the last, which answers as the op does whole.
+// 3. A different `SIGN` on a key whose signature is under way, or another
+//    caller's op while the vault's one other job is under way, answers
+//    `BUSY` and starts nothing; the caller asks again later. A job not
+//    advanced for [`sign::JOB_IDLE_MS`] is abandoned, and the next call
 //    replaces it.
-// 4. `BUSY` also answers a call that finds every job the vault can hold
-//    already under way.
+// 4. `BUSY` also answers a `SIGN` that finds every signature the vault can
+//    hold already under way.
+// 5. `TIMED_OUT` answers a call whose share of the step it is made in
+//    cannot hold the job's dearest piece of work (a step deadline shorter
+//    than the vault's target allows); nothing is started or advanced.
+//
+// An op that changes the vault (mints a handle, consumes a share) does so
+// only on the call that answers it.
 //
 // A backend that signs whole (a token) never answers `RETRY`; a caller
 // handles it anyway. Backend facts — which suites exist, how big each
@@ -78,7 +87,8 @@ pub use super::super::registry::key_vault::STORE;
 /// [`usage::AGREE`]). arg inout [`ecdh`]; `data` inout: the peer's public
 /// key in its first `len` bytes, the shared secret written over `data` from
 /// byte 0. Returns the secret's length (32 for P-256), `SHORT_BUFFER` with the
-/// requirement in `len`.
+/// requirement in `len`; `RETRY` / `BUSY` / `TIMED_OUT` under the resumable
+/// rule (module header), as every op that needs a curve operation does.
 ///
 /// A signing key used for key agreement is a cross-purpose reuse, and the
 /// place to stop it is the mask rather than the caller's discipline.
@@ -87,8 +97,8 @@ pub use super::super::registry::key_vault::ECDH;
 /// Sign with the key. handle = the key (must permit [`usage::SIGN`]). arg
 /// inout [`sign`]; `data` inout: the input in its first `len` bytes, the
 /// signature written over `data` from byte 0. Returns the signature's
-/// length; `SHORT_BUFFER` with the requirement in `len`; `RETRY` / `BUSY` under
-/// the resumable rule (module header).
+/// length; `SHORT_BUFFER` with the requirement in `len`; `RETRY` / `BUSY` /
+/// `TIMED_OUT` under the resumable rule (module header).
 ///
 /// `mode` is on the wire rather than inferred from the suite — see
 /// [`sign_mode`]. Inferring it means a caller that hands a P-256 key a
@@ -101,9 +111,10 @@ pub use super::super::registry::key_vault::ECDH;
 ///   (verify, don't byte-compare). The 64-byte low-s `r‖s` output is
 ///   exactly the JWS ES256 segment. Resumable.
 /// - Ed25519: `RAW` over the full message (RFC 8032 is not prehashed).
-///   Output is the 64-byte `R‖S`.
+///   Output is the 64-byte `R‖S`. Resumable.
 /// - HMAC-SHA256: `RAW` over the full message; the 32-byte output is the
-///   RFC 2104 tag.
+///   RFC 2104 tag. Answered whole, or `TIMED_OUT` when the message is too
+///   long for the step the call is made in.
 /// - ML-DSA: `RAW` over the full message. The pure FIPS 204 variant is not
 ///   prehashed — HashML-DSA is a different algorithm — and `PREHASH` is
 ///   refused rather than answered with it. The signature is 2420 / 3309 /

@@ -7,6 +7,20 @@
 // vs `s.sessions[idx].endpoint.driver`) plus any transport-specific
 // extras (TLS ALPN, mTLS, ChangeCipherSpec).
 
+/// The Finished key under the secret of the side that sends the Finished
+/// (`server_sent`): the one `finished_step` derived and holds in the
+/// driver, or derived now.
+fn finished_key_of(driver: &HandshakeDriver, ks: &KeySchedule, server_sent: bool) -> [u8; 48] {
+    if driver.finished_key_ready {
+        return driver.finished_key;
+    }
+    ks.compute_finished(if server_sent {
+        &ks.server_hs_secret
+    } else {
+        &ks.client_hs_secret
+    })
+}
+
 /// Build + queue Finished, save the transcript hash for app-key
 /// derivation, and transition to RecvClientFinished (server) or
 /// ClientDeriveAppKeys (client). Server-side mTLS callers may
@@ -28,12 +42,7 @@ unsafe fn pump_send_finished_core(driver: &mut HandshakeDriver) -> bool {
             return true;
         }
     };
-    let base_key = if driver.is_server {
-        &ks.server_hs_secret
-    } else {
-        &ks.client_hs_secret
-    };
-    let finished_key = ks.compute_finished(base_key);
+    let finished_key = finished_key_of(driver, ks, driver.is_server);
     let verify_data = ks.finished_verify_data(&finished_key[..hl], &transcript_hash[..hl]);
     let msg_len = build_finished(&verify_data[..hl], hl, &mut driver.scratch);
     if let Some(ref mut t) = driver.transcript {
@@ -53,60 +62,86 @@ unsafe fn pump_send_finished_core(driver: &mut HandshakeDriver) -> bool {
     true
 }
 
-/// Derive the application traffic secrets from the saved
-/// transcript-hash-at-server-Finished, build TrafficKeys for both
-/// directions, and transition to Complete. Returns the
-/// `(write_keys, read_keys)` pair so per-transport callers can
-/// install them onto their own session shape; returns None if the
-/// key_schedule is missing.
-#[inline(never)]
-unsafe fn pump_derive_app_keys_core(
-    driver: &mut HandshakeDriver,
-) -> Option<(TrafficKeys, TrafficKeys)> {
-    let hl = driver.suite.hash_len();
-    let transcript_hash = driver.server_finished_hash;
-    let suite = driver.suite;
-    let is_server = driver.is_server;
-    let dtls = driver.dtls;
-    let pair = if let Some(ref mut ks) = driver.key_schedule {
-        ks.derive_app_secrets(&transcript_hash[..hl]);
-        if is_server {
-            (
-                TrafficKeys::from_secret_for(suite, dtls, &ks.server_app_secret[..hl]),
-                TrafficKeys::from_secret_for(suite, dtls, &ks.client_app_secret[..hl]),
-            )
-        } else {
-            (
-                TrafficKeys::from_secret_for(suite, dtls, &ks.client_app_secret[..hl]),
-                TrafficKeys::from_secret_for(suite, dtls, &ks.server_app_secret[..hl]),
-            )
-        }
-    } else {
-        return None;
-    };
-    driver.hs_state = HandshakeState::Complete;
-    Some(pair)
+/// What one call of `pump_derive_app_keys_core` reached.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the keys are moved straight into the session; module code cannot box"
+)]
+enum AppKeys {
+    /// Operations of the derivation remain for a later call.
+    Pending,
+    /// The `(write_keys, read_keys)` pair; the driver is `Complete`.
+    Done(TrafficKeys, TrafficKeys),
+    /// The driver holds no key schedule; it is `Complete`.
+    Missing,
 }
 
-/// Step the ECDH ladder, finalise the shared secret on completion,
-/// derive handshake secrets via the key schedule, and produce the
-/// `(write_keys, read_keys)` pair. Returns `None` when the ECDH
-/// ladder is still running (state unchanged) or on error
-/// (`driver.hs_state = Error`); on Some, transitions to
+/// Derive the application traffic secrets from the saved
+/// transcript-hash-at-server-Finished and build TrafficKeys for both
+/// directions, one HKDF operation a unit while `meter` holds one, then
+/// transition to Complete. The pair is handed back so per-transport
+/// callers can install it onto their own session shape.
+#[inline(never)]
+unsafe fn pump_derive_app_keys_core(driver: &mut HandshakeDriver, meter: &mut Meter) -> AppKeys {
+    let hl = driver.suite.hash_len();
+    let transcript_hash = driver.server_finished_hash;
+    let is_server = driver.is_server;
+    let Some(ks) = driver.key_schedule.as_mut() else {
+        driver.hs_state = HandshakeState::Complete;
+        return AppKeys::Missing;
+    };
+    match ks.advance_app(&transcript_hash[..hl], is_server, meter) {
+        None => AppKeys::Pending,
+        Some((write, read)) => {
+            driver.hs_state = HandshakeState::Complete;
+            AppKeys::Done(write, read)
+        }
+    }
+}
+
+/// Step the key agreement, derive handshake secrets via the key schedule
+/// once it completes, and produce the `(write_keys, read_keys)` pair.
+/// Returns `None` while the agreement or the derivation is still running,
+/// or on error (`driver.hs_state = Error`); on Some, transitions to
 /// SendEncryptedExtensions (server) or RecvEncryptedExtensions
-/// (client). `bits_per_step` controls the ladder's per-step yield
-/// granularity (0 = run to completion in one call).
+/// (client). A P-256 agreement runs its units, and the derivation its
+/// HKDF operations, while `meter` allows; the X25519 ladder walks
+/// `bits_per_step` bits a call (0 = run to completion in one call).
 #[inline(never)]
 unsafe fn pump_derive_handshake_keys_core(
     driver: &mut HandshakeDriver,
     bits_per_step: u8,
+    meter: &mut Meter,
 ) -> Option<(TrafficKeys, TrafficKeys)> {
-    let shared = if driver.group == GROUP_X25519 {
+    if driver.key_schedule.is_none() && !pump_agree_and_stage(driver, bits_per_step, meter) {
+        return None;
+    }
+    let is_server = driver.is_server;
+    let ks = driver.key_schedule.as_mut()?;
+    let pair = ks.advance_handshake(is_server, meter)?;
+    driver.hs_state = if is_server {
+        HandshakeState::SendEncryptedExtensions
+    } else {
+        HandshakeState::RecvEncryptedExtensions
+    };
+    Some(pair)
+}
+
+/// Step the key agreement; once it completes, hold its secret and the
+/// transcript hash through ServerHello in a fresh key schedule for the
+/// staged derivation. False while the agreement runs or on error.
+#[inline(never)]
+unsafe fn pump_agree_and_stage(
+    driver: &mut HandshakeDriver,
+    bits_per_step: u8,
+    meter: &mut Meter,
+) -> bool {
+    let mut shared = if driver.group == GROUP_X25519 {
         // The agreement ladder, `bits_per_step` bits per call, like the
         // P-256 ladder below.
         if driver.peer_key_share_len as usize != X25519_SHARE_LEN {
             driver.hs_state = HandshakeState::Error;
-            return None;
+            return false;
         }
         if !driver.x25519_state.is_initialised() {
             let mut peer_u = [0u8; X25519_SHARE_LEN];
@@ -116,10 +151,10 @@ unsafe fn pump_derive_handshake_keys_core(
                 X25519_SHARE_LEN,
             );
             driver.x25519_state = X25519State::new(&driver.x25519_private, &peer_u, bits_per_step);
-            return None;
+            return false;
         }
         if !driver.x25519_state.step() {
-            return None;
+            return false;
         }
         let shared = driver.x25519_state.shared_secret();
         driver.x25519_state.zeroise();
@@ -131,69 +166,38 @@ unsafe fn pump_derive_handshake_keys_core(
                 // secret carries none of our contribution. Treating it
                 // as a key would hand the session to whoever sent it.
                 driver.hs_state = HandshakeState::Error;
-                return None;
+                return false;
             }
         }
     } else {
-        if !driver.ecdh_state.is_initialised() {
-            let new = match ecdh_shared_secret_init(
-                &driver.ecdh_private,
-                &driver.peer_key_share[..driver.peer_key_share_len as usize],
-                bits_per_step,
-            ) {
-                Some(v) => v,
-                None => {
-                    driver.hs_state = HandshakeState::Error;
-                    return None;
-                }
-            };
-            driver.ecdh_state = new;
-            return None;
+        // The P-256 agreement, metered; the job wipes itself as it ends.
+        if !driver.ecdh_state.is_active() {
+            let peer = &driver.peer_key_share[..driver.peer_key_share_len as usize];
+            driver.ecdh_state.begin(&driver.ecdh_private, peer);
         }
-        if !driver.ecdh_state.complete() {
-            driver.ecdh_state.step();
-            return None;
-        }
-        match ecdh_shared_secret_finalise(&driver.ecdh_state) {
-            Some(v) => v,
-            None => {
+        match driver.ecdh_state.advance(meter) {
+            EcdhStep::Pending => return false,
+            EcdhStep::Done(v) => v,
+            EcdhStep::Invalid => {
                 driver.hs_state = HandshakeState::Error;
-                return None;
+                return false;
             }
         }
     };
-    driver.ecdh_state.zeroise_scalar();
     let transcript_hash = match &driver.transcript {
         Some(t) => t.current_hash(),
         None => {
+            zeroize(&mut shared);
             driver.hs_state = HandshakeState::Error;
-            return None;
+            return false;
         }
     };
     let hl = driver.suite.hash_len();
-    let suite = driver.suite;
-    let is_server = driver.is_server;
-    let dtls = driver.dtls;
-    let mut ks = KeySchedule::for_protocol(suite, dtls);
-    ks.derive_handshake_secrets(&shared, &transcript_hash[..hl]);
-    let pair = if is_server {
-        (
-            TrafficKeys::from_secret_for(suite, dtls, &ks.server_hs_secret[..hl]),
-            TrafficKeys::from_secret_for(suite, dtls, &ks.client_hs_secret[..hl]),
-        )
-    } else {
-        (
-            TrafficKeys::from_secret_for(suite, dtls, &ks.client_hs_secret[..hl]),
-            TrafficKeys::from_secret_for(suite, dtls, &ks.server_hs_secret[..hl]),
-        )
-    };
+    let mut ks = KeySchedule::unseeded(driver.suite, driver.dtls);
+    ks.stage_handshake_inputs(&shared, &transcript_hash[..hl]);
+    zeroize(&mut shared);
     driver.key_schedule = Some(ks);
-    driver.hs_state = if is_server {
-        HandshakeState::SendEncryptedExtensions
-    } else {
-        HandshakeState::RecvEncryptedExtensions
-    };
-    Some(pair)
+    true
 }
 
 /// Client side: read ServerHello, validate version + cipher suite,
@@ -358,7 +362,7 @@ unsafe fn pump_recv_server_finished_core(driver: &mut HandshakeDriver) -> bool {
             return true;
         }
     };
-    let finished_key = ks.compute_finished(&ks.server_hs_secret);
+    let finished_key = finished_key_of(driver, ks, true);
     let expected = ks.finished_verify_data(&finished_key[..hl], &transcript_hash[..hl]);
     let mut diff = 0u8;
     let mut i = 0;
@@ -409,7 +413,7 @@ unsafe fn pump_send_client_finished_core(driver: &mut HandshakeDriver) -> bool {
             return true;
         }
     };
-    let finished_key = ks.compute_finished(&ks.client_hs_secret);
+    let finished_key = finished_key_of(driver, ks, false);
     let verify_data = ks.finished_verify_data(&finished_key[..hl], &transcript_hash[..hl]);
     let msg_len = build_finished(&verify_data[..hl], hl, &mut driver.scratch);
     if let Some(ref mut t) = driver.transcript {
@@ -454,7 +458,7 @@ unsafe fn pump_recv_client_finished_core(driver: &mut HandshakeDriver) -> bool {
             return true;
         }
     };
-    let finished_key = ks.compute_finished(&ks.client_hs_secret);
+    let finished_key = finished_key_of(driver, ks, false);
     let expected = ks.finished_verify_data(&finished_key[..hl], &transcript_hash[..hl]);
     // Exact suite hash length or nothing — see `parse_finished`.
     let fin = match parse_finished(&data[4..len], hl) {
@@ -478,27 +482,6 @@ unsafe fn pump_recv_client_finished_core(driver: &mut HandshakeDriver) -> bool {
         t.update(&data[..len]);
     }
     driver.hs_state = HandshakeState::DeriveAppKeys;
-    true
-}
-
-/// Build + queue Certificate, update transcript, and transition to
-/// SendCertificateVerify.
-#[inline(never)]
-unsafe fn pump_send_certificate_core(driver: &mut HandshakeDriver, cert: &[u8]) -> bool {
-    let msg_len = build_certificate(cert, &mut driver.scratch);
-    if msg_len == 0 {
-        // The chain does not fit a handshake message; there is no
-        // shorter one to send in its place.
-        driver.hs_state = HandshakeState::Error;
-        return false;
-    }
-    if let Some(ref mut t) = driver.transcript {
-        t.update(&driver.scratch[..msg_len]);
-    }
-    if !driver.write_scratch_message(msg_len) {
-        return false;
-    }
-    driver.hs_state = HandshakeState::SendCertificateVerify;
     true
 }
 

@@ -307,8 +307,9 @@ impl Token {
     }
 }
 
-/// [`SIGN_DOMAIN`] followed by a token's `body`.
-fn signed_message(body: &[u8]) -> [u8; SIGNED_LEN] {
+/// The bytes a token's signature covers: [`SIGN_DOMAIN`] then `body`, the
+/// token's first [`BODY_LEN`] bytes.
+pub fn signed_message(body: &[u8]) -> [u8; SIGNED_LEN] {
     let mut m = [0u8; SIGNED_LEN];
     m[..SIGN_DOMAIN.len()].copy_from_slice(&SIGN_DOMAIN);
     m[SIGN_DOMAIN.len()..].copy_from_slice(body);
@@ -578,6 +579,14 @@ impl<'a> ChainCheck<'a> {
                 root: root as u8,
             },
         })
+    }
+
+    /// What the chain grants once every link's signature verifies: for a
+    /// verifier that checks the signatures itself, over steps, with
+    /// [`Chain::signer`], [`Chain::token_bytes`] and [`signed_message`],
+    /// leaf first, as [`step`](Self::step) does.
+    pub fn grant(&self) -> Grant {
+        self.grant
     }
 
     /// Verify the next link's signature.

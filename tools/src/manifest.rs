@@ -6020,6 +6020,11 @@ pub const HEAP_CAP_KEY: &str = "heap_cap";
 /// The smallest heap the kernel can make: one block header and one minimum
 /// allocation (`kernel::mem::heap`).
 pub const MIN_HEAP_CAP_BYTES: u64 = 24;
+/// The `[capacities]` key of a module provider's shortest caller deadline:
+/// the least step deadline, in microseconds, under which a call to it (or
+/// one of its own steps) can still do its dearest unit of paced work. 0, or
+/// absent, sets none. Per module ABI: only a core that paces has one.
+pub const MIN_CALLER_DEADLINE_KEY: &str = "min_caller_deadline_us";
 
 /// What one `[capacities]` table resolves to: its plain capacities and the
 /// rules it states (`demand_from_params` and `heap_per_demand` at module

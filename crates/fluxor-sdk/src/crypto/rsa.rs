@@ -11,8 +11,10 @@
 // multiplier through the CIOS Montgomery product), and the modulus
 // preparation, the exponentiations and the CRT recombination are all
 // expressed in those units, so a caller with a step budget hands the job
-// as many units as fit and comes back next step. Nothing here decides how
-// much work a step may do; that is the caller's tick, not this file's.
+// as many units as fit and comes back next step. The private operation
+// prices every unit in instructions (`rsa_cost`) and spends them through
+// the caller's `pace::Meter`; how much a call may spend is the caller's,
+// not this file's.
 //
 // # Limbs
 //
@@ -55,7 +57,8 @@
 // Not claimed: that the emitted machine code is constant-time. These are
 // source-level properties.
 
-use crate::crypto::sha256::sha256;
+use crate::crypto::pace::Meter;
+use crate::crypto::sha256::{sha256, Sha256};
 use crate::crypto::sha384::sha384;
 
 #[cfg(target_pointer_width = "64")]
@@ -363,7 +366,40 @@ impl RsaMul {
         if self.row < len {
             return (used, false);
         }
-        // t < 2n: one masked subtraction, the carry limb included.
+        self.finish(n, len, out);
+        (used, true)
+    }
+
+    /// Run rows of `a * b` mod `m` while `meter` admits them, a
+    /// [`rsa_cost::row`] each, then the final subtraction into `out` as a
+    /// [`rsa_cost::finish`]. True once `out` holds the product; the caller
+    /// then `start`s the next one.
+    pub fn advance(
+        &mut self,
+        m: &RsaModulus,
+        a: &[RsaLimb],
+        b: &[RsaLimb],
+        out: &mut [RsaLimb],
+        meter: &mut Meter,
+    ) -> bool {
+        let len = m.len;
+        while self.row < len {
+            if !meter.take(rsa_cost::row(len)) {
+                return false;
+            }
+            rsa_cios_row(&mut self.t, a, b[self.row], &m.n, m.n0, len);
+            self.row += 1;
+        }
+        if !meter.take(rsa_cost::finish(len)) {
+            return false;
+        }
+        self.finish(&m.n, len, out);
+        true
+    }
+
+    /// `out = t mod n` for `t < 2n`: one masked subtraction, the carry limb
+    /// included.
+    fn finish(&self, n: &[RsaLimb], len: usize, out: &mut [RsaLimb]) {
         let mut d = [0 as RsaLimb; RSA_LIMBS_MAX];
         let borrow = rsa_sub(&mut d[..len], &self.t[..len], &n[..len], len);
         let keep = rsa_mask(self.t[len]) | !rsa_mask(borrow);
@@ -373,7 +409,6 @@ impl RsaMul {
             i += 1;
         }
         rsa_select(out, &d[..len], keep, len);
-        (used, true)
     }
 }
 
@@ -639,7 +674,9 @@ pub const RSA_VERIFY_DONE: u8 = 4;
 /// `s^e mod n` as a stepped job. The exponent is public and walked from
 /// its top set bit: the accumulator starts as the base, so the schedule is
 /// one product to enter Montgomery form, one square per remaining bit, one
-/// product per set bit, and one to leave Montgomery form.
+/// product per set bit, and one to leave Montgomery form. Before them the
+/// modulus is named for the cache, a SHA-256 block a unit, and `R²` is
+/// adopted or prepared.
 pub struct RsaVerifyJob {
     pub modulus: RsaModulus,
     pub e: u32,
@@ -654,11 +691,17 @@ pub struct RsaVerifyJob {
     pub one: [RsaLimb; RSA_LIMBS_MAX],
     pub mul: RsaMul,
     pub em: [u8; RSA_BYTES_MAX],
-    /// Moduli prepared by earlier jobs on this value; `start` adopts a
-    /// remembered `r2` and `step` remembers a freshly prepared one.
+    /// Moduli prepared by earlier jobs on this value; once the modulus is
+    /// named `step` adopts a remembered `r2`, and remembers a freshly
+    /// prepared one.
     pub cache: RsaModulusCache,
     /// SHA-256 of the modulus being prepared, for `cache` once it is.
     pub modulus_key: [u8; 32],
+    /// The naming in progress: the hash and the modulus bytes it has
+    /// taken; `naming` is set until the name is taken and the cache asked.
+    pub name: Sha256,
+    pub name_at: usize,
+    pub naming: bool,
 }
 
 impl RsaVerifyJob {
@@ -677,6 +720,9 @@ impl RsaVerifyJob {
             em: [0; RSA_BYTES_MAX],
             cache: RsaModulusCache::empty(),
             modulus_key: [0; 32],
+            name: Sha256::new(),
+            name_at: 0,
+            naming: false,
         }
     }
 
@@ -691,8 +737,9 @@ impl RsaVerifyJob {
             self.modulus.zeroize();
             return false;
         }
-        self.modulus_key = sha256(n_be);
-        self.cache.adopt_into(&self.modulus_key, &mut self.modulus);
+        self.name = Sha256::new();
+        self.name_at = 0;
+        self.naming = true;
         rsa_from_be(sig, &mut self.sig);
         let len = self.modulus.len;
         if rsa_lt_mask(&self.sig, &self.modulus.n, len) == 0 {
@@ -713,18 +760,70 @@ impl RsaVerifyJob {
     }
 
     /// Units the whole job needs, asked right after `start`, for a caller
-    /// pacing itself: what the modulus preparation still owes plus the
-    /// rows of every product.
+    /// pacing itself: the modulus's name, what its preparation still owes
+    /// plus the rows of every product. Until the modulus is named the
+    /// preparation is counted whole, so a modulus the cache holds takes
+    /// fewer.
     pub fn units_total(&self) -> usize {
         let len = self.modulus.len;
         let bits = 32 - self.e.leading_zeros() as usize;
         let products = 1 + (bits - 1) + (self.e.count_ones() as usize - 1) + 1;
-        self.modulus.prepare_units_left() + products * len
+        let naming = if self.naming {
+            (self.modulus.byte_len() - self.name_at) / 64 + 1
+        } else {
+            0
+        };
+        naming + self.modulus.prepare_units_left() + products * len
     }
 
-    /// Spend up to `units` (doublings while preparing, rows afterwards).
+    /// One unit of the modulus's name: a 64-byte block of its big-endian
+    /// bytes into the hash, or the rest, the digest, and `r2` adopted when
+    /// the cache remembers the modulus.
+    fn name_unit(&mut self) {
+        let k = self.modulus.byte_len();
+        let take = if k - self.name_at >= 64 {
+            64
+        } else {
+            k - self.name_at
+        };
+        let mut block = [0u8; 64];
+        let mut i = 0;
+        while i < take {
+            // Byte `j` of the big-endian encoding is byte `k - 1 - j` of
+            // the little-endian limbs.
+            let at = k - 1 - (self.name_at + i);
+            let limb = self
+                .modulus
+                .n
+                .get(at / (RSA_LIMB_BITS / 8))
+                .copied()
+                .unwrap_or(0);
+            block[i] = (limb >> (8 * (at % (RSA_LIMB_BITS / 8)))) as u8;
+            i += 1;
+        }
+        if let Some(part) = block.get(..take) {
+            self.name.update(part);
+        }
+        self.name_at += take;
+        if take == 64 {
+            return;
+        }
+        self.modulus_key = core::mem::take(&mut self.name).finalize();
+        self.naming = false;
+        self.cache.adopt_into(&self.modulus_key, &mut self.modulus);
+    }
+
+    /// Spend up to `units` (the name's blocks, then doublings while
+    /// preparing, rows afterwards).
     pub fn step(&mut self, units: usize) -> RsaStep {
         let mut left = units;
+        while left > 0 && self.naming {
+            self.name_unit();
+            left -= 1;
+        }
+        if self.naming || (left == 0 && self.phase != RSA_VERIFY_DONE) {
+            return RsaStep::Pending;
+        }
         if !self.modulus.is_ready() {
             let before = self.modulus.prepare_units_left();
             if self.modulus.prepare_step(left) == RsaStep::Pending {
@@ -824,10 +923,80 @@ impl RsaVerifyJob {
         self.phase == RSA_VERIFY_DONE
     }
 
+    /// The figure of the unit [`advance`](Self::advance) runs next: a
+    /// doubling of the modulus's preparation, or a row of a product (the
+    /// preparation's squarings included), the row that ends one priced
+    /// with its end ([`rsa_cost::verify_end`]); 0 once done.
+    pub fn next_unit_cost(&self) -> u32 {
+        let m = &self.modulus;
+        let len = m.len;
+        if self.naming {
+            return if m.byte_len() - self.name_at >= 64 {
+                rsa_cost::NAME_BLOCK
+            } else {
+                rsa_cost::NAME_END
+            };
+        }
+        if !m.is_ready() {
+            if m.dbl_left > 0 {
+                return rsa_cost::double(len);
+            }
+            return Self::row_figure(m.mul.row, len);
+        }
+        if self.phase == RSA_VERIFY_DONE {
+            return 0;
+        }
+        Self::row_figure(self.mul.row, len)
+    }
+
+    /// The figure of [`start`](Self::start) at the modulus `n_be`, for a
+    /// caller that meters it.
+    pub fn start_cost(n_be: &[u8]) -> u32 {
+        const LIMB_BYTES: usize = RSA_LIMB_BITS / 8;
+        rsa_cost::verify_start(n_be.len().div_ceil(LIMB_BYTES))
+    }
+
+    fn row_figure(row: usize, len: usize) -> u32 {
+        if row + 1 >= len {
+            rsa_cost::verify_row(len).saturating_add(rsa_cost::verify_end(len))
+        } else {
+            rsa_cost::verify_row(len)
+        }
+    }
+
+    /// Run at most `units` units (a cap of the graph's, `usize::MAX` for
+    /// none) while `meter` admits them, each at
+    /// [`next_unit_cost`](Self::next_unit_cost). The units, and so the
+    /// encoded message, are [`step`](Self::step)'s.
+    pub fn advance(&mut self, meter: &mut Meter, units: usize) -> RsaStep {
+        let mut left = units;
+        while left > 0 && !self.is_done() {
+            if !meter.take(self.next_unit_cost()) {
+                return RsaStep::Pending;
+            }
+            left -= 1;
+            if self.step(1) == RsaStep::Done {
+                return RsaStep::Done;
+            }
+        }
+        if self.is_done() {
+            RsaStep::Done
+        } else {
+            RsaStep::Pending
+        }
+    }
+
     /// The encoded message `sig^e mod n`, big-endian, modulus length.
     /// Meaningful once `step` has answered `Done`.
     pub fn encoded_message(&self) -> &[u8] {
         &self.em[..self.modulus.byte_len()]
+    }
+
+    /// The encoded message, for a check that works on it in place
+    /// ([`RsaPssCheck`]).
+    pub fn encoded_message_mut(&mut self) -> &mut [u8] {
+        let n = self.modulus.byte_len();
+        &mut self.em[..n]
     }
 }
 
@@ -944,63 +1113,128 @@ pub fn rsa_pss_hash(hash: RsaHash, mhash: &[u8], salt: &[u8], out: &mut [u8]) {
 /// EMSA-PSS-VERIFY (RFC 8017 §9.1.2) with salt length = hash length, over
 /// an `em` of the modulus length for a modulus of `mod_bits` bits.
 pub fn rsa_pss_verify(hash: RsaHash, mhash: &[u8], em: &[u8], mod_bits: usize) -> bool {
-    let hlen = hash.digest_len();
-    let slen = hlen;
-    if mhash.len() != hlen || em.len() > RSA_BYTES_MAX {
+    let mut buf = [0u8; RSA_BYTES_MAX];
+    let Some(copy) = buf.get_mut(..em.len()) else {
         return false;
+    };
+    copy.copy_from_slice(em);
+    let ok = RsaPssCheck::new()
+        .advance(hash, mhash, copy, mod_bits, &mut Meter::unbounded())
+        .unwrap_or(false);
+    crate::crypto::zeroize::zeroize(&mut buf);
+    ok
+}
+
+/// [`rsa_pss_verify`] a unit at a time, unmasking `em` in place: each mask
+/// block a unit at two of the hash's blocks (`hkdf_cost`), the structure
+/// checked before the first, and the padding and salt hash a last unit of
+/// three SHA-256 blocks or two SHA-384 ones. Every call is given the same arguments and the same `em`, which
+/// the check overwrites.
+#[derive(Clone, Copy, Default)]
+pub struct RsaPssCheck {
+    /// The next mask block to apply.
+    next: u16,
+}
+
+impl RsaPssCheck {
+    pub const fn new() -> Self {
+        Self { next: 0 }
     }
-    let em_bits = mod_bits - 1;
-    let em_len = em_bits.div_ceil(8);
-    // The encoded message is conveyed in a modulus-length integer; when
-    // emLen is shorter by a byte the leading byte must be zero.
-    if em.len() < em_len {
-        return false;
-    }
-    let lead = em.len() - em_len;
-    let mut i = 0;
-    while i < lead {
-        if em[i] != 0 {
-            return false;
+
+    /// Run the check's units while `meter` holds one; the verdict once
+    /// the last has run, `None` while some remain.
+    pub fn advance(
+        &mut self,
+        hash: RsaHash,
+        mhash: &[u8],
+        em: &mut [u8],
+        mod_bits: usize,
+        meter: &mut Meter,
+    ) -> Option<bool> {
+        use crate::crypto::hmac::hkdf_cost;
+        let hlen = hash.digest_len();
+        let slen = hlen;
+        if mhash.len() != hlen || em.len() > RSA_BYTES_MAX || mod_bits < 2 {
+            return Some(false);
         }
-        i += 1;
+        let em_bits = mod_bits - 1;
+        let em_len = em_bits.div_ceil(8);
+        // The encoded message is conveyed in a modulus-length integer; when
+        // emLen is shorter by a byte the leading byte must be zero.
+        if em.len() < em_len || em_len < hlen + slen + 2 {
+            return Some(false);
+        }
+        let lead = em.len() - em_len;
+        let block = match hash {
+            RsaHash::Sha256 => hkdf_cost::SHA256_BLOCK,
+            RsaHash::Sha384 => hkdf_cost::SHA384_BLOCK,
+        };
+        let db_len = em_len - hlen - 1;
+        let unused_bits = 8 * em_len - em_bits;
+        while (self.next as usize) * hlen < db_len {
+            if !meter.take(2 * block) {
+                return None;
+            }
+            if self.next == 0 {
+                let mut bad = 0u8;
+                let mut i = 0;
+                while i < lead {
+                    bad |= em[i];
+                    i += 1;
+                }
+                if bad != 0 || em[lead + em_len - 1] != 0xbc {
+                    return Some(false);
+                }
+                if unused_bits > 0 && em[lead] >> (8 - unused_bits) != 0 {
+                    return Some(false);
+                }
+            }
+            let off = self.next as usize * hlen;
+            let take = (db_len - off).min(hlen);
+            let mut seed = [0u8; 48 + 4];
+            seed[..hlen].copy_from_slice(&em[lead + db_len..lead + db_len + hlen]);
+            seed[hlen..hlen + 4].copy_from_slice(&(self.next as u32).to_be_bytes());
+            let mut mask = [0u8; 48];
+            match hash {
+                RsaHash::Sha256 => mask[..32].copy_from_slice(&sha256(&seed[..hlen + 4])),
+                RsaHash::Sha384 => mask = sha384(&seed[..hlen + 4]),
+            }
+            let mut i = 0;
+            while i < take {
+                em[lead + off + i] ^= mask[i];
+                i += 1;
+            }
+            self.next += 1;
+        }
+        // The salt hash: 72 bytes in two SHA-256 blocks, or 104 in one
+        // SHA-384 block, each with its `finalize`.
+        let last = match hash {
+            RsaHash::Sha256 => 3 * block,
+            RsaHash::Sha384 => 2 * block,
+        };
+        if !meter.take(last) {
+            return None;
+        }
+        let em = &mut em[lead..];
+        if unused_bits > 0 {
+            em[0] &= 0xffu8 >> unused_bits;
+        }
+        // DB = PS (zeros) || 0x01 || salt.
+        let ps_len = em_len - hlen - slen - 2;
+        let mut bad = 0u8;
+        let mut i = 0;
+        while i < ps_len {
+            bad |= em[i];
+            i += 1;
+        }
+        bad |= em[ps_len] ^ 0x01;
+        if bad != 0 {
+            return Some(false);
+        }
+        let mut h2 = [0u8; 48];
+        rsa_pss_hash(hash, mhash, &em[ps_len + 1..ps_len + 1 + slen], &mut h2);
+        Some(rsa_ct_eq(&h2[..hlen], &em[db_len..db_len + hlen]))
     }
-    let em = &em[lead..];
-    if em_len < hlen + slen + 2 || em[em_len - 1] != 0xbc {
-        return false;
-    }
-    let db_len = em_len - hlen - 1;
-    let masked_db = &em[..db_len];
-    let h = &em[db_len..db_len + hlen];
-    let unused_bits = 8 * em_len - em_bits;
-    if unused_bits > 0 && masked_db[0] >> (8 - unused_bits) != 0 {
-        return false;
-    }
-    let mut db = [0u8; RSA_BYTES_MAX];
-    rsa_mgf1(hash, h, &mut db[..db_len]);
-    i = 0;
-    while i < db_len {
-        db[i] ^= masked_db[i];
-        i += 1;
-    }
-    if unused_bits > 0 {
-        db[0] &= 0xffu8 >> unused_bits;
-    }
-    // DB = PS (zeros) || 0x01 || salt.
-    let ps_len = em_len - hlen - slen - 2;
-    let mut bad = 0u8;
-    i = 0;
-    while i < ps_len {
-        bad |= db[i];
-        i += 1;
-    }
-    bad |= db[ps_len] ^ 0x01;
-    if bad != 0 {
-        return false;
-    }
-    let salt = &db[ps_len + 1..ps_len + 1 + slen];
-    let mut h2 = [0u8; 48];
-    rsa_pss_hash(hash, mhash, salt, &mut h2);
-    rsa_ct_eq(&h2[..hlen], h)
 }
 
 /// EMSA-PSS-ENCODE (RFC 8017 §9.1.1) with the given salt (its length is
@@ -1520,15 +1754,236 @@ pub fn rsa_schoolbook_mul(a: &[RsaLimb], b: &[RsaLimb], out: &mut [RsaLimb]) {
 
 // ── Private exponentiation: signing ───────────────────────────────────────
 
+/// What each unit of a paced private operation costs, in instructions of
+/// the module target at opt-level 2 (`thumbv8m.main-none-eabi`, the
+/// RP2350's Cortex-M33, unless stated), as a function of the limb count
+/// the unit works over. [`RsaSignJob::advance`] spends these through its
+/// [`Meter`]; each bounds what the object code executes.
+///
+/// A signature runs, in order: [`reduce_bit`] × the modulus's bits, mod p
+/// (`p.len` limbs); [`SETUP`]; the exponentiation mod p; the same two and
+/// the exponentiation mod q (`q.len` limbs); [`SETUP`]; [`reduce_bit`] ×
+/// `q.len · RSA_LIMB_BITS` mod p; [`sub_mod`]; one product mod p;
+/// [`product_row`] × `p.len` (at `q.len` limbs); [`out`] at `n.len`
+/// limbs; [`WIPE`]. An exponentiation over `len` limbs and `bits` bits is
+/// 16 + 5·⌈bits/4⌉ + 1 products and ⌈bits/4⌉ [`select`]s; a product is
+/// `len` [`row`]s and a [`finish`].
+///
+/// Every figure is set by the key's limb counts, never by the message or
+/// the key's values, so the schedule is too. The dearest unit is
+/// [`select`], about six rows on the Cortex-M33 and under two on Armv6-M;
+/// [`out`], at the modulus's width, is about as dear.
+pub mod rsa_cost {
+    #[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
+    mod k {
+        pub const ROW_BASE: u32 = 360;
+        pub const ROW_PER_LIMB: u32 = 25;
+        pub const FINISH_BASE: u32 = 1_050;
+        pub const FINISH_PER_LIMB: u32 = 41;
+        pub const SELECT_BASE: u32 = 790;
+        pub const SELECT_PER_LIMB: u32 = 164;
+        pub const REDUCE_BASE: u32 = 530;
+        pub const REDUCE_PER_LIMB: u32 = 41;
+        pub const SUB_BASE: u32 = 360;
+        pub const SUB_PER_LIMB: u32 = 30;
+        pub const PRODUCT_BASE: u32 = 250;
+        pub const PRODUCT_PER_LIMB: u32 = 13;
+        pub const OUT_BASE: u32 = 330;
+        pub const OUT_PER_LIMB: u32 = 53;
+        pub const SETUP: u32 = 1_100;
+        pub const WIPE: u32 = 2_850;
+        pub const DOUBLE_BASE: u32 = 400;
+        pub const DOUBLE_PER_LIMB: u32 = 44;
+        pub const VERIFY_ROW_BASE: u32 = 280;
+        pub const VERIFY_ROW_PER_LIMB: u32 = 28;
+        pub const VERIFY_END_BASE: u32 = 600;
+        pub const VERIFY_END_PER_LIMB: u32 = 70;
+        pub const VERIFY_START_BASE: u32 = 2_400;
+        pub const VERIFY_START_PER_LIMB: u32 = 106;
+        pub const NAME_BLOCK: u32 = 4_100;
+        pub const NAME_END: u32 = 4_700;
+    }
+
+    /// Armv6-M (the RP2040's Cortex-M0+): no 32×32→64 multiply, so a
+    /// limb product is a library call of 16-bit ones and the rows and
+    /// the recombination's products dominate.
+    #[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
+    mod k {
+        pub const ROW_BASE: u32 = 1_140;
+        pub const ROW_PER_LIMB: u32 = 130;
+        pub const FINISH_BASE: u32 = 1_800;
+        pub const FINISH_PER_LIMB: u32 = 54;
+        pub const SELECT_BASE: u32 = 1_690;
+        pub const SELECT_PER_LIMB: u32 = 185;
+        pub const REDUCE_BASE: u32 = 1_100;
+        pub const REDUCE_PER_LIMB: u32 = 59;
+        pub const SUB_BASE: u32 = 780;
+        pub const SUB_PER_LIMB: u32 = 44;
+        pub const PRODUCT_BASE: u32 = 770;
+        pub const PRODUCT_PER_LIMB: u32 = 64;
+        pub const OUT_BASE: u32 = 790;
+        pub const OUT_PER_LIMB: u32 = 75;
+        pub const SETUP: u32 = 1_950;
+        pub const WIPE: u32 = 3_300;
+        pub const DOUBLE_BASE: u32 = 600;
+        pub const DOUBLE_PER_LIMB: u32 = 68;
+        pub const VERIFY_ROW_BASE: u32 = 600;
+        pub const VERIFY_ROW_PER_LIMB: u32 = 138;
+        pub const VERIFY_END_BASE: u32 = 500;
+        pub const VERIFY_END_PER_LIMB: u32 = 95;
+        pub const VERIFY_START_BASE: u32 = 3_200;
+        pub const VERIFY_START_PER_LIMB: u32 = 150;
+        pub const NAME_BLOCK: u32 = 8_250;
+        pub const NAME_END: u32 = 8_500;
+    }
+
+    const fn linear(base: u32, per_limb: u32, limbs: usize) -> u32 {
+        let n = if limbs > u32::MAX as usize {
+            u32::MAX
+        } else {
+            limbs as u32
+        };
+        base.saturating_add(per_limb.saturating_mul(n))
+    }
+
+    /// One CIOS row of a Montgomery product over `limbs` limbs.
+    pub const fn row(limbs: usize) -> u32 {
+        linear(k::ROW_BASE, k::ROW_PER_LIMB, limbs)
+    }
+
+    /// A product's final masked subtraction, its copy to where it is
+    /// kept, and the accumulator's reset.
+    pub const fn finish(limbs: usize) -> u32 {
+        linear(k::FINISH_BASE, k::FINISH_PER_LIMB, limbs)
+    }
+
+    /// A window's digit and its masked read of all sixteen table entries.
+    pub const fn select(limbs: usize) -> u32 {
+        linear(k::SELECT_BASE, k::SELECT_PER_LIMB, limbs)
+    }
+
+    /// One bit of a bit-serial fold mod a prime of `limbs` limbs.
+    pub const fn reduce_bit(limbs: usize) -> u32 {
+        linear(k::REDUCE_BASE, k::REDUCE_PER_LIMB, limbs)
+    }
+
+    /// `m1 − (m2 mod p)` mod p, masked.
+    pub const fn sub_mod(limbs: usize) -> u32 {
+        linear(k::SUB_BASE, k::SUB_PER_LIMB, limbs)
+    }
+
+    /// One limb of h times q (`limbs` = q's) into the recombined value.
+    pub const fn product_row(limbs: usize) -> u32 {
+        linear(k::PRODUCT_BASE, k::PRODUCT_PER_LIMB, limbs)
+    }
+
+    /// m2 + h·q over the modulus's `limbs` and its big-endian encoding.
+    pub const fn out(limbs: usize) -> u32 {
+        linear(k::OUT_BASE, k::OUT_PER_LIMB, limbs)
+    }
+
+    /// One row of a verification's product over `limbs` limbs, run one
+    /// unit a call (`RsaVerifyJob::advance`).
+    pub const fn verify_row(limbs: usize) -> u32 {
+        linear(k::VERIFY_ROW_BASE, k::VERIFY_ROW_PER_LIMB, limbs)
+    }
+
+    /// A 64-byte block of a verification modulus's SHA-256 name, read
+    /// from its limbs.
+    pub const NAME_BLOCK: u32 = k::NAME_BLOCK;
+
+    /// The name's last bytes and digest, and the cache asked for `R²`.
+    pub const NAME_END: u32 = k::NAME_END;
+
+    /// One doubling of `R²`'s preparation for a verification modulus.
+    pub const fn double(limbs: usize) -> u32 {
+        linear(k::DOUBLE_BASE, k::DOUBLE_PER_LIMB, limbs)
+    }
+
+    /// The end of a verification's product beside its last row: the
+    /// final subtraction, the copy into the accumulator, the reset, and
+    /// at most one of the prepared modulus remembered or the result
+    /// encoded out.
+    pub const fn verify_end(limbs: usize) -> u32 {
+        linear(k::VERIFY_END_BASE, k::VERIFY_END_PER_LIMB, limbs)
+    }
+
+    /// `RsaVerifyJob::start` at a modulus of `limbs`: the load, the
+    /// signature read and its range check.
+    pub const fn verify_start(limbs: usize) -> u32 {
+        linear(k::VERIFY_START_BASE, k::VERIFY_START_PER_LIMB, limbs)
+    }
+
+    /// The figure of a verification modulus's dearest unit: a start, or a
+    /// product's last row with its end.
+    pub const fn verify_max_unit(limbs: usize) -> u32 {
+        let units = [
+            verify_row(limbs).saturating_add(verify_end(limbs)),
+            verify_start(limbs),
+            double(limbs),
+            NAME_BLOCK,
+            NAME_END,
+        ];
+        let mut m = 0;
+        let mut i = 0;
+        while i < units.len() {
+            if units[i] > m {
+                m = units[i];
+            }
+            i += 1;
+        }
+        m
+    }
+
+    /// An exponentiation's set-up, or the recombination's.
+    pub const SETUP: u32 = k::SETUP;
+
+    /// Every intermediate zeroised, buffers at their ceiling widths.
+    pub const WIPE: u32 = k::WIPE;
+
+    /// The dearest unit of a signature by a key whose primes are at most
+    /// `half_limbs` limbs and whose modulus is `limbs`.
+    pub const fn max_unit(half_limbs: usize, limbs: usize) -> u32 {
+        let units = [
+            row(half_limbs),
+            finish(half_limbs),
+            select(half_limbs),
+            reduce_bit(half_limbs),
+            sub_mod(half_limbs),
+            product_row(half_limbs),
+            out(limbs),
+            SETUP,
+            WIPE,
+        ];
+        let mut m = 0;
+        let mut i = 0;
+        while i < units.len() {
+            if units[i] > m {
+                m = units[i];
+            }
+            i += 1;
+        }
+        m
+    }
+}
+
 pub const RSA_WINDOW: usize = 4;
 pub const RSA_TABLE: usize = 1 << RSA_WINDOW;
 
 pub const RSA_SIGN_REDUCE_P: u8 = 0;
-pub const RSA_SIGN_EXP_P: u8 = 1;
-pub const RSA_SIGN_REDUCE_Q: u8 = 2;
-pub const RSA_SIGN_EXP_Q: u8 = 3;
-pub const RSA_SIGN_COMBINE: u8 = 4;
-pub const RSA_SIGN_DONE: u8 = 5;
+pub const RSA_SIGN_START_P: u8 = 1;
+pub const RSA_SIGN_EXP_P: u8 = 2;
+pub const RSA_SIGN_REDUCE_Q: u8 = 3;
+pub const RSA_SIGN_START_Q: u8 = 4;
+pub const RSA_SIGN_EXP_Q: u8 = 5;
+pub const RSA_SIGN_COMBINE: u8 = 6;
+pub const RSA_SIGN_FOLD: u8 = 7;
+pub const RSA_SIGN_SUB: u8 = 8;
+pub const RSA_SIGN_H: u8 = 9;
+pub const RSA_SIGN_PRODUCT: u8 = 10;
+pub const RSA_SIGN_OUT: u8 = 11;
+pub const RSA_SIGN_WIPE: u8 = 12;
+pub const RSA_SIGN_DONE: u8 = 13;
 
 /// One half-exponentiation `c^d mod m` by fixed 4-bit windows, stepped.
 pub struct RsaWindowExp {
@@ -1551,9 +2006,10 @@ pub struct RsaWindowExp {
 
 pub const RSA_WEXP_TABLE: u8 = 0;
 pub const RSA_WEXP_SQUARE: u8 = 1;
-pub const RSA_WEXP_MULTIPLY: u8 = 2;
-pub const RSA_WEXP_OUT: u8 = 3;
-pub const RSA_WEXP_DONE: u8 = 4;
+pub const RSA_WEXP_SELECT: u8 = 2;
+pub const RSA_WEXP_MULTIPLY: u8 = 3;
+pub const RSA_WEXP_OUT: u8 = 4;
+pub const RSA_WEXP_DONE: u8 = 5;
 
 impl RsaWindowExp {
     const fn new() -> Self {
@@ -1624,110 +2080,126 @@ impl RsaWindowExp {
         }
     }
 
-    /// Spend up to `units` rows. `out` receives the plain-form result on
-    /// completion.
-    pub fn step(
+    /// Run units while `meter` admits them: rows and finishes of the
+    /// table's products, the squarings, the multiplications and the
+    /// product that leaves Montgomery form, and one [`rsa_cost::select`]
+    /// per window. True once `out` holds the plain-form result.
+    pub fn advance(
         &mut self,
         m: &RsaModulus,
         exp: &[RsaLimb],
         out: &mut [RsaLimb],
-        units: usize,
-    ) -> (usize, bool) {
+        meter: &mut Meter,
+    ) -> bool {
         let len = m.len;
-        let mut left = units;
-        let mut used = 0;
-        while left > 0 {
+        loop {
             match self.phase {
                 RSA_WEXP_TABLE => {
                     let k = self.table_next;
                     // entry 0: one * r2; entry 1: base * r2; entry k: entry
                     // k-1 * entry 1.
-                    let (u, done) = if k == 0 {
+                    let done = if k == 0 {
                         self.mul
-                            .step(m, &self.tmp[..len], &m.r2[..len], &mut self.acc, left)
+                            .advance(m, &self.tmp[..len], &m.r2[..len], &mut self.acc, meter)
                     } else if k == 1 {
                         self.mul
-                            .step(m, &self.sel[..len], &m.r2[..len], &mut self.acc, left)
+                            .advance(m, &self.sel[..len], &m.r2[..len], &mut self.acc, meter)
                     } else {
-                        self.mul.step(
+                        self.mul.advance(
                             m,
                             &self.table[k - 1][..len],
                             &self.table[1][..len],
                             &mut self.acc,
-                            left,
+                            meter,
                         )
                     };
-                    left -= u;
-                    used += u;
-                    if done {
-                        self.table[k][..len].copy_from_slice(&self.acc[..len]);
-                        self.mul.start();
-                        self.table_next += 1;
-                        if self.table_next == RSA_TABLE {
-                            // acc = table[0] (Montgomery one); first window
-                            // has no squarings to do on a one, but a fixed
-                            // schedule squares anyway.
-                            self.acc[..len].copy_from_slice(&self.table[0][..len]);
-                            self.window = 0;
-                            self.squares = 0;
-                            self.phase = RSA_WEXP_SQUARE;
-                        }
+                    if !done {
+                        return false;
+                    }
+                    self.table[k][..len].copy_from_slice(&self.acc[..len]);
+                    self.mul.start();
+                    self.table_next += 1;
+                    if self.table_next == RSA_TABLE {
+                        // acc = table[0] (Montgomery one); the first window
+                        // has no squarings to do on a one, but a fixed
+                        // schedule squares anyway.
+                        self.acc[..len].copy_from_slice(&self.table[0][..len]);
+                        self.window = 0;
+                        self.squares = 0;
+                        self.phase = RSA_WEXP_SQUARE;
                     }
                 }
                 RSA_WEXP_SQUARE => {
-                    let (u, done) =
-                        self.mul
-                            .step(m, &self.acc[..len], &self.acc[..len], &mut self.tmp, left);
-                    left -= u;
-                    used += u;
-                    if done {
-                        self.acc[..len].copy_from_slice(&self.tmp[..len]);
-                        self.mul.start();
-                        self.squares += 1;
-                        if self.squares == RSA_WINDOW {
-                            let d = Self::digit(exp, self.windows, self.window);
-                            self.select(d, len);
-                            self.phase = RSA_WEXP_MULTIPLY;
-                        }
+                    if !self.mul.advance(
+                        m,
+                        &self.acc[..len],
+                        &self.acc[..len],
+                        &mut self.tmp,
+                        meter,
+                    ) {
+                        return false;
+                    }
+                    self.acc[..len].copy_from_slice(&self.tmp[..len]);
+                    self.mul.start();
+                    self.squares += 1;
+                    if self.squares == RSA_WINDOW {
+                        self.phase = RSA_WEXP_SELECT;
                     }
                 }
+                RSA_WEXP_SELECT => {
+                    if !meter.take(rsa_cost::select(len)) {
+                        return false;
+                    }
+                    let d = Self::digit(exp, self.windows, self.window);
+                    self.select(d, len);
+                    self.phase = RSA_WEXP_MULTIPLY;
+                }
                 RSA_WEXP_MULTIPLY => {
-                    let (u, done) =
-                        self.mul
-                            .step(m, &self.acc[..len], &self.sel[..len], &mut self.tmp, left);
-                    left -= u;
-                    used += u;
-                    if done {
-                        self.acc[..len].copy_from_slice(&self.tmp[..len]);
-                        self.mul.start();
-                        self.window += 1;
-                        self.squares = 0;
-                        self.phase = if self.window == self.windows {
-                            RSA_WEXP_OUT
-                        } else {
-                            RSA_WEXP_SQUARE
-                        };
+                    if !self.mul.advance(
+                        m,
+                        &self.acc[..len],
+                        &self.sel[..len],
+                        &mut self.tmp,
+                        meter,
+                    ) {
+                        return false;
+                    }
+                    self.acc[..len].copy_from_slice(&self.tmp[..len]);
+                    self.mul.start();
+                    self.window += 1;
+                    self.squares = 0;
+                    if self.window == self.windows {
+                        // The product by one that leaves Montgomery form
+                        // reads its multiplier from `sel`.
+                        let mut i = 0;
+                        while i < len {
+                            self.sel[i] = 0;
+                            i += 1;
+                        }
+                        self.sel[0] = 1;
+                        self.phase = RSA_WEXP_OUT;
+                    } else {
+                        self.phase = RSA_WEXP_SQUARE;
                     }
                 }
                 RSA_WEXP_OUT => {
-                    let mut one = [0 as RsaLimb; RSA_HALF_LIMBS_MAX];
-                    one[0] = 1;
-                    let (u, done) =
-                        self.mul
-                            .step(m, &self.acc[..len], &one[..len], &mut self.tmp, left);
-                    left -= u;
-                    used += u;
-                    if done {
-                        out[..len].copy_from_slice(&self.tmp[..len]);
-                        self.mul.start();
-                        self.phase = RSA_WEXP_DONE;
-                        return (used, true);
+                    if !self.mul.advance(
+                        m,
+                        &self.acc[..len],
+                        &self.sel[..len],
+                        &mut self.tmp,
+                        meter,
+                    ) {
+                        return false;
                     }
+                    out[..len].copy_from_slice(&self.tmp[..len]);
+                    self.mul.start();
+                    self.phase = RSA_WEXP_DONE;
+                    return true;
                 }
-                _ => return (used, true),
+                _ => return true,
             }
         }
-        (used, self.phase == RSA_WEXP_DONE)
     }
 
     pub fn zeroize(&mut self) {
@@ -1834,129 +2306,203 @@ impl RsaSignJob {
         *at >= total_bits
     }
 
-    /// Spend up to `units` (bits while reducing, rows while
-    /// exponentiating).
+    /// Spend about `units` Montgomery rows' worth of work: a meter of
+    /// `units` [`rsa_cost::row`]s at the key's prime width, unbounded at
+    /// `usize::MAX`.
     pub fn step(&mut self, key: &RsaPrivateKey, units: usize) -> RsaStep {
+        let mut meter = if units == usize::MAX {
+            Meter::unbounded()
+        } else {
+            let rows = u32::try_from(units).unwrap_or(u32::MAX);
+            Meter::instructions(rows.saturating_mul(rsa_cost::row(key.p.len)))
+        };
+        self.advance(key, &mut meter)
+    }
+
+    /// Run units while `meter` admits them. Which units remain, and what
+    /// each costs, follows from the key's limb counts alone; see
+    /// [`rsa_cost`] for the kinds and the order they run in.
+    pub fn advance(&mut self, key: &RsaPrivateKey, meter: &mut Meter) -> RsaStep {
         if !key.loaded {
             return RsaStep::Pending;
         }
-        let mut left = units;
-        let total_bits = key.n.len * RSA_LIMB_BITS;
-        while left > 0 {
+        let lp = key.p.len;
+        let lq = key.q.len;
+        let ln = key.n.len;
+        let total_bits = ln * RSA_LIMB_BITS;
+        loop {
             match self.phase {
                 RSA_SIGN_REDUCE_P => {
-                    let before = self.reduce_bit;
-                    let done = Self::reduce_step(
-                        &self.m,
-                        total_bits,
-                        &key.p,
-                        &mut self.m1,
-                        &mut self.reduce_bit,
-                        left,
-                    );
-                    left -= self.reduce_bit - before;
-                    if done {
-                        self.exp.start(&key.p, &self.m1);
-                        self.phase = RSA_SIGN_EXP_P;
+                    while self.reduce_bit < total_bits {
+                        if !meter.take(rsa_cost::reduce_bit(lp)) {
+                            return RsaStep::Pending;
+                        }
+                        Self::reduce_step(
+                            &self.m,
+                            total_bits,
+                            &key.p,
+                            &mut self.m1,
+                            &mut self.reduce_bit,
+                            1,
+                        );
                     }
+                    self.phase = RSA_SIGN_START_P;
+                }
+                RSA_SIGN_START_P => {
+                    if !meter.take(rsa_cost::SETUP) {
+                        return RsaStep::Pending;
+                    }
+                    self.exp.start(&key.p, &self.m1);
+                    self.phase = RSA_SIGN_EXP_P;
                 }
                 RSA_SIGN_EXP_P => {
-                    let (u, done) = self.exp.step(&key.p, &key.dp, &mut self.m1, left);
-                    left -= u;
-                    if done {
-                        self.reduce_bit = 0;
-                        self.phase = RSA_SIGN_REDUCE_Q;
+                    if !self.exp.advance(&key.p, &key.dp, &mut self.m1, meter) {
+                        return RsaStep::Pending;
                     }
+                    self.reduce_bit = 0;
+                    self.phase = RSA_SIGN_REDUCE_Q;
                 }
                 RSA_SIGN_REDUCE_Q => {
-                    let before = self.reduce_bit;
-                    let done = Self::reduce_step(
-                        &self.m,
-                        total_bits,
-                        &key.q,
-                        &mut self.m2,
-                        &mut self.reduce_bit,
-                        left,
-                    );
-                    left -= self.reduce_bit - before;
-                    if done {
-                        self.exp.start(&key.q, &self.m2);
-                        self.phase = RSA_SIGN_EXP_Q;
+                    while self.reduce_bit < total_bits {
+                        if !meter.take(rsa_cost::reduce_bit(lq)) {
+                            return RsaStep::Pending;
+                        }
+                        Self::reduce_step(
+                            &self.m,
+                            total_bits,
+                            &key.q,
+                            &mut self.m2,
+                            &mut self.reduce_bit,
+                            1,
+                        );
                     }
+                    self.phase = RSA_SIGN_START_Q;
+                }
+                RSA_SIGN_START_Q => {
+                    if !meter.take(rsa_cost::SETUP) {
+                        return RsaStep::Pending;
+                    }
+                    self.exp.start(&key.q, &self.m2);
+                    self.phase = RSA_SIGN_EXP_Q;
                 }
                 RSA_SIGN_EXP_Q => {
-                    let (u, done) = self.exp.step(&key.q, &key.dq, &mut self.m2, left);
-                    left -= u;
-                    if done {
-                        self.mul.start();
-                        self.phase = RSA_SIGN_COMBINE;
+                    if !self.exp.advance(&key.q, &key.dq, &mut self.m2, meter) {
+                        return RsaStep::Pending;
                     }
+                    self.phase = RSA_SIGN_COMBINE;
                 }
                 RSA_SIGN_COMBINE => {
                     // Garner: h = qInv * (m1 - m2) mod p; sig = m2 + h*q.
-                    // m2 < q is folded mod p bit by bit (p and q need not
-                    // be the same width), then subtracted from m1 mod p.
-                    let lp = key.p.len;
-                    let lq = key.q.len;
-                    let mut t = [0 as RsaLimb; RSA_HALF_LIMBS_MAX];
-                    let mut at = 0usize;
-                    Self::reduce_step(
-                        &self.m2,
-                        lq * RSA_LIMB_BITS,
-                        &key.p,
-                        &mut t,
-                        &mut at,
-                        usize::MAX,
-                    );
-                    let mut diff = [0 as RsaLimb; RSA_HALF_LIMBS_MAX];
-                    let borrow = rsa_sub(&mut diff[..lp], &self.m1[..lp], &t[..lp], lp);
-                    // Where it borrowed, add p back.
-                    let mut fixed = [0 as RsaLimb; RSA_HALF_LIMBS_MAX];
-                    rsa_add(&mut fixed[..lp], &diff[..lp], &key.p.n[..lp], lp);
-                    rsa_select(&mut diff[..lp], &fixed[..lp], rsa_mask(borrow), lp);
-                    // h = diff * qInv (Montgomery form) * R^{-1} = diff*qInv.
-                    let mut h = [0 as RsaLimb; RSA_HALF_LIMBS_MAX];
-                    let (_, done) =
-                        self.mul
-                            .step(&key.p, &diff[..lp], &key.qinv_m[..lp], &mut h, left);
-                    if !done {
-                        // The product carries across steps in `mul`; the
-                        // inputs are recomputed identically next time.
-                        rsa_zeroize(&mut t);
-                        rsa_zeroize(&mut diff);
-                        rsa_zeroize(&mut fixed);
+                    // The exponentiation's buffers are free now and hold
+                    // the intermediates: `exp.acc` m2 mod p then h,
+                    // `exp.tmp` the difference, `exp.sel` its correction;
+                    // `m`, done with, accumulates h*q.
+                    if !meter.take(rsa_cost::SETUP) {
                         return RsaStep::Pending;
                     }
-                    // sig = m2 + h * q.
-                    let mut prod = [0 as RsaLimb; RSA_LIMBS_MAX + 1];
-                    rsa_schoolbook_mul(&h[..lp], &key.q.n[..lq], &mut prod);
-                    let ln = key.n.len;
-                    let mut m2w = [0 as RsaLimb; RSA_LIMBS_MAX];
-                    m2w[..lq].copy_from_slice(&self.m2[..lq]);
-                    let mut sig = [0 as RsaLimb; RSA_LIMBS_MAX];
-                    rsa_add(&mut sig[..ln], &prod[..ln], &m2w[..ln], ln);
-                    rsa_to_be(&sig[..ln], &mut self.sig[..self.sig_len]);
-                    rsa_zeroize(&mut t);
-                    rsa_zeroize(&mut diff);
-                    rsa_zeroize(&mut fixed);
-                    rsa_zeroize(&mut h);
-                    rsa_zeroize(&mut prod);
-                    rsa_zeroize(&mut m2w);
-                    rsa_zeroize(&mut sig);
+                    rsa_zeroize(&mut self.exp.acc);
+                    rsa_zeroize(&mut self.m);
+                    self.mul.start();
+                    self.reduce_bit = 0;
+                    self.phase = RSA_SIGN_FOLD;
+                }
+                RSA_SIGN_FOLD => {
+                    // m2 < q folded mod p bit by bit: p and q need not be
+                    // the same width.
+                    let bits = lq * RSA_LIMB_BITS;
+                    while self.reduce_bit < bits {
+                        if !meter.take(rsa_cost::reduce_bit(lp)) {
+                            return RsaStep::Pending;
+                        }
+                        Self::reduce_step(
+                            &self.m2,
+                            bits,
+                            &key.p,
+                            &mut self.exp.acc,
+                            &mut self.reduce_bit,
+                            1,
+                        );
+                    }
+                    self.phase = RSA_SIGN_SUB;
+                }
+                RSA_SIGN_SUB => {
+                    if !meter.take(rsa_cost::sub_mod(lp)) {
+                        return RsaStep::Pending;
+                    }
+                    let e = &mut self.exp;
+                    let borrow = rsa_sub(&mut e.tmp[..lp], &self.m1[..lp], &e.acc[..lp], lp);
+                    // Where it borrowed, add p back.
+                    rsa_add(&mut e.sel[..lp], &e.tmp[..lp], &key.p.n[..lp], lp);
+                    rsa_select(&mut e.tmp[..lp], &e.sel[..lp], rsa_mask(borrow), lp);
+                    self.phase = RSA_SIGN_H;
+                }
+                RSA_SIGN_H => {
+                    // h = diff * qInv (Montgomery form) * R^{-1} = diff*qInv.
+                    let e = &mut self.exp;
+                    if !self
+                        .mul
+                        .advance(&key.p, &e.tmp[..lp], &key.qinv_m[..lp], &mut e.acc, meter)
+                    {
+                        return RsaStep::Pending;
+                    }
+                    self.reduce_bit = 0;
+                    self.phase = RSA_SIGN_PRODUCT;
+                }
+                RSA_SIGN_PRODUCT => {
+                    // m = h * q, a limb of h per unit.
+                    while self.reduce_bit < lp {
+                        if !meter.take(rsa_cost::product_row(lq)) {
+                            return RsaStep::Pending;
+                        }
+                        let i = self.reduce_bit;
+                        let hi = self.exp.acc[i];
+                        let mut c: RsaWide = 0;
+                        let mut j = 0;
+                        while j < lq {
+                            let s = self.m[i + j] as RsaWide
+                                + (hi as RsaWide) * (key.q.n[j] as RsaWide)
+                                + c;
+                            self.m[i + j] = s as RsaLimb;
+                            c = s >> RSA_LIMB_BITS;
+                            j += 1;
+                        }
+                        self.m[i + lq] = c as RsaLimb;
+                        self.reduce_bit += 1;
+                    }
+                    self.phase = RSA_SIGN_OUT;
+                }
+                RSA_SIGN_OUT => {
+                    // sig = m2 + h*q, below n: no carry out of `ln` limbs.
+                    if !meter.take(rsa_cost::out(ln)) {
+                        return RsaStep::Pending;
+                    }
+                    let mut carry: RsaLimb = 0;
+                    let mut i = 0;
+                    while i < ln {
+                        let b = if i < lq { self.m2[i] } else { 0 };
+                        let (s1, c1) = self.m[i].overflowing_add(b);
+                        let (s2, c2) = s1.overflowing_add(carry);
+                        self.m[i] = s2;
+                        carry = (c1 as RsaLimb) | (c2 as RsaLimb);
+                        i += 1;
+                    }
+                    rsa_to_be(&self.m[..ln], &mut self.sig[..self.sig_len]);
+                    self.phase = RSA_SIGN_WIPE;
+                }
+                RSA_SIGN_WIPE => {
+                    if !meter.take(rsa_cost::WIPE) {
+                        return RsaStep::Pending;
+                    }
                     rsa_zeroize(&mut self.m);
                     rsa_zeroize(&mut self.m1);
                     rsa_zeroize(&mut self.m2);
                     self.exp.zeroize();
+                    rsa_zeroize(&mut self.mul.t);
                     self.phase = RSA_SIGN_DONE;
                     return RsaStep::Done;
                 }
                 _ => return RsaStep::Done,
             }
-        }
-        if self.phase == RSA_SIGN_DONE {
-            RsaStep::Done
-        } else {
-            RsaStep::Pending
         }
     }
 

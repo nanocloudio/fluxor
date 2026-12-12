@@ -877,6 +877,33 @@ pub const KEY_LEN: usize = 32;
 pub const NONCE_LEN: usize = 12;
 pub const TAG_LEN: usize = 16;
 
+/// The instructions a whole [`chacha20_poly1305_encrypt`] or
+/// [`chacha20_poly1305_decrypt`] of a TLS record executes, as measured under
+/// QEMU `-icount` with each figure at most 10% above it: the one-time key,
+/// the five-byte header into the MAC, the lengths and the tag (`BASE`), and
+/// every 64 bytes of text keyed and authenticated (`BLOCK`). Cortex-M33
+/// (thumbv8m.main) figures, and Cortex-M0 (thumbv6m) figures; cores that do
+/// the work whole spend an unbounded meter and never read them.
+pub mod record_cost {
+    #[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
+    mod figures {
+        pub const BASE: u32 = 3_200;
+        pub const BLOCK: u32 = 3_400;
+    }
+    #[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
+    mod figures {
+        pub const BASE: u32 = 7_800;
+        pub const BLOCK: u32 = 9_500;
+    }
+    pub use figures::*;
+
+    /// A seal or an open of `text` bytes (the record's protected text, its
+    /// content type included, its tag not).
+    pub const fn of(text: usize) -> u32 {
+        BASE + ((text as u32 + 63) >> 6) * BLOCK
+    }
+}
+
 /// Encrypt in-place and produce authentication tag.
 /// `data` contains plaintext; on return contains ciphertext.
 /// Returns 16-byte tag.

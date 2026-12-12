@@ -58,7 +58,7 @@
 // table indices and no secret-dependent memory addressing.
 
 /// Polynomial degree.
-use crate::crypto::sha3::{Keccak, SHAKE128_RATE, SHAKE256_RATE, SHAKE_PAD};
+use crate::crypto::sha3::{Keccak, PacedSponge, SHAKE128_RATE, SHAKE256_RATE, SHAKE_PAD};
 
 pub const N: usize = 256;
 
@@ -371,49 +371,143 @@ pub fn build_zetas(zetas: &mut [i32; N]) {
 
 /// Forward NTT, in place (FIPS 204 Algorithm 41).
 pub fn ntt(p: &mut Poly, zetas: &[i32; N]) {
-    let mut k = 0usize;
-    let mut len = 128usize;
-    while len >= 1 {
-        let mut start = 0usize;
-        while start < N {
-            k += 1;
-            let z = zetas[k];
-            for j in start..start + len {
-                let t = mulq(z, p[j + len]);
-                p[j + len] = subq(p[j], t);
-                p[j] = addq(p[j], t);
-            }
-            start += 2 * len;
+    let mut layer = 0;
+    while layer < 8 {
+        ntt_layer(p, zetas, layer);
+        layer += 1;
+    }
+}
+
+/// Layer `layer` (0-7) of the forward NTT: butterflies `128 >> layer`
+/// apart, twiddles `zetas[2^layer..2^(layer+1)]`.
+#[inline(always)]
+pub fn ntt_layer(p: &mut Poly, zetas: &[i32; N], layer: u32) {
+    let len = 128usize >> (layer & 7);
+    let mut k = 1usize << (layer & 7);
+    let mut start = 0usize;
+    while start < N {
+        let z = zetas[k];
+        k += 1;
+        for j in start..start + len {
+            let t = mulq(z, p[j + len]);
+            p[j + len] = subq(p[j], t);
+            p[j] = addq(p[j], t);
         }
-        len /= 2;
+        start += 2 * len;
+    }
+}
+
+/// Butterflies `from..to` of the 128 of forward NTT layer `layer`, in the
+/// layer's order: a layer run in spans is the layer.
+pub fn ntt_span(p: &mut Poly, zetas: &[i32; N], layer: u32, from: usize, to: usize) {
+    if from == 0 && to == N / 2 {
+        ntt_layer(p, zetas, layer);
+        return;
+    }
+    let layer = layer & 7;
+    let len = 128usize >> layer;
+    let mut t = from;
+    while t < to {
+        let block = t >> (7 - layer);
+        let off = t & (len - 1);
+        let z = zetas[(1usize << layer) + block];
+        let n = if len - off < to - t {
+            len - off
+        } else {
+            to - t
+        };
+        let start = block * 2 * len;
+        let (lo, hi) = p[start..start + 2 * len].split_at_mut(len);
+        for (a, b) in lo[off..off + n].iter_mut().zip(hi[off..off + n].iter_mut()) {
+            let t = mulq(z, *b);
+            *b = subq(*a, t);
+            *a = addq(*a, t);
+        }
+        t += n;
     }
 }
 
 /// Inverse NTT with the 256^-1 scaling, in place (Algorithm 42).
 pub fn inv_ntt(p: &mut Poly, zetas: &[i32; N]) {
-    let mut k = N;
-    let mut len = 1usize;
-    while len < N {
-        let mut start = 0usize;
-        while start < N {
-            k -= 1;
-            let z = Q - zetas[k];
-            for j in start..start + len {
-                let t = p[j];
-                p[j] = addq(t, p[j + len]);
-                p[j + len] = subq(t, p[j + len]);
-                p[j + len] = mulq(z, p[j + len]);
-            }
-            start += 2 * len;
-        }
-        len *= 2;
+    let mut layer = 0;
+    while layer < 8 {
+        inv_ntt_layer(p, zetas, layer);
+        layer += 1;
     }
-    // 256^-1 mod Q, computed rather than quoted.
-    let f = powq(256, (Q - 2) as u32);
-    for c in p.iter_mut() {
-        *c = mulq(*c, f);
+    inv_ntt_scale(p);
+}
+
+/// Layer `layer` (0-7) of the inverse NTT: butterflies `1 << layer` apart,
+/// twiddles `-zetas[256 >> layer..]` downwards.
+#[inline(always)]
+pub fn inv_ntt_layer(p: &mut Poly, zetas: &[i32; N], layer: u32) {
+    let len = 1usize << (layer & 7);
+    let mut k = N >> (layer & 7);
+    let mut start = 0usize;
+    while start < N {
+        k -= 1;
+        let z = Q - zetas[k];
+        for j in start..start + len {
+            let t = p[j];
+            p[j] = addq(t, p[j + len]);
+            p[j + len] = subq(t, p[j + len]);
+            p[j + len] = mulq(z, p[j + len]);
+        }
+        start += 2 * len;
     }
 }
+
+/// Butterflies `from..to` of the 128 of inverse NTT layer `layer`.
+pub fn inv_ntt_span(p: &mut Poly, zetas: &[i32; N], layer: u32, from: usize, to: usize) {
+    if from == 0 && to == N / 2 {
+        inv_ntt_layer(p, zetas, layer);
+        return;
+    }
+    let layer = layer & 7;
+    let len = 1usize << layer;
+    let mut t = from;
+    while t < to {
+        let block = t >> layer;
+        let off = t & (len - 1);
+        let z = Q - zetas[(N >> layer) - 1 - block];
+        let n = if len - off < to - t {
+            len - off
+        } else {
+            to - t
+        };
+        let start = block * 2 * len;
+        let (lo, hi) = p[start..start + 2 * len].split_at_mut(len);
+        for (a, b) in lo[off..off + n].iter_mut().zip(hi[off..off + n].iter_mut()) {
+            let t = *a;
+            *a = addq(t, *b);
+            *b = mulq(z, subq(t, *b));
+        }
+        t += n;
+    }
+}
+
+/// The inverse NTT's closing 256^-1 scaling.
+pub fn inv_ntt_scale(p: &mut Poly) {
+    for c in p.iter_mut() {
+        *c = mulq(*c, INV_256);
+    }
+}
+
+/// 256^-1 mod Q, computed (by Fermat, at compile time) rather than quoted.
+pub const INV_256: i32 = {
+    let q = Q as u64;
+    let mut e = q - 2;
+    let mut b = 256u64;
+    let mut acc = 1u64;
+    while e > 0 {
+        if e & 1 == 1 {
+            acc = acc * b % q;
+        }
+        b = b * b % q;
+        e >>= 1;
+    }
+    acc as i32
+};
 
 /// Pointwise product in the NTT form: `out += a * b`.
 pub fn pointwise_acc(out: &mut Poly, a: &Poly, b: &Poly) {
@@ -503,12 +597,18 @@ pub fn use_hint(hint: bool, r: i32, gamma2: i32) -> i32 {
 /// within the stream. Coefficients are read as canonical values and must
 /// already fit in `bits`.
 pub fn simple_bit_pack(p: &Poly, bits: usize, out: &mut [u8]) {
-    let total = N * bits / 8;
+    pack_bits(p, bits, out);
+}
+
+/// [`simple_bit_pack`] of any run of coefficients whose bits fill whole
+/// bytes, into `src.len() * bits / 8` bytes.
+pub fn pack_bits(src: &[i32], bits: usize, out: &mut [u8]) {
+    let total = src.len() * bits / 8;
     out[..total].fill(0);
     let mut acc: u64 = 0;
     let mut acc_bits = 0usize;
     let mut at = 0usize;
-    for &c in p.iter() {
+    for &c in src.iter() {
         acc |= (c as u64 & ((1u64 << bits) - 1)) << acc_bits;
         acc_bits += bits;
         while acc_bits >= 8 {
@@ -523,6 +623,12 @@ pub fn simple_bit_pack(p: &Poly, bits: usize, out: &mut [u8]) {
 /// Inverse of [`simple_bit_pack`]; the unpacked values are raw, not yet
 /// reduced modulo Q.
 pub fn simple_bit_unpack(src: &[u8], bits: usize, out: &mut Poly) {
+    unpack_bits(src, bits, out);
+}
+
+/// [`simple_bit_unpack`] of any run of coefficients whose bits fill whole
+/// bytes.
+pub fn unpack_bits(src: &[u8], bits: usize, out: &mut [i32]) {
     let mut acc: u64 = 0;
     let mut acc_bits = 0usize;
     let mut at = 0usize;
@@ -1204,6 +1310,11 @@ pub fn sign_expanded<const K: usize, const L: usize>(
 /// The infinity norm of a polynomial, read through the signed
 /// representative of each coefficient.
 pub fn inf_norm(p: &Poly) -> i32 {
+    inf_norm_of(p)
+}
+
+/// [`inf_norm`] of any run of coefficients.
+pub fn inf_norm_of(p: &[i32]) -> i32 {
     let mut max = 0i32;
     for &c in p.iter() {
         let v = abs_ct(mod_pm_q(c));
@@ -1418,4 +1529,1307 @@ pub fn hint_bit_unpack(p: Params, src: &[u8], hint: &mut [[u8; N / 8]]) -> bool 
         return false;
     }
     true
+}
+
+// ===========================================================================
+// Paced signing
+// ===========================================================================
+//
+// A key vault on a microcontroller answers each call inside its caller's
+// step (`crate::crypto::pace`), so a signature runs as units, each with a
+// pinned instruction cost, spent through a `Meter`: Keccak permutations a
+// slice of rounds at a time, sponge blocks absorbed and squeezed, the
+// samplers a sponge block at a time, NTTs a run of butterflies at a time,
+// and the pointwise products, roundings, checks and encodings a span of
+// coefficients at a time; the runs and spans are smaller on a Cortex-M0+.
+//
+// The schedule is public but for what FIPS 204 itself leaks. Every
+// iteration of the rejection loop runs the same units whatever it
+// concludes (the z, r0 and hint checks all run before the verdict), so a
+// signature's call count tells only how many iterations it took: the
+// standard's public-by-design leak. ExpandS's rejection sampler reads as
+// many SHAKE256 blocks as its stream needs, which depends on the discarded
+// nibbles alone and is fixed for a key, as in every conforming key
+// generation. The matrix and the challenge are expanded from public seeds.
+
+/// What each unit of a paced ML-DSA signature ([`MlDsaSignJob`]) costs, in
+/// instructions of the module build (`opt-level=2`, one codegen unit,
+/// ROPI): an upper bound on what the unit executes for every parameter
+/// set, measured under QEMU `-icount` and held within 10% below each
+/// figure. Cortex-M33 (thumbv8m.main) figures, and Cortex-M0 (thumbv6m)
+/// figures for the M0's smaller units ([`super::BUTTERFLIES_PER_UNIT`],
+/// [`super::COEFFS_PER_UNIT`], [`crate::crypto::sha3::ROUNDS_PER_SLICE`]);
+/// cores that sign whole spend an unbounded meter and never read them.
+pub mod ml_dsa_cost {
+    #[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
+    mod figures {
+        /// A span of the twiddle table (the last span permutes it).
+        pub const SETUP: u32 = 7_850;
+        /// [`crate::crypto::sha3::ROUNDS_PER_SLICE`] rounds of Keccak-f[1600].
+        pub const KECCAK_SLICE: u32 = 14_100;
+        /// A sponge reset, a block absorbed or squeezed, a padding.
+        pub const SPONGE: u32 = 5_100;
+        /// One SHAKE128 block's coefficients of a matrix polynomial.
+        pub const SAMPLE_UNIFORM: u32 = 5_450;
+        /// One SHAKE256 block's coefficients of a secret polynomial.
+        pub const SAMPLE_ETA: u32 = 10_250;
+        /// One SHAKE256 block's positions of the challenge.
+        pub const SAMPLE_BALL: u32 = 9_450;
+        /// [`super::super::BUTTERFLIES_PER_UNIT`] butterflies of a forward NTT
+        /// (with the copy of its input).
+        pub const NTT_SLICE: u32 = 15_050;
+        /// As many of an inverse NTT.
+        pub const INV_NTT_SLICE: u32 = 17_600;
+        /// A span of the inverse NTT's 256^-1 scaling.
+        pub const INV_NTT_SCALE: u32 = 8_650;
+        /// A span of a pointwise product, accumulated or not.
+        pub const POLY_MUL: u32 = 9_250;
+        /// `t = A·s1 + s2`: a span of a row's `s2` added.
+        pub const T_ROW: u32 = 2_250;
+        /// A span of a row of `t` rounded into `t1`, packed, and `t0`.
+        pub const PK_ROW: u32 = 17_100;
+        /// `s1` back from the NTT copy.
+        pub const S1_COPY: u32 = 6_500;
+        /// A span of one polynomial of the mask unpacked.
+        pub const MASK_UNPACK: u32 = 22_000;
+        /// A span of a row's high bits, packed.
+        pub const W1_ROW: u32 = 20_800;
+        /// A span of a row of `z = y + c·s1` and its norm.
+        pub const Z_ROW: u32 = 4_750;
+        /// A span of a row of `w - c·s2` and its low bits' check.
+        pub const R0_ROW: u32 = 14_650;
+        /// A span of a row of `c·t0`'s norm and the hint.
+        pub const HINT_ROW: u32 = 22_200;
+        /// A span of a row of `z` packed into the signature.
+        pub const ENC_Z: u32 = 19_450;
+        /// A row of the hint packed into the signature.
+        pub const ENC_HINT: u32 = 3_250;
+        /// [`super::super::WIPE_WORDS`] words of the workspace wiped.
+        pub const WIPE: u32 = 3_500;
+    }
+    #[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
+    mod figures {
+        pub const SETUP: u32 = 19_100;
+        pub const KECCAK_SLICE: u32 = 16_400;
+        pub const SPONGE: u32 = 7_950;
+        pub const SAMPLE_UNIFORM: u32 = 7_900;
+        pub const SAMPLE_ETA: u32 = 14_000;
+        pub const SAMPLE_BALL: u32 = 11_850;
+        pub const NTT_SLICE: u32 = 18_150;
+        pub const INV_NTT_SLICE: u32 = 18_650;
+        pub const INV_NTT_SCALE: u32 = 12_800;
+        pub const POLY_MUL: u32 = 13_700;
+        pub const T_ROW: u32 = 1_160;
+        pub const PK_ROW: u32 = 10_650;
+        pub const S1_COPY: u32 = 6_750;
+        pub const MASK_UNPACK: u32 = 9_950;
+        pub const W1_ROW: u32 = 13_200;
+        pub const Z_ROW: u32 = 2_150;
+        pub const R0_ROW: u32 = 10_050;
+        pub const HINT_ROW: u32 = 14_600;
+        pub const ENC_Z: u32 = 9_100;
+        pub const ENC_HINT: u32 = 3_650;
+        pub const WIPE: u32 = 4_850;
+    }
+    pub use figures::*;
+
+    /// The dearest unit: no budget below it can run a paced signature.
+    pub const MAX_UNIT: u32 = max_of(&[
+        SETUP,
+        KECCAK_SLICE,
+        SPONGE,
+        SAMPLE_UNIFORM,
+        SAMPLE_ETA,
+        SAMPLE_BALL,
+        NTT_SLICE,
+        INV_NTT_SLICE,
+        INV_NTT_SCALE,
+        POLY_MUL,
+        T_ROW,
+        PK_ROW,
+        S1_COPY,
+        MASK_UNPACK,
+        W1_ROW,
+        Z_ROW,
+        R0_ROW,
+        HINT_ROW,
+        ENC_Z,
+        ENC_HINT,
+        WIPE,
+    ]);
+
+    const fn max_of(units: &[u32]) -> u32 {
+        let mut m = 0;
+        let mut i = 0;
+        while i < units.len() {
+            if units[i] > m {
+                m = units[i];
+            }
+            i += 1;
+        }
+        m
+    }
+}
+
+/// Workspace words one wiping unit zeroes.
+pub const WIPE_WORDS: usize = 2048;
+
+/// Butterflies of an NTT one unit runs: two layers on a Cortex-M33, half a
+/// layer on a Cortex-M0+, whose 64-bit products are library calls.
+#[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
+pub const BUTTERFLIES_PER_UNIT: usize = 256;
+#[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
+pub const BUTTERFLIES_PER_UNIT: usize = 64;
+
+/// Coefficients of a polynomial one row unit (a product, a rounding, a
+/// check, a packing) covers, on the same terms.
+#[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
+pub const COEFFS_PER_UNIT: usize = 256;
+#[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
+pub const COEFFS_PER_UNIT: usize = 64;
+
+/// Butterflies of a whole transform: eight layers of 128.
+const TRANSFORM_BUTTERFLIES: usize = 8 * N / 2;
+
+/// The rejection loop's iteration cap, as [`sign_expanded`]'s.
+const MAX_ITERATIONS: u16 = 1000;
+
+/// What an [`MlDsaSignJob::advance`] or [`MlDsaPublicJob::advance`] call
+/// came to.
+pub enum MlDsaStep {
+    /// More units remain: call again with the same arguments.
+    Pending,
+    /// The signature (or public key) is in the output, its length this. The
+    /// job and the workspace are wiped.
+    Done(usize),
+    /// No output, for this reason. The job and the workspace are wiped.
+    Failed(MlDsaError),
+}
+
+// Phases.
+const MP_IDLE: u8 = 0;
+const MP_SETUP: u8 = 1;
+const MP_SEED: u8 = 2;
+const MP_SEED_OUT: u8 = 3;
+const MP_S_ABSORB: u8 = 4;
+const MP_S_SAMPLE: u8 = 5;
+const MP_NTT: u8 = 6;
+const MP_INV_NTT: u8 = 7;
+const MP_INV_NTT_SCALE: u8 = 8;
+const MP_A_ABSORB: u8 = 9;
+const MP_A_SAMPLE: u8 = 10;
+const MP_A_ACC: u8 = 11;
+const MP_T_ROW: u8 = 12;
+const MP_PK_START: u8 = 13;
+const MP_PK_ROW: u8 = 14;
+const MP_PK_ABSORB: u8 = 15;
+const MP_TR_OUT: u8 = 16;
+const MP_S1_COPY: u8 = 17;
+const MP_MU_ABSORB: u8 = 18;
+const MP_MU_OUT: u8 = 19;
+const MP_RHOPP_OUT: u8 = 20;
+const MP_MASK_START: u8 = 21;
+const MP_MASK_SQUEEZE: u8 = 22;
+const MP_MASK_UNPACK: u8 = 23;
+const MP_W_START: u8 = 24;
+const MP_W1_ROW: u8 = 25;
+const MP_W1_ABSORB: u8 = 26;
+const MP_CTILDE: u8 = 27;
+const MP_BALL_SIGNS: u8 = 28;
+const MP_BALL: u8 = 29;
+const MP_Z_MUL: u8 = 30;
+const MP_Z_ROW: u8 = 31;
+const MP_R0_MUL: u8 = 32;
+const MP_R0_ROW: u8 = 33;
+const MP_H_MUL: u8 = 34;
+const MP_H_ROW: u8 = 35;
+const MP_ENC_Z: u8 = 36;
+const MP_ENC_HINT: u8 = 37;
+const MP_WIPE: u8 = 38;
+
+// The polynomial a transform works on.
+const PT_S2: u8 = 0;
+const PT_T0: u8 = 1;
+const PT_YHAT: u8 = 2;
+const PT_W: u8 = 3;
+const PT_C: u8 = 4;
+const PT_TMP: u8 = 5;
+const PT_TMP2: u8 = 6;
+
+// Where a transform's input is copied from first.
+const PC_NONE: u8 = 0;
+const PC_S1: u8 = 1;
+const PC_Y: u8 = 2;
+
+// What follows a transform.
+const PA_S1_NTT: u8 = 0;
+const PA_T_INV: u8 = 1;
+const PA_T0_NTT: u8 = 2;
+const PA_S2_NTT: u8 = 3;
+const PA_MASK_NTT: u8 = 4;
+const PA_W_INV: u8 = 5;
+const PA_C_NTT: u8 = 6;
+const PA_Z_INV: u8 = 7;
+const PA_R0_INV: u8 = 8;
+const PA_H_INV: u8 = 9;
+
+/// Bytes of one row of `t1` packed.
+const T1_ROW_LEN: usize = N * 10 / 8;
+
+/// A paced deterministic ML-DSA signature from a seed, byte for byte
+/// [`ml_dsa_sign_seed`]: the key's expansion, `mu` and `rho''`, then the
+/// rejection loop, as units of [`ml_dsa_cost`] run by
+/// [`advance`](Self::advance) while a [`Meter`] allows.
+///
+/// The seed, the context, the message, the workspace and the signature
+/// buffer are given again to every call; the polynomials live in the
+/// workspace, and the job holds only its place and two sponges. The public
+/// key is never materialised: `tr` is hashed from its rows as they are
+/// rounded. A finished or failed job wipes the workspace in units of its
+/// own before it answers, so no call wipes 67 KB at once;
+/// [`zeroise`](Self::zeroise) wipes the job alone, for a caller that
+/// abandons one and wipes the workspace itself.
+///
+/// [`Meter`]: crate::crypto::pace::Meter
+pub struct MlDsaSignJob {
+    set: MlDsaSet,
+    phase: u8,
+    /// Whether the matrix rows are those of `A·y` (signing) or of `A·s1`.
+    signing: bool,
+    /// Whether the job stops at the public key, written to its output.
+    public: bool,
+    /// Row (or vector index) and column.
+    r: u8,
+    c: u8,
+    /// The transform in flight: its polynomial, the layer reached, where
+    /// its input is copied from, and what follows it.
+    target: u8,
+    target_i: u8,
+    /// Butterflies of the transform run, of 1024 (eight layers of 128).
+    bf: u16,
+    copy: u8,
+    after: u8,
+    /// A sampler's coefficients written.
+    at: u16,
+    /// Coefficients of a row unit's polynomial done, a span at a time.
+    span: u16,
+    /// Bytes of a stream absorbed or squeezed, or workspace words wiped.
+    off: usize,
+    kappa: u16,
+    iterations: u16,
+    z_ok: bool,
+    r0_ok: bool,
+    hint_ok: bool,
+    weight: u16,
+    signs: [u8; 8],
+    /// What the job answers once the workspace is wiped: a signature's
+    /// length, or an error.
+    outcome: Result<usize, MlDsaError>,
+    /// The samplers' sponge.
+    inner: PacedSponge,
+    /// The sponge of `tr`, `mu`, `rho''` and the commitment hash.
+    outer: PacedSponge,
+}
+
+impl MlDsaSignJob {
+    /// No signature in hand.
+    pub const fn empty() -> Self {
+        Self {
+            set: MlDsaSet::MlDsa44,
+            phase: MP_IDLE,
+            signing: false,
+            public: false,
+            r: 0,
+            c: 0,
+            target: 0,
+            target_i: 0,
+            bf: 0,
+            copy: PC_NONE,
+            after: 0,
+            at: 0,
+            span: 0,
+            off: 0,
+            kappa: 0,
+            iterations: 0,
+            z_ok: false,
+            r0_ok: false,
+            hint_ok: false,
+            weight: 0,
+            signs: [0; 8],
+            outcome: Err(MlDsaError::NoSignature),
+            inner: PacedSponge::new(SHAKE256_RATE, SHAKE_PAD),
+            outer: PacedSponge::new(SHAKE256_RATE, SHAKE_PAD),
+        }
+    }
+
+    /// A signature under `set` from its first unit.
+    pub const fn start(set: MlDsaSet) -> Self {
+        let mut j = Self::empty();
+        j.set = set;
+        j.phase = MP_SETUP;
+        j
+    }
+
+    /// Whether a signature is in hand.
+    pub fn is_active(&self) -> bool {
+        self.phase != MP_IDLE
+    }
+
+    /// The figure of the unit that runs next, from [`ml_dsa_cost`].
+    pub fn next_unit_cost(&self) -> u32 {
+        use ml_dsa_cost as c;
+        if self.inner.pending() || self.outer.pending() {
+            return c::KECCAK_SLICE;
+        }
+        match self.phase {
+            MP_SETUP => c::SETUP,
+            MP_S_SAMPLE => c::SAMPLE_ETA,
+            MP_NTT => c::NTT_SLICE,
+            MP_INV_NTT => c::INV_NTT_SLICE,
+            MP_INV_NTT_SCALE => c::INV_NTT_SCALE,
+            MP_A_SAMPLE => c::SAMPLE_UNIFORM,
+            MP_A_ACC | MP_Z_MUL | MP_R0_MUL | MP_H_MUL => c::POLY_MUL,
+            MP_T_ROW => c::T_ROW,
+            MP_PK_ROW => c::PK_ROW,
+            MP_S1_COPY => c::S1_COPY,
+            MP_MASK_UNPACK => c::MASK_UNPACK,
+            MP_W1_ROW => c::W1_ROW,
+            MP_BALL => c::SAMPLE_BALL,
+            MP_Z_ROW => c::Z_ROW,
+            MP_R0_ROW => c::R0_ROW,
+            MP_H_ROW => c::HINT_ROW,
+            MP_ENC_Z => c::ENC_Z,
+            MP_ENC_HINT => c::ENC_HINT,
+            MP_WIPE => c::WIPE,
+            _ => c::SPONGE,
+        }
+    }
+
+    /// Run units of the signature of `msg` under `ctx` and the key of seed
+    /// `xi` while `meter` allows.
+    pub fn advance<const K: usize, const L: usize>(
+        &mut self,
+        xi: &[u8; SEED_LEN],
+        ctx: &[u8],
+        msg: &[u8],
+        ws: &mut SignWorkspace<K, L>,
+        sig_out: &mut [u8],
+        meter: &mut crate::crypto::pace::Meter,
+    ) -> MlDsaStep {
+        let p = self.set.params();
+        let refused = if K < p.k || L < p.l {
+            Some(MlDsaError::WorkspaceTooSmall)
+        } else if ctx.len() > MAX_CONTEXT {
+            Some(MlDsaError::ContextTooLong)
+        } else if sig_out.len() < p.sig_len {
+            Some(MlDsaError::BadLength)
+        } else {
+            None
+        };
+        if let Some(e) = refused {
+            if let Some(step) = self.refuse(e) {
+                return step;
+            }
+        }
+        self.run(xi, ctx, msg, ws, sig_out, meter)
+    }
+
+    /// A refusal: before the first unit the job is wiped and answers `e`;
+    /// mid job the workspace holds the key, so it is wiped in units first.
+    fn refuse(&mut self, e: MlDsaError) -> Option<MlDsaStep> {
+        if self.phase == MP_SETUP {
+            self.zeroise();
+            return Some(MlDsaStep::Failed(e));
+        }
+        if self.phase != MP_IDLE && self.phase != MP_WIPE {
+            self.outcome = Err(e);
+            self.phase = MP_WIPE;
+            self.off = 0;
+        }
+        None
+    }
+
+    /// Run units while `meter` allows; `out` takes the signature or the
+    /// public key.
+    fn run<const K: usize, const L: usize>(
+        &mut self,
+        xi: &[u8; SEED_LEN],
+        ctx: &[u8],
+        msg: &[u8],
+        ws: &mut SignWorkspace<K, L>,
+        out: &mut [u8],
+        meter: &mut crate::crypto::pace::Meter,
+    ) -> MlDsaStep {
+        let p = self.set.params();
+        while self.phase != MP_IDLE && meter.take(self.next_unit_cost()) {
+            if self.inner.pending() {
+                self.inner.permute_slice();
+                continue;
+            }
+            if self.outer.pending() {
+                self.outer.permute_slice();
+                continue;
+            }
+            if self.phase == MP_WIPE {
+                if wipe_words(ws, self.off) {
+                    let outcome = self.outcome;
+                    self.zeroise();
+                    return match outcome {
+                        Ok(n) => MlDsaStep::Done(n),
+                        Err(e) => MlDsaStep::Failed(e),
+                    };
+                }
+                self.off += WIPE_WORDS;
+                continue;
+            }
+            self.unit(p, xi, ctx, msg, ws, out);
+        }
+        MlDsaStep::Pending
+    }
+
+    /// The coefficients the row unit in hand covers.
+    fn span_range(&self) -> (usize, usize) {
+        let j0 = self.span as usize;
+        (j0, j0 + COEFFS_PER_UNIT)
+    }
+
+    /// Close a row unit's span: true once the row is done, the next row
+    /// unit starting from its first coefficient.
+    fn span_end(&mut self) -> bool {
+        self.span += COEFFS_PER_UNIT as u16;
+        if usize::from(self.span) < N {
+            return false;
+        }
+        self.span = 0;
+        true
+    }
+
+    /// Start a transform of polynomial `target`/`i`, its input copied from
+    /// `copy` first, `after` following it.
+    fn transform(&mut self, inverse: bool, target: u8, i: usize, copy: u8, after: u8) {
+        self.phase = if inverse { MP_INV_NTT } else { MP_NTT };
+        self.target = target;
+        self.target_i = i as u8;
+        self.bf = 0;
+        self.copy = copy;
+        self.after = after;
+    }
+
+    /// One unit of the phase in hand; no permutation is pending.
+    fn unit<const K: usize, const L: usize>(
+        &mut self,
+        p: Params,
+        xi: &[u8; SEED_LEN],
+        ctx: &[u8],
+        msg: &[u8],
+        ws: &mut SignWorkspace<K, L>,
+        sig_out: &mut [u8],
+    ) {
+        let r = self.r as usize;
+        match self.phase {
+            MP_SETUP => {
+                // `build_zetas` a span at a time: the powers of the root in
+                // `tmp`, then their bit-reversed order.
+                if COEFFS_PER_UNIT == N {
+                    build_zetas(&mut ws.zetas);
+                    self.outer.reset(SHAKE256_RATE, SHAKE_PAD);
+                    self.phase = MP_SEED;
+                    return;
+                }
+                let (j0, j1) = self.span_range();
+                let mut acc = if j0 == 0 {
+                    1
+                } else {
+                    mulq(ws.tmp[j0 - 1], 1753)
+                };
+                for j in j0..j1 {
+                    ws.tmp[j] = acc;
+                    acc = mulq(acc, 1753);
+                }
+                if !self.span_end() {
+                    return;
+                }
+                for (i, slot) in ws.zetas.iter_mut().enumerate() {
+                    *slot = ws.tmp[(i as u8).reverse_bits() as usize];
+                }
+                self.outer.reset(SHAKE256_RATE, SHAKE_PAD);
+                self.phase = MP_SEED;
+            }
+            MP_SEED => {
+                // (rho, rho', K) <- H(xi ‖ k ‖ l, 128), as `expand_seed`.
+                self.outer.absorb(xi);
+                self.outer.absorb(&[p.k as u8, p.l as u8]);
+                self.outer.finish();
+                self.phase = MP_SEED_OUT;
+            }
+            MP_SEED_OUT => {
+                let mut expanded = [0u8; 128];
+                self.outer.squeeze(&mut expanded);
+                ws.rho.copy_from_slice(&expanded[..32]);
+                // rho' is held where rho'' later goes.
+                ws.rho_pp.copy_from_slice(&expanded[32..96]);
+                ws.key.copy_from_slice(&expanded[96..]);
+                wipe_bytes(&mut expanded);
+                self.r = 0;
+                self.phase = MP_S_ABSORB;
+            }
+            MP_S_ABSORB => {
+                self.inner.reset(SHAKE256_RATE, SHAKE_PAD);
+                self.inner.absorb(&ws.rho_pp);
+                self.inner.absorb(&(self.r as u16).to_le_bytes());
+                self.inner.finish();
+                self.at = 0;
+                self.phase = MP_S_SAMPLE;
+            }
+            MP_S_SAMPLE => {
+                let out = if r < p.l {
+                    &mut ws.s1[r]
+                } else {
+                    &mut ws.s2[r - p.l]
+                };
+                let mut at = self.at as usize;
+                while at < N && self.inner.available() > 0 {
+                    let byte = self.inner.next_byte();
+                    for half in [byte & 0x0f, byte >> 4] {
+                        if at == N {
+                            break;
+                        }
+                        // CoeffFromHalfByte, as `rej_bounded_poly`. Every
+                        // half byte writes its candidate and only an accepted
+                        // one advances, so a block costs the same whatever
+                        // it rejects; a rejected candidate is overwritten.
+                        let (coeff, accepted) = if p.eta == 2 {
+                            (2 - i32::from(half % 5), half < 15)
+                        } else {
+                            (4 - i32::from(half), half < 9)
+                        };
+                        out[at] = modq(coeff);
+                        at += usize::from(accepted);
+                    }
+                }
+                self.at = at as u16;
+                if at < N {
+                    self.inner.next_block();
+                } else if r + 1 < p.l + p.k {
+                    self.r += 1;
+                    self.phase = MP_S_ABSORB;
+                } else {
+                    self.inner.reset(SHAKE256_RATE, SHAKE_PAD);
+                    self.transform(false, PT_YHAT, 0, PC_S1, PA_S1_NTT);
+                }
+            }
+            MP_NTT | MP_INV_NTT => {
+                let inverse = self.phase == MP_INV_NTT;
+                let i = self.target_i as usize;
+                if self.bf == 0 {
+                    match self.copy {
+                        PC_S1 => ws.yhat[i] = ws.s1[i],
+                        PC_Y => ws.yhat[i] = ws.y[i],
+                        _ => {}
+                    }
+                }
+                let (poly, zetas) = transform_target(ws, self.target, i);
+                let mut left = BUTTERFLIES_PER_UNIT;
+                while left > 0 && usize::from(self.bf) < TRANSFORM_BUTTERFLIES {
+                    let bf = usize::from(self.bf);
+                    let layer = (bf >> 7) as u32;
+                    let from = bf & 127;
+                    let to = if from + left < 128 { from + left } else { 128 };
+                    if inverse {
+                        inv_ntt_span(poly, zetas, layer, from, to);
+                    } else {
+                        ntt_span(poly, zetas, layer, from, to);
+                    }
+                    left -= to - from;
+                    self.bf += (to - from) as u16;
+                }
+                if usize::from(self.bf) == TRANSFORM_BUTTERFLIES {
+                    if inverse {
+                        self.phase = MP_INV_NTT_SCALE;
+                    } else {
+                        self.transformed(p);
+                    }
+                }
+            }
+            MP_INV_NTT_SCALE => {
+                let (j0, j1) = self.span_range();
+                let (poly, _) = transform_target(ws, self.target, self.target_i as usize);
+                for c in poly[j0..j1].iter_mut() {
+                    *c = mulq(*c, INV_256);
+                }
+                if self.span_end() {
+                    self.transformed(p);
+                }
+            }
+            MP_A_ABSORB => {
+                self.inner.reset(SHAKE128_RATE, SHAKE_PAD);
+                self.inner.absorb(&ws.rho);
+                self.inner.absorb(&[self.c, self.r]);
+                self.inner.finish();
+                self.at = 0;
+                self.phase = MP_A_SAMPLE;
+            }
+            MP_A_SAMPLE => {
+                // RejNTTPoly, a block's three-byte groups (the rate is a
+                // multiple of three, as `rej_ntt_poly` relies on). Every
+                // group writes and only an accepted one advances, so a block
+                // costs the same whatever it rejects.
+                let mut at = self.at as usize;
+                while at < N && self.inner.available() >= 3 {
+                    let b0 = self.inner.next_byte();
+                    let b1 = self.inner.next_byte();
+                    let b2 = self.inner.next_byte();
+                    let z = i32::from(b0) | (i32::from(b1) << 8) | (i32::from(b2 & 0x7f) << 16);
+                    ws.tmp[at] = z;
+                    at += usize::from(z < Q);
+                }
+                self.at = at as u16;
+                if at < N {
+                    self.inner.next_block();
+                } else {
+                    self.phase = MP_A_ACC;
+                }
+            }
+            MP_A_ACC => {
+                let c = self.c as usize;
+                let (j0, j1) = self.span_range();
+                // The row starts from zero, as `pointwise_acc` onto a zeroed
+                // row.
+                if c == 0 {
+                    ws.w[r][j0..j1].fill(0);
+                }
+                mul_span(&mut ws.w[r], &ws.tmp, &ws.yhat[c], j0, true);
+                if !self.span_end() {
+                    return;
+                }
+                if c + 1 < p.l {
+                    self.c += 1;
+                    self.phase = MP_A_ABSORB;
+                } else {
+                    let after = if self.signing { PA_W_INV } else { PA_T_INV };
+                    self.transform(true, PT_W, r, PC_NONE, after);
+                }
+            }
+            MP_T_ROW => {
+                let (j0, j1) = self.span_range();
+                for (w, s) in ws.w[r][j0..j1].iter_mut().zip(&ws.s2[r][j0..j1]) {
+                    *w = addq(*w, *s);
+                }
+                if !self.span_end() {
+                    return;
+                }
+                self.c = 0;
+                if r + 1 < p.k {
+                    self.r += 1;
+                    self.phase = MP_A_ABSORB;
+                } else {
+                    self.phase = MP_PK_START;
+                }
+            }
+            MP_PK_START => {
+                // tr = H(rho ‖ t1, 64), hashed row by row.
+                self.outer.reset(SHAKE256_RATE, SHAKE_PAD);
+                self.outer.absorb(&ws.rho);
+                if self.public {
+                    sig_out[..32].copy_from_slice(&ws.rho);
+                }
+                self.r = 0;
+                self.phase = MP_PK_ROW;
+            }
+            MP_PK_ROW => {
+                let (j0, j1) = self.span_range();
+                for j in j0..j1 {
+                    let (t1, t0) = power2round(ws.w[r][j]);
+                    ws.tmp[j] = t1;
+                    ws.t0[r][j] = t0;
+                }
+                let packed = &mut ws.packed[j0 * 10 / 8..j1 * 10 / 8];
+                pack_bits(&ws.tmp[j0..j1], 10, packed);
+                if self.public {
+                    let at = 32 + r * T1_ROW_LEN;
+                    sig_out[at + j0 * 10 / 8..at + j1 * 10 / 8].copy_from_slice(packed);
+                }
+                if !self.span_end() {
+                    return;
+                }
+                if self.public {
+                    if r + 1 < p.k {
+                        self.r += 1;
+                    } else {
+                        self.outcome = Ok(p.pk_len);
+                        self.off = 0;
+                        self.phase = MP_WIPE;
+                    }
+                    return;
+                }
+                self.off = 0;
+                self.phase = MP_PK_ABSORB;
+            }
+            MP_PK_ABSORB => {
+                self.off += self.outer.absorb(&ws.packed[self.off..T1_ROW_LEN]);
+                if self.off == T1_ROW_LEN {
+                    self.transform(false, PT_T0, r, PC_NONE, PA_T0_NTT);
+                }
+            }
+            MP_TR_OUT => {
+                self.outer.squeeze(&mut ws.tr);
+                self.phase = MP_S1_COPY;
+            }
+            MP_S1_COPY => {
+                for i in 0..p.l {
+                    ws.s1[i] = ws.yhat[i];
+                }
+                self.r = 0;
+                self.transform(false, PT_S2, 0, PC_NONE, PA_S2_NTT);
+            }
+            MP_MU_ABSORB => {
+                // mu = H(tr ‖ 0 ‖ |ctx| ‖ ctx ‖ M, 64), a block at a time.
+                let head = [0u8, ctx.len() as u8];
+                let parts: [&[u8]; 4] = [&ws.tr, &head, ctx, msg];
+                let total = 64 + 2 + ctx.len() + msg.len();
+                if self.off > total {
+                    // The message or context shrank under the hash.
+                    self.outcome = Err(MlDsaError::BadLength);
+                    self.off = 0;
+                    self.phase = MP_WIPE;
+                    return;
+                }
+                if self.off == total {
+                    self.outer.finish();
+                    self.phase = MP_MU_OUT;
+                } else {
+                    self.off = absorb_parts(&mut self.outer, self.off, &parts);
+                }
+            }
+            MP_MU_OUT => {
+                self.outer.squeeze(&mut ws.mu);
+                // rho'' = H(K ‖ rnd ‖ mu, 64), rnd all zero.
+                self.outer.reset(SHAKE256_RATE, SHAKE_PAD);
+                self.outer.absorb(&ws.key);
+                self.outer.absorb(&[0u8; 32]);
+                self.outer.absorb(&ws.mu);
+                self.outer.finish();
+                self.phase = MP_RHOPP_OUT;
+            }
+            MP_RHOPP_OUT => {
+                self.outer.squeeze(&mut ws.rho_pp);
+                self.outer.reset(SHAKE256_RATE, SHAKE_PAD);
+                self.kappa = 0;
+                self.iterations = 0;
+                self.r = 0;
+                self.phase = MP_MASK_START;
+            }
+            MP_MASK_START => {
+                if self.iterations == MAX_ITERATIONS {
+                    self.outcome = Err(MlDsaError::NoSignature);
+                    self.off = 0;
+                    self.phase = MP_WIPE;
+                    return;
+                }
+                // ExpandMask's polynomial r, from rho'' ‖ (kappa + r).
+                self.inner.reset(SHAKE256_RATE, SHAKE_PAD);
+                self.inner.absorb(&ws.rho_pp);
+                self.inner
+                    .absorb(&self.kappa.wrapping_add(self.r as u16).to_le_bytes());
+                self.inner.finish();
+                self.off = 0;
+                self.phase = MP_MASK_SQUEEZE;
+            }
+            MP_MASK_SQUEEZE => {
+                let take = mask_len(p);
+                self.off += self.inner.squeeze(&mut ws.packed[self.off..take]);
+                if self.off == take {
+                    self.phase = MP_MASK_UNPACK;
+                }
+            }
+            MP_MASK_UNPACK => {
+                let bits = 1 + bitlen((p.gamma1 - 1) as u32);
+                let (j0, j1) = self.span_range();
+                let span = &mut ws.y[r][j0..j1];
+                unpack_bits(&ws.packed[j0 * bits / 8..j1 * bits / 8], bits, span);
+                for c in span.iter_mut() {
+                    *c = modq(p.gamma1 - *c);
+                }
+                if self.span_end() {
+                    self.transform(false, PT_YHAT, r, PC_Y, PA_MASK_NTT);
+                }
+            }
+            MP_W_START => {
+                // c~ = H(mu ‖ w1Encode(w1)), its rows absorbed as computed.
+                self.outer.reset(SHAKE256_RATE, SHAKE_PAD);
+                self.outer.absorb(&ws.mu);
+                self.r = 0;
+                self.c = 0;
+                self.signing = true;
+                self.phase = MP_A_ABSORB;
+            }
+            MP_W1_ROW => {
+                let w1_bits = w1_bits(p);
+                let (j0, j1) = self.span_range();
+                for j in j0..j1 {
+                    ws.tmp[j] = high_bits(ws.w[r][j], p.gamma2);
+                }
+                let out = &mut ws.packed[j0 * w1_bits / 8..j1 * w1_bits / 8];
+                pack_bits(&ws.tmp[j0..j1], w1_bits, out);
+                if !self.span_end() {
+                    return;
+                }
+                self.off = 0;
+                self.phase = MP_W1_ABSORB;
+            }
+            MP_W1_ABSORB => {
+                let len = N * w1_bits(p) / 8;
+                if self.off < len {
+                    self.off += self.outer.absorb(&ws.packed[self.off..len]);
+                }
+                // A row ending on a block's end lets its permutation run
+                // before the next row's bytes or the padding.
+                if self.off == len && !self.outer.pending() {
+                    self.c = 0;
+                    if r + 1 < p.k {
+                        self.r += 1;
+                        self.phase = MP_A_ABSORB;
+                    } else {
+                        self.outer.finish();
+                        self.phase = MP_CTILDE;
+                    }
+                }
+            }
+            MP_CTILDE => {
+                self.outer.squeeze(&mut ws.ctilde[..p.ctilde_len]);
+                self.inner.reset(SHAKE256_RATE, SHAKE_PAD);
+                self.inner.absorb(&ws.ctilde[..p.ctilde_len]);
+                self.inner.finish();
+                self.phase = MP_BALL_SIGNS;
+            }
+            MP_BALL_SIGNS => {
+                // SampleInBall: eight bytes of signs, then positions.
+                self.inner.squeeze(&mut self.signs);
+                ws.c = ZERO_POLY;
+                self.at = (N - p.tau) as u16;
+                self.z_ok = true;
+                self.r0_ok = true;
+                self.hint_ok = true;
+                self.weight = 0;
+                self.phase = MP_BALL;
+            }
+            MP_BALL => {
+                // Every byte of the block is read and every step writes,
+                // taken or not, so neither the unit's work nor the bytes it
+                // reads tell where the challenge's positions fell.
+                let mut i = self.at as usize;
+                while self.inner.available() > 0 {
+                    let j = self.inner.next_byte() as usize;
+                    // All ones when byte j places position i.
+                    let take = 0u32.wrapping_sub(u32::from(j <= i && i < N)) as i32;
+                    let at = i - usize::from(i == N);
+                    let moved = ws.c[j];
+                    ws.c[at] = (moved & take) | (ws.c[at] & !take);
+                    let bit = at + p.tau - N;
+                    let sign = i32::from((self.signs[bit / 8] >> (bit % 8)) & 1);
+                    // 1 or Q - 1, from the sign bit.
+                    let placed = 1 + ((Q - 2) & sign.wrapping_neg());
+                    ws.c[j] = (placed & take) | (ws.c[j] & !take);
+                    i += (take & 1) as usize;
+                }
+                self.at = i as u16;
+                if i < N {
+                    self.inner.next_block();
+                } else {
+                    self.inner.reset(SHAKE256_RATE, SHAKE_PAD);
+                    self.r = 0;
+                    self.transform(false, PT_C, 0, PC_NONE, PA_C_NTT);
+                }
+            }
+            MP_Z_MUL => {
+                let (j0, _) = self.span_range();
+                mul_span(&mut ws.tmp, &ws.c, &ws.s1[r], j0, false);
+                if self.span_end() {
+                    self.transform(true, PT_TMP, 0, PC_NONE, PA_Z_INV);
+                }
+            }
+            MP_Z_ROW => {
+                // z = y + c·s1, in place of y.
+                let (j0, j1) = self.span_range();
+                for (y, t) in ws.y[r][j0..j1].iter_mut().zip(&ws.tmp[j0..j1]) {
+                    *y = addq(*y, *t);
+                }
+                self.z_ok &= inf_norm_of(&ws.y[r][j0..j1]) < p.gamma1 - p.beta;
+                if !self.span_end() {
+                    return;
+                }
+                if r + 1 < p.l {
+                    self.r += 1;
+                    self.phase = MP_Z_MUL;
+                } else {
+                    self.r = 0;
+                    self.phase = MP_R0_MUL;
+                }
+            }
+            MP_R0_MUL => {
+                let (j0, _) = self.span_range();
+                mul_span(&mut ws.tmp, &ws.c, &ws.s2[r], j0, false);
+                if self.span_end() {
+                    self.transform(true, PT_TMP, 0, PC_NONE, PA_R0_INV);
+                }
+            }
+            MP_R0_ROW => {
+                let mut ok = true;
+                let (j0, j1) = self.span_range();
+                for j in j0..j1 {
+                    ws.wcs2[r][j] = subq(ws.w[r][j], ws.tmp[j]);
+                }
+                for j in j0..j1 {
+                    ok &= abs_ct(decompose(ws.wcs2[r][j], p.gamma2).1) < p.gamma2 - p.beta;
+                }
+                self.r0_ok &= ok;
+                if !self.span_end() {
+                    return;
+                }
+                if r + 1 < p.k {
+                    self.r += 1;
+                    self.phase = MP_R0_MUL;
+                } else {
+                    self.r = 0;
+                    self.phase = MP_H_MUL;
+                }
+            }
+            MP_H_MUL => {
+                let (j0, _) = self.span_range();
+                mul_span(&mut ws.tmp2, &ws.c, &ws.t0[r], j0, false);
+                if self.span_end() {
+                    self.transform(true, PT_TMP2, 0, PC_NONE, PA_H_INV);
+                }
+            }
+            MP_H_ROW => {
+                // h = MakeHint(-c·t0, w - c·s2 + c·t0); every row runs,
+                // whatever an earlier one concluded.
+                let (j0, j1) = self.span_range();
+                self.hint_ok &= inf_norm_of(&ws.tmp2[j0..j1]) < p.gamma2;
+                if j0 == 0 {
+                    ws.hint[r] = [0u8; N / 8];
+                }
+                let mut weight = 0u16;
+                for j in j0..j1 {
+                    let ct0 = ws.tmp2[j];
+                    let rr = addq(ws.wcs2[r][j], ct0);
+                    let h = u8::from(make_hint(subq(0, ct0), rr, p.gamma2));
+                    ws.hint[r][j / 8] |= h << (j % 8);
+                    weight += u16::from(h);
+                }
+                self.weight += weight;
+                if !self.span_end() {
+                    return;
+                }
+                if r + 1 < p.k {
+                    self.r += 1;
+                    self.phase = MP_H_MUL;
+                } else if self.z_ok
+                    && self.r0_ok
+                    && self.hint_ok
+                    && usize::from(self.weight) <= p.omega
+                {
+                    self.r = 0;
+                    self.phase = MP_ENC_Z;
+                } else {
+                    self.iterations += 1;
+                    self.r = 0;
+                    self.phase = MP_MASK_START;
+                }
+            }
+            MP_ENC_Z => {
+                // sigEncode: c~ ‖ z ‖ HintBitPack(h).
+                let (j0, j1) = self.span_range();
+                if r == 0 && j0 == 0 {
+                    sig_out[..p.ctilde_len].copy_from_slice(&ws.ctilde[..p.ctilde_len]);
+                }
+                // BitPack(z, gamma1 - 1, gamma1), a span at a time.
+                let bits = 1 + bitlen((p.gamma1 - 1) as u32);
+                let mut shifted = [0i32; COEFFS_PER_UNIT];
+                for (k, j) in (j0..j1).enumerate() {
+                    shifted[k] = p.gamma1 - mod_pm_q(ws.y[r][j]);
+                }
+                let at = p.ctilde_len + r * (N * bits / 8);
+                let out = &mut sig_out[at + j0 * bits / 8..at + j1 * bits / 8];
+                pack_bits(&shifted, bits, out);
+                if !self.span_end() {
+                    return;
+                }
+                if r + 1 < p.l {
+                    self.r += 1;
+                } else {
+                    // The weight, checked, now counts the hints packed.
+                    self.r = 0;
+                    self.weight = 0;
+                    self.phase = MP_ENC_HINT;
+                }
+            }
+            MP_ENC_HINT => {
+                // HintBitPack, a row a unit.
+                let z_len = packed_len(p.gamma1 - 1, p.gamma1);
+                let at = p.ctilde_len + p.l * z_len;
+                let hints = &mut sig_out[at..at + p.omega + p.k];
+                if r == 0 {
+                    hints.fill(0);
+                }
+                // Every position writes, a set hint its index and a clear one
+                // the slot's own byte back, so the work is the same whatever
+                // the hint; `index` stays at most omega, the weight checked.
+                let mut index = usize::from(self.weight);
+                for j in 0..N {
+                    let h = (ws.hint[r][j / 8] >> (j % 8)) & 1;
+                    let take = 0u8.wrapping_sub(h);
+                    hints[index] = (j as u8 & take) | (hints[index] & !take);
+                    index += usize::from(h);
+                }
+                hints[p.omega + r] = index as u8;
+                self.weight = index as u16;
+                if r + 1 < p.k {
+                    self.r += 1;
+                } else {
+                    self.outcome = Ok(p.sig_len);
+                    self.off = 0;
+                    self.phase = MP_WIPE;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What follows the transform just finished.
+    fn transformed(&mut self, p: Params) {
+        let i = self.target_i as usize;
+        match self.after {
+            PA_S1_NTT => {
+                if i + 1 < p.l {
+                    self.transform(false, PT_YHAT, i + 1, PC_S1, PA_S1_NTT);
+                } else {
+                    self.r = 0;
+                    self.c = 0;
+                    self.signing = false;
+                    self.phase = MP_A_ABSORB;
+                }
+            }
+            PA_T_INV => self.phase = MP_T_ROW,
+            PA_T0_NTT => {
+                if i + 1 < p.k {
+                    self.r += 1;
+                    self.phase = MP_PK_ROW;
+                } else {
+                    self.outer.finish();
+                    self.phase = MP_TR_OUT;
+                }
+            }
+            PA_S2_NTT => {
+                if i + 1 < p.k {
+                    self.transform(false, PT_S2, i + 1, PC_NONE, PA_S2_NTT);
+                } else {
+                    self.outer.reset(SHAKE256_RATE, SHAKE_PAD);
+                    self.off = 0;
+                    self.phase = MP_MU_ABSORB;
+                }
+            }
+            PA_MASK_NTT => {
+                if i + 1 < p.l {
+                    self.r += 1;
+                    self.phase = MP_MASK_START;
+                } else {
+                    self.inner.reset(SHAKE256_RATE, SHAKE_PAD);
+                    self.kappa = self.kappa.wrapping_add(p.l as u16);
+                    self.phase = MP_W_START;
+                }
+            }
+            PA_W_INV => self.phase = MP_W1_ROW,
+            PA_C_NTT => {
+                self.r = 0;
+                self.phase = MP_Z_MUL;
+            }
+            PA_Z_INV => self.phase = MP_Z_ROW,
+            PA_R0_INV => self.phase = MP_R0_ROW,
+            _ => self.phase = MP_H_ROW,
+        }
+    }
+
+    /// Wipe the job's sponges and place, and stand idle. The workspace is
+    /// the caller's to wipe when it abandons a job unfinished.
+    pub fn zeroise(&mut self) {
+        self.inner.reset(SHAKE256_RATE, SHAKE_PAD);
+        self.outer.reset(SHAKE256_RATE, SHAKE_PAD);
+        wipe_bytes(&mut self.signs);
+        *self = Self::empty();
+    }
+}
+
+/// A paced ML-DSA public key from a seed, byte for byte
+/// [`ml_dsa_public_key`]: the opening units of [`MlDsaSignJob`] (the key's
+/// expansion, `t = A·s1 + s2` and its rounding, figured by the same
+/// [`ml_dsa_cost`]), each row of `t1` written to `pk_out` after `rho` as it
+/// is packed, then the workspace wiped in units before the answer.
+pub struct MlDsaPublicJob {
+    job: MlDsaSignJob,
+}
+
+impl MlDsaPublicJob {
+    /// No public key in hand.
+    pub const fn empty() -> Self {
+        Self {
+            job: MlDsaSignJob::empty(),
+        }
+    }
+
+    /// A public key under `set` from its first unit.
+    pub const fn start(set: MlDsaSet) -> Self {
+        let mut job = MlDsaSignJob::start(set);
+        job.public = true;
+        Self { job }
+    }
+
+    /// Whether a public key is in hand.
+    pub fn is_active(&self) -> bool {
+        self.job.is_active()
+    }
+
+    /// The figure of the unit that runs next, from [`ml_dsa_cost`].
+    pub fn next_unit_cost(&self) -> u32 {
+        self.job.next_unit_cost()
+    }
+
+    /// Run units of the public key of seed `xi` while `meter` allows.
+    pub fn advance<const K: usize, const L: usize>(
+        &mut self,
+        xi: &[u8; SEED_LEN],
+        ws: &mut SignWorkspace<K, L>,
+        pk_out: &mut [u8],
+        meter: &mut crate::crypto::pace::Meter,
+    ) -> MlDsaStep {
+        let p = self.job.set.params();
+        let refused = if K < p.k || L < p.l {
+            Some(MlDsaError::WorkspaceTooSmall)
+        } else if pk_out.len() < p.pk_len {
+            Some(MlDsaError::BadLength)
+        } else {
+            None
+        };
+        if let Some(e) = refused {
+            if let Some(step) = self.job.refuse(e) {
+                return step;
+            }
+        }
+        self.job.run(xi, &[], &[], ws, pk_out, meter)
+    }
+
+    /// Wipe the job's sponges and place, and stand idle, as
+    /// [`MlDsaSignJob::zeroise`].
+    pub fn zeroise(&mut self) {
+        self.job.zeroise();
+    }
+}
+
+/// `out = a·b` (or `out += a·b`) pointwise over the span from `j0`: the
+/// whole polynomial by `pointwise`/`pointwise_acc` where a span is one.
+#[inline(always)]
+fn mul_span(out: &mut Poly, a: &Poly, b: &Poly, j0: usize, acc: bool) {
+    if COEFFS_PER_UNIT == N {
+        if acc {
+            pointwise_acc(out, a, b);
+        } else {
+            pointwise(out, a, b);
+        }
+        return;
+    }
+    let j1 = j0 + COEFFS_PER_UNIT;
+    for ((o, x), y) in out[j0..j1].iter_mut().zip(&a[j0..j1]).zip(&b[j0..j1]) {
+        let m = mulq(*x, *y);
+        *o = if acc { addq(*o, m) } else { m };
+    }
+}
+
+/// Bytes of one polynomial of the mask, squeezed.
+fn mask_len(p: Params) -> usize {
+    N * (1 + bitlen((p.gamma1 - 1) as u32)) / 8
+}
+
+/// Bits of a coefficient of `w1`: 6 under the low `gamma2`, 4 under the
+/// high one.
+fn w1_bits(p: Params) -> usize {
+    if p.gamma2 == (Q - 1) / 88 {
+        6
+    } else {
+        4
+    }
+}
+
+/// The polynomial a transform works on, beside the twiddle table.
+fn transform_target<const K: usize, const L: usize>(
+    ws: &mut SignWorkspace<K, L>,
+    target: u8,
+    i: usize,
+) -> (&mut Poly, &[i32; N]) {
+    let SignWorkspace {
+        zetas,
+        s2,
+        t0,
+        yhat,
+        w,
+        c,
+        tmp,
+        tmp2,
+        ..
+    } = ws;
+    let poly = match target {
+        PT_S2 => &mut s2[i],
+        PT_T0 => &mut t0[i],
+        PT_YHAT => &mut yhat[i],
+        PT_W => &mut w[i],
+        PT_C => c,
+        PT_TMP => tmp,
+        _ => tmp2,
+    };
+    (poly, zetas)
+}
+
+/// Absorb from the concatenation of `parts`, from byte `off`, up to the
+/// end of the sponge's block: the offset reached.
+fn absorb_parts(sponge: &mut PacedSponge, mut off: usize, parts: &[&[u8]; 4]) -> usize {
+    let mut base = 0usize;
+    for part in parts {
+        let end = base + part.len();
+        if off < end && !sponge.pending() {
+            off += sponge.absorb(&part[off - base..]);
+        }
+        base = end;
+    }
+    off
+}
+
+/// Zero `WIPE_WORDS` words of the workspace from word `from`: true once
+/// the last word is. One [`ml_dsa_cost::WIPE`] unit: what a holder of an
+/// abandoned job's workspace spends to clear it in bounded pieces.
+pub fn wipe_words<const K: usize, const L: usize>(
+    ws: &mut SignWorkspace<K, L>,
+    from: usize,
+) -> bool {
+    let words = core::mem::size_of::<SignWorkspace<K, L>>() / 4;
+    let base = ws as *mut SignWorkspace<K, L> as *mut u32;
+    let end = if from + WIPE_WORDS < words {
+        from + WIPE_WORDS
+    } else {
+        words
+    };
+    let mut i = from;
+    while i < end {
+        // SAFETY: `base` covers this live, exclusively borrowed workspace,
+        // whose fields are all plain data at 4-byte alignment, and `i` is
+        // below its size in words.
+        unsafe { core::ptr::write_volatile(base.add(i), 0) };
+        i += 1;
+    }
+    end == words
+}
+
+fn wipe_bytes(b: &mut [u8]) {
+    for byte in b.iter_mut() {
+        // SAFETY: a volatile write to a live, exclusively borrowed byte.
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
 }

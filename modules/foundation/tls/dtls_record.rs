@@ -416,11 +416,30 @@ pub fn seal_dtls_record(
         return None;
     }
     let seq = keys.seq;
-
+    let data_len = frame_dtls_record(epoch, seq, inner_ct, plaintext_len, data_len, buf);
+    let body = DTLS_UNIFIED_HDR_LEN;
     let mut hdr = [0u8; DTLS_UNIFIED_HDR_LEN];
-    build_unified_header(epoch, seq, ct_len, &mut hdr);
-    buf[..DTLS_UNIFIED_HDR_LEN].copy_from_slice(&hdr);
+    hdr.copy_from_slice(&buf[..body]);
+    let tag = aead_seal(suite, keys, &hdr, &mut buf[body..body + data_len]);
+    finish_dtls_record(suite, sn_key, data_len, &tag, buf);
+    keys.seq = seq + 1;
+    Some(total)
+}
 
+/// A record's header and text framed in `buf` around the plaintext at
+/// `buf[DTLS_UNIFIED_HDR_LEN ..]`: the header (number `seq`, unmasked),
+/// the inner content type, the padding to `data_len`. Returns `data_len`.
+fn frame_dtls_record(
+    epoch: u16,
+    seq: u64,
+    inner_ct: u8,
+    plaintext_len: usize,
+    data_len: usize,
+    buf: &mut [u8],
+) -> usize {
+    let mut hdr = [0u8; DTLS_UNIFIED_HDR_LEN];
+    build_unified_header(epoch, seq, data_len + 16, &mut hdr);
+    buf[..DTLS_UNIFIED_HDR_LEN].copy_from_slice(&hdr);
     // Inner content type, then zero padding up to the sample size.
     let body = DTLS_UNIFIED_HDR_LEN;
     buf[body + plaintext_len] = inner_ct;
@@ -429,19 +448,66 @@ pub fn seal_dtls_record(
         buf[i] = 0;
         i += 1;
     }
+    data_len
+}
 
-    let tag = aead_seal(suite, keys, &hdr, &mut buf[body..body + data_len]);
-    buf[body + data_len..body + ct_len].copy_from_slice(&tag);
-
-    // Sequence-number encryption over the first 16 ciphertext bytes.
+/// A sealed record finished in `buf`: its tag behind the `data_len` bytes
+/// of ciphertext, and its sequence number masked over the first 16 of them.
+fn finish_dtls_record(
+    suite: CipherSuite,
+    sn_key: &[u8],
+    data_len: usize,
+    tag: &[u8; 16],
+    buf: &mut [u8],
+) {
+    let body = DTLS_UNIFIED_HDR_LEN;
+    buf[body + data_len..body + data_len + 16].copy_from_slice(tag);
     let mut sample = [0u8; DTLS_SN_SAMPLE_LEN];
     sample.copy_from_slice(&buf[body..body + DTLS_SN_SAMPLE_LEN]);
     let mask = sn_mask(suite, sn_key, &sample);
     buf[1] ^= mask[0];
     buf[2] ^= mask[1];
+}
 
+/// A record whose seal runs over steps (`ChaChaPolyJob`), framed in `buf`
+/// as `seal_dtls_record` frames it, its sequence number taken now so the
+/// records sealed meanwhile take later ones. Returns the AEAD's key and
+/// nonce, the text's length and the record's; the header the job
+/// authenticates is `buf[..DTLS_UNIFIED_HDR_LEN]`. `None` on the terms of
+/// `seal_dtls_record`, the ChaCha20-Poly1305 suite alone.
+pub fn begin_dtls_seal(
+    suite: CipherSuite,
+    keys: &mut TrafficKeys,
+    sn_key: &[u8],
+    epoch: u16,
+    inner_ct: u8,
+    plaintext_len: usize,
+    buf: &mut [u8],
+) -> Option<([u8; 32], [u8; 12], usize, usize)> {
+    if suite != CipherSuite::ChaCha20Poly1305
+        || keys.seq > DTLS_SEQ_MAX
+        || !aead_key_ok(suite, keys)
+        || sn_key.len() < suite.key_len()
+    {
+        return None;
+    }
+    let data_len = plaintext_len.checked_add(1)?.max(DTLS_SN_SAMPLE_LEN);
+    let total = DTLS_UNIFIED_HDR_LEN + data_len + 16;
+    if data_len + 16 > 0xFFFF || buf.len() < total {
+        return None;
+    }
+    let seq = keys.seq;
+    frame_dtls_record(epoch, seq, inner_ct, plaintext_len, data_len, buf);
+    let nonce = keys.nonce();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&keys.key);
     keys.seq = seq + 1;
-    Some(total)
+    Some((key, nonce, data_len, total))
+}
+
+/// The end of a seal `begin_dtls_seal` began: its tag and mask in place.
+pub fn end_dtls_seal(suite: CipherSuite, sn_key: &[u8], data_len: usize, tag: &[u8; 16], buf: &mut [u8]) {
+    finish_dtls_record(suite, sn_key, data_len, tag, buf);
 }
 
 /// What `open_dtls_record` recovers.
@@ -474,6 +540,36 @@ pub fn open_dtls_record(
     hdr: &UnifiedHdr,
     rec: &mut [u8],
 ) -> Option<Opened> {
+    let (seq, data_end) = unmask_dtls_record(suite, keys, sn_key, recv_high, hdr, rec)?;
+    let body = hdr.hdr_len;
+    let mut aad = [0u8; DTLS_UNIFIED_HDR_LEN];
+    aad[..body].copy_from_slice(&rec[..body]);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&rec[data_end..data_end + 16]);
+    let ok = aead_open(suite, keys, &aad[..body], &mut rec[body..data_end], &tag);
+    if !ok {
+        return None;
+    }
+    let (inner_ct, pt_len) = dtls_inner(&rec[body..data_end])?;
+    Some(Opened {
+        seq,
+        inner_ct,
+        pt_len,
+    })
+}
+
+/// The first half of `open_dtls_record`, before the AEAD: the record's
+/// shape checked, its sequence number decrypted in place in `rec`'s header
+/// and reconstructed, and `keys.seq` set to it. Returns the number and
+/// where the text ends (the tag's 16 bytes follow).
+pub fn unmask_dtls_record(
+    suite: CipherSuite,
+    keys: &mut TrafficKeys,
+    sn_key: &[u8],
+    recv_high: u64,
+    hdr: &UnifiedHdr,
+    rec: &mut [u8],
+) -> Option<(u64, usize)> {
     if hdr.cid || !aead_key_ok(suite, keys) || sn_key.len() < suite.key_len() {
         return None;
     }
@@ -503,19 +599,12 @@ pub fn open_dtls_record(
     };
     let seq = reconstruct_seq(recv_high, wire, bits);
     keys.seq = seq;
+    Some((seq, end - 16))
+}
 
-    let mut aad = [0u8; DTLS_UNIFIED_HDR_LEN];
-    aad[..body].copy_from_slice(&rec[..body]);
-
-    let data_end = end - 16;
-    let mut tag = [0u8; 16];
-    tag.copy_from_slice(&rec[data_end..end]);
-    let ok = aead_open(suite, keys, &aad[..body], &mut rec[body..data_end], &tag);
-    if !ok {
-        return None;
-    }
-
-    let data = &rec[body..data_end];
+/// An opened DTLS record's inner content type and plaintext length, from
+/// its decrypted text behind the zero padding.
+pub fn dtls_inner(data: &[u8]) -> Option<(u8, usize)> {
     let mut pt_len = data.len();
     while pt_len > 0 && data[pt_len - 1] == 0 {
         pt_len -= 1;
@@ -524,11 +613,7 @@ pub fn open_dtls_record(
         return None;
     }
     pt_len -= 1;
-    Some(Opened {
-        seq,
-        inner_ct: data[pt_len],
-        pt_len,
-    })
+    Some((data[pt_len], pt_len))
 }
 
 // ============================================================================

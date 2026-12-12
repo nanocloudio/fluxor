@@ -21,7 +21,6 @@ modules/foundation/
 │   ├── dtls.rs               # DTLS sessions: datagrams, flights, cookies
 │   ├── key_schedule.rs
 │   ├── x509.rs
-│   ├── ed25519_job.rs        # Stepped Ed25519 verification
 │   ├── cred_file.rs          # Credentials read at runtime
 │   ├── identity.rs           # Vault-born identity, certificate requests
 │   ├── continuity.rs         # Transport continuity (record layer)

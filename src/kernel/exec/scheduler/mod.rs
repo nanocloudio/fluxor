@@ -673,8 +673,8 @@ pub(crate) use exec_order::{
 };
 pub(crate) use instantiation::{collect_one_module_hints, finalize_module};
 pub use instantiation::{
-    is_node_param_tag, maybe_emit_alive, module_device_window, module_level,
-    module_step_deadline_us, params_carry_tag, params_heap_arena_bytes, params_level,
+    is_node_param_tag, maybe_emit_alive, module_device_window, module_guard_deadline_us,
+    module_level, module_step_deadline_us, params_carry_tag, params_heap_arena_bytes, params_level,
     params_node_tag, params_raw_arena, params_u8, parse_protection_config, sample_flow_stalls,
     sample_pstatus, set_pstatus_interval_ms, DBG_STEP_MODULE, HEAP_ARENA_TAG, HEAP_RAW_ARENA_TAG,
 };
@@ -735,7 +735,8 @@ pub use state::{
     module_type_hash, module_type_name, sched_mut, set_caller_module, set_current_module,
     set_instantiation_state, set_module_arena, set_module_grants, set_module_params,
     set_module_type_hash, set_owner_idle_safe, store_dynamic_module, syscall_flow_budget,
-    syscall_input_flow_budget, take_module_arena, tick_us, with_module_context, SchedulerState,
+    syscall_input_flow_budget, take_module_arena, take_step_peaks, tick_us, with_module_context,
+    SchedulerState, StepPeak, StepPeaks,
 };
 use static_storage::MAX_PORTS;
 pub use static_storage::{

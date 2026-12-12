@@ -538,42 +538,28 @@ unsafe fn pump_send_server_hello(s: &mut QuicState, idx: usize) -> bool {
 }
 
 unsafe fn pump_derive_handshake_keys(s: &mut QuicState, idx: usize) -> bool {
-    // `bits_per_step` caps how much of the 256-bit ladder one step does.
-    // A zero budget means "run to completion in one call"
-    // (`handshake_pump.rs`) — a ~2 ms step that a short-tick target's step
-    // guard terminates outright.
-    let bits_per_step = ladder_bits_per_step(s);
+    // The P-256 agreement, its units while the step's meter allows; the job
+    // wipes itself as it ends.
+    let mut meter = s.step_meter;
+    let conn = &mut s.conns[idx];
     {
-        let driver = &mut s.conns[idx].driver;
-        if !driver.ecdh_state.is_initialised() {
-            let new = match ecdh_shared_secret_init(
-                &driver.ecdh_private,
-                &driver.peer_key_share[..driver.peer_key_share_len as usize],
-                bits_per_step,
-            ) {
-                Some(v) => v,
-                None => {
-                    driver.hs_state = HandshakeState::Error;
-                    return true;
-                }
-            };
-            driver.ecdh_state = new;
-            return true;
-        }
-        if !driver.ecdh_state.complete() {
-            driver.ecdh_state.step();
-            return true;
+        let driver = &mut conn.driver;
+        if !driver.ecdh_state.is_active() {
+            let peer = &driver.peer_key_share[..driver.peer_key_share_len as usize];
+            driver.ecdh_state.begin(&driver.ecdh_private, peer);
         }
     }
+    let step = conn.driver.ecdh_state.advance(&mut meter);
+    s.step_meter = meter;
     let conn = &mut s.conns[idx];
-    let shared = match ecdh_shared_secret_finalise(&conn.driver.ecdh_state) {
-        Some(v) => v,
-        None => {
+    let shared = match step {
+        EcdhStep::Pending => return true,
+        EcdhStep::Done(v) => v,
+        EcdhStep::Invalid => {
             conn.driver.hs_state = HandshakeState::Error;
             return true;
         }
     };
-    conn.driver.ecdh_state.zeroise_scalar();
     let transcript_hash = match &conn.driver.transcript {
         Some(t) => t.current_hash(),
         None => {
@@ -756,14 +742,11 @@ fn ladder_bits_per_step(s: &QuicState) -> u8 {
 }
 
 /// The P-384 identity's CertificateVerify: `ecdsa_secp384r1_sha384` over
-/// the verify content, on the driver's stepped ladder.
+/// the verify content, the driver's metered signature (`Ecdsa384SignJob`)
+/// run on the step's meter. The digest is taken when it begins.
 #[inline(never)]
-unsafe fn pump_send_certificate_verify_p384(
-    s: &mut QuicState,
-    idx: usize,
-    bits_per_step: u8,
-) -> bool {
-    if !s.conns[idx].driver.ecdsa_sign_state384.is_initialised() {
+unsafe fn pump_send_certificate_verify_p384(s: &mut QuicState, idx: usize) -> bool {
+    if !s.conns[idx].driver.ecdsa_sign_job384.is_active() {
         let driver = &mut s.conns[idx].driver;
         let hl = driver.suite.hash_len();
         let transcript_hash = match &driver.transcript {
@@ -779,27 +762,25 @@ unsafe fn pump_send_certificate_verify_p384(
         let vc_hash = sha384(&verify_content[..vc_len]);
         let mut scalar = [0u8; 48];
         let n = identity_ec_scalar(&s.key[..s.key_len], &mut scalar);
-        let started = if n == 48 {
-            ecdsa384_sign_init(&scalar, &vc_hash, bits_per_step)
-        } else {
-            None
-        };
+        let started = n == 48
+            && s.conns[idx]
+                .driver
+                .ecdsa_sign_job384
+                .begin(&scalar, &vc_hash);
         zeroize(&mut scalar);
-        match started {
-            Some(st) => s.conns[idx].driver.ecdsa_sign_state384 = st,
-            None => s.conns[idx].driver.hs_state = HandshakeState::Error,
+        if !started {
+            s.conns[idx].driver.hs_state = HandshakeState::Error;
         }
         return true;
     }
+    let mut meter = s.step_meter;
+    let step = s.conns[idx].driver.ecdsa_sign_job384.advance(&mut meter);
+    s.step_meter = meter;
+    let raw_sig = match step {
+        Sign384Step::Pending => return true,
+        Sign384Step::Done(sig) => sig,
+    };
     let driver = &mut s.conns[idx].driver;
-    if !driver.ecdsa_sign_state384.scalar_mul.complete() {
-        driver.ecdsa_sign_state384.scalar_mul.step();
-        if !driver.ecdsa_sign_state384.scalar_mul.complete() {
-            return true;
-        }
-    }
-    let state = core::mem::replace(&mut driver.ecdsa_sign_state384, Ecdsa384SignState::empty());
-    let raw_sig = ecdsa384_sign_finalise(state);
     let (der_sig, der_len) = encode_der_signature384(&raw_sig);
     let msg_len = build_certificate_verify(
         SIG_ECDSA_SECP384R1_SHA384,
@@ -839,95 +820,115 @@ fn after_own_certificate_verify(is_server: bool) -> HandshakeState {
     }
 }
 
-/// Emit CertificateVerify, driving the signature's scalar multiplication
-/// across as many steps as `ecdh_bits_per_step` calls for.
+/// The instructions this module's metered computations may spend in a
+/// step: the target's budget in the deadline the guard enforces on it, at
+/// the core's clock.
+fn sign_meter(s: &QuicState) -> Meter {
+    // SAFETY: the kernel's table, live for the instance.
+    let deadline = unsafe { dev_step_deadline_us(&*s.syscalls) };
+    Meter::for_call(0, deadline, s.sys_hz)
+}
+
+/// What a step may spend on its metered computations (verifications, the
+/// P-256 agreement, a CertificateVerify signature), all of them together:
+/// `sign_meter`'s budget; where no step profile prices the units (a host),
+/// `ecdh_bits_per_step` below 256 paces it instead, one unit a step, as tls
+/// does. Taken once a step into `step_meter`.
+fn crypto_meter(s: &QuicState) -> Meter {
+    let meter = sign_meter(s);
+    if meter.is_unbounded() && ladder_bits_per_step(s) != 0 {
+        Meter::instructions(0)
+    } else {
+        meter
+    }
+}
+
+/// Whether a vault call that may spend the provider's share of this step
+/// can be made now: only while no metered computation has run in the step,
+/// which the call then takes the meter's place of. The caller that is
+/// refused asks again next step.
+fn claim_step_share(s: &mut QuicState) -> bool {
+    if s.step_meter.started() {
+        return false;
+    }
+    s.step_meter.exhaust();
+    true
+}
+
+/// The P-256 identity scalar, from a bare 32-byte key or its DER.
+unsafe fn identity_p256_key(s: &QuicState, out: &mut [u8; 32]) {
+    if s.key_len == 32 {
+        core::ptr::copy_nonoverlapping(s.key.as_ptr(), out.as_mut_ptr(), 32);
+    } else if s.key_len > 32 {
+        extract_ec_private_key(&s.key[..s.key_len], out);
+    }
+}
+
+/// Emit CertificateVerify, its signature metered across as many steps as
+/// the target's step budget calls for.
 ///
-/// Three stages, re-entered until the ladder finishes:
-///   1. initialise the resumable signer from the identity key;
-///   2. advance the ladder one budget's worth;
-///   3. finalise the signature and emit the message.
+/// The digest is built once, when the signature starts; each call then runs
+/// the job's units while `sign_meter` allows, and the message is emitted
+/// once the signature is done. A P-384 identity signs on the same terms
+/// with the driver's `Ecdsa384SignJob`.
 ///
 /// Incremental because the non-incremental `ecdsa_sign` is a whole
-/// 256-bit constant-time ladder in a single step. On a host that is a
-/// slow millisecond; on a bare-metal target with a 50 µs tick the step
-/// guard terminates the module for it, and the transport vanishes
-/// mid-handshake with no error the peer can see. `tls` drives its
-/// signature this way for the same reason.
+/// constant-time scalar multiplication in a single step. On a host that is
+/// a slow millisecond; on a bare-metal target the step guard terminates the
+/// module for it, and the transport vanishes mid-handshake with no error
+/// the peer can see.
 #[inline(never)]
 unsafe fn pump_send_certificate_verify(s: &mut QuicState, idx: usize) -> bool {
-    let sys = &*s.syscalls;
-    let bits_per_step = ladder_bits_per_step(s);
     {
         let mut scalar = [0u8; 48];
         let n = identity_ec_scalar(&s.key[..s.key_len], &mut scalar);
         zeroize(&mut scalar);
         if n == 48 {
-            return pump_send_certificate_verify_p384(s, idx, bits_per_step);
+            return pump_send_certificate_verify_p384(s, idx);
         }
     }
 
-    // ── Stage 1 — initialise, once.
-    if !s.conns[idx].driver.ecdsa_sign_state.is_initialised() {
-        let driver = &mut s.conns[idx].driver;
-        let hl = driver.suite.hash_len();
-        let transcript_hash = match &driver.transcript {
+    // RFC 6979: the nonce is derived deterministically from the key and the
+    // digest inside the job, so no CSPRNG draw is needed here, and a
+    // deterministic nonce cannot be weakened by a poor entropy source at
+    // exactly the wrong moment.
+    if !s.conns[idx].cv_job.is_active() {
+        let conn = &mut s.conns[idx];
+        let hl = conn.driver.suite.hash_len();
+        let transcript_hash = match &conn.driver.transcript {
             Some(t) => t.current_hash(),
             None => {
-                driver.hs_state = HandshakeState::Error;
+                conn.driver.hs_state = HandshakeState::Error;
                 return true;
             }
         };
-        let context = cv_context(driver.is_server);
+        let context = cv_context(conn.driver.is_server);
         let mut verify_content = [0u8; 200];
         let vc_len = build_verify_content(context, &transcript_hash[..hl], hl, &mut verify_content);
-        let vc_hash = sha256(&verify_content[..vc_len]);
-
-        let mut priv_key = [0u8; 32];
-        if s.key_len == 32 {
-            core::ptr::copy_nonoverlapping(s.key.as_ptr(), priv_key.as_mut_ptr(), 32);
-        } else if s.key_len > 32 {
-            extract_ec_private_key(&s.key[..s.key_len], &mut priv_key);
-        }
-        // RFC 6979: the nonce is derived deterministically from the key and
-        // the hash inside `ecdsa_sign_init`, so no CSPRNG draw is needed
-        // here — and a deterministic nonce cannot be weakened by a poor
-        // entropy source at exactly the wrong moment.
-        let started = ecdsa_sign_init(&priv_key, &vc_hash, bits_per_step);
-        let mut j = 0;
-        while j < 32 {
-            core::ptr::write_volatile(&mut priv_key[j], 0);
-            j += 1;
-        }
-        let _ = sys;
-        match started {
-            Some(st) => s.conns[idx].driver.ecdsa_sign_state = st,
-            None => {
-                // The configured identity key is not a usable P-256 scalar
-                // (absent, or outside [1, n-1]).
-                s.conns[idx].driver.hs_state = HandshakeState::Error;
-            }
-        }
-        return true;
+        conn.cv_digest = sha256(&verify_content[..vc_len]);
+        conn.cv_job = SignJob::start();
     }
 
-    // ── Stage 2 — advance the ladder one budget step.
-    {
-        let driver = &mut s.conns[idx].driver;
-        if !driver.ecdsa_sign_state.scalar_mul.complete() {
-            driver.ecdsa_sign_state.scalar_mul.step();
-            if !driver.ecdsa_sign_state.scalar_mul.complete() {
-                return true;
-            }
+    let mut meter = s.step_meter;
+    let mut priv_key = [0u8; 32];
+    identity_p256_key(s, &mut priv_key);
+    let conn = &mut s.conns[idx];
+    let digest = conn.cv_digest;
+    let step = conn.cv_job.advance(&priv_key, &digest, &mut meter);
+    zeroize(&mut priv_key);
+    s.step_meter = meter;
+    let conn = &mut s.conns[idx];
+    let raw_sig = match step {
+        SignStep::Pending => return true,
+        SignStep::Done(sig) => sig,
+        SignStep::Invalid => {
+            // The configured identity key is not a usable P-256 scalar
+            // (absent, or outside [1, n-1]).
+            conn.driver.hs_state = HandshakeState::Error;
+            return true;
         }
-    }
-
-    // ── Stage 3 — finalise and emit.
-    //
-    // `ecdsa_sign_finalise` consumes the state and zeroises its secrets,
-    // so it is swapped out by value.
-    let driver = &mut s.conns[idx].driver;
-    let state = core::mem::replace(&mut driver.ecdsa_sign_state, EcdsaSignState::empty());
-    let raw_sig = ecdsa_sign_finalise(state);
+    };
+    let driver = &mut conn.driver;
 
     let (der_sig, der_len) = encode_der_signature(&raw_sig);
     let msg_len = build_certificate_verify(
@@ -1401,7 +1402,7 @@ unsafe fn pump_send_client_hello(s: &mut QuicState, idx: usize) -> bool {
         max_fragment_length: 0,
     };
     let msg_len = build_client_hello(&hello, &mut driver.scratch);
-    driver.transcript = Some(Transcript::new(HashAlg::Sha256));
+    driver.transcript = Some(Transcript::for_offer(QUIC_PACKET_SUITES));
     if let Some(ref mut t) = driver.transcript {
         t.update(&driver.scratch[..msg_len]);
     }
@@ -1818,14 +1819,15 @@ unsafe fn pump_rsa_verify(s: &mut QuicState, idx: usize) -> bool {
     let selected = selected_anchor(s, &s.conns[idx].driver.deferred_links);
     let anchor = core::slice::from_raw_parts(selected.as_ptr(), selected.len());
     let job: *mut RsaVerifyJob = &mut s.rsa_verify;
-    let ec_bits = ladder_bits_per_step(s);
+    let mut meter = s.step_meter;
     let outcome = rsa_verify_pump_core(
         &mut s.conns[idx].driver,
         core::slice::from_mut(&mut *job),
         anchor,
         rows,
-        ec_bits,
+        &mut meter,
     );
+    s.step_meter = meter;
     match outcome {
         RsaPump::Progress => true,
         RsaPump::Done => {

@@ -194,7 +194,7 @@
 //! | 13  | upstream_transport | u8 | udp | `udp` \| `tls` (RFC 7858) \| `https` (RFC 8484) |
 //! | 14  | upstream_authority | str | (none) | Encrypted upstream, `host[:port]` (853 for tls, 443 for https); required for both |
 //! | 15  | upstream_path | str | /dns-query | DoH endpoint path (RFC 8484 makes it server-specific) |
-//! | 16  | dnssec | u8 enum | off | `off` \| `validate`; under `validate` an answer whose signature fails is refused with SERVFAIL |
+//! | 16  | dnssec | u8 enum | off | `off` \| `validate`; under `validate` an answer whose signature fails is refused with SERVFAIL. A signed answer is held while its signature verifies, a step's share of the deadline at a time (`DNSSEC_HELD` answers: 1 on the RP2040, 2 on the RP2350, 8 elsewhere; with all taken the answer is refused SERVFAIL). Takes the held table from the heap (`[capacities]`). The RP2040 does not verify ECDSAP384SHA384: an anchor of that algorithm leaves its zone unsigned, relayed without AD |
 //! | 17  | dnssec_anchor | str | (none) | Trust anchor, `"<zone> <flags> <protocol> <algorithm> <base64 key>"` (repeatable, `MAX_ANCHORS`); the key must be the DNSKEY that signs the zone's answers |
 //! | 18  | allow | str | non-global | Source prefix entitled to recursion, `"a.b.c.d/n"` (repeatable, `MAX_ALLOW_PREFIXES`); when absent the non-global IPv4 ranges, where the node's workloads are addressed |
 
@@ -214,6 +214,7 @@ pub use fluxor_rt::datagram_endpoint::*;
 // RFC 6052 address embedding, shared with the NAT64 translator so the two
 // synthesise one address for one IPv4 address under one prefix.
 use fluxor_sdk::cores::nat as nat_core;
+use fluxor_sdk::crypto::pace::Meter;
 // The DNS message codec — header, names, question, resource records —
 // shared with the `ip` stub resolver.
 use dns_wire::*;
@@ -283,8 +284,29 @@ const TRANSPORT_TLS: u8 = 1;
 const TRANSPORT_HTTPS: u8 = 2;
 /// Longest DoH endpoint path.
 const UPSTREAM_PATH_MAX: usize = 64;
-/// Room for the byte string an RRSIG signs.
-const DNSSEC_SIGNED_MAX: usize = 4096;
+/// Room for the byte string an RRSIG signs. An MCU holds a smaller form:
+/// every member repeats the owner name a compressed answer names once, so
+/// the form of a 512-byte answer can outgrow it, and an anchored answer
+/// whose form does not fit is refused (`Bogus`), never relayed as Secure.
+const DNSSEC_SIGNED_MAX: usize = if cfg!(target_arch = "arm") {
+    1536
+} else {
+    4096
+};
+/// Armv6-M (the RP2040's Cortex-M0+).
+const ARMV6M: bool = cfg!(all(target_arch = "arm", not(target_has_atomic = "ptr")));
+/// Answers held while their signatures verify, a step's share at a time:
+/// one on the RP2040, two on the RP2350, one per pending query where the
+/// core verifies a signature within a step.
+const DNSSEC_HELD: usize = if !cfg!(target_arch = "arm") {
+    MAX_PENDING
+} else if ARMV6M {
+    1
+} else {
+    2
+};
+/// No held answer is under verification.
+const HELD_NONE: u8 = u8::MAX;
 /// Whether this is the `resolver` variant, which serves neither dynamic
 /// update nor DNSSEC validation and holds none of their tables.
 const RESOLVER: bool = cfg!(feature = "resolver");
@@ -307,6 +329,54 @@ struct TrustAnchor {
 }
 
 impl TrustAnchor {}
+
+/// One upstream answer held while its signature verifies: the answer as it
+/// arrived, who asked, the signed form built from it, and where in it the
+/// signature lies.
+#[repr(C)]
+struct HeldAnswer {
+    pkt: [u8; DNS_MAX_PACKET],
+    signed: [u8; DNSSEC_SIGNED_MAX],
+    client_ip: u32,
+    /// Arrival order: the oldest held answer verifies first.
+    seq: u32,
+    pkt_len: u16,
+    signed_len: u16,
+    sig_off: u16,
+    sig_len: u16,
+    question_end: u16,
+    client_id: u16,
+    client_port: u16,
+    anchor: u8,
+    algorithm: u8,
+    used: u8,
+}
+
+/// What `dnssec: validate` takes from the heap (`[capacities]
+/// heap_per_param`, tag 16): the held answers and the one job that
+/// verifies them, oldest first.
+#[repr(C)]
+struct DnssecWork {
+    held: [HeldAnswer; DNSSEC_HELD],
+    job: RrsigVerifyJob,
+    /// The held answer the job is verifying, or `HELD_NONE`.
+    active: u8,
+    next_seq: u32,
+}
+
+/// What the manifest's `[capacities]` charges for `dnssec: validate`,
+/// held to the type: a build whose layout changes fails until the manifest
+/// is corrected.
+const DNSSEC_HEAP_BYTES: usize = match (cfg!(target_arch = "arm"), ARMV6M) {
+    (false, _) => 47608,
+    (true, true) => 10736,
+    (true, false) => 14584,
+};
+const _: [(); DNSSEC_HEAP_BYTES] = [(); core::mem::size_of::<DnssecWork>()];
+/// The heap beside the table: the block's 8-byte header, its rounding to
+/// the allocator's 16-byte granularity and the 4-byte canary under
+/// `canary_enabled`. The manifest's `[capacities] heap_per_param` `base`.
+const HEAP_BASE_BYTES: u32 = 64;
 /// Reassembly room for the stream leg: two whole messages and their length
 /// prefixes, so a frame carrying the tail of one and the head of the next
 /// never has to be refused.
@@ -990,6 +1060,20 @@ struct DnsState {
     /// second is the one to alert on: it is a broken zone or an attack.
     dnssec_secure: u32,
     dnssec_bogus: u32,
+    /// Answers refused SERVFAIL because every held slot was taken.
+    dnssec_held_full: u32,
+    /// The held answers and the job verifying them, from the heap under
+    /// `dnssec: validate`; null otherwise.
+    dnssec_work: *mut DnssecWork,
+    /// This core's clock, which sizes the step's meter.
+    sys_hz: u32,
+    /// A host test's meter for the verification, in instructions a step
+    /// (`u32::MAX`: the step deadline's, as on the target).
+    #[cfg(feature = "host-test")]
+    dnssec_pace: u32,
+    /// Steps in which a verification ran a unit.
+    #[cfg(feature = "host-test")]
+    dnssec_job_steps: u32,
     /// A copy of an answer being refused, with the client's transaction id
     /// stamped on. Separate from `tx_buf` because that is where the refusal
     /// is BUILT, and a builder must not read from what it is writing to.
@@ -1141,6 +1225,14 @@ impl DnsState {
         self.unserved = 0;
         self.dnssec_secure = 0;
         self.dnssec_bogus = 0;
+        self.dnssec_held_full = 0;
+        self.dnssec_work = core::ptr::null_mut();
+        self.sys_hz = 0;
+        #[cfg(feature = "host-test")]
+        {
+            self.dnssec_pace = u32::MAX;
+            self.dnssec_job_steps = 0;
+        }
         self.tls_in_chan = -1;
         self.tls_out_chan = -1;
         self.dot_conn_id = 0;
@@ -2067,6 +2159,10 @@ unsafe fn parse_dnssec_anchor(s: &mut DnsState, d: *const u8, len: usize) {
     slot.rdata[4..4 + key_len].copy_from_slice(&key[..key_len]);
     slot.rdata_len = (4 + key_len) as u16;
     s.anchor_count += 1;
+    if algorithm as u8 == ALG_ECDSAP384SHA384 && !rrsig_algorithm_verifiable(ALG_ECDSAP384SHA384) {
+        let m: &[u8] = b"[dns] dnssec_anchor: this core does not verify ECDSAP384SHA384 within its step; the zone is treated as unsigned (RFC 4035 5.2) and its answers relayed without AD";
+        dev_log(s.sys(), 2, m.as_ptr(), m.len());
+    }
 }
 
 /// A decimal field, or `None` when it is not one.
@@ -3227,11 +3323,33 @@ unsafe fn forward_dns64(
 /// Everything else — including a query arriving on the response port, a spoofed
 /// source, and a duplicate arriving after the first answer was consumed — is
 /// dropped and metered.
-/// Validate the answer RRset in `pkt` against the configured anchors.
+/// What `validate_answer` came to.
+enum Check {
+    /// The verdict, with no signature left to verify.
+    Final(Verdict),
+    /// A signature to verify under `anchors[anchor]`: `sig_len` bytes at
+    /// `sig_off` of the answer, over the `signed_len`-byte signed form.
+    Verify {
+        anchor: u8,
+        algorithm: u8,
+        sig_off: u16,
+        sig_len: u16,
+        signed_len: u16,
+    },
+    /// A signature to verify and every held slot taken.
+    NoRoom,
+}
+
+/// Validate the answer RRset in `pkt` against the configured anchors, as
+/// far as a step affords: everything but the signature itself. An answer
+/// with a signature to verify comes back as `Check::Verify`, its signed
+/// form built into `signed` (the held slot that keeps it), and `dnssec_step`
+/// verifies it under the step's meter; with no slot to build it in
+/// (`signed` is `None`) it is `Check::NoRoom`.
 ///
 /// Answers a verdict and nothing else: what a resolver does about one is
-/// the caller's. `Secure` is reached at one place only, the last line,
-/// after a signature verified against an anchored key. `Bogus` is what had
+/// the caller's. `Secure` is reached at one place only, a signature
+/// verified against an anchored key (`dnssec_step`). `Bogus` is what had
 /// an anchor and still did not verify: a bad signature, a key tag or
 /// algorithm the anchor does not match, a window the clock sits outside
 /// of. `Indeterminate` is everything this build cannot speak about — no
@@ -3259,27 +3377,37 @@ unsafe fn forward_dns64(
 /// - An anchored zone signing with an algorithm that has no verifier here
 ///   (RSASHA1, RSASHA512) is `Bogus` rather than `Indeterminate`: its
 ///   answers are refused, not merely left unvalidated.
+/// - An anchor whose algorithm this core does not verify within its step,
+///   ECDSAP384SHA384 on Armv6-M, is a zone with no supported algorithm:
+///   treated as unsigned (RFC 4035 §5.2), `Indeterminate`.
+/// - A signed form longer than `DNSSEC_SIGNED_MAX` is `Bogus`: an anchored
+///   answer this build cannot check is refused.
 /// - Denial of existence and wildcard expansion are not proved at all, so
 ///   an answer with its signatures stripped is `Indeterminate` and goes on
 ///   without the AD bit. Stripping is not detected; forgery is.
 ///
 /// # Safety
 /// `pkt` is valid for `pkt_len` bytes.
-unsafe fn validate_answer(s: &mut DnsState, pkt: *const u8, pkt_len: usize) -> Verdict {
+unsafe fn validate_answer(
+    s: &mut DnsState,
+    pkt: *const u8,
+    pkt_len: usize,
+    signed: Option<&mut [u8]>,
+) -> Check {
     if s.dnssec == 0 || s.anchor_count == 0 {
-        return Verdict::Indeterminate;
+        return Check::Final(Verdict::Indeterminate);
     }
     let Some(header) = read_header(core::slice::from_raw_parts(pkt, pkt_len)) else {
-        return Verdict::Indeterminate;
+        return Check::Final(Verdict::Indeterminate);
     };
     if header.ancount == 0 {
         // A negative answer is proved by NSEC/NSEC3, which this validator
         // does not read. Nothing is claimed about it either way.
-        return Verdict::Indeterminate;
+        return Check::Final(Verdict::Indeterminate);
     }
     let mut scratch = [0u8; MAX_NAME_LEN + 1];
     let Some((question, qname_len)) = parse_question(pkt, pkt_len, scratch.as_mut_ptr()) else {
-        return Verdict::Indeterminate;
+        return Check::Final(Verdict::Indeterminate);
     };
     // Walk the answer section once: the RRset of the queried type AT THE
     // QUESTION NAME, and the RRSIG at that name covering it. A record of
@@ -3301,7 +3429,7 @@ unsafe fn validate_answer(s: &mut DnsState, pkt: *const u8, pkt_len: usize) -> V
     let mut name_buf = [0u8; MAX_NAME_LEN + 1];
     while i < header.ancount && i < MAX_SECTION_RRS as u16 {
         let Some(rr) = parse_rr(pkt, pkt_len, at, name_buf.as_mut_ptr()) else {
-            return Verdict::Indeterminate;
+            return Check::Final(Verdict::Indeterminate);
         };
         let at_question = names_equal(name_buf.as_ptr(), rr.owner_len, scratch.as_ptr(), qname_len);
         if !at_question {
@@ -3329,23 +3457,23 @@ unsafe fn validate_answer(s: &mut DnsState, pkt: *const u8, pkt_len: usize) -> V
         i += 1;
     }
     if member_count == 0 {
-        return Verdict::Indeterminate;
+        return Check::Final(Verdict::Indeterminate);
     }
     let Some(sig) = sig else {
         // No signature. Whether that is an unsigned zone or a stripped
         // signature cannot be told apart without the parent's DS, so it is
         // Indeterminate rather than Insecure — and never Secure.
-        return Verdict::Indeterminate;
+        return Check::Final(Verdict::Indeterminate);
     };
     // RDATA carrying embedded names would need them lowercased for the
     // signed form, which the canonical builder does not do.
     if rdata_needs_name_lowering(question.qtype) {
-        return Verdict::Indeterminate;
+        return Check::Final(Verdict::Indeterminate);
     }
     // The anchor for this signer, if there is one.
     let mut signer = [0u8; MAX_NAME_LEN + 1];
     let Some(signer_len) = canonical_name(pkt, pkt_len, sig.signer_off, &mut signer) else {
-        return Verdict::Indeterminate;
+        return Check::Final(Verdict::Indeterminate);
     };
     let mut anchor: Option<usize> = None;
     let mut a = 0usize;
@@ -3360,12 +3488,23 @@ unsafe fn validate_answer(s: &mut DnsState, pkt: *const u8, pkt_len: usize) -> V
         a += 1;
     }
     let Some(anchor) = anchor else {
-        return Verdict::Indeterminate;
+        return Check::Final(Verdict::Indeterminate);
     };
     let key_rdata = {
         let slot = &s.anchors[anchor];
         &slot.rdata[..slot.rdata_len as usize]
     };
+    // An anchor whose algorithm this core cannot verify within its step
+    // (ECDSAP384SHA384 on Armv6-M) leaves its zone with no supported
+    // algorithm, which a validator treats as unsigned (RFC 4035 §5.2;
+    // RFC 8624 §3.1 lets a validator leave the algorithm out): relayed
+    // without AD, never Secure, and not Bogus either.
+    if key_rdata.len() >= 4
+        && key_rdata[3] == ALG_ECDSAP384SHA384
+        && !rrsig_algorithm_verifiable(ALG_ECDSAP384SHA384)
+    {
+        return Check::Final(Verdict::Indeterminate);
+    }
     // From here a failure is BOGUS, not indeterminate: an anchor covers
     // this signer, so a signature that does not verify is one that should
     // have.
@@ -3378,7 +3517,7 @@ unsafe fn validate_answer(s: &mut DnsState, pkt: *const u8, pkt_len: usize) -> V
     let Some((signer_dotted_len, _)) =
         read_name(pkt, pkt_len, sig.signer_off, signer_dotted.as_mut_ptr())
     else {
-        return Verdict::Bogus;
+        return Check::Final(Verdict::Bogus);
     };
     let in_zone = signer_dotted_len == 0
         || name_within(
@@ -3388,13 +3527,13 @@ unsafe fn validate_answer(s: &mut DnsState, pkt: *const u8, pkt_len: usize) -> V
             signer_dotted_len,
         );
     if !in_zone {
-        return Verdict::Bogus;
+        return Check::Final(Verdict::Bogus);
     }
     if key_rdata.len() < 4 || key_rdata[3] != sig.algorithm {
-        return Verdict::Bogus;
+        return Check::Final(Verdict::Bogus);
     }
     if key_tag(key_rdata) != sig.key_tag {
-        return Verdict::Bogus;
+        return Check::Final(Verdict::Bogus);
     }
     // The same trusted clock TSIG uses: a reading the platform does not
     // vouch for is no reading, and a signature window checked against a
@@ -3403,26 +3542,32 @@ unsafe fn validate_answer(s: &mut DnsState, pkt: *const u8, pkt_len: usize) -> V
     if now == 0 {
         // No trusted clock: a signature's window cannot be checked, and an
         // expired signature is exactly what a replay looks like.
-        return Verdict::Indeterminate;
+        return Check::Final(Verdict::Indeterminate);
     }
     if !signature_time_ok(now, sig.sig_inception, sig.sig_expiration) {
-        return Verdict::Bogus;
+        return Check::Final(Verdict::Bogus);
     }
-    let mut signed = [0u8; DNSSEC_SIGNED_MAX];
     let rrset = Rrset {
         owner_off,
         rtype: question.qtype,
         rclass: question.qclass,
         members: &members[..member_count],
     };
-    let Some(n) = rrsig_signed_data(pkt, pkt_len, sig_rdata_off, &sig, &rrset, &mut signed) else {
-        return Verdict::Bogus;
+    // What remains is the signature itself, verified a step's share at a
+    // time against the signed form, which is built now into the held
+    // slot that keeps it.
+    let Some(signed) = signed else {
+        return Check::NoRoom;
     };
-    let signature = core::slice::from_raw_parts(pkt.add(sig.signature_off), sig.signature_len);
-    if verify_rrsig_with_key(sig.algorithm, key_rdata, &signed[..n], signature) {
-        Verdict::Secure
-    } else {
-        Verdict::Bogus
+    let Some(n) = rrsig_signed_data(pkt, pkt_len, sig_rdata_off, &sig, &rrset, signed) else {
+        return Check::Final(Verdict::Bogus);
+    };
+    Check::Verify {
+        anchor: anchor as u8,
+        algorithm: sig.algorithm,
+        sig_off: sig.signature_off as u16,
+        sig_len: sig.signature_len as u16,
+        signed_len: n as u16,
     }
 }
 
@@ -3569,70 +3714,267 @@ unsafe fn handle_upstream_response(
     // answer that reaches a program has defeated the entire point of
     // asking.
     //
+    // A signature is verified a step's share at a time (`dnssec_step`), so
+    // an answer that carries one is held until it has; with every held
+    // slot taken it is refused SERVFAIL now, never queued past the table
+    // and never relayed unchecked.
+    //
     // This is the plain relay path only. The DNS64 phases above answer
     // from their own slot and return before reaching here, so a
     // synthesised answer is neither validated nor claimed as validated.
-    let verdict = validate_answer(s, pkt, pkt_len);
-    if verdict == Verdict::Bogus {
-        s.dnssec_bogus = s.dnssec_bogus.wrapping_add(1);
-        let m: &[u8] = b"[dns] answer failed DNSSEC validation; refusing it";
-        dev_log(s.sys(), 1, m.as_ptr(), m.len());
-        // The refusal is built from the UPSTREAM's packet, which carries the
-        // upstream's transaction id. Stamp the client's back on first or the
-        // client discards the SERVFAIL as someone else's answer and waits out
-        // its own timeout — a fail-closed that looks exactly like a hang.
-        let fail_ptr = s.fail_buf.as_mut_ptr();
-        let mut i = 0usize;
-        while i < pkt_len && i < s.fail_buf.len() {
-            *fail_ptr.add(i) = *pkt.add(i);
-            i += 1;
+    let held = free_held(s);
+    let signed = match held {
+        Some(i) => {
+            let h = &mut *(*s.dnssec_work).held.as_mut_ptr().add(i);
+            Some(&mut h.signed[..])
         }
-        let idb = client_id.to_be_bytes();
-        *fail_ptr = idb[0];
-        *fail_ptr.add(1) = idb[1];
-        refuse_with_servfail(
-            s,
-            client_ip,
-            client_port,
-            fail_ptr as *const u8,
-            question.end,
-        );
-        return;
+        None => None,
+    };
+    let to = Client {
+        id: client_id,
+        ip: client_ip,
+        port: client_port,
+    };
+    match validate_answer(s, pkt, pkt_len, signed) {
+        Check::Final(Verdict::Bogus) => refuse_bogus(s, to, pkt, pkt_len, question.end),
+        Check::Final(verdict) => relay_answer(s, to, pkt, pkt_len, verdict == Verdict::Secure),
+        Check::NoRoom => {
+            s.dnssec_held_full = s.dnssec_held_full.wrapping_add(1);
+            let m: &[u8] =
+                b"[dns] every DNSSEC held slot is verifying; answer refused SERVFAIL unchecked";
+            dev_log(s.sys(), 2, m.as_ptr(), m.len());
+            servfail_answer(s, to, pkt, pkt_len, question.end);
+        }
+        Check::Verify {
+            anchor,
+            algorithm,
+            sig_off,
+            sig_len,
+            signed_len,
+        } => {
+            let Some(i) = held else {
+                return;
+            };
+            let w = &mut *s.dnssec_work;
+            let h = &mut *w.held.as_mut_ptr().add(i);
+            copy_bytes(h.pkt.as_mut_ptr(), pkt, pkt_len);
+            h.pkt_len = pkt_len as u16;
+            h.signed_len = signed_len;
+            h.sig_off = sig_off;
+            h.sig_len = sig_len;
+            h.question_end = question.end as u16;
+            h.client_id = client_id;
+            h.client_ip = client_ip;
+            h.client_port = client_port;
+            h.anchor = anchor;
+            h.algorithm = algorithm;
+            h.seq = w.next_seq;
+            w.next_seq = w.next_seq.wrapping_add(1);
+            h.used = 1;
+        }
     }
+}
 
+/// Who an upstream answer goes back to: the client's address and its own
+/// transaction id.
+#[derive(Clone, Copy)]
+struct Client {
+    id: u16,
+    ip: u32,
+    port: u16,
+}
+
+/// Refuse `pkt`, an answer that failed validation, with SERVFAIL.
+unsafe fn refuse_bogus(
+    s: &mut DnsState,
+    to: Client,
+    pkt: *const u8,
+    pkt_len: usize,
+    question_end: usize,
+) {
+    s.dnssec_bogus = s.dnssec_bogus.wrapping_add(1);
+    let m: &[u8] = b"[dns] answer failed DNSSEC validation; refusing it";
+    dev_log(s.sys(), 1, m.as_ptr(), m.len());
+    servfail_answer(s, to, pkt, pkt_len, question_end);
+}
+
+/// Answer the client of the upstream answer `pkt` SERVFAIL.
+unsafe fn servfail_answer(
+    s: &mut DnsState,
+    to: Client,
+    pkt: *const u8,
+    pkt_len: usize,
+    question_end: usize,
+) {
+    // The refusal is built from the UPSTREAM's packet, which carries the
+    // upstream's transaction id. Stamp the client's back on first or the
+    // client discards the SERVFAIL as someone else's answer and waits out
+    // its own timeout — a fail-closed that looks exactly like a hang.
+    let fail_ptr = s.fail_buf.as_mut_ptr();
+    copy_bytes(fail_ptr, pkt, pkt_len.min(s.fail_buf.len()));
+    put_u16(fail_ptr, to.id);
+    refuse_with_servfail(s, to.ip, to.port, fail_ptr as *const u8, question_end);
+}
+
+/// Relay the upstream answer `pkt` to its client, AD set when this
+/// resolver validated it (`secure`).
+unsafe fn relay_answer(s: &mut DnsState, to: Client, pkt: *const u8, pkt_len: usize, secure: bool) {
     // Restore the client's own transaction id, then relay to the endpoint the
     // query was accepted from.
     let tx_ptr = s.tx_buf.as_mut_ptr();
-    let mut i = 0;
-    while i < pkt_len {
-        *tx_ptr.add(i) = *pkt.add(i);
-        i += 1;
-    }
-    let idb = client_id.to_be_bytes();
-    *tx_ptr = idb[0];
-    *tx_ptr.add(1) = idb[1];
+    copy_bytes(tx_ptr, pkt, pkt_len);
+    put_u16(tx_ptr, to.id);
 
     // AD says THIS resolver validated, so it is set only when this resolver
     // did. An upstream's AD bit is its claim about its own work and is
     // cleared: relaying it would pass off someone else's assurance as ours.
     let flags = u16::from_be_bytes([*tx_ptr.add(2), *tx_ptr.add(3)]);
-    let flags = if verdict == Verdict::Secure {
+    let flags = if secure {
         s.dnssec_secure = s.dnssec_secure.wrapping_add(1);
         flags | FLAG_AD
     } else {
         flags & !FLAG_AD
     };
-    let fb = flags.to_be_bytes();
-    *tx_ptr.add(2) = fb[0];
-    *tx_ptr.add(3) = fb[1];
+    put_u16(tx_ptr.add(2), flags);
 
     send_server_reply(
         s as *mut DnsState,
-        client_ip,
-        client_port,
+        to.ip,
+        to.port,
         tx_ptr as *const u8,
         pkt_len,
     );
+}
+
+// ============================================================================
+// DNSSEC: held answers, verified a step's share at a time
+// ============================================================================
+
+/// A free held slot, or `None`: every slot taken, or no table (`dnssec`
+/// off).
+unsafe fn free_held(s: &DnsState) -> Option<usize> {
+    if s.dnssec_work.is_null() {
+        return None;
+    }
+    let w = &*s.dnssec_work;
+    w.held.iter().position(|h| h.used == 0)
+}
+
+/// The held answer that arrived first, or `None`.
+fn oldest_held(w: &DnssecWork) -> Option<usize> {
+    let mut best: Option<(usize, u32)> = None;
+    let mut i = 0usize;
+    while i < DNSSEC_HELD {
+        let h = &w.held[i];
+        if h.used != 0 {
+            let age = w.next_seq.wrapping_sub(h.seq);
+            if best.is_none_or(|(_, oldest)| age > oldest) {
+                best = Some((i, age));
+            }
+        }
+        i += 1;
+    }
+    best.map(|(i, _)| i)
+}
+
+/// What the step may spend verifying: the provider's share of the step
+/// deadline the kernel enforces, at this core's clock, taken once a step.
+/// Where no step profile prices the units (a host) it is unbounded.
+unsafe fn dnssec_meter(s: &DnsState) -> Meter {
+    #[cfg(feature = "host-test")]
+    if s.dnssec_pace != u32::MAX {
+        return Meter::instructions(s.dnssec_pace);
+    }
+    Meter::for_call(0, dev_step_deadline_us(s.sys()), s.sys_hz)
+}
+
+/// Verify held answers, oldest first, while the step's meter allows, and
+/// answer each as it finishes: relayed with AD when its signature
+/// verified, refused SERVFAIL when it did not. Whether a unit ran.
+unsafe fn dnssec_step(s: &mut DnsState) -> bool {
+    let w = s.dnssec_work;
+    if w.is_null() {
+        return false;
+    }
+    let mut meter = dnssec_meter(s);
+    loop {
+        if (*w).active == HELD_NONE {
+            let Some(i) = oldest_held(&*w) else {
+                break;
+            };
+            let h = &*(*w).held.as_ptr().add(i);
+            let anchor = &s.anchors[usize::from(h.anchor)];
+            let key = &anchor.rdata[..usize::from(anchor.rdata_len)];
+            let sig = held_signature(h);
+            if !(*w).job.begin(h.algorithm, key, sig) {
+                finish_held(s, i, false);
+                continue;
+            }
+            (*w).active = i as u8;
+        }
+        let i = usize::from((*w).active);
+        let h = &*(*w).held.as_ptr().add(i);
+        let anchor = &s.anchors[usize::from(h.anchor)];
+        let key = &anchor.rdata[..usize::from(anchor.rdata_len)];
+        let signed = &h.signed[..usize::from(h.signed_len)];
+        let sig = held_signature(h);
+        match (*w).job.advance(key, signed, sig, &mut meter) {
+            RrsigStep::Pending => break,
+            RrsigStep::Done(ok) => {
+                (*w).active = HELD_NONE;
+                finish_held(s, i, ok);
+            }
+        }
+    }
+    #[cfg(feature = "host-test")]
+    if meter.started() {
+        s.dnssec_job_steps = s.dnssec_job_steps.wrapping_add(1);
+    }
+    meter.started()
+}
+
+/// The signature bytes of a held answer.
+fn held_signature(h: &HeldAnswer) -> &[u8] {
+    let at = usize::from(h.sig_off);
+    h.pkt.get(at..at + usize::from(h.sig_len)).unwrap_or(&[])
+}
+
+/// Answer held answer `i`'s client and free its slot.
+unsafe fn finish_held(s: &mut DnsState, i: usize, verified: bool) {
+    let h = &mut *(*s.dnssec_work).held.as_mut_ptr().add(i);
+    h.used = 0;
+    let to = Client {
+        id: h.client_id,
+        ip: h.client_ip,
+        port: h.client_port,
+    };
+    let pkt = h.pkt.as_ptr();
+    let pkt_len = usize::from(h.pkt_len);
+    if verified {
+        relay_answer(s, to, pkt, pkt_len, true);
+    } else {
+        refuse_bogus(s, to, pkt, pkt_len, usize::from(h.question_end));
+    }
+}
+
+/// Take the held-answer table from the heap (heap.md rule 5) when
+/// `dnssec: validate`. `false` when the heap cannot hold it.
+unsafe fn take_dnssec_work(s: &mut DnsState) -> bool {
+    if s.dnssec == 0 {
+        return true;
+    }
+    let bytes = core::mem::size_of::<DnssecWork>();
+    let block = heap_alloc(s.sys(), bytes as u32) as *mut DnssecWork;
+    if block.is_null() {
+        return false;
+    }
+    core::ptr::write_bytes(block as *mut u8, 0, bytes);
+    // Zeroed memory is every field but the job's state, which is written
+    // in place: the job is kilobytes, never built on the stack.
+    RrsigVerifyJob::init_in_place(core::ptr::addr_of_mut!((*block).job));
+    (*block).active = HELD_NONE;
+    s.dnssec_work = block;
+    true
 }
 
 // ============================================================================
@@ -3902,6 +4244,41 @@ fn dns64_excluded(s: &DnsState, ip: u32) -> bool {
 /// Host-test entry that publishes a new prefix generation, so a gate can
 /// move the generation beneath a query in flight. Pending work keeps the
 /// generation it was accepted under and completes without synthesis.
+/// Host-test entry that meters the DNSSEC verification at `instructions`
+/// a step, as a target's step deadline would (`u32::MAX`: the deadline's
+/// own, unbounded on a host).
+#[cfg(feature = "host-test")]
+pub fn dnssec_pace(state: *mut u8, instructions: u32) {
+    // SAFETY: the harness's live instance.
+    let s = unsafe { &mut *(state as *mut DnsState) };
+    s.dnssec_pace = instructions;
+}
+
+/// Host-test view of the DNSSEC counters: `(secure, bogus, held_full,
+/// held, job_steps)` — answers validated, refused as bogus, refused for a
+/// full table, held now, and steps in which a verification ran a unit.
+#[cfg(feature = "host-test")]
+pub fn dnssec_counters(state: *mut u8) -> (u32, u32, u32, usize, u32) {
+    // SAFETY: the harness's live instance.
+    let s = unsafe { &*(state as *const DnsState) };
+    let held = if s.dnssec_work.is_null() {
+        0
+    } else {
+        // SAFETY: the instance's table, live while the instance is.
+        unsafe { (*s.dnssec_work).held.iter().filter(|h| h.used != 0).count() }
+    };
+    (
+        s.dnssec_secure,
+        s.dnssec_bogus,
+        s.dnssec_held_full,
+        held,
+        s.dnssec_job_steps,
+    )
+}
+
+/// Answers this build holds while their signatures verify.
+pub const DNSSEC_HELD_ANSWERS: usize = DNSSEC_HELD;
+
 #[cfg(feature = "host-test")]
 pub fn dns64_publish_prefix(state: *mut u8, prefix: &[u8; DNS64_PREFIX_BYTES], bits: u8) {
     let s = unsafe { &mut *(state as *mut DnsState) };
@@ -6210,6 +6587,7 @@ unsafe fn evaluate_update(
 
 fluxor_rt::module_facts! {
     state: DnsState,
+    arena: HEAP_BASE_BYTES,
     records: [
         in 0 NET_IN_ACCEPTS_RECORD = abi::contracts::net::datagram::TRANSPORT_RECORD_MAX,
         out 0 NET_OUT_MAX_RECORD = NET_FRAME_HDR + DG_V4_PREFIX + DNS_MAX_PACKET,
@@ -6315,6 +6693,16 @@ pub unsafe extern "C" fn module_new(
                 b"[dns] refusing to construct: the resolver variant serves no update zone and no DNSSEC (update_* / dnssec*); select the full variant",
             );
             return abi::answer::FAILED;
+        }
+        // Signatures are verified a step's share at a time on answers held
+        // in a table from the heap, which the composer sized from `dnssec`.
+        s.sys_hz = dev_sys_clock_hz(s.sys());
+        if !take_dnssec_work(s) {
+            log_info(
+                s,
+                b"[dns] refusing to construct: the heap cannot hold the DNSSEC held answers (heap.arena_bytes below what the manifest's [capacities] size for `dnssec`)",
+            );
+            return abi::answer::NO_MEMORY;
         }
         if s.dns64_bad != 0 {
             log_info(
@@ -6562,6 +6950,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
             }
         }
+
+        // Held answers' signatures, under the step's meter.
+        did_work |= dnssec_step(s);
 
         if did_work {
             StepReturn::Burst

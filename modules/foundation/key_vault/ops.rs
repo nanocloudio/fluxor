@@ -23,12 +23,25 @@ fn dispatch(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], data: &mut 
         }
         kv::STORE => return store_op(s, arg, data),
         kv::VERIFY => return verify(s, handle, arg, data),
-        kv::GENERATE => return generate(s, handle, arg, data),
+        kv::GENERATE => {
+            let r = Request::of(opcode, 0, arg);
+            return replayed(s, handle, &r, |s| generate(s, handle, arg, data));
+        }
         kv::OPEN | kv::OPEN_OR_GENERATE => return open_by_label(s, handle, opcode, arg, data),
         kv::DESTROY_BY_LABEL => return destroy_by_label(s, handle, arg),
-        kv::SHARE_REWRAP => return share_rewrap(s, handle, arg, data),
-        kv::SHARE_COMBINE => return share_combine(s, handle, arg, data),
-        kv::ATTEST_KEY => return attest_key(s, handle, arg, data),
+        kv::SHARE_REWRAP => {
+            let n = data.len().min(kv::share::P256_LEN);
+            let r = Request::of2(opcode, 0, arg, &data[..n]);
+            return replayed(s, handle, &r, |s| share_rewrap(s, handle, arg, data));
+        }
+        kv::SHARE_COMBINE => {
+            let r = Request::of2(opcode, 0, arg, data);
+            return replayed(s, handle, &r, |s| share_combine(s, handle, arg, data));
+        }
+        kv::ATTEST_KEY => {
+            let r = Request::of(opcode, 0, arg);
+            return replayed(s, handle, &r, |s| attest_key(s, handle, arg, data));
+        }
         _ => {}
     }
     let idx = match resolve(s, handle) {
@@ -45,18 +58,37 @@ fn dispatch(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], data: &mut 
             0
         }
         kv::SIGN => sign(s, idx, handle, arg, data),
-        kv::ECDH => ecdh(s, idx, arg, data),
-        kv::PUBLIC => public(s, idx, arg, data),
+        kv::ECDH => {
+            let n = kv::ecdh::parse(arg).unwrap_or(0).min(data.len());
+            let r = Request::of2(opcode, 0, arg, &data[..n]);
+            replayed(s, handle, &r, |s| ecdh(s, idx, arg, data))
+        }
+        kv::PUBLIC => {
+            let r = Request::of(opcode, 0, &[]);
+            replayed(s, handle, &r, |s| public(s, idx, arg, data))
+        }
         kv::DESCRIBE => describe(s, idx, arg),
-        kv::ATTEST_COMPOSITION => attest_composition(s, idx, arg, data),
-        kv::KEY_WRAP => key_wrap(s, idx, arg, data),
-        kv::KEY_UNWRAP => key_unwrap(s, idx, data),
+        kv::ATTEST_COMPOSITION => {
+            let r = Request::of(opcode, 0, arg);
+            replayed(s, handle, &r, |s| attest_composition(s, idx, arg, data))
+        }
+        kv::KEY_WRAP => {
+            let r = Request::of(opcode, 0, arg);
+            replayed(s, handle, &r, |s| key_wrap(s, idx, arg, data))
+        }
+        kv::KEY_UNWRAP => {
+            let r = Request::of(opcode, 0, data);
+            replayed(s, handle, &r, |s| key_unwrap(s, idx, data))
+        }
         kv::AEAD_SEAL => aead_seal(s, idx, arg, data),
         kv::AEAD_OPEN => aead_open(s, idx, arg, data),
         kv::DERIVE => derive(s, idx, arg),
         kv::AEAD_SEAL_UNITS => seal_unit(s, idx, arg, data),
         kv::AEAD_OPEN_UNITS => open_unit(s, idx, arg, data),
-        kv::SHARE_SPLIT => share_split(s, idx, arg, data),
+        kv::SHARE_SPLIT => {
+            let r = Request::of(opcode, 0, arg);
+            replayed(s, handle, &r, |s| share_split(s, idx, arg, data))
+        }
         _ => UNKNOWN_OP,
     }
 }
@@ -141,7 +173,7 @@ fn store_op(s: &mut State, arg: &[u8], key: &[u8]) -> i32 {
     mint(s, idx, c, scope)
 }
 
-/// `ECDH`.
+/// `ECDH`, replayed where the meter is bounded (`replay.rs`).
 fn ecdh(s: &mut State, idx: usize, arg: &mut [u8], buf: &mut [u8]) -> i32 {
     let Some(peer_len) = kv::ecdh::parse(arg) else {
         return INVALID;
@@ -162,7 +194,7 @@ fn ecdh(s: &mut State, idx: usize, arg: &mut [u8], buf: &mut [u8]) -> i32 {
     }
     let mut priv_key = [0u8; 32];
     priv_key.copy_from_slice(&sl.data[..32]);
-    let result = p256::ecdh_shared_secret(&priv_key, &buf[..peer_len]);
+    let result = op_ecdh(s, &priv_key, &buf[..peer_len]);
     zeroize(&mut priv_key);
     match result {
         Some(mut shared) => {
@@ -292,7 +324,7 @@ fn public(s: &mut State, idx: usize, arg: &mut [u8], buf: &mut [u8]) -> i32 {
         kv::public::set_len(arg, pub_len);
         return SHORT_BUFFER;
     }
-    if !public_now(s, idx, &mut buf[..pub_len]) {
+    if !write_public(s, idx, &mut buf[..pub_len]) {
         return FAILED;
     }
     pub_len as i32

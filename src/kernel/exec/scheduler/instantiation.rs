@@ -348,6 +348,22 @@ pub fn module_step_deadline_us(idx: usize) -> u32 {
     }
 }
 
+/// The deadline the guard holds `idx`'s steps to, in microseconds: its
+/// step deadline, or its declared burst deadline when that is shorter, so a
+/// module sizing its work against the answer fits every step it takes.
+pub fn module_guard_deadline_us(idx: usize) -> u32 {
+    let step = module_step_deadline_us(idx);
+    if idx >= module_slots() {
+        return step;
+    }
+    // SAFETY: as `module_step_deadline_us`.
+    let burst = unsafe {
+        let p = &raw const SCHED;
+        (&(*p).fault_info)[idx].explicit_burst_deadline_us()
+    };
+    burst.map_or(step, |b| b.min(step))
+}
+
 /// The device window the graph granted `idx` (tag 0xFD), if any.
 pub fn module_device_window(idx: usize) -> Option<(u64, u32)> {
     if idx >= module_slots() {

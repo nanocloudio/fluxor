@@ -34,8 +34,9 @@ const _: () = assert!(
     "board flash program page does not divide its erase unit"
 );
 
-/// Default step deadline: 2 ms.
-pub const DEFAULT_STEP_DEADLINE_US: u32 = 2000;
+/// Default step deadline: the silicon's `[kernel] step_deadline_us`, or the
+/// board's where it states its own.
+pub const DEFAULT_STEP_DEADLINE_US: u32 = STEP_DEADLINE_US;
 
 /// Default budget of one interrupt-mode step, in the core's cycle counter
 /// (DWT `CYCCNT`): about 13 µs at 150 MHz.

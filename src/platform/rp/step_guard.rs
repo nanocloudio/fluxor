@@ -163,7 +163,9 @@ mod guard {
         PAUSED[core].store(false, Ordering::Relaxed);
         // A cache emptied by a flash write is refilled on the time of the
         // steps that follow: the deadline carries what is left of that.
-        let allowed = deadline_us.saturating_add(REFILL[core].at_arm());
+        let credit = REFILL[core].at_arm();
+        step_guard::note_allowance(credit);
+        let allowed = deadline_us.saturating_add(credit);
         a.timer.set_target_from_now(a.idx, allowed);
         a.timer.set_enabled(a.idx, true);
     }
@@ -215,6 +217,7 @@ mod guard {
         }
         let granted = REFILL[this_core()].newly_granted();
         if granted != 0 {
+            step_guard::note_allowance(step_guard::allowance_us().saturating_add(granted));
             move_target(granted);
         }
     }

@@ -607,6 +607,26 @@ pub const fn charged(elapsed_us: u64, excluded_us: u32) -> u64 {
     elapsed_us.saturating_sub(excluded_us as u64)
 }
 
+/// Per-core time, in microseconds, the platform lets the armed step run past
+/// its deadline: on RP, the refill of an execute-in-place cache a flash
+/// write emptied. Cleared when a step is armed.
+static ALLOWANCE_US: [crate::arch::atomic::AtomicU32; MAX_STEP_GUARD_CORES] =
+    [const { crate::arch::atomic::AtomicU32::new(0) }; MAX_STEP_GUARD_CORES];
+
+/// The platform armed this core's step, or moved its deadline, `us` past the
+/// deadline it was asked for. Called by the platform's guard.
+#[inline]
+pub fn note_allowance(us: u32) {
+    ALLOWANCE_US[cur_core()].store(us, Ordering::Relaxed);
+}
+
+/// What the platform lets the step armed on this core run past its
+/// deadline.
+#[inline]
+pub fn allowance_us() -> u32 {
+    ALLOWANCE_US[cur_core()].load(Ordering::Relaxed)
+}
+
 /// How deep in [`kernel_time`] each core is, and when its outermost hold
 /// began.
 static HOLD_DEPTH: [crate::arch::atomic::AtomicU32; MAX_STEP_GUARD_CORES] =
@@ -912,13 +932,24 @@ pub fn arm(deadline_us: u32) {
         crate::kernel::exec::scheduler::current_module_id(),
         Ordering::Release,
     );
+    ALLOWANCE_US[cur_core()].store(0, Ordering::Relaxed);
     hal::step_guard_arm(deadline_us);
 }
 
 /// Disarm the step guard (normal return path).
 #[inline]
 pub fn disarm() {
+    GUARDED_MODULE[cur_core()].store(NO_MODULE, Ordering::Release);
     hal::step_guard_disarm();
+}
+
+/// The module whose step the guard is charging on this core, from
+/// [`arm`] to [`disarm`]: the stepped module, whatever provider frame is
+/// running inside its step. `None` outside a guarded step.
+#[inline]
+pub fn guarded_module() -> Option<usize> {
+    let id = GUARDED_MODULE[cur_core()].load(Ordering::Acquire);
+    (id != NO_MODULE).then_some(id as usize)
 }
 
 /// Post-step check for aarch64 (software elapsed check).

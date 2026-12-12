@@ -17,7 +17,43 @@ pub struct KeySchedule {
     pub server_hs_secret: [u8; 48],
     pub client_app_secret: [u8; 48],
     pub server_app_secret: [u8; 48],
+    /// A staged derivation's inputs, held between its operations: the
+    /// ECDH secret and the transcript hash it derives under.
+    shared: [u8; 32],
+    context: [u8; 48],
+    /// A staged derivation's traffic keys as their halves are derived:
+    /// write key, write IV, read key, read IV (`STAGED_*`).
+    staged: [u8; STAGED_LEN],
+    /// The next operation of the staged derivation in progress.
+    next_op: u8,
 }
+
+/// The HKDF operations of a staged handshake derivation, one a unit
+/// (`handshake_op`): the early secret, "derived", the handshake secret,
+/// the two handshake traffic secrets and the four traffic-key halves.
+pub const HANDSHAKE_OPS: u8 = 9;
+/// The HKDF operations of a staged application derivation (`app_op`):
+/// "derived", the master secret, the two application traffic secrets and
+/// the four traffic-key halves.
+pub const APP_OPS: u8 = 8;
+
+const STAGED_WRITE_KEY: usize = 0;
+const STAGED_WRITE_IV: usize = 32;
+const STAGED_READ_KEY: usize = 44;
+const STAGED_READ_IV: usize = 76;
+const STAGED_LEN: usize = 88;
+
+/// SHA-256 and SHA-384 of the empty string: the context of the
+/// schedule's "derived" steps.
+const EMPTY_SHA256: [u8; 32] = [
+    0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+    0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+];
+const EMPTY_SHA384: [u8; 48] = [
+    0x38, 0xb0, 0x60, 0xa7, 0x51, 0xac, 0x96, 0x38, 0x4c, 0xd9, 0x32, 0x7e, 0xb1, 0xb1, 0xe3, 0x6a,
+    0x21, 0xfd, 0xb7, 0x11, 0x14, 0xbe, 0x07, 0x43, 0x4c, 0x0c, 0xc7, 0xbf, 0x63, 0xf6, 0xe1, 0xda,
+    0x27, 0x4e, 0xde, 0xbf, 0xe7, 0x6f, 0x65, 0xfb, 0xd5, 0x1a, 0xd2, 0xf1, 0x48, 0x98, 0xb9, 0x5b,
+];
 
 impl KeySchedule {
     /// A TLS 1.3 schedule (the `tls13 ` prefix).
@@ -31,134 +67,316 @@ impl KeySchedule {
     }
 
     pub fn for_protocol(suite: CipherSuite, dtls: bool) -> Self {
-        let alg = suite.hash_alg();
-        let hash_len = suite.hash_len();
+        let mut ks = Self::unseeded(suite, dtls);
+        ks.derive_early();
+        ks
+    }
 
-        // Early Secret = HKDF-Extract(0, 0...0)
-        // Without PSK, IKM is hash_len zero bytes
-        let zero_ikm = [0u8; 48];
-        let mut early = [0u8; 48];
-        hkdf_extract(alg, &[], &zero_ikm[..hash_len], &mut early[..hash_len]);
-
+    /// A schedule whose early secret is not derived yet: the first
+    /// operation of a staged handshake derivation derives it.
+    pub fn unseeded(suite: CipherSuite, dtls: bool) -> Self {
         Self {
             suite,
-            alg,
-            hash_len,
+            alg: suite.hash_alg(),
+            hash_len: suite.hash_len(),
             dtls,
-            early_secret: early,
+            early_secret: [0; 48],
             handshake_secret: [0; 48],
             master_secret: [0; 48],
             client_hs_secret: [0; 48],
             server_hs_secret: [0; 48],
             client_app_secret: [0; 48],
             server_app_secret: [0; 48],
+            shared: [0; 32],
+            context: [0; 48],
+            staged: [0; STAGED_LEN],
+            next_op: 0,
         }
+    }
+
+    /// Early Secret = HKDF-Extract(0, 0...0): without a PSK the input is
+    /// hash_len zero bytes.
+    fn derive_early(&mut self) {
+        let hl = self.hash_len;
+        let zero_ikm = [0u8; 48];
+        hkdf_extract(self.alg, &[], &zero_ikm[..hl], &mut self.early_secret[..hl]);
+    }
+
+    /// The hash of the empty string under this schedule's hash.
+    fn empty_hash(&self) -> &'static [u8] {
+        match self.alg {
+            HashAlg::Sha256 => &EMPTY_SHA256,
+            HashAlg::Sha384 => &EMPTY_SHA384,
+        }
+    }
+
+    /// `out` = Derive-Secret(`secret`, `label`, `context`) under this
+    /// schedule's hash and prefix.
+    fn derive_into(&self, secret: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) {
+        let hl = self.hash_len;
+        derive_secret_prefixed(
+            self.alg,
+            self.prefix(),
+            &secret[..hl],
+            label,
+            context,
+            &mut out[..hl],
+        );
+    }
+
+    /// `secret` = HKDF-Extract(`secret`, `ikm`): the extraction of the
+    /// next secret over the "derived" value held in its place.
+    fn extract_over(&self, secret: &mut [u8; 48], ikm: &[u8]) {
+        let hl = self.hash_len;
+        let mut salt = *secret;
+        hkdf_extract(self.alg, &salt[..hl], ikm, &mut secret[..hl]);
+        zeroize(&mut salt);
     }
 
     /// Derive handshake secrets from ECDH shared secret and transcript hash
     /// (hash of ClientHello..ServerHello)
     pub fn derive_handshake_secrets(&mut self, ecdh_shared: &[u8; 32], transcript_hash: &[u8]) {
-        let hl = self.hash_len;
-        let alg = self.alg;
+        let mut op = 1;
+        while op < 5 {
+            self.handshake_secret_op(op, ecdh_shared, transcript_hash);
+            op += 1;
+        }
+    }
 
-        // Derive-Secret(Early Secret, "derived", "")
-        let mut empty_hash = [0u8; 48];
-        hash_empty(alg, &mut empty_hash[..hl]);
-
-        let mut derived = [0u8; 48];
-        derive_secret_prefixed(
-            alg,
-            self.prefix(),
-            &self.early_secret[..hl],
-            b"derived",
-            &empty_hash[..hl],
-            &mut derived[..hl],
-        );
-
-        // Handshake Secret = HKDF-Extract(Derived, ECDH)
-        hkdf_extract(
-            alg,
-            &derived[..hl],
-            ecdh_shared,
-            &mut self.handshake_secret[..hl],
-        );
-
-        // The early secret and the intermediate HKDF derivation are no
-        // longer needed once the handshake secret has been extracted.
-        zeroize(&mut self.early_secret);
-        zeroize(&mut derived);
-
-        // client/server handshake traffic secrets
-        derive_secret_prefixed(
-            alg,
-            self.prefix(),
-            &self.handshake_secret[..hl],
-            b"c hs traffic",
-            transcript_hash,
-            &mut self.client_hs_secret[..hl],
-        );
-        derive_secret_prefixed(
-            alg,
-            self.prefix(),
-            &self.handshake_secret[..hl],
-            b"s hs traffic",
-            transcript_hash,
-            &mut self.server_hs_secret[..hl],
-        );
+    /// Operations 0 to 4 of the handshake derivation.
+    fn handshake_secret_op(&mut self, op: u8, ecdh_shared: &[u8; 32], transcript_hash: &[u8]) {
+        let empty = self.empty_hash();
+        match op {
+            0 => self.derive_early(),
+            1 => {
+                // Derive-Secret(Early Secret, "derived", ""), held where
+                // the handshake secret is extracted to.
+                let mut derived = [0u8; 48];
+                self.derive_into(&self.early_secret, b"derived", empty, &mut derived);
+                self.handshake_secret = derived;
+                zeroize(&mut derived);
+            }
+            2 => {
+                // Handshake Secret = HKDF-Extract(Derived, ECDH). The early
+                // secret is no longer needed.
+                let mut secret = self.handshake_secret;
+                self.extract_over(&mut secret, ecdh_shared);
+                self.handshake_secret = secret;
+                zeroize(&mut secret);
+                zeroize(&mut self.early_secret);
+            }
+            3 => {
+                let mut out = [0u8; 48];
+                self.derive_into(
+                    &self.handshake_secret,
+                    b"c hs traffic",
+                    transcript_hash,
+                    &mut out,
+                );
+                self.client_hs_secret = out;
+                zeroize(&mut out);
+            }
+            _ => {
+                let mut out = [0u8; 48];
+                self.derive_into(
+                    &self.handshake_secret,
+                    b"s hs traffic",
+                    transcript_hash,
+                    &mut out,
+                );
+                self.server_hs_secret = out;
+                zeroize(&mut out);
+            }
+        }
     }
 
     /// Derive application traffic secrets from transcript hash
     /// (hash of ClientHello..server Finished)
     pub fn derive_app_secrets(&mut self, transcript_hash: &[u8]) {
+        let mut op = 0;
+        while op < 4 {
+            self.app_secret_op(op, transcript_hash);
+            op += 1;
+        }
+    }
+
+    /// Operations 0 to 3 of the application derivation.
+    fn app_secret_op(&mut self, op: u8, transcript_hash: &[u8]) {
+        let empty = self.empty_hash();
+        match op {
+            0 => {
+                // Derive-Secret(Handshake Secret, "derived", ""), held where
+                // the master secret is extracted to.
+                let mut derived = [0u8; 48];
+                self.derive_into(&self.handshake_secret, b"derived", empty, &mut derived);
+                self.master_secret = derived;
+                zeroize(&mut derived);
+            }
+            1 => {
+                // Master Secret = HKDF-Extract(Derived, 0)
+                let zero = [0u8; 48];
+                let mut secret = self.master_secret;
+                self.extract_over(&mut secret, &zero[..self.hash_len]);
+                self.master_secret = secret;
+                zeroize(&mut secret);
+            }
+            2 => {
+                let mut out = [0u8; 48];
+                self.derive_into(
+                    &self.master_secret,
+                    b"c ap traffic",
+                    transcript_hash,
+                    &mut out,
+                );
+                self.client_app_secret = out;
+                zeroize(&mut out);
+            }
+            _ => {
+                let mut out = [0u8; 48];
+                self.derive_into(
+                    &self.master_secret,
+                    b"s ap traffic",
+                    transcript_hash,
+                    &mut out,
+                );
+                self.server_app_secret = out;
+                zeroize(&mut out);
+                // Nothing after the application secrets is derived from
+                // the handshake secret.
+                zeroize(&mut self.handshake_secret);
+            }
+        }
+    }
+
+    /// Hold the inputs of a staged handshake derivation: the ECDH secret
+    /// and the transcript hash through ServerHello.
+    pub fn stage_handshake_inputs(&mut self, ecdh_shared: &[u8; 32], transcript_hash: &[u8]) {
+        self.shared = *ecdh_shared;
+        let n = transcript_hash.len().min(48);
+        self.context[..n].copy_from_slice(&transcript_hash[..n]);
+    }
+
+    /// Operation `op` (below [`HANDSHAKE_OPS`]) of a staged handshake
+    /// derivation over the inputs `stage_handshake_inputs` held. The
+    /// secrets are those of `derive_handshake_secrets` after
+    /// `for_protocol`; operations 5 to 8 derive the traffic-key halves
+    /// that `take_staged_keys` hands out, for the side `is_server` names.
+    pub fn handshake_op(&mut self, op: u8, is_server: bool) {
+        if op < 5 {
+            let shared = self.shared;
+            let context = self.context;
+            self.handshake_secret_op(op, &shared, &context[..self.hash_len]);
+            if op == 2 {
+                zeroize(&mut self.shared);
+            }
+            return;
+        }
+        let (write, read) = if is_server {
+            (self.server_hs_secret, self.client_hs_secret)
+        } else {
+            (self.client_hs_secret, self.server_hs_secret)
+        };
+        self.traffic_half(op - 5, &write, &read);
+        if op == HANDSHAKE_OPS - 1 {
+            zeroize(&mut self.context);
+        }
+    }
+
+    /// Operation `op` (below [`APP_OPS`]) of a staged application
+    /// derivation under `transcript_hash` (through the server's Finished):
+    /// the secrets of `derive_app_secrets`, then the traffic-key halves
+    /// for the side `is_server` names.
+    pub fn app_op(&mut self, op: u8, transcript_hash: &[u8], is_server: bool) {
+        if op < 4 {
+            self.app_secret_op(op, transcript_hash);
+            return;
+        }
+        let (write, read) = if is_server {
+            (self.server_app_secret, self.client_app_secret)
+        } else {
+            (self.client_app_secret, self.server_app_secret)
+        };
+        self.traffic_half(op - 4, &write, &read);
+    }
+
+    /// One half of the staged traffic keys, as `TrafficKeys::from_secret_for`
+    /// derives it: 0 the write key, 1 the write IV, 2 the read key, 3 the
+    /// read IV.
+    fn traffic_half(&mut self, half: u8, write: &[u8; 48], read: &[u8; 48]) {
         let hl = self.hash_len;
-        let alg = self.alg;
+        let key_len = self.suite.key_len();
+        let secret = if half < 2 { &write[..hl] } else { &read[..hl] };
+        let (label, at, len): (&[u8], usize, usize) = match half {
+            0 => (b"key", STAGED_WRITE_KEY, key_len),
+            1 => (b"iv", STAGED_WRITE_IV, 12),
+            2 => (b"key", STAGED_READ_KEY, key_len),
+            _ => (b"iv", STAGED_READ_IV, 12),
+        };
+        let mut out = [0u8; 32];
+        hkdf_expand_label_prefixed(self.alg, self.prefix(), secret, label, &[], &mut out[..len]);
+        self.staged[at..at + len].copy_from_slice(&out[..len]);
+        zeroize(&mut out);
+    }
 
-        // Derive-Secret(Handshake Secret, "derived", "")
-        let mut empty_hash = [0u8; 48];
-        hash_empty(alg, &mut empty_hash[..hl]);
+    /// Run the staged handshake derivation's operations while `meter`
+    /// holds one ([`hkdf_cost::HKDF_OP`] each); the `(write, read)` traffic
+    /// keys once the last has run.
+    pub fn advance_handshake(
+        &mut self,
+        is_server: bool,
+        meter: &mut Meter,
+    ) -> Option<(TrafficKeys, TrafficKeys)> {
+        while self.next_op < HANDSHAKE_OPS {
+            if !meter.take(hkdf_cost::HKDF_OP) {
+                return None;
+            }
+            self.handshake_op(self.next_op, is_server);
+            self.next_op += 1;
+        }
+        self.next_op = 0;
+        Some(self.take_staged_keys())
+    }
 
-        let mut derived = [0u8; 48];
-        derive_secret_prefixed(
-            alg,
-            self.prefix(),
-            &self.handshake_secret[..hl],
-            b"derived",
-            &empty_hash[..hl],
-            &mut derived[..hl],
+    /// Run the staged application derivation's operations under
+    /// `transcript_hash` while `meter` holds one; the `(write, read)`
+    /// traffic keys once the last has run.
+    pub fn advance_app(
+        &mut self,
+        transcript_hash: &[u8],
+        is_server: bool,
+        meter: &mut Meter,
+    ) -> Option<(TrafficKeys, TrafficKeys)> {
+        while self.next_op < APP_OPS {
+            if !meter.take(hkdf_cost::HKDF_OP) {
+                return None;
+            }
+            self.app_op(self.next_op, transcript_hash, is_server);
+            self.next_op += 1;
+        }
+        self.next_op = 0;
+        Some(self.take_staged_keys())
+    }
+
+    /// The `(write, read)` traffic keys the staged halves make, which are
+    /// wiped.
+    pub fn take_staged_keys(&mut self) -> (TrafficKeys, TrafficKeys) {
+        let key_len = self.suite.key_len();
+        let mut iv = [0u8; 12];
+        iv.copy_from_slice(&self.staged[STAGED_WRITE_IV..STAGED_WRITE_IV + 12]);
+        let write = TrafficKeys::from_parts(
+            self.suite,
+            &self.staged[STAGED_WRITE_KEY..STAGED_WRITE_KEY + key_len],
+            &iv,
         );
-
-        // Master Secret = HKDF-Extract(Derived, 0)
-        let zero = [0u8; 48];
-        hkdf_extract(
-            alg,
-            &derived[..hl],
-            &zero[..hl],
-            &mut self.master_secret[..hl],
+        iv.copy_from_slice(&self.staged[STAGED_READ_IV..STAGED_READ_IV + 12]);
+        let read = TrafficKeys::from_parts(
+            self.suite,
+            &self.staged[STAGED_READ_KEY..STAGED_READ_KEY + key_len],
+            &iv,
         );
-
-        zeroize(&mut derived);
-
-        // Application traffic secrets
-        derive_secret_prefixed(
-            alg,
-            self.prefix(),
-            &self.master_secret[..hl],
-            b"c ap traffic",
-            transcript_hash,
-            &mut self.client_app_secret[..hl],
-        );
-        derive_secret_prefixed(
-            alg,
-            self.prefix(),
-            &self.master_secret[..hl],
-            b"s ap traffic",
-            transcript_hash,
-            &mut self.server_app_secret[..hl],
-        );
-
-        // Nothing after the application secrets is derived from the
-        // handshake secret.
-        zeroize(&mut self.handshake_secret);
+        zeroize(&mut iv);
+        zeroize(&mut self.staged);
+        (write, read)
     }
 
     /// Wipe the master secret once the last derivation that needs it has
@@ -170,6 +388,9 @@ impl KeySchedule {
 
     /// Wipe every secret the schedule holds.
     pub fn wipe(&mut self) {
+        zeroize(&mut self.shared);
+        zeroize(&mut self.context);
+        zeroize(&mut self.staged);
         zeroize(&mut self.early_secret);
         zeroize(&mut self.handshake_secret);
         zeroize(&mut self.master_secret);
@@ -253,15 +474,13 @@ impl KeySchedule {
     pub fn psk_binder(&self, ch_truncated_hash: &[u8]) -> [u8; 48] {
         let alg = self.alg;
         let hl = self.hash_len;
-        let mut empty_hash = [0u8; 48];
-        hash_empty(alg, &mut empty_hash[..hl]);
         let mut binder_key = [0u8; 48];
         derive_secret_prefixed(
             alg,
             self.prefix(),
             &self.early_secret[..hl],
             b"res binder",
-            &empty_hash[..hl],
+            self.empty_hash(),
             &mut binder_key[..hl],
         );
         let mut finished_key = [0u8; 48];
@@ -342,30 +561,4 @@ pub fn advance_traffic_secret(alg: HashAlg, hash_len: usize, dtls: bool, secret:
     );
     *secret = next;
     zeroize(&mut next);
-}
-
-/// Hash of empty input for the selected algorithm
-fn hash_empty(alg: HashAlg, out: &mut [u8]) {
-    match alg {
-        HashAlg::Sha256 => {
-            let h = Sha256::new();
-            let digest = h.finalize();
-            let n = if out.len() < 32 { out.len() } else { 32 };
-            // SAFETY: pointer arithmetic over fixed-size key-schedule scalars
-            // (HKDF output, traffic secret slots).
-            unsafe {
-                core::ptr::copy_nonoverlapping(digest.as_ptr(), out.as_mut_ptr(), n);
-            }
-        }
-        HashAlg::Sha384 => {
-            let h = Sha384::new();
-            let digest = h.finalize();
-            let n = if out.len() < 48 { out.len() } else { 48 };
-            // SAFETY: pointer arithmetic over fixed-size key-schedule scalars
-            // (HKDF output, traffic secret slots).
-            unsafe {
-                core::ptr::copy_nonoverlapping(digest.as_ptr(), out.as_mut_ptr(), n);
-            }
-        }
-    }
 }

@@ -62,7 +62,7 @@ aead = "on_wire_sequence"
 # | 9   | verify_peer        | u8   | 0       | Server: client authentication. 0 asks no client for a certificate; 1 sends CertificateRequest and refuses a client that presents none, or one whose chain does not verify to `trust` for client authentication; 2 sends it and admits a client answering with an empty Certificate, whose session then reports no peer identity. A server with 1 or 2 needs `trust`, and neither issues nor accepts session tickets: every client re-authenticates in full. Client: the `ca_dns` profile; see `peer_auth`. A client asked for a certificate presents `cert_file`/`key_file`, or an empty Certificate without them. |
 # | 11  | trace_sample_permille | u16 | per-target | Span head-sampling rate (‰).   |
 # | 12  | disable_migration  | u8   | 0       | Advertise disable_active_migration. |
-# | 15  | ecdh_bits_per_step | u16  | 256     | P-256 ladder chunk per step.   |
+# | 15  | ecdh_bits_per_step | u16  | 256     | Key-agreement ladder chunk per step (a CertificateVerify signature is metered by the step budget). |
 # | 16  | ticket_rotate_s    | u32  | 3600    | Ticket-sealing key rotation.   |
 # | 17  | key_update_pkts    | u32  | 0       | RFC 9001 §6 key-update knob: initiate a 1-RTT key update after this many packets in the current phase (0 = never), once the handshake is confirmed and any prior update is acknowledged. Reservations are not reset on key update (§8.3). |
 # | 19  | trust              | str  | —       | Trust anchors (one certificate or a bundle): an absolute path read at runtime, or `${file:<path>}` embedded at build (not on a process host). |

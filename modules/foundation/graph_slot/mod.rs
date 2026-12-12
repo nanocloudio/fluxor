@@ -87,14 +87,14 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 pub use fluxor_sdk::crypto::sha256::*;
-// Ed25519 for slot signatures, verified a few bits a step as TLS verifies
-// it (`ed25519_job.rs`): `ed25519.rs` needs SHA-512 (`sha384.rs`) and the
+// Ed25519 for slot signatures, verified on the step's meter
+// (`Ed25519VerifyJob`): `ed25519.rs` needs SHA-512 (`sha384.rs`) and the
 // field helpers in `p256.rs` (which needs `hmac.rs`) in scope.
 pub use fluxor_sdk::crypto::ed25519::*;
 pub use fluxor_sdk::crypto::hmac::*;
 pub use fluxor_sdk::crypto::p256::*;
+use fluxor_sdk::crypto::pace::Meter;
 pub use fluxor_sdk::crypto::sha384::*;
-include!("../tls/ed25519_job.rs");
 
 // ============================================================================
 // Constants
@@ -520,15 +520,13 @@ const ACT_IDLE: u8 = 0;
 const ACT_MODULES: u8 = 1;
 const ACT_CONFIG: u8 = 2;
 const ACT_SIGN: u8 = 3;
-/// Walk bits of the signature check per step.
-const SIG_BITS_PER_STEP: u8 = 4;
 /// Bytes of the slot hashed per step.
 const ACT_WINDOW: u32 = 4096;
 
 /// One step of an ACTIVATE under way: hash the next window; once the whole
 /// payload is hashed, compare it with the header's digest; under a root,
-/// verify the header's signature a few bits a step; then program the
-/// header. Answers whether it is still under way.
+/// verify the header's signature, its units while the step's meter allows;
+/// then program the header. Answers whether it is still under way.
 unsafe fn activate_step(s: &mut State, sys: &SyscallTable) -> bool {
     let base_xip = (XIP_BASE + slot_offset(s, s.act_slot)) as *const u8;
     if s.act_remaining > 0 {
@@ -562,27 +560,29 @@ unsafe fn activate_step(s: &mut State, sys: &SyscallTable) -> bool {
             return false;
         }
         if s.has_root != 0 {
-            match signature_job(s) {
-                Some(job) => {
-                    s.act_sig = job;
-                    s.act_phase = ACT_SIGN;
-                    return true;
-                }
-                None => {
-                    s.act_phase = ACT_IDLE;
-                    say_refused(sys);
-                    emit_response(s, sys, REQ_ACTIVATE, abi::answer::DENIED);
-                    return false;
-                }
+            if !begin_signature(s) {
+                s.act_phase = ACT_IDLE;
+                say_refused(sys);
+                emit_response(s, sys, REQ_ACTIVATE, abi::answer::DENIED);
+                return false;
             }
+            s.act_phase = ACT_SIGN;
+            return true;
         }
     }
     if s.act_phase == ACT_SIGN {
-        if !s.act_sig.step() {
-            return true;
-        }
+        // What this step may spend: the provider's share of the deadline
+        // the kernel enforces, at this core's clock.
+        let mut meter = Meter::for_call(0, dev_step_deadline_us(sys), dev_sys_clock_hz(sys));
+        let verified = match s
+            .act_sig
+            .advance(&s.header[..node_image::SIGNED_LEN], &mut meter)
+        {
+            Ed25519VerifyStep::Pending => return true,
+            Ed25519VerifyStep::Done(ok) => ok,
+        };
         // A slot whose signature does not answer to the root is refused.
-        if !ed25519_verify_finalise(&s.act_sig) {
+        if !verified {
             s.act_phase = ACT_IDLE;
             say_refused(sys);
             emit_response(s, sys, REQ_ACTIVATE, abi::answer::DENIED);
@@ -595,23 +595,21 @@ unsafe fn activate_step(s: &mut State, sys: &SyscallTable) -> bool {
     false
 }
 
-/// The signature check for the held header, begun: its record names the
-/// root's key and carries a signature over the header's signed bytes.
-/// `None` for a header with no record, one for another key, or a
-/// signature whose `S` is not below the group order.
-fn signature_job(s: &State) -> Option<Ed25519VerifyJob> {
-    let h = &s.header;
-    let record = node_image::signature(h)?;
+/// Begin the signature check for the held header in `act_sig`: its record
+/// names the root's key and carries a signature over the header's signed
+/// bytes, which every step gives the job again. False for a header with
+/// no record, one for another key, or a signature whose `S` is not below
+/// the group order.
+fn begin_signature(s: &mut State) -> bool {
+    let Some(record) = node_image::signature(&s.header) else {
+        return false;
+    };
     let id = sha256(&s.root);
     if record.key_id != id[..4] {
-        return None;
+        return false;
     }
-    ed25519_verify_init(
-        &s.root,
-        &h[..node_image::SIGNED_LEN],
-        &record.signature,
-        SIG_BITS_PER_STEP,
-    )
+    let signature = record.signature;
+    s.act_sig.begin(&s.root, &signature)
 }
 
 unsafe fn say_refused(sys: &SyscallTable) {

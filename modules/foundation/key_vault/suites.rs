@@ -44,6 +44,57 @@ struct MlScratch {
     ws: ml_dsa::SignWorkspace<{ ml_dsa::K_MAX }, { ml_dsa::L_MAX }>,
     sig: [u8; ml_dsa::SIG_MAX],
     pk: [u8; ml_dsa::PK_MAX],
+    /// The one ML-DSA signature in hand, paced over `ws`.
+    job: ml_dsa::MlDsaSignJob,
+    /// The one ML-DSA public key being derived (`Derive`), paced over `ws`
+    /// into `pk`, which holds it once derived.
+    public: ml_dsa::MlDsaPublicJob,
+    /// The workspace holds an abandoned job's secrets from this word on,
+    /// which the vault's steps wipe (`ml_wipe_step`); `None` when clean.
+    dirty_from: Option<usize>,
+}
+
+/// Abandon the ML-DSA scratch's jobs: their state wiped now, the
+/// workspace by the vault's steps, a bounded piece each.
+#[cfg(feature = "ml_dsa")]
+fn ml_abandon(s: &mut State) {
+    let m = ml(s);
+    if m.job.is_active() || m.public.is_active() {
+        m.dirty_from = Some(0);
+    }
+    m.job.zeroise();
+    m.public.zeroise();
+}
+
+/// One of the vault's steps on a dirty ML-DSA workspace.
+fn ml_wipe_step(s: &mut State) {
+    #[cfg(feature = "ml_dsa")]
+    {
+        if s.ml.is_null() || ml(s).dirty_from.is_none() {
+            return;
+        }
+        // A job running in the workspace wipes it whole when it ends.
+        if ml_derive_busy(s)
+            || tape_holds_ml(s)
+            || jobs(s).iter().any(|j| matches!(j.work, Work::MlDsa))
+        {
+            ml(s).dirty_from = None;
+            return;
+        }
+        let mut meter = call_meter(s, 0);
+        let m = ml(s);
+        while let Some(from) = m.dirty_from {
+            if !meter.take(ml_dsa::ml_dsa_cost::WIPE) {
+                break;
+            }
+            m.dirty_from = if ml_dsa::wipe_words(&mut m.ws, from) {
+                None
+            } else {
+                Some(from + ml_dsa::WIPE_WORDS)
+            };
+        }
+    }
+    let _ = s;
 }
 
 #[cfg(feature = "ml_dsa")]
@@ -99,17 +150,6 @@ fn rsa_release(s: &mut State, i: usize) {
             rsa_scratch(s).keys[entry].zeroize();
         }
     }
-}
-
-/// Limb-rows of a Montgomery product one `SIGN` call advances an RSA job by.
-#[cfg(feature = "rsa")]
-const RSA_SIGN_LIMB_ROWS_PER_CALL: usize = 256 * 16;
-
-#[cfg(feature = "rsa")]
-fn rsa_sign_rows_per_call(key: &rsa::RsaPrivateKey) -> usize {
-    let limb_bits = core::mem::size_of::<rsa::RsaLimb>() * 8;
-    let half_limbs = (key.n.bits() / 2).div_ceil(limb_bits).max(1);
-    (RSA_SIGN_LIMB_ROWS_PER_CALL / half_limbs).max(1)
 }
 
 #[cfg(feature = "rsa")]
@@ -224,7 +264,10 @@ const fn sign_mode_of(suite: u16) -> Option<u8> {
 
 /// Whether `suite` signs as a resumable job.
 const fn signs_resumably(suite: u16) -> bool {
-    suite == kv::suite::P256 || is_rsa_suite(suite) || is_ml_dsa(suite)
+    suite == kv::suite::P256
+        || suite == kv::suite::ED25519
+        || is_rsa_suite(suite)
+        || is_ml_dsa(suite)
 }
 
 /// True iff `k` (big-endian) is a valid P-256 scalar: 1 <= k < n.
@@ -244,20 +287,20 @@ fn p256_scalar_in_range(k: &[u8; 32]) -> bool {
 
 /// Generate a fresh private key for `suite` into `out`, which is
 /// `suite_private_len(suite)` bytes.
-fn generate_into(s: &State, suite: u16, out: &mut [u8]) -> bool {
+fn generate_into(s: &mut State, suite: u16, out: &mut [u8]) -> bool {
     match suite {
         kv::suite::AEAD_KEY
         | kv::suite::AEAD_AES256_GCM
         | kv::suite::HMAC_SHA256
         | kv::suite::KDF_KEY
-        | kv::suite::ED25519 => out.len() == 32 && random(s, &mut out[..32]),
+        | kv::suite::ED25519 => out.len() == 32 && op_random(s, &mut out[..32]),
         kv::suite::P256 => {
             if out.len() != 32 {
                 return false;
             }
             // Rejection sampling into [1, n-1].
             for _ in 0..128 {
-                if !random(s, &mut out[..32]) {
+                if !op_random(s, &mut out[..32]) {
                     return false;
                 }
                 let mut scalar = [0u8; 32];
@@ -270,13 +313,14 @@ fn generate_into(s: &State, suite: u16, out: &mut [u8]) -> bool {
             }
             false
         }
-        _ if is_ml_dsa(suite) => out.len() == 32 && random(s, &mut out[..32]),
+        _ if is_ml_dsa(suite) => out.len() == 32 && op_random(s, &mut out[..32]),
         _ => false,
     }
 }
 
 /// Slot `idx`'s public key into `out`, whose length is
-/// `suite_public_len` of the slot's suite.
+/// `suite_public_len` of the slot's suite: the one derived already, else
+/// whole, or on a replay through its tape (`replay.rs`).
 fn write_public(s: &mut State, idx: usize, out: &mut [u8]) -> bool {
     let pub_len = out.len();
     let sl = slots(s)[idx];
@@ -286,32 +330,29 @@ fn write_public(s: &mut State, idx: usize, out: &mut [u8]) -> bool {
     if usize::from(sl.key_len) != 32 {
         return false;
     }
+    if derived_public(s, idx, out) {
+        return true;
+    }
     let mut priv_key = [0u8; 32];
     priv_key.copy_from_slice(&sl.data[..32]);
     let ok = match sl.suite {
-        kv::suite::P256 => match p256::public_key_from_scalar(&priv_key) {
-            Some(pk) if pub_len == 65 => {
+        kv::suite::P256 if pub_len == 65 => match op_p256_public(s, &priv_key) {
+            Some(pk) => {
                 out.copy_from_slice(&pk);
                 true
             }
-            _ => false,
+            None => false,
         },
-        kv::suite::ED25519 if pub_len == 32 => {
-            out.copy_from_slice(&ed25519::ed25519_public_key(&priv_key));
-            true
-        }
+        kv::suite::ED25519 if pub_len == 32 => match op_ed25519_public(s, &priv_key) {
+            Some(pk) => {
+                out.copy_from_slice(&pk);
+                true
+            }
+            None => false,
+        },
         #[cfg(feature = "ml_dsa")]
         suite => match ml_dsa_set_for(suite) {
-            Some(set) if pub_len == set.params().pk_len => {
-                let m = ml(s);
-                let ok = ml_dsa::ml_dsa_public_key(set, &priv_key, &mut m.ws, &mut m.pk[..pub_len])
-                    .is_ok();
-                m.ws.zeroize();
-                if ok {
-                    out.copy_from_slice(&m.pk[..pub_len]);
-                }
-                ok
-            }
+            Some(set) if pub_len == set.params().pk_len => op_ml_dsa_public(s, set, &priv_key, out),
             _ => false,
         },
         #[cfg(not(feature = "ml_dsa"))]
@@ -321,94 +362,268 @@ fn write_public(s: &mut State, idx: usize, out: &mut [u8]) -> bool {
     ok
 }
 
-/// A P-256 public key being derived for one slot by the vault's own steps
-/// (`derive_step`), `sign_bits` comb columns a step, and kept once derived:
-/// on a microcontroller the whole multiplication is many steps' worth, too
-/// long for the caller's step that asks for it. All-zero is "none".
+/// A public key being derived for one slot (P-256, Ed25519, ML-DSA), metered like
+/// a signature (`call_meter`) by the vault's own steps (`derive_step`), and
+/// kept once derived. On a microcontroller the whole multiplication is many
+/// calls' worth. All-zero is "none".
 #[repr(C)]
 struct Derive {
     /// The slot's index plus one; 0 for none.
     slot: u16,
-    /// The point is derived and in `point`.
+    /// The point is derived and in `point`, `len` bytes of it (an ML-DSA
+    /// key's is in `MlScratch::pk`, `len` 0).
     ready: bool,
+    len: u8,
     point: [u8; 65],
-    st: p256::PublicKeyState,
+    st: DeriveWork,
+}
+
+/// A derivation's computation. Tagged first, so all-zero is `Idle`.
+#[repr(u8)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the one vault-step derivation is sized for Ed25519's public-key job; a module has no heap to box into"
+)]
+enum DeriveWork {
+    Idle,
+    P256(p256::PublicKeyState),
+    Ed25519(ed25519::Ed25519PublicJob),
+    /// `MlScratch::public`.
+    #[cfg(feature = "ml_dsa")]
+    MlDsa,
+}
+
+impl DeriveWork {
+    /// Wipe the computation; an ML-DSA one's job is wiped by
+    /// `derive_drop_of`.
+    fn zeroise(&mut self) {
+        match self {
+            DeriveWork::P256(st) => st.zeroise(),
+            DeriveWork::Ed25519(j) => j.zeroise(),
+            _ => {}
+        }
+        *self = DeriveWork::Idle;
+    }
+}
+
+/// Whether `suite`'s public key is derived by the vault's steps.
+const fn derives_paced(suite: u16) -> bool {
+    suite == kv::suite::P256 || suite == kv::suite::ED25519 || is_ml_dsa(suite)
+}
+
+/// Whether an ML-DSA derivation holds the ML-DSA workspace.
+#[cfg(feature = "ml_dsa")]
+fn ml_derive_busy(s: &State) -> bool {
+    matches!(s.derive.st, DeriveWork::MlDsa)
+}
+
+/// Give up an ML-DSA derivation's hold on the ML-DSA scratch (its
+/// workspace, and `pk` holding its key), before work that writes them.
+#[cfg(feature = "ml_dsa")]
+fn ml_scratch_release(s: &mut State) {
+    let held = usize::from(s.derive.slot);
+    if held != 0 && s.derive.len == 0 && is_ml_dsa(slots(s)[held - 1].suite) {
+        derive_drop_of(s, held - 1);
+    }
+}
+
+/// Slot `idx`'s derived public key into `out`, if it is derived and `out`
+/// is its length.
+fn derived_public(s: &mut State, idx: usize, out: &mut [u8]) -> bool {
+    let d = &s.derive;
+    if usize::from(d.slot) != idx + 1 || !d.ready {
+        return false;
+    }
+    if d.len != 0 {
+        if out.len() != usize::from(d.len) {
+            return false;
+        }
+        out.copy_from_slice(&d.point[..out.len()]);
+        return true;
+    }
+    #[cfg(feature = "ml_dsa")]
+    if let Some(set) = ml_dsa_set_for(slots(s)[idx].suite) {
+        let n = set.params().pk_len;
+        if out.len() == n {
+            out.copy_from_slice(&ml(s).pk[..n]);
+            return true;
+        }
+    }
+    false
 }
 
 /// Forget a derivation for slot `i`: its key is being replaced or wiped.
 fn derive_drop_of(s: &mut State, i: usize) {
     if usize::from(s.derive.slot) == i + 1 {
+        #[cfg(feature = "ml_dsa")]
+        if s.derive.len == 0 && is_ml_dsa(slots(s)[i].suite) {
+            if !s.derive.ready {
+                ml_abandon(s);
+            }
+            zeroize(&mut ml(s).pk);
+        }
         s.derive.st.zeroise();
         s.derive.slot = 0;
         s.derive.ready = false;
     }
 }
 
-/// One step of the derivation in hand.
-fn derive_step(s: &mut State) {
-    let d = &mut s.derive;
-    if d.slot == 0 || d.ready {
+/// Advance the derivation in hand by what `meter` allows.
+fn derive_advance(s: &mut State, mut meter: Meter) {
+    if s.derive.slot == 0 || s.derive.ready {
         return;
     }
-    if d.st.step() {
-        d.point = d.st.public_key();
-        d.st.zeroise();
-        d.ready = true;
+    let idx = usize::from(s.derive.slot) - 1;
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&slots(s)[idx].data[..32]);
+    let d = &mut s.derive;
+    match &mut d.st {
+        DeriveWork::P256(st) => {
+            if let Some(point) = st.advance(&mut meter) {
+                d.point = point;
+                d.len = 65;
+                d.ready = true;
+            }
+        }
+        DeriveWork::Ed25519(j) => {
+            if let Some(point) = j.advance(&seed, &mut meter) {
+                d.point[..32].copy_from_slice(&point);
+                d.len = 32;
+                d.ready = true;
+            }
+        }
+        #[cfg(feature = "ml_dsa")]
+        DeriveWork::MlDsa => {
+            let suite = slots(s)[idx].suite;
+            if let Some(set) = ml_dsa_set_for(suite) {
+                let n = set.params().pk_len;
+                let m = ml(s);
+                match m
+                    .public
+                    .advance(&seed, &mut m.ws, &mut m.pk[..n], &mut meter)
+                {
+                    ml_dsa::MlDsaStep::Pending => {}
+                    ml_dsa::MlDsaStep::Done(_) => {
+                        s.derive.len = 0;
+                        s.derive.ready = true;
+                    }
+                    // Wiped already: the slot answers FAILED on its next
+                    // ask, as a whole derivation that failed would.
+                    ml_dsa::MlDsaStep::Failed(_) => {
+                        s.derive.slot = 0;
+                        s.derive.st = DeriveWork::Idle;
+                    }
+                }
+            }
+            zeroize(&mut seed);
+            if s.derive.ready {
+                s.derive.st = DeriveWork::Idle;
+            }
+            return;
+        }
+        DeriveWork::Idle => {}
     }
+    if d.ready {
+        d.st.zeroise();
+    }
+    zeroize(&mut seed);
+}
+
+/// One of the vault's own steps on the derivation in hand.
+fn derive_step(s: &mut State) {
+    let meter = call_meter(s, 0);
+    derive_advance(s, meter);
 }
 
 /// Slot `idx`'s public key into `out`, as `write_public`, where a caller
-/// may come back for it: a P-256 key on a vault that signs in bounded
-/// calls (`sign_bits`, the microcontroller default) is derived by the
-/// vault's own steps, and `RETRY` answers until it is. Any other key, or a
-/// vault that signs whole, is answered at once.
+/// may come back for it: a P-256, Ed25519 or ML-DSA key's point is derived as
+/// metered work by the vault's own steps, and `RETRY` answers until it is;
+/// where the meter is unbounded it is derived in this call. Any other key
+/// is answered at once.
 fn public_or_retry(s: &mut State, idx: usize, out: &mut [u8]) -> Result<(), i32> {
     let sl = slots(s)[idx];
-    let per_step = p256_bits_per_call(s);
-    if sl.suite != kv::suite::P256 || per_step == 0 {
+    if !derives_paced(sl.suite) {
         return if write_public(s, idx, out) {
             Ok(())
         } else {
             Err(FAILED)
         };
     }
-    if out.len() != 65 || usize::from(sl.key_len) != 32 {
+    if out.len() != suite_public_len(sl.suite) {
         return Err(FAILED);
     }
-    let d = &mut s.derive;
-    if usize::from(d.slot) == idx + 1 {
-        if !d.ready {
-            return Err(RETRY);
-        }
-        out.copy_from_slice(&d.point);
-        return Ok(());
+    derive_begin(s, idx)?;
+    if derived_public(s, idx, out) {
+        Ok(())
+    } else {
+        Err(FAILED)
+    }
+}
+
+/// Slot `idx`'s public key derived: `Ok` once it is, `RETRY` while it is
+/// being derived (started here if no other is), or the refusal.
+fn derive_begin(s: &mut State, idx: usize) -> Result<(), i32> {
+    let sl = slots(s)[idx];
+    if !derives_paced(sl.suite) || usize::from(sl.key_len) != 32 {
+        return Err(FAILED);
+    }
+    if usize::from(s.derive.slot) == idx + 1 {
+        return if s.derive.ready { Ok(()) } else { Err(RETRY) };
     }
     // One derivation at a time; another slot's waits for it.
-    if d.slot != 0 && !d.ready {
+    if s.derive.slot != 0 && !s.derive.ready {
         return Err(RETRY);
     }
-    let mut priv_key = [0u8; 32];
-    priv_key.copy_from_slice(&sl.data[..32]);
-    let started = p256::public_key_init(&priv_key, per_step);
-    zeroize(&mut priv_key);
-    let Some(st) = started else {
-        return Err(FAILED);
+    let st = match sl.suite {
+        kv::suite::P256 => {
+            let mut priv_key = [0u8; 32];
+            priv_key.copy_from_slice(&sl.data[..32]);
+            let started = p256::public_key_init(&priv_key, 0);
+            zeroize(&mut priv_key);
+            let Some(st) = started else {
+                return Err(FAILED);
+            };
+            DeriveWork::P256(st)
+        }
+        kv::suite::ED25519 => DeriveWork::Ed25519(ed25519::Ed25519PublicJob::start()),
+        #[cfg(feature = "ml_dsa")]
+        su => {
+            let Some(set) = ml_dsa_set_for(su) else {
+                return Err(FAILED);
+            };
+            // The workspace is the signature's too: a signature under way
+            // finishes first.
+            let now = now_ms(s);
+            if shared_state_busy(s, Shared::MlDsa, now) || tape_holds_ml(s) {
+                return Err(RETRY);
+            }
+            ml_scratch_release(s);
+            ml(s).public = ml_dsa::MlDsaPublicJob::start(set);
+            DeriveWork::MlDsa
+        }
+        #[cfg(not(feature = "ml_dsa"))]
+        _ => return Err(FAILED),
     };
+    let held = usize::from(s.derive.slot);
+    if held != 0 {
+        derive_drop_of(s, held - 1);
+    }
+    let d = &mut s.derive;
     d.st = st;
     d.slot = (idx + 1) as u16;
     d.ready = false;
-    Err(RETRY)
-}
-
-/// Slot `idx`'s public key into `out` now: the one derived already, else
-/// `write_public`.
-fn public_now(s: &mut State, idx: usize, out: &mut [u8]) -> bool {
-    let d = &s.derive;
-    if usize::from(d.slot) == idx + 1 && d.ready && out.len() == 65 {
-        out.copy_from_slice(&d.point);
-        return true;
+    d.len = 0;
+    // The asking call has spent its share on the open; a bounded meter
+    // leaves the derivation to the vault's steps.
+    let meter = call_meter(s, 0);
+    if meter.is_unbounded() {
+        derive_advance(s, meter);
     }
-    write_public(s, idx, out)
+    if s.derive.ready {
+        Ok(())
+    } else {
+        Err(RETRY)
+    }
 }
 
 /// The record of the first suite this vault supports at or after `cursor`,

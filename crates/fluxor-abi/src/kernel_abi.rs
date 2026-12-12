@@ -1122,6 +1122,16 @@ pub mod query_key {
     /// act with the node's authority. `NO_SUBJECT` when nothing is on the provider
     /// stack.
     pub use super::super::registry::kernel::QUERY_CALLER_AUTHORITY as CALLER_AUTHORITY;
+
+    /// The deadline the step guard enforces on the step being charged, in
+    /// microseconds: `handle = -1`; writes a `u32` LE and returns 4. The
+    /// step being charged is the stepped module's, not an inner provider
+    /// frame's, so a provider called from another module's step answers
+    /// that caller's deadline. Board and graph overrides are included; a
+    /// declared burst deadline shorter than the step deadline is the one
+    /// answered. A module that spreads work across steps sizes each slice
+    /// against this rather than a constant of its own.
+    pub use super::super::registry::kernel::QUERY_STEP_DEADLINE as STEP_DEADLINE;
 }
 
 // ─────────────────────────────────────────────────────────────────────
