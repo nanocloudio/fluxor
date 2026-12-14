@@ -1558,21 +1558,24 @@ pub fn hint_bit_unpack(p: Params, src: &[u8], hint: &mut [[u8; N / 8]]) -> bool 
 /// set, measured under QEMU `-icount` and held within 10% below each
 /// figure. Cortex-M33 (thumbv8m.main) figures, and Cortex-M0 (thumbv6m)
 /// figures for the M0's smaller units ([`super::BUTTERFLIES_PER_UNIT`],
-/// [`super::COEFFS_PER_UNIT`], [`crate::crypto::sha3::ROUNDS_PER_SLICE`]);
-/// cores that sign whole spend an unbounded meter and never read them.
+/// [`super::COEFFS_PER_UNIT`], [`super::MUL_COEFFS_PER_UNIT`],
+/// [`super::SPLIT_COEFFS_PER_UNIT`], [`super::ETA_BYTES_PER_UNIT`],
+/// [`crate::crypto::sha3::ROUNDS_PER_SLICE`]); cores that sign whole spend
+/// an unbounded meter and never read them.
 pub mod ml_dsa_cost {
     #[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
     mod figures {
-        /// A span of the twiddle table (the last span permutes it).
-        pub const SETUP: u32 = 7_850;
+        /// A span of the twiddle table's powers, or of their permutation.
+        pub const SETUP: u32 = 7_950;
         /// [`crate::crypto::sha3::ROUNDS_PER_SLICE`] rounds of Keccak-f[1600].
         pub const KECCAK_SLICE: u32 = 14_100;
         /// A sponge reset, a block absorbed or squeezed, a padding.
-        pub const SPONGE: u32 = 5_100;
+        pub const SPONGE: u32 = 5_250;
         /// One SHAKE128 block's coefficients of a matrix polynomial.
         pub const SAMPLE_UNIFORM: u32 = 5_450;
-        /// One SHAKE256 block's coefficients of a secret polynomial.
-        pub const SAMPLE_ETA: u32 = 10_250;
+        /// [`super::super::ETA_BYTES_PER_UNIT`] bytes' coefficients of a
+        /// secret polynomial.
+        pub const SAMPLE_ETA: u32 = 10_450;
         /// One SHAKE256 block's positions of the challenge.
         pub const SAMPLE_BALL: u32 = 9_450;
         /// [`super::super::BUTTERFLIES_PER_UNIT`] butterflies of a forward NTT
@@ -1581,55 +1584,55 @@ pub mod ml_dsa_cost {
         /// As many of an inverse NTT.
         pub const INV_NTT_SLICE: u32 = 17_600;
         /// A span of the inverse NTT's 256^-1 scaling.
-        pub const INV_NTT_SCALE: u32 = 8_650;
+        pub const INV_NTT_SCALE: u32 = 7_900;
         /// A span of a pointwise product, accumulated or not.
         pub const POLY_MUL: u32 = 9_250;
         /// `t = A·s1 + s2`: a span of a row's `s2` added.
-        pub const T_ROW: u32 = 2_250;
+        pub const T_ROW: u32 = 2_350;
         /// A span of a row of `t` rounded into `t1`, packed, and `t0`.
         pub const PK_ROW: u32 = 17_100;
         /// `s1` back from the NTT copy.
-        pub const S1_COPY: u32 = 6_500;
+        pub const S1_COPY: u32 = 6_650;
         /// A span of one polynomial of the mask unpacked.
-        pub const MASK_UNPACK: u32 = 22_000;
+        pub const MASK_UNPACK: u32 = 11_100;
         /// A span of a row's high bits, packed.
-        pub const W1_ROW: u32 = 20_800;
+        pub const W1_ROW: u32 = 10_650;
         /// A span of a row of `z = y + c·s1` and its norm.
-        pub const Z_ROW: u32 = 4_750;
+        pub const Z_ROW: u32 = 4_900;
         /// A span of a row of `w - c·s2` and its low bits' check.
         pub const R0_ROW: u32 = 14_650;
         /// A span of a row of `c·t0`'s norm and the hint.
-        pub const HINT_ROW: u32 = 22_200;
+        pub const HINT_ROW: u32 = 11_050;
         /// A span of a row of `z` packed into the signature.
         pub const ENC_Z: u32 = 19_450;
         /// A row of the hint packed into the signature.
         pub const ENC_HINT: u32 = 3_250;
         /// [`super::super::WIPE_WORDS`] words of the workspace wiped.
-        pub const WIPE: u32 = 3_500;
+        pub const WIPE: u32 = 3_600;
     }
     #[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
     mod figures {
-        pub const SETUP: u32 = 19_100;
-        pub const KECCAK_SLICE: u32 = 16_400;
-        pub const SPONGE: u32 = 7_950;
-        pub const SAMPLE_UNIFORM: u32 = 7_900;
-        pub const SAMPLE_ETA: u32 = 14_000;
+        pub const SETUP: u32 = 7_150;
+        pub const KECCAK_SLICE: u32 = 12_600;
+        pub const SPONGE: u32 = 8_050;
+        pub const SAMPLE_UNIFORM: u32 = 8_000;
+        pub const SAMPLE_ETA: u32 = 7_700;
         pub const SAMPLE_BALL: u32 = 11_850;
-        pub const NTT_SLICE: u32 = 18_150;
-        pub const INV_NTT_SLICE: u32 = 18_650;
-        pub const INV_NTT_SCALE: u32 = 12_800;
-        pub const POLY_MUL: u32 = 13_700;
-        pub const T_ROW: u32 = 1_160;
+        pub const NTT_SLICE: u32 = 9_700;
+        pub const INV_NTT_SLICE: u32 = 9_850;
+        pub const INV_NTT_SCALE: u32 = 7_000;
+        pub const POLY_MUL: u32 = 7_500;
+        pub const T_ROW: u32 = 1_250;
         pub const PK_ROW: u32 = 10_650;
-        pub const S1_COPY: u32 = 6_750;
-        pub const MASK_UNPACK: u32 = 9_950;
-        pub const W1_ROW: u32 = 13_200;
-        pub const Z_ROW: u32 = 2_150;
-        pub const R0_ROW: u32 = 10_050;
-        pub const HINT_ROW: u32 = 14_600;
+        pub const S1_COPY: u32 = 6_950;
+        pub const MASK_UNPACK: u32 = 5_600;
+        pub const W1_ROW: u32 = 7_300;
+        pub const Z_ROW: u32 = 2_300;
+        pub const R0_ROW: u32 = 10_300;
+        pub const HINT_ROW: u32 = 7_950;
         pub const ENC_Z: u32 = 9_100;
-        pub const ENC_HINT: u32 = 3_650;
-        pub const WIPE: u32 = 4_850;
+        pub const ENC_HINT: u32 = 3_800;
+        pub const WIPE: u32 = 5_050;
     }
     pub use figures::*;
 
@@ -1674,19 +1677,42 @@ pub mod ml_dsa_cost {
 /// Workspace words one wiping unit zeroes.
 pub const WIPE_WORDS: usize = 2048;
 
-/// Butterflies of an NTT one unit runs: two layers on a Cortex-M33, half a
-/// layer on a Cortex-M0+, whose 64-bit products are library calls.
+/// Butterflies of an NTT one unit runs: two layers on a Cortex-M33, a
+/// quarter of a layer on a Cortex-M0+, whose 64-bit products are library
+/// calls.
 #[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
 pub const BUTTERFLIES_PER_UNIT: usize = 256;
 #[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
-pub const BUTTERFLIES_PER_UNIT: usize = 64;
+pub const BUTTERFLIES_PER_UNIT: usize = 32;
 
-/// Coefficients of a polynomial one row unit (a product, a rounding, a
-/// check, a packing) covers, on the same terms.
+/// Coefficients of a polynomial one row unit (an addition, a rounding into
+/// `t1` and `t0`, a norm check, a packing) covers, on the same terms.
 #[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
 pub const COEFFS_PER_UNIT: usize = 256;
 #[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
 pub const COEFFS_PER_UNIT: usize = 64;
+
+/// Coefficients one unit multiplying each by a residue covers (a span of
+/// the twiddle table's powers or its permutation, of the inverse NTT's
+/// scaling, of a pointwise product).
+#[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
+pub const MUL_COEFFS_PER_UNIT: usize = 256;
+#[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
+pub const MUL_COEFFS_PER_UNIT: usize = 32;
+
+/// Coefficients one unit decomposing or unpacking each covers (a span of
+/// the mask unpacked, of a row's high bits, of a row's hint).
+#[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
+pub const SPLIT_COEFFS_PER_UNIT: usize = 128;
+#[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
+pub const SPLIT_COEFFS_PER_UNIT: usize = 32;
+
+/// Bytes of a SHAKE256 block one secret-sampling unit reads: the whole
+/// block on a Cortex-M33, half of it on a Cortex-M0+.
+#[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
+pub const ETA_BYTES_PER_UNIT: usize = SHAKE256_RATE;
+#[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
+pub const ETA_BYTES_PER_UNIT: usize = SHAKE256_RATE / 2;
 
 /// Butterflies of a whole transform: eight layers of 128.
 const TRANSFORM_BUTTERFLIES: usize = 8 * N / 2;
@@ -1987,17 +2013,17 @@ impl MlDsaSignJob {
         MlDsaStep::Pending
     }
 
-    /// The coefficients the row unit in hand covers.
-    fn span_range(&self) -> (usize, usize) {
+    /// The coefficients the row unit in hand covers, `width` a unit.
+    fn span_range(&self, width: usize) -> (usize, usize) {
         let j0 = self.span as usize;
-        (j0, j0 + COEFFS_PER_UNIT)
+        (j0, j0 + width)
     }
 
-    /// Close a row unit's span: true once the row is done, the next row
-    /// unit starting from its first coefficient.
-    fn span_end(&mut self) -> bool {
-        self.span += COEFFS_PER_UNIT as u16;
-        if usize::from(self.span) < N {
+    /// Close a row unit's span of `width` coefficients: true once `len`
+    /// are done, the next row unit starting from the first.
+    fn span_end(&mut self, width: usize, len: usize) -> bool {
+        self.span += width as u16;
+        if usize::from(self.span) < len {
             return false;
         }
         self.span = 0;
@@ -2029,28 +2055,31 @@ impl MlDsaSignJob {
         match self.phase {
             MP_SETUP => {
                 // `build_zetas` a span at a time: the powers of the root in
-                // `tmp`, then their bit-reversed order.
-                if COEFFS_PER_UNIT == N {
+                // `tmp`, then their bit-reversed order, span by span.
+                if MUL_COEFFS_PER_UNIT == N {
                     build_zetas(&mut ws.zetas);
                     self.outer.reset(SHAKE256_RATE, SHAKE_PAD);
                     self.phase = MP_SEED;
                     return;
                 }
-                let (j0, j1) = self.span_range();
-                let mut acc = if j0 == 0 {
-                    1
+                let (j0, j1) = self.span_range(MUL_COEFFS_PER_UNIT);
+                if j1 <= N {
+                    let mut acc = if j0 == 0 {
+                        1
+                    } else {
+                        mulq(ws.tmp[j0 - 1], 1753)
+                    };
+                    for j in j0..j1 {
+                        ws.tmp[j] = acc;
+                        acc = mulq(acc, 1753);
+                    }
                 } else {
-                    mulq(ws.tmp[j0 - 1], 1753)
-                };
-                for j in j0..j1 {
-                    ws.tmp[j] = acc;
-                    acc = mulq(acc, 1753);
+                    for i in j0 - N..j1 - N {
+                        ws.zetas[i] = ws.tmp[(i as u8).reverse_bits() as usize];
+                    }
                 }
-                if !self.span_end() {
+                if !self.span_end(MUL_COEFFS_PER_UNIT, 2 * N) {
                     return;
-                }
-                for (i, slot) in ws.zetas.iter_mut().enumerate() {
-                    *slot = ws.tmp[(i as u8).reverse_bits() as usize];
                 }
                 self.outer.reset(SHAKE256_RATE, SHAKE_PAD);
                 self.phase = MP_SEED;
@@ -2088,7 +2117,9 @@ impl MlDsaSignJob {
                     &mut ws.s2[r - p.l]
                 };
                 let mut at = self.at as usize;
-                while at < N && self.inner.available() > 0 {
+                let mut left = ETA_BYTES_PER_UNIT;
+                while at < N && left > 0 && self.inner.available() > 0 {
+                    left -= 1;
                     let byte = self.inner.next_byte();
                     for half in [byte & 0x0f, byte >> 4] {
                         if at == N {
@@ -2096,8 +2127,9 @@ impl MlDsaSignJob {
                         }
                         // CoeffFromHalfByte, as `rej_bounded_poly`. Every
                         // half byte writes its candidate and only an accepted
-                        // one advances, so a block costs the same whatever
-                        // it rejects; a rejected candidate is overwritten.
+                        // one advances, so a unit's bytes cost the same
+                        // whatever they reject; a rejected candidate is
+                        // overwritten.
                         let (coeff, accepted) = if p.eta == 2 {
                             (2 - i32::from(half % 5), half < 15)
                         } else {
@@ -2109,7 +2141,9 @@ impl MlDsaSignJob {
                 }
                 self.at = at as u16;
                 if at < N {
-                    self.inner.next_block();
+                    if self.inner.available() == 0 {
+                        self.inner.next_block();
+                    }
                 } else if r + 1 < p.l + p.k {
                     self.r += 1;
                     self.phase = MP_S_ABSORB;
@@ -2152,12 +2186,12 @@ impl MlDsaSignJob {
                 }
             }
             MP_INV_NTT_SCALE => {
-                let (j0, j1) = self.span_range();
+                let (j0, j1) = self.span_range(MUL_COEFFS_PER_UNIT);
                 let (poly, _) = transform_target(ws, self.target, self.target_i as usize);
                 for c in poly[j0..j1].iter_mut() {
                     *c = mulq(*c, INV_256);
                 }
-                if self.span_end() {
+                if self.span_end(MUL_COEFFS_PER_UNIT, N) {
                     self.transformed(p);
                 }
             }
@@ -2192,14 +2226,14 @@ impl MlDsaSignJob {
             }
             MP_A_ACC => {
                 let c = self.c as usize;
-                let (j0, j1) = self.span_range();
+                let (j0, j1) = self.span_range(MUL_COEFFS_PER_UNIT);
                 // The row starts from zero, as `pointwise_acc` onto a zeroed
                 // row.
                 if c == 0 {
                     ws.w[r][j0..j1].fill(0);
                 }
                 mul_span(&mut ws.w[r], &ws.tmp, &ws.yhat[c], j0, true);
-                if !self.span_end() {
+                if !self.span_end(MUL_COEFFS_PER_UNIT, N) {
                     return;
                 }
                 if c + 1 < p.l {
@@ -2211,11 +2245,11 @@ impl MlDsaSignJob {
                 }
             }
             MP_T_ROW => {
-                let (j0, j1) = self.span_range();
+                let (j0, j1) = self.span_range(COEFFS_PER_UNIT);
                 for (w, s) in ws.w[r][j0..j1].iter_mut().zip(&ws.s2[r][j0..j1]) {
                     *w = addq(*w, *s);
                 }
-                if !self.span_end() {
+                if !self.span_end(COEFFS_PER_UNIT, N) {
                     return;
                 }
                 self.c = 0;
@@ -2237,7 +2271,7 @@ impl MlDsaSignJob {
                 self.phase = MP_PK_ROW;
             }
             MP_PK_ROW => {
-                let (j0, j1) = self.span_range();
+                let (j0, j1) = self.span_range(COEFFS_PER_UNIT);
                 for j in j0..j1 {
                     let (t1, t0) = power2round(ws.w[r][j]);
                     ws.tmp[j] = t1;
@@ -2249,7 +2283,7 @@ impl MlDsaSignJob {
                     let at = 32 + r * T1_ROW_LEN;
                     sig_out[at + j0 * 10 / 8..at + j1 * 10 / 8].copy_from_slice(packed);
                 }
-                if !self.span_end() {
+                if !self.span_end(COEFFS_PER_UNIT, N) {
                     return;
                 }
                 if self.public {
@@ -2344,13 +2378,13 @@ impl MlDsaSignJob {
             }
             MP_MASK_UNPACK => {
                 let bits = 1 + bitlen((p.gamma1 - 1) as u32);
-                let (j0, j1) = self.span_range();
+                let (j0, j1) = self.span_range(SPLIT_COEFFS_PER_UNIT);
                 let span = &mut ws.y[r][j0..j1];
                 unpack_bits(&ws.packed[j0 * bits / 8..j1 * bits / 8], bits, span);
                 for c in span.iter_mut() {
                     *c = modq(p.gamma1 - *c);
                 }
-                if self.span_end() {
+                if self.span_end(SPLIT_COEFFS_PER_UNIT, N) {
                     self.transform(false, PT_YHAT, r, PC_Y, PA_MASK_NTT);
                 }
             }
@@ -2365,13 +2399,13 @@ impl MlDsaSignJob {
             }
             MP_W1_ROW => {
                 let w1_bits = w1_bits(p);
-                let (j0, j1) = self.span_range();
+                let (j0, j1) = self.span_range(SPLIT_COEFFS_PER_UNIT);
                 for j in j0..j1 {
                     ws.tmp[j] = high_bits(ws.w[r][j], p.gamma2);
                 }
                 let out = &mut ws.packed[j0 * w1_bits / 8..j1 * w1_bits / 8];
                 pack_bits(&ws.tmp[j0..j1], w1_bits, out);
-                if !self.span_end() {
+                if !self.span_end(SPLIT_COEFFS_PER_UNIT, N) {
                     return;
                 }
                 self.off = 0;
@@ -2442,20 +2476,20 @@ impl MlDsaSignJob {
                 }
             }
             MP_Z_MUL => {
-                let (j0, _) = self.span_range();
+                let (j0, _) = self.span_range(MUL_COEFFS_PER_UNIT);
                 mul_span(&mut ws.tmp, &ws.c, &ws.s1[r], j0, false);
-                if self.span_end() {
+                if self.span_end(MUL_COEFFS_PER_UNIT, N) {
                     self.transform(true, PT_TMP, 0, PC_NONE, PA_Z_INV);
                 }
             }
             MP_Z_ROW => {
                 // z = y + c·s1, in place of y.
-                let (j0, j1) = self.span_range();
+                let (j0, j1) = self.span_range(COEFFS_PER_UNIT);
                 for (y, t) in ws.y[r][j0..j1].iter_mut().zip(&ws.tmp[j0..j1]) {
                     *y = addq(*y, *t);
                 }
                 self.z_ok &= inf_norm_of(&ws.y[r][j0..j1]) < p.gamma1 - p.beta;
-                if !self.span_end() {
+                if !self.span_end(COEFFS_PER_UNIT, N) {
                     return;
                 }
                 if r + 1 < p.l {
@@ -2467,15 +2501,15 @@ impl MlDsaSignJob {
                 }
             }
             MP_R0_MUL => {
-                let (j0, _) = self.span_range();
+                let (j0, _) = self.span_range(MUL_COEFFS_PER_UNIT);
                 mul_span(&mut ws.tmp, &ws.c, &ws.s2[r], j0, false);
-                if self.span_end() {
+                if self.span_end(MUL_COEFFS_PER_UNIT, N) {
                     self.transform(true, PT_TMP, 0, PC_NONE, PA_R0_INV);
                 }
             }
             MP_R0_ROW => {
                 let mut ok = true;
-                let (j0, j1) = self.span_range();
+                let (j0, j1) = self.span_range(COEFFS_PER_UNIT);
                 for j in j0..j1 {
                     ws.wcs2[r][j] = subq(ws.w[r][j], ws.tmp[j]);
                 }
@@ -2483,7 +2517,7 @@ impl MlDsaSignJob {
                     ok &= abs_ct(decompose(ws.wcs2[r][j], p.gamma2).1) < p.gamma2 - p.beta;
                 }
                 self.r0_ok &= ok;
-                if !self.span_end() {
+                if !self.span_end(COEFFS_PER_UNIT, N) {
                     return;
                 }
                 if r + 1 < p.k {
@@ -2495,16 +2529,16 @@ impl MlDsaSignJob {
                 }
             }
             MP_H_MUL => {
-                let (j0, _) = self.span_range();
+                let (j0, _) = self.span_range(MUL_COEFFS_PER_UNIT);
                 mul_span(&mut ws.tmp2, &ws.c, &ws.t0[r], j0, false);
-                if self.span_end() {
+                if self.span_end(MUL_COEFFS_PER_UNIT, N) {
                     self.transform(true, PT_TMP2, 0, PC_NONE, PA_H_INV);
                 }
             }
             MP_H_ROW => {
                 // h = MakeHint(-c·t0, w - c·s2 + c·t0); every row runs,
                 // whatever an earlier one concluded.
-                let (j0, j1) = self.span_range();
+                let (j0, j1) = self.span_range(SPLIT_COEFFS_PER_UNIT);
                 self.hint_ok &= inf_norm_of(&ws.tmp2[j0..j1]) < p.gamma2;
                 if j0 == 0 {
                     ws.hint[r] = [0u8; N / 8];
@@ -2518,7 +2552,7 @@ impl MlDsaSignJob {
                     weight += u16::from(h);
                 }
                 self.weight += weight;
-                if !self.span_end() {
+                if !self.span_end(SPLIT_COEFFS_PER_UNIT, N) {
                     return;
                 }
                 if r + 1 < p.k {
@@ -2539,7 +2573,7 @@ impl MlDsaSignJob {
             }
             MP_ENC_Z => {
                 // sigEncode: c~ ‖ z ‖ HintBitPack(h).
-                let (j0, j1) = self.span_range();
+                let (j0, j1) = self.span_range(COEFFS_PER_UNIT);
                 if r == 0 && j0 == 0 {
                     sig_out[..p.ctilde_len].copy_from_slice(&ws.ctilde[..p.ctilde_len]);
                 }
@@ -2552,7 +2586,7 @@ impl MlDsaSignJob {
                 let at = p.ctilde_len + r * (N * bits / 8);
                 let out = &mut sig_out[at + j0 * bits / 8..at + j1 * bits / 8];
                 pack_bits(&shifted, bits, out);
-                if !self.span_end() {
+                if !self.span_end(COEFFS_PER_UNIT, N) {
                     return;
                 }
                 if r + 1 < p.l {
@@ -2725,11 +2759,12 @@ impl MlDsaPublicJob {
     }
 }
 
-/// `out = a·b` (or `out += a·b`) pointwise over the span from `j0`: the
-/// whole polynomial by `pointwise`/`pointwise_acc` where a span is one.
+/// `out = a·b` (or `out += a·b`) pointwise over the
+/// [`MUL_COEFFS_PER_UNIT`] coefficients from `j0`: the whole polynomial by
+/// `pointwise`/`pointwise_acc` where a span is one.
 #[inline(always)]
 fn mul_span(out: &mut Poly, a: &Poly, b: &Poly, j0: usize, acc: bool) {
-    if COEFFS_PER_UNIT == N {
+    if MUL_COEFFS_PER_UNIT == N {
         if acc {
             pointwise_acc(out, a, b);
         } else {
@@ -2737,7 +2772,7 @@ fn mul_span(out: &mut Poly, a: &Poly, b: &Poly, j0: usize, acc: bool) {
         }
         return;
     }
-    let j1 = j0 + COEFFS_PER_UNIT;
+    let j1 = j0 + MUL_COEFFS_PER_UNIT;
     for ((o, x), y) in out[j0..j1].iter_mut().zip(&a[j0..j1]).zip(&b[j0..j1]) {
         let m = mulq(*x, *y);
         *o = if acc { addq(*o, m) } else { m };

@@ -531,6 +531,33 @@ const POLY_MASK44: u64 = (1 << 44) - 1;
 const POLY_MASK42: u64 = (1 << 42) - 1;
 
 impl Poly1305 {
+    /// No key in hand: every byte zero, so a holder that resets to it keeps
+    /// nothing of the last key it held.
+    #[cfg(target_pointer_width = "64")]
+    pub const fn empty() -> Self {
+        Self {
+            r: [0; 3],
+            s: [0; 2],
+            h: [0; 3],
+            pad: [0; 4],
+            buf: [0; 16],
+            buf_len: 0,
+        }
+    }
+
+    /// No key in hand: every byte zero, so a holder that resets to it keeps
+    /// nothing of the last key it held.
+    #[cfg(not(target_pointer_width = "64"))]
+    pub const fn empty() -> Self {
+        Self {
+            r: [0; 5],
+            h: [0; 5],
+            pad: [0; 4],
+            buf: [0; 16],
+            buf_len: 0,
+        }
+    }
+
     #[cfg(target_pointer_width = "64")]
     pub fn new(key: &[u8; 32]) -> Self {
         let t0 = u64::from_le_bytes([

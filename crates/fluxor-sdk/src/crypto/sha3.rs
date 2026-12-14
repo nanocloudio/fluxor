@@ -40,12 +40,12 @@ pub const LANES: usize = 25;
 pub const MAX_RATE: usize = 168;
 
 /// Rounds of the permutation in one step of a paced sponge
-/// ([`keccak_f1600_rounds`]): a third of the permutation on a Cortex-M33, a
-/// sixth on a Cortex-M0+, whose 64-bit lanes cost twice the instructions.
+/// ([`keccak_f1600_rounds`]): a third of the permutation on a Cortex-M33, an
+/// eighth on a Cortex-M0+, whose 64-bit lanes cost twice the instructions.
 #[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
 pub const ROUNDS_PER_SLICE: u8 = 8;
 #[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
-pub const ROUNDS_PER_SLICE: u8 = 4;
+pub const ROUNDS_PER_SLICE: u8 = 3;
 
 /// The Keccak-f[1600] permutation, 24 rounds of theta-rho-pi-chi-iota.
 pub fn keccak_f1600(a: &mut [u64; LANES]) {

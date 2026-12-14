@@ -45,7 +45,10 @@
 //     bits of budget at a time so a concurrent handshake doesn't have
 //     to wait for the whole scalar multiplication to finish; how the
 //     work is divided across ticks is a scheduling choice and does not
-//     depend on the scalar.
+//     depend on the scalar. Its priced units (`step_unit`) take the
+//     doubling an addition selects when both operands are the same point
+//     from `G_COMB_DOUBLE` for the comb, and as a unit of its own for the
+//     window walk.
 //
 // Named exceptions, none of them in the arithmetic stack:
 //
@@ -78,8 +81,8 @@
 // volatile writes before returning from each primitive.
 //
 // Every curve constant is a plain scalar (`FP_*`, the `load_*` values,
-// the base-point comb `G_COMB`), which position-independent code reads
-// relative to the PC.
+// the base-point comb `G_COMB` and its doublings `G_COMB_DOUBLE`), which
+// position-independent code reads relative to the PC.
 
 pub use crate::crypto::zeroize::zeroize;
 
@@ -797,6 +800,13 @@ impl JacobianPoint {
     /// `scalar_mul_ct` an addition is one of five point operations per
     /// window, so the overhead is bounded by about a fifth.
     pub fn add_affine(&self, qx: &U256, qy: &U256) -> Self {
+        self.add_affine_with(qx, qy, &self.double())
+    }
+
+    /// [`add_affine`](Self::add_affine) given `dbl`, this point's doubling
+    /// (`self.double()`, computed by the caller), which the case `P == Q`
+    /// selects: a paced walk runs the doubling and the rest as two units.
+    pub fn add_affine_with(&self, qx: &U256, qy: &U256, dbl: &JacobianPoint) -> Self {
         let z1z1 = fp_sqr(&self.z);
         let u2 = fp_mul(qx, &z1z1);
         let s2 = fp_mul(qy, &fp_mul(&self.z, &z1z1));
@@ -824,7 +834,7 @@ impl JacobianPoint {
         // h == 0, r != 0 → P and Q are inverses → identity.
         let out = ct_select_point(&generic, &JacobianPoint::identity(), h_zero);
         // h == 0, r == 0 → P == Q → doubling.
-        let out = ct_select_point(&out, &self.double(), h_zero & r_zero);
+        let out = ct_select_point(&out, dbl, h_zero & r_zero);
         // P is the identity → the result is Q, whatever the above said.
         ct_select_point(&out, &JacobianPoint::from_affine_mont(qx, qy), self_id)
     }
@@ -843,6 +853,14 @@ impl JacobianPoint {
     /// visible in the timing profile. All five outcomes are computed
     /// and selected under masks.
     pub fn add_jacobian(&self, other: &JacobianPoint) -> Self {
+        self.add_jacobian_with(other, &self.double())
+    }
+
+    /// [`add_jacobian`](Self::add_jacobian) given `dbl`, this point's
+    /// doubling (`self.double()`, computed by the caller), which the case
+    /// `P == Q` selects: a paced walk runs the doubling and the rest as two
+    /// units.
+    pub fn add_jacobian_with(&self, other: &JacobianPoint, dbl: &JacobianPoint) -> Self {
         let z1z1 = fp_sqr(&self.z);
         let z2z2 = fp_sqr(&other.z);
         let u1 = fp_mul(&self.x, &z2z2);
@@ -874,7 +892,7 @@ impl JacobianPoint {
         // h == 0, r != 0 → inverse points → identity.
         let out = ct_select_point(&generic, &JacobianPoint::identity(), h_zero);
         // h == 0, r == 0 → the same point → doubling.
-        let out = ct_select_point(&out, &self.double(), h_zero & r_zero);
+        let out = ct_select_point(&out, dbl, h_zero & r_zero);
         // Either operand being the identity overrides all of the above.
         // `other_id` is applied last so that identity + identity
         // yields the identity rather than a copy of `other`'s
@@ -1216,6 +1234,172 @@ static G_COMB: [[u64; 8]; 16] = [
     ],
 ];
 
+/// `2·G_COMB[idx]`, laid out as [`G_COMB`]: the doubling a comb column's
+/// mixed addition selects when the accumulator equals the entry it adds.
+/// Entry 0 is unused.
+static G_COMB_DOUBLE: [[u64; 8]; 16] = [
+    [
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+    ],
+    [
+        0x850046d410ddd64d,
+        0xaa6ae3c1a433827d,
+        0x732205038d1490d9,
+        0xf6bb32e43dcf3a3b,
+        0x2f3648d361bee1a5,
+        0x152cd7cbeb236ff8,
+        0x19a8fb0e92042dbe,
+        0x78c577510a5b8a3b,
+    ],
+    [
+        0x027cc8b8fac61d9a,
+        0x7d25e062e3c6fe8a,
+        0xe08805bfe5bff503,
+        0x13271e6c6ff632f7,
+        0x55dca6c0232f76a5,
+        0x8957c32d701ef426,
+        0xee728bcba10a5178,
+        0x5ea60411b62c5173,
+    ],
+    [
+        0x911c5e23b9836770,
+        0x86d3230401287a37,
+        0xb2b84cc4b6920771,
+        0x437731fe4117bf86,
+        0x69dd3e61c2e54cc9,
+        0x1969a2469e42c352,
+        0x12bcbaf2d111fd20,
+        0xb6ac8b1a2ec10062,
+    ],
+    [
+        0x23f949feb8a24a20,
+        0x17ebfed1f52ca53f,
+        0x9b691bbebcfb4853,
+        0x5617ff6b6278a05d,
+        0x241b34c5e3c99ebd,
+        0xfc64242e1784156a,
+        0x4206482f695d67df,
+        0xb967ce0eee27c011,
+    ],
+    [
+        0xa4c9e4957e3f0e89,
+        0x8ce069d7b95f1f76,
+        0x9873c9ad41cc7ac2,
+        0xa097a5db5facc730,
+        0xaa5f7372042c59c0,
+        0x00619db075f60cac,
+        0x9dc94c530c88e1ed,
+        0x6c6669fc7d57917f,
+    ],
+    [
+        0x6069eec5a959782c,
+        0x10976d94d1607956,
+        0xe861ef0c59a1e2c9,
+        0x5519706c367958c0,
+        0xf545828ea5903c59,
+        0x37061d465533be76,
+        0x718b1b2e0dac4709,
+        0x493a68229f4157d9,
+    ],
+    [
+        0x7f6bcd01d6e58305,
+        0xc5700c7785f26533,
+        0xf6adbbc3a5b6c15b,
+        0x1fca350f29f0176d,
+        0x8926e4ca92d7e617,
+        0xd7e24c9fbfe21880,
+        0x23fcdfc7df784900,
+        0xc1931f58dd2374ec,
+    ],
+    [
+        0x3f747fa0b311898c,
+        0xe2a272e4cd0eac65,
+        0x4bba5851f914d0bc,
+        0x7a1a9660c4a43ee3,
+        0xe5a367cea1c8cde9,
+        0x9d958ba97271abe3,
+        0xf3ff7eb63d1615cd,
+        0xa2280dcef5ae20b0,
+    ],
+    [
+        0x7433720e3a384ead,
+        0x043ffa33a0ec23a3,
+        0xd922fa46a554adb4,
+        0x6434006ea27e7da1,
+        0xbecba4b90810e618,
+        0xadd3a9e18cca90f1,
+        0x3ee554129a892af9,
+        0x7926f9b082228a6b,
+    ],
+    [
+        0xc592a68e214d1215,
+        0x4778a5218b589cae,
+        0xc517a0109c253631,
+        0x952044b6389ecc87,
+        0xb2f92d63ce97edb2,
+        0x5b2730ab402760f7,
+        0x11f1dc4cb161e925,
+        0xf5a61c50fa8b787a,
+    ],
+    [
+        0xa8db6a618eabbfec,
+        0x25ac8da13467183d,
+        0x5c76b42c7003ac21,
+        0x6596f85ed2628071,
+        0x7140b65f33303da9,
+        0xbd42cf75aef7e2d8,
+        0x45eacb58a78d4f62,
+        0xf25aaf0d7b750eda,
+    ],
+    [
+        0x69e72123c7ee3bd9,
+        0xdbd1be426482bab3,
+        0xf129b54d4783f369,
+        0x5a677c310066ebb6,
+        0xe3f711d714b4a771,
+        0x232889aef98088db,
+        0x21ecd32e480d647f,
+        0x7d760d54de87c952,
+    ],
+    [
+        0xf87ffe84e8783e8a,
+        0x3f5f4be514faff89,
+        0x69e808ae060a5fe6,
+        0xe61a8ad664715298,
+        0x433b5a6a1f9777ab,
+        0xc3afb92c4c121d2f,
+        0xd6fcb28bb9402538,
+        0x5f2e356506fad683,
+    ],
+    [
+        0x4f38848634a1f546,
+        0x68039dc3b57f5154,
+        0xb5fa9f54041bf6de,
+        0x7bc045db17f9f907,
+        0xfbb8c6d1e6a89ca8,
+        0xf41620c558fab689,
+        0x9850e19dea7b4cd6,
+        0xba85384f8f96bd43,
+    ],
+    [
+        0x81e59a30f93b4ea6,
+        0x947afe3944fa0dab,
+        0x7f0288d631b89ed1,
+        0x07f04ea1f4d505f3,
+        0xc229df541d167776,
+        0xdcefdfd57d686126,
+        0x0c413e912f5530d0,
+        0xc5528834a1f1eab3,
+    ],
+];
+
 /// `i·G` for `i` in `0..16`, as x limbs then y limbs, little-endian, in
 /// the Montgomery form: the fixed-base half of the verification walk,
 /// which indexes it directly (public inputs). Entry 0 is unused.
@@ -1407,6 +1591,21 @@ pub fn ct_lookup_comb(idx: u64) -> (U256, U256) {
     (x, y)
 }
 
+/// `G_COMB_DOUBLE[idx]`, read as [`ct_lookup_comb`] reads `G_COMB`.
+pub fn ct_lookup_comb_double(idx: u64) -> (U256, U256) {
+    let mut x = ZERO;
+    let mut y = ZERO;
+    let mut i = 0;
+    while i < 16 {
+        let mask = ct_eq_u64(i as u64, idx);
+        let e = &G_COMB_DOUBLE[i];
+        x = ct_select_u256(&x, &[e[0], e[1], e[2], e[3]], mask);
+        y = ct_select_u256(&y, &[e[4], e[5], e[6], e[7]], mask);
+        i += 1;
+    }
+    (x, y)
+}
+
 /// One comb column: `2·acc + G_COMB[idx]`, with `idx` from column `i` of
 /// `k`. A zero column computes the addition anyway and keeps the
 /// doubling under a mask, so every column costs the same.
@@ -1489,8 +1688,12 @@ pub struct CombMulState {
     /// Next bit of `p - 2` to fold in; `INV_DONE` once all are.
     pub inv_bit: u16,
     pub want_affine: u8,
-    /// Under [`step_unit`](Self::step_unit): the column at `bit_index` is
-    /// doubled (1) and waits for its addition, or not yet (0).
+    /// Under [`step_unit`](Self::step_unit): where the column (or nibble)
+    /// at `bit_index` stands. For the comb: doubled and waiting for its
+    /// addition (1), or not yet (0). For an odd window table entry: its
+    /// left operand's doubling done (1) or not (0). For the window walk:
+    /// the doublings done (0 to 3), waiting for the doubling the addition
+    /// selects from (4), or for the addition (5).
     pub half: u8,
 }
 
@@ -1512,14 +1715,17 @@ pub enum Unit {
     NonceBlock,
     /// The scalar's decode, the hash's reduction and the walk's set-up.
     Setup,
-    /// A doubling: a comb column's, a window table entry's or one of a
-    /// window nibble's four.
+    /// A doubling: a comb column's, an even window table entry's, one of a
+    /// window nibble's four, or the doubling a window or verification
+    /// addition selects from when both its operands are the same point.
     Double,
-    /// A comb column's masked lookup and mixed addition.
+    /// A comb column's masked lookups (the entry and its doubling) and
+    /// mixed addition.
     Add,
-    /// A window table entry's Jacobian addition.
+    /// A window table entry's Jacobian addition, given its doubling.
     TableAdd,
-    /// A window nibble's masked table lookup and Jacobian addition.
+    /// A window nibble's masked table lookup and Jacobian addition, given
+    /// its doubling.
     WindowAdd,
     /// [`FERMAT_UNIT_BITS`] bits of the inversion of `z` mod p.
     FermatP,
@@ -1583,12 +1789,14 @@ pub mod cost {
     pub const SETUP: u32 = 1_100;
     /// A doubling.
     pub const DOUBLE: u32 = 9_700;
-    /// A comb column's masked lookup and mixed addition.
-    pub const ADD: u32 = 21_800;
-    /// A window table entry's Jacobian addition.
-    pub const TABLE_ADD: u32 = 24_800;
-    /// A window nibble's masked table lookup and Jacobian addition.
-    pub const WINDOW_ADD: u32 = 26_800;
+    /// A comb column's masked lookups (the entry and its doubling) and
+    /// mixed addition.
+    pub const ADD: u32 = 15_200;
+    /// A window table entry's Jacobian addition, given its doubling.
+    pub const TABLE_ADD: u32 = 15_500;
+    /// A window nibble's masked table lookup and Jacobian addition, given
+    /// its doubling.
+    pub const WINDOW_ADD: u32 = 17_500;
     /// [`super::FERMAT_UNIT_BITS`] bits of the inversion of `z` mod p.
     pub const FERMAT_P: u32 = 7_300;
     /// `r` from the walk's affine `x`, and `z + r·d` mod n.
@@ -1772,7 +1980,9 @@ impl CombMulState {
             } else {
                 let idx = comb_index(&self.k, self.bit_index as u32);
                 let (qx, qy) = ct_lookup_comb(idx);
-                let sum = self.r0.add_affine(&qx, &qy);
+                let (dx, dy) = ct_lookup_comb_double(idx);
+                let dbl = JacobianPoint::from_affine_mont(&dx, &dy);
+                let sum = self.r0.add_affine_with(&qx, &qy, &dbl);
                 self.r0 = ct_select_point(&sum, &self.r0, ct_eq_u64(idx, 0));
                 self.half = 0;
                 self.bit_index -= 1;
@@ -1950,10 +2160,12 @@ impl ScalarMulState {
         self.core.bit_index -= 1;
     }
 
-    /// One priced unit of the multiplication ([`cost`]): a table entry, one
-    /// of a nibble's four doublings, its masked lookup and addition, or
-    /// [`FERMAT_UNIT_BITS`] bits of the inversion of `z`. The comb's units
-    /// for `k·G`. Every unit of a kind costs the same whatever the scalar.
+    /// One priced unit of the multiplication ([`cost`]): an even table
+    /// entry's doubling; an odd entry's doubling of its left operand (into
+    /// the entry's own place) or its addition; one of a nibble's four
+    /// doublings, the doubling its addition selects from, or its masked
+    /// lookup and addition; or [`FERMAT_UNIT_BITS`] bits of the inversion
+    /// of `z`. The comb's units for `k·G`. Every unit of a kind costs the same whatever the scalar.
     /// True once the multiplication is complete.
     pub fn step_unit(&mut self) -> bool {
         if self.comb != 0 {
@@ -1963,19 +2175,37 @@ impl ScalarMulState {
             return false;
         }
         if self.table_len < 16 {
-            self.build_table_entry();
+            let i = (self.table_len & 15) as usize;
+            if i & 1 == 0 {
+                self.build_table_entry();
+            } else if self.core.half == 0 {
+                self.table[i] = self.table[(i - 1) & 15].double();
+                self.core.half = 1;
+            } else {
+                self.table[i] =
+                    self.table[(i - 1) & 15].add_jacobian_with(&self.table[1], &self.table[i]);
+                self.table_len += 1;
+                self.core.half = 0;
+            }
             return self.complete();
         }
         if self.core.bit_index >= 0 {
             if self.core.half < 4 {
                 self.core.r0 = self.core.r0.double();
                 self.core.half += 1;
+            } else if self.core.half == 4 {
+                // The doubling waits in the place of `0·P`, the identity,
+                // which the addition restores before its lookup.
+                self.table[0] = self.core.r0.double();
+                self.core.half = 5;
             } else {
+                let dbl = self.table[0];
+                self.table[0] = JacobianPoint::identity();
                 let bit_pos = (self.core.bit_index as u32) * 4;
                 let limb = self.core.k[((bit_pos >> 6) & 3) as usize];
                 let w = ((limb >> (bit_pos & 63)) & 0xF) as usize;
                 let pt = ct_lookup_table_16(&self.table, w);
-                self.core.r0 = self.core.r0.add_jacobian(&pt);
+                self.core.r0 = self.core.r0.add_jacobian_with(&pt, &dbl);
                 self.core.half = 0;
                 self.core.bit_index -= 1;
                 if self.core.bit_index < 0 {
@@ -1995,13 +2225,13 @@ impl ScalarMulState {
         if self.comb != 0 {
             self.core.next_unit()
         } else if self.table_len < 16 {
-            if self.table_len & 1 == 0 {
+            if self.table_len & 1 == 0 || self.core.half == 0 {
                 Unit::Double
             } else {
                 Unit::TableAdd
             }
         } else if self.core.bit_index >= 0 {
-            if self.core.half < 4 {
+            if self.core.half < 5 {
                 Unit::Double
             } else {
                 Unit::WindowAdd
@@ -2771,6 +3001,12 @@ pub struct PointCheck {
 }
 
 impl PointCheck {
+    /// No check in hand: every byte zero, so a holder that resets to it
+    /// keeps nothing of the last point it checked.
+    pub const fn empty() -> Self {
+        Self { x: ZERO, y: ZERO }
+    }
+
     /// The check of `encoded`; `None` when its encoding is refused.
     pub fn start(encoded: &[u8]) -> Option<Self> {
         let (x, y) = decode_public_coordinates(encoded)?;
@@ -3052,8 +3288,11 @@ pub struct EcdsaVerifyJob {
     pub bits_per_step: u8,
     pub initialised: u8,
     /// Under [`advance`](Self::advance): where the metered verification
-    /// stands (`VERIFY_*`), and which of a nibble's six units is next
-    /// (four doublings, the `Q` addition, the `G` addition).
+    /// stands (`VERIFY_*`); in the table, whether an odd entry's doubling
+    /// of its left operand is done (1) or not (0); in the walk, which of a
+    /// nibble's eight units is next (four doublings, the doubling the `Q`
+    /// addition selects from, the `Q` addition, the doubling the `G`
+    /// addition selects from, the `G` addition).
     phase: u8,
     half: u8,
     /// The inversion of `s` mod n.
@@ -3145,15 +3384,15 @@ impl EcdsaVerifyJob {
             VERIFY_INV => Unit::FermatN,
             VERIFY_SCALARS => Unit::VerifyScalars,
             VERIFY_TABLE => {
-                if self.table_len & 1 == 0 {
+                if self.table_len & 1 == 0 || self.half == 0 {
                     Unit::Double
                 } else {
                     Unit::TableAdd
                 }
             }
             VERIFY_WALK => match self.half {
-                0..=3 => Unit::Double,
-                4 => Unit::TableAdd,
+                0..=4 | 6 => Unit::Double,
+                5 => Unit::TableAdd,
                 _ => Unit::Add,
             },
             VERIFY_FERMAT => Unit::FermatP,
@@ -3204,12 +3443,20 @@ impl EcdsaVerifyJob {
                     }
                 }
                 VERIFY_TABLE => {
-                    let i = self.table_len as usize;
-                    self.table[i] = if i & 1 == 0 {
-                        self.table[i / 2].double()
+                    let i = (self.table_len & 15) as usize;
+                    if i & 1 == 0 {
+                        self.table[i] = self.table[i / 2].double();
+                    } else if self.half == 0 {
+                        // The left operand's doubling, in the entry's place
+                        // until the addition reads it.
+                        self.table[i] = self.table[(i - 1) & 15].double();
+                        self.half = 1;
+                        continue;
                     } else {
-                        self.table[i - 1].add_jacobian(&self.table[1])
-                    };
+                        self.table[i] = self.table[(i - 1) & 15]
+                            .add_jacobian_with(&self.table[1], &self.table[i]);
+                        self.half = 0;
+                    }
                     self.table_len += 1;
                     if self.table_len >= 16 {
                         self.half = 0;
@@ -3220,26 +3467,41 @@ impl EcdsaVerifyJob {
                     let bit_pos = (self.window as u32) * 4;
                     let limb = (bit_pos / 64) as usize;
                     let off = bit_pos % 64;
+                    let w2 = ((self.u2[limb] >> off) & 0xF) as usize;
+                    let w1 = ((self.u1[limb] >> off) & 0xF) as usize;
+                    // The doublings the additions select from wait in
+                    // `fin.r0`, which the walk does not use until its end.
                     match self.half {
                         0..=3 => self.acc = self.acc.double(),
                         4 => {
-                            let w2 = ((self.u2[limb] >> off) & 0xF) as usize;
                             if w2 != 0 {
-                                self.acc = self.acc.add_jacobian(&self.table[w2]);
+                                self.fin.r0 = self.acc.double();
+                            }
+                        }
+                        5 => {
+                            if w2 != 0 {
+                                self.acc = self
+                                    .acc
+                                    .add_jacobian_with(&self.table[w2 & 15], &self.fin.r0);
+                            }
+                        }
+                        6 => {
+                            if w1 != 0 {
+                                self.fin.r0 = self.acc.double();
                             }
                         }
                         _ => {
-                            let w1 = ((self.u1[limb] >> off) & 0xF) as usize;
                             if w1 != 0 {
                                 let e = &G_WINDOW[w1];
-                                self.acc = self.acc.add_affine(
+                                self.acc = self.acc.add_affine_with(
                                     &[e[0], e[1], e[2], e[3]],
                                     &[e[4], e[5], e[6], e[7]],
+                                    &self.fin.r0,
                                 );
                             }
                         }
                     }
-                    if self.half < 5 {
+                    if self.half < 7 {
                         self.half += 1;
                     } else {
                         self.half = 0;

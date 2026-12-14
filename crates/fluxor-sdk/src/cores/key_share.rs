@@ -441,7 +441,8 @@ pub struct SealJob {
     /// place, then the tag.
     env: [u8; env::P256_LEN],
     recipient: [u8; env::P256_PUB_LEN],
-    check: Option<p256::PointCheck>,
+    /// The recipient's curve check while `CHECK` runs, else empty.
+    check: p256::PointCheck,
     shared: [u8; 32],
     /// The PRK, then the envelope key.
     k: [u8; 32],
@@ -458,7 +459,7 @@ impl SealJob {
             aead_id: 0,
             env: [0; env::P256_LEN],
             recipient: [0; env::P256_PUB_LEN],
-            check: None,
+            check: p256::PointCheck::empty(),
             shared: [0; 32],
             k: [0; 32],
             sha: Sha256Job::new(),
@@ -491,7 +492,7 @@ impl SealJob {
                 return j;
             }
         };
-        j.check = Some(check);
+        j.check = check;
         let out = &mut j.env;
         out[..4].copy_from_slice(&env::MAGIC);
         out[env::KEM..env::KEM + 2].copy_from_slice(&env::kem::P256.to_le_bytes());
@@ -551,13 +552,13 @@ impl SealJob {
                 break;
             }
             match self.phase {
-                CHECK => match self.check.as_mut().map(|c| c.step()) {
-                    Some(None) => {}
-                    Some(Some(true)) => {
-                        self.check = None;
+                CHECK => match self.check.step() {
+                    None => {}
+                    Some(true) => {
+                        self.check = p256::PointCheck::empty();
                         self.phase = THUMB;
                     }
-                    _ => {
+                    Some(false) => {
                         self.zeroise();
                         return SealStep::Failed;
                     }
@@ -618,7 +619,7 @@ impl SealJob {
         zeroize(&mut self.shared);
         zeroize(&mut self.k);
         zeroize(&mut self.env);
-        self.check = None;
+        self.check = p256::PointCheck::empty();
         self.sha.zeroise();
         self.hmac.zeroise();
         self.aead.zeroise();
@@ -836,11 +837,11 @@ pub mod cost {
     mod figures {
         /// [`super::super::SealJob::start`] or [`super::super::OpenJob::start`]: the inputs copied into the job, which the caller charges
         /// to its meter before starting it.
-        pub const START: u32 = 3_750;
+        pub const START: u32 = 4_100;
         /// A unit of the recipient's curve equation.
         pub const CHECK: u32 = 5_000;
         /// One SHA-256 compression, its block gathered.
-        pub const BLOCK: u32 = 4_400;
+        pub const BLOCK: u32 = 4_700;
         /// The ChaCha20 block of the Poly1305 key, and the MAC's set-up.
         pub const AEAD_KEY: u32 = 2_100;
         /// A chunk of header into the MAC.
@@ -850,24 +851,24 @@ pub mod cost {
         /// The share's ciphertext into the MAC.
         pub const MAC: u32 = 950;
         /// The lengths, the tag, and an open's comparison.
-        pub const TAG: u32 = 1_600;
+        pub const TAG: u32 = 1_950;
         /// The share decrypted: a ChaCha20 block.
-        pub const XOR: u32 = 2_350;
+        pub const XOR: u32 = 2_600;
         /// The envelope or the share released, and the job wiped.
-        pub const OUT: u32 = 1_600;
+        pub const OUT: u32 = 1_850;
     }
     #[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
     mod figures {
-        pub const START: u32 = 5_100;
-        pub const CHECK: u32 = 14_800;
+        pub const START: u32 = 7_000;
+        pub const CHECK: u32 = 8_400;
         pub const BLOCK: u32 = 8_700;
         pub const AEAD_KEY: u32 = 3_450;
         pub const AAD: u32 = 6_850;
         pub const SEAL: u32 = 6_850;
         pub const MAC: u32 = 3_600;
-        pub const TAG: u32 = 4_800;
-        pub const XOR: u32 = 3_750;
-        pub const OUT: u32 = 1_600;
+        pub const TAG: u32 = 5_300;
+        pub const XOR: u32 = 3_950;
+        pub const OUT: u32 = 2_000;
     }
     pub use figures::*;
 

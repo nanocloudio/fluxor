@@ -61,7 +61,8 @@ pub enum AeadStep {
 pub struct ChaChaPolyJob {
     key: [u8; 32],
     nonce: [u8; 12],
-    mac: Option<Poly1305>,
+    /// The tag's MAC from the key phase to the tag, else empty.
+    mac: Poly1305,
     phase: u8,
     open: bool,
     /// Where the phase's next chunk starts.
@@ -74,7 +75,7 @@ impl ChaChaPolyJob {
         Self {
             key: [0; 32],
             nonce: [0; 12],
-            mac: None,
+            mac: Poly1305::empty(),
             phase: IDLE,
             open: false,
             at: 0,
@@ -129,7 +130,7 @@ impl ChaChaPolyJob {
                 let mut block = chacha20_block_dispatch(&self.key, 0, &self.nonce);
                 let mut pk = [0u8; 32];
                 pk.copy_from_slice(&block[..32]);
-                self.mac = Some(Poly1305::new(&pk));
+                self.mac = Poly1305::new(&pk);
                 zeroize(&mut pk);
                 zeroize(&mut block);
                 self.phase = self.after(KEY, aad.len(), text.len());
@@ -137,11 +138,9 @@ impl ChaChaPolyJob {
             }
             AAD => {
                 let end = chunk_end(self.at, aad.len());
-                if let Some(mac) = self.mac.as_mut() {
-                    mac.update(&aad[self.at..end]);
-                    if end == aad.len() {
-                        pad16(mac, aad.len());
-                    }
+                self.mac.update(&aad[self.at..end]);
+                if end == aad.len() {
+                    pad16(&mut self.mac, aad.len());
                 }
                 self.at = end;
                 if end == aad.len() {
@@ -155,9 +154,7 @@ impl ChaChaPolyJob {
                 if !self.open {
                     chacha20_xor(&self.key, counter(self.at), &self.nonce, chunk);
                 }
-                if let Some(mac) = self.mac.as_mut() {
-                    mac.update(chunk);
-                }
+                self.mac.update(chunk);
                 self.at = end;
                 if end == text.len() {
                     self.phase = TAG;
@@ -165,17 +162,15 @@ impl ChaChaPolyJob {
                 }
             }
             TAG => {
-                let computed = match self.mac.take() {
-                    Some(mut mac) => {
-                        pad16(&mut mac, text.len());
-                        let mut lens = [0u8; 16];
-                        lens[..8].copy_from_slice(&(aad.len() as u64).to_le_bytes());
-                        lens[8..].copy_from_slice(&(text.len() as u64).to_le_bytes());
-                        mac.update(&lens);
-                        mac.finalize()
-                    }
-                    None => [0u8; 16],
-                };
+                // The MAC leaves the job for its finish, and the job's copy is
+                // overwritten whole: no byte of its key stays behind.
+                let mut mac = core::mem::replace(&mut self.mac, Poly1305::empty());
+                pad16(&mut mac, text.len());
+                let mut lens = [0u8; 16];
+                lens[..8].copy_from_slice(&(aad.len() as u64).to_le_bytes());
+                lens[8..].copy_from_slice(&(text.len() as u64).to_le_bytes());
+                mac.update(&lens);
+                let computed = mac.finalize();
                 if !self.open {
                     self.zeroise();
                     return AeadStep::Sealed(computed);
@@ -241,8 +236,7 @@ impl ChaChaPolyJob {
     pub fn zeroise(&mut self) {
         zeroize(&mut self.key);
         zeroize(&mut self.nonce);
-        // Poly1305 wipes its key and accumulator when dropped.
-        self.mac = None;
+        // The MAC being replaced wipes its key and accumulator as it drops.
         *self = Self::empty();
     }
 }
@@ -291,7 +285,7 @@ pub mod cost {
         pub const AAD: u32 = 1_450;
         pub const SEAL: u32 = 3_800;
         pub const MAC: u32 = 1_450;
-        pub const TAG: u32 = 1_500;
+        pub const TAG: u32 = 1_850;
         pub const XOR: u32 = 2_450;
     }
     #[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
@@ -300,7 +294,7 @@ pub mod cost {
         pub const AAD: u32 = 7_000;
         pub const SEAL: u32 = 10_400;
         pub const MAC: u32 = 6_850;
-        pub const TAG: u32 = 4_600;
+        pub const TAG: u32 = 4_800;
         pub const XOR: u32 = 3_900;
     }
     pub use figures::*;

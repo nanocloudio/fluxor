@@ -228,30 +228,45 @@ unsafe extern "C" fn syscall_provider_call(
 
 /// # Safety
 /// `out[..out_len]` is the calling module's own writable memory.
+///
+/// A paced provider asks the step deadline, its caller and its caller's
+/// liveness on every call it serves, inside the caller's step, so on RP the
+/// path to those answers runs from RAM, as `provider_call`'s does.
+#[cfg_attr(feature = "rp", link_section = ".data.ram_func.syscall_provider_query")]
 unsafe extern "C" fn syscall_provider_query(
     handle: i32,
     key: u32,
     out: *mut u8,
     out_len: usize,
 ) -> i32 {
-    if crate::kernel::exec::scheduler::deny_interrupt_mode_syscall("provider_query") {
-        return crate::kernel::sys::answer::DENIED;
+    use crate::kernel::exec::scheduler;
+    let caller = scheduler::syscall_caller();
+    if caller.interrupt_mode {
+        return scheduler::refuse_interrupt_mode_syscall(&caller, "provider_query");
     }
-    if let Some(rc) = check_grant(key) {
+    let Some(word) = crate::kernel::module::op_table::word(key) else {
+        return answer::UNKNOWN_OP;
+    };
+    if let Some(rc) = refuse_held(caller.grants, key, crate::abi::registry::op_word::grant(word)) {
         return rc;
     }
-    if let Some(rc) = check_handle_grant(handle) {
+    if let Some(rc) = check_handle_grant_held(caller.grants, handle) {
         return rc;
     }
     // SAFETY: the caller's contract.
     let Some(out) = (unsafe { caller_slice(out, out_len) }) else {
         return answer::INVALID;
     };
-    // Try the handle's vtable first; if no contract query is registered,
-    // fall back to the built-in cross-class query dispatcher.
-    let vt_rc = crate::kernel::module::provider::provider_query(handle, key, out);
-    if vt_rc != answer::UNKNOWN_OP {
-        return vt_rc;
+    // A handle's vtable answers first; a key no contract query claims (and
+    // any key on no handle) falls to the kernel's cross-class dispatcher.
+    if crate::kernel::module::provider::contract_of(handle).is_some() {
+        let vt_rc = crate::kernel::module::provider::provider_query(handle, key, out);
+        if vt_rc != answer::UNKNOWN_OP {
+            return vt_rc;
+        }
+    }
+    if let Some(rc) = kernel_query_hot(key, out) {
+        return rc;
     }
     kernel_query_dispatch(handle, key, out)
 }
@@ -822,6 +837,7 @@ fn arg_u64(arg: &[u8], at: usize) -> Option<u64> {
 }
 
 /// Write `answer` at the head of `arg`; `INVALID` when it does not fit.
+#[inline(always)]
 fn answer(arg: &mut [u8], answer: &[u8]) -> Result<(), i32> {
     match arg.get_mut(..answer.len()) {
         Some(out) => {
@@ -980,6 +996,7 @@ fn timer_ops(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -> i
 
 /// A module occupancy as `CALLER_MODULE` and `MODULE_LIVE` carry it: `[module idx u16][0 u16][slot generation u32]`, laid out like
 /// the owner record so a provider stamps and compares both alike.
+#[inline(always)]
 fn module_record(idx: u16, gen: u32) -> [u8; 8] {
     let mut r = [0u8; 8];
     r[..2].copy_from_slice(&idx.to_le_bytes());
@@ -1995,11 +2012,77 @@ fn query_u32(out: &mut [u8], v: u32) -> i32 {
 }
 
 /// Write a record at the head of `out` and answer its length.
+#[inline(always)]
 fn query_record(out: &mut [u8], record: &[u8]) -> i32 {
     match answer(out, record) {
         Ok(()) => record.len() as i32,
         Err(e) => e,
     }
+}
+
+/// The cross-class keys a paced provider asks on every call it serves
+/// (`STEP_DEADLINE`, `CALLER_MODULE`, `MODULE_LIVE`), answered from RAM on
+/// RP with everything they reach; `None` for every other key.
+#[cfg_attr(feature = "rp", link_section = ".data.ram_func.kernel_query_hot")]
+fn kernel_query_hot(key: u32, out: &mut [u8]) -> Option<i32> {
+    use crate::abi::kernel_abi::query_key as dev_query_key;
+    use crate::kernel::exec::scheduler;
+    Some(match key {
+        dev_query_key::CALLER_MODULE => {
+            // A buffer that cannot hold the record is a malformed call,
+            // whatever the provider stack holds.
+            if out.len() < 12 {
+                return Some(answer::INVALID);
+            }
+            let caller = scheduler::caller_module_index();
+            // As CALLER_OWNER: nobody is calling when nothing is on the
+            // provider stack.
+            if caller >= scheduler::module_slots() {
+                return Some(answer::NO_SUBJECT);
+            }
+            let gen = scheduler::module_slot_generation(caller);
+            let mut r = [0u8; 12];
+            r[..8].copy_from_slice(&module_record(caller as u16, gen));
+            r[8..].copy_from_slice(&scheduler::module_type_hash(caller).to_le_bytes());
+            query_record(out, &r)
+        }
+        dev_query_key::STEP_DEADLINE => {
+            if out.len() < 4 {
+                return Some(answer::INVALID);
+            }
+            // The step being charged is the stepped module's, whatever
+            // provider frame is running inside it; outside a guarded step,
+            // the module the context names.
+            let idx = crate::kernel::exec::step_guard::guarded_module()
+                .unwrap_or_else(scheduler::current_module_index);
+            query_record(out, &scheduler::module_guard_deadline_us(idx).to_le_bytes())
+        }
+        // `out` holds the occupancy to test on entry.
+        dev_query_key::MODULE_LIVE => {
+            let Some(rec) = out.get(..8) else {
+                return Some(answer::INVALID);
+            };
+            let idx = u16::from_le_bytes([rec[0], rec[1]]) as usize;
+            let gen = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+            // A caller without the node's authority asks about its own
+            // owner's modules only: another owner's occupancy is not its to
+            // learn.
+            let caller = scheduler::caller_module_index();
+            if caller < scheduler::module_slots() {
+                let own = scheduler::module_owner(caller);
+                if !scheduler::owners().authority_of(own).is_node()
+                    && (idx >= scheduler::module_slots() || scheduler::module_owner(idx) != own)
+                {
+                    return Some(answer::DENIED);
+                }
+            }
+            let live = idx < scheduler::module_slots()
+                && scheduler::module_slot_generation(idx) == gen
+                && !scheduler::module_is_finished(idx);
+            i32::from(live)
+        }
+        _ => return None,
+    })
 }
 
 /// Kernel-side cross-class query dispatcher.
@@ -2054,24 +2137,6 @@ fn kernel_query_dispatch(handle: i32, key: u32, out: &mut [u8]) -> i32 {
                 &crate::kernel::module::provider::encode_owner_record(owner),
             )
         }
-        dev_query_key::CALLER_MODULE => {
-            // A buffer that cannot hold the record is a malformed call,
-            // whatever the provider stack holds.
-            if out.len() < 12 {
-                return answer::INVALID;
-            }
-            let caller = scheduler::caller_module_index();
-            // As CALLER_OWNER: nobody is calling when nothing is on the
-            // provider stack.
-            if caller >= scheduler::module_slots() {
-                return answer::NO_SUBJECT;
-            }
-            let gen = scheduler::module_slot_generation(caller);
-            let mut r = [0u8; 12];
-            r[..8].copy_from_slice(&module_record(caller as u16, gen));
-            r[8..].copy_from_slice(&scheduler::module_type_hash(caller).to_le_bytes());
-            query_record(out, &r)
-        }
         dev_query_key::CALLER_OWNER_UID => {
             if out.len() < 16 {
                 return answer::INVALID;
@@ -2103,41 +2168,6 @@ fn kernel_query_dispatch(handle: i32, key: u32, out: &mut [u8]) -> i32 {
                 out,
                 &crate::kernel::module::provider::encode_owner_record(authority),
             )
-        }
-        dev_query_key::STEP_DEADLINE => {
-            if out.len() < 4 {
-                return answer::INVALID;
-            }
-            // The step being charged is the stepped module's, whatever
-            // provider frame is running inside it; outside a guarded step,
-            // the module the context names.
-            let idx = crate::kernel::exec::step_guard::guarded_module()
-                .unwrap_or_else(scheduler::current_module_index);
-            query_record(out, &scheduler::module_guard_deadline_us(idx).to_le_bytes())
-        }
-        // `out` holds the occupancy to test on entry.
-        dev_query_key::MODULE_LIVE => {
-            let Some(rec) = out.get(..8) else {
-                return answer::INVALID;
-            };
-            let idx = u16::from_le_bytes([rec[0], rec[1]]) as usize;
-            let gen = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
-            // A caller without the node's authority asks about its own
-            // owner's modules only: another owner's occupancy is not its to
-            // learn.
-            let caller = scheduler::caller_module_index();
-            if caller < scheduler::module_slots() {
-                let own = scheduler::module_owner(caller);
-                if !scheduler::owners().authority_of(own).is_node()
-                    && (idx >= scheduler::module_slots() || scheduler::module_owner(idx) != own)
-                {
-                    return answer::DENIED;
-                }
-            }
-            let live = idx < scheduler::module_slots()
-                && scheduler::module_slot_generation(idx) == gen
-                && !scheduler::module_is_finished(idx);
-            i32::from(live)
         }
         crate::abi::kernel_abi::STREAM_TIME => {
             // STREAM_TIME: prefer a dedicated STREAM_CLOCK provider

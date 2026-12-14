@@ -28,9 +28,11 @@ pub struct Profile {
     /// cycles-per-instruction bound was measured at.
     pub sys_hz: u32,
     /// Cycles one instruction may take on this core, flash fetch and cache
-    /// refills included. Measured: 3.3 for the P-256 comb walk on an RP2350
-    /// (pico2w-a, QEMU `-icount` instructions against the kernel's µs
-    /// timer), the costliest code measured.
+    /// refills included: the worst any unit kind was measured at on the
+    /// die (the kernel's µs timer around each unit, against the unit's
+    /// figure), rounded up. Measured on pico2w-a (RP2350) at up to 6.0, for
+    /// a P-256 comb unit, and on picow-a (RP2040) at up to 5.7, for an
+    /// Ed25519 field unit; hot loops run at 2.4 to 5.
     pub cycles_per_instruction: u32,
 }
 
@@ -38,15 +40,14 @@ pub struct Profile {
 #[cfg(all(target_arch = "arm", target_has_atomic = "ptr"))]
 pub const PROFILE: Option<Profile> = Some(Profile {
     sys_hz: 150_000_000,
-    cycles_per_instruction: 4,
+    cycles_per_instruction: 6,
 });
 
-/// The RP2040 (Cortex-M0+, thumbv6m): `targets/silicon/rp2040.toml`. Its
-/// cycles-per-instruction bound is the RP2350's, not measured on the die.
+/// The RP2040 (Cortex-M0+, thumbv6m): `targets/silicon/rp2040.toml`.
 #[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
 pub const PROFILE: Option<Profile> = Some(Profile {
     sys_hz: 125_000_000,
-    cycles_per_instruction: 4,
+    cycles_per_instruction: 6,
 });
 
 /// Cores whose work fits a step whole (aarch64, the process hosts, wasm):
@@ -58,9 +59,22 @@ pub const PROFILE: Option<Profile> = None;
 /// this many.
 pub const PROVIDER_SHARE: u32 = 2;
 
-/// Instructions a key vault spends on a paced call before its units: the
-/// deadline query, the job lookup (the request's bytes compared against the
-/// job's), the slot and key copies and the dispatch.
+/// Instructions a key vault spends on a paced call before its first unit,
+/// priced at the profile's rate: the request's dispatch, the caller and
+/// liveness queries, the deadline query, the job lookup (the request's
+/// bytes compared against the job's) and the slot and key copies. On a core
+/// that executes in place the path runs cold, its lines evicted by the
+/// caller's step, so the figure is the die's: from the vault's entry to its
+/// first unit, 136 µs on pico2w-a and 343 µs on picow-a (p99 of each), about
+/// 570 cache misses on the RP2040.
+#[cfg(all(target_arch = "arm", target_has_atomic = "ptr"))]
+pub const VAULT_CALL_OVERHEAD: u32 = 4_000;
+/// The RP2040's: 8,000 instructions at the profile's rate are 384 µs.
+#[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
+pub const VAULT_CALL_OVERHEAD: u32 = 8_000;
+/// Cores without a profile spend whatever a call takes; the figure only
+/// sizes what such a core's tests compare.
+#[cfg(not(target_arch = "arm"))]
 pub const VAULT_CALL_OVERHEAD: u32 = 4_000;
 
 impl Profile {
@@ -100,7 +114,13 @@ impl Profile {
     /// for a core now clocked at `sys_hz_now` (0: unknown): its share of
     /// [`instructions_in_us`](Self::instructions_in_us).
     pub const fn call_instructions(&self, deadline_us: u32, sys_hz_now: u32) -> u32 {
-        self.instructions_in_us(deadline_us, sys_hz_now) / PROVIDER_SHARE
+        let n = ((deadline_us as u64 * self.per_us_q8(sys_hz_now) as u64) >> 8)
+            / PROVIDER_SHARE as u64;
+        if n > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            n as u32
+        }
     }
 
     /// The instructions `us` microseconds hold at a core now clocked at
@@ -111,13 +131,16 @@ impl Profile {
 
     /// The microseconds `instructions` hold at a core now clocked at
     /// `sys_hz_now` (0: unknown): the inverse of
-    /// [`instructions_in_us`](Self::instructions_in_us).
+    /// [`instructions_in_us`](Self::instructions_in_us), rounded up, so the
+    /// instructions a span of time was priced at convert back to that span
+    /// whole even where a microsecond holds no whole number of them.
     pub const fn us_for_instructions(&self, instructions: u32, sys_hz_now: u32) -> u32 {
-        let k = self.per_us_q8(sys_hz_now);
-        if instructions < 1 << 24 {
-            return (instructions << 8) / k;
-        }
-        let n = ((instructions as u64) << 8) / k as u64;
+        let k = self.per_us_q8(sys_hz_now) as u64;
+        let scaled = (instructions as u64) << 8;
+        let n = match (scaled + k.saturating_sub(1)).checked_div(k) {
+            Some(n) => n,
+            None => u64::MAX,
+        };
         if n > u32::MAX as u64 {
             u32::MAX
         } else {

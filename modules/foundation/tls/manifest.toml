@@ -173,7 +173,7 @@ omit_capabilities = ["transport.anchor.stream.secure"]
 # The count is the module scope's.
 [variant.capacities]
 heap_per_param = { params = [
-    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 38030, aarch64 = 69766 } },
+    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 38030, aarch64 = 69758 } },
     { tag = 20, default = 0, bytes_each = 3496 },
 ] }
 
@@ -310,7 +310,7 @@ content_type = "OctetStream"
 # construct.
 [capacities]
 heap_per_param = { base = 256, params = [
-    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 39654, aarch64 = 71502 } },
+    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 39654, aarch64 = 71494 } },
     { tag = 31, default = { default = 2, aarch64 = 8 }, bytes_each = { default = 2050, aarch64 = 4098 } },
     { tag = 20, default = 0, bytes_each = 3496 },
 ] }

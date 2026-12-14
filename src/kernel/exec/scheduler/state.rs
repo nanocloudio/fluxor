@@ -972,6 +972,7 @@ pub fn set_module_type_hash(idx: usize, type_hash: u32) {
 }
 
 /// The type of the module in slot `idx`, or 0 when the slot holds none.
+#[inline(always)]
 pub fn module_type_hash(idx: usize) -> u32 {
     if idx >= module_slots() {
         return 0;
@@ -1020,6 +1021,7 @@ pub fn module_program_region(idx: usize) -> Option<(*const u8, usize)> {
 /// The generation of slot `idx`: bumped whenever the slot is reset,
 /// restarted or given another module, so a pair (slot, generation) names
 /// one module occupancy.
+#[inline(always)]
 pub fn module_slot_generation(idx: usize) -> u32 {
     if idx >= module_slots() {
         return 0;

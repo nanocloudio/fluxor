@@ -667,11 +667,11 @@ pub mod cost {
     mod figures {
         /// [`super::super::KwSealJob::start`] or [`super::super::KwOpenJob::start`]: the inputs copied into the job, which the caller charges
         /// to its meter before starting it.
-        pub const START: u32 = 4_800;
+        pub const START: u32 = 5_300;
         /// One SHA-256 compression of the KEK's HKDF, its block gathered.
-        pub const BLOCK: u32 = 4_100;
+        pub const BLOCK: u32 = 4_450;
         /// The ChaCha20 block of the Poly1305 key, and the MAC's set-up.
-        pub const AEAD_KEY: u32 = 2_100;
+        pub const AEAD_KEY: u32 = 2_250;
         /// A chunk of header into the MAC.
         pub const AAD: u32 = 1_750;
         /// A chunk of the sealed fields: a ChaCha20 block and the MAC.
@@ -679,24 +679,24 @@ pub mod cost {
         /// A chunk of the sealed fields into the MAC.
         pub const MAC: u32 = 1_600;
         /// The lengths, the tag, and an open's comparison.
-        pub const TAG: u32 = 1_600;
+        pub const TAG: u32 = 1_950;
         /// A chunk of the sealed fields decrypted: a ChaCha20 block.
-        pub const XOR: u32 = 2_450;
+        pub const XOR: u32 = 2_650;
         /// The object assembled, or the key checked and written out, and
         /// the job wiped.
-        pub const OUT: u32 = 2_950;
+        pub const OUT: u32 = 3_150;
     }
     #[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
     mod figures {
-        pub const START: u32 = 6_600;
-        pub const BLOCK: u32 = 8_100;
+        pub const START: u32 = 7_450;
+        pub const BLOCK: u32 = 8_400;
         pub const AEAD_KEY: u32 = 3_450;
         pub const AAD: u32 = 7_000;
         pub const SEAL: u32 = 10_400;
         pub const MAC: u32 = 6_850;
-        pub const TAG: u32 = 4_800;
-        pub const XOR: u32 = 3_900;
-        pub const OUT: u32 = 3_900;
+        pub const TAG: u32 = 5_250;
+        pub const XOR: u32 = 4_050;
+        pub const OUT: u32 = 4_150;
     }
     pub use figures::*;
 }

@@ -715,6 +715,7 @@ impl OwnerTable {
     /// for an owner admitted with the node's authority, `h` itself otherwise
     /// — including a handle that no longer resolves, which so fails closed as
     /// the workload it was.
+    #[inline(always)]
     pub fn authority_of(&self, h: OwnerHandle) -> OwnerHandle {
         if h.is_node() {
             return OWNER_NODE;

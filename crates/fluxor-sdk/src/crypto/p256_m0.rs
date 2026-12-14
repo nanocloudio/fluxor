@@ -1374,16 +1374,29 @@ pub fn public_point_is_valid(encoded: &[u8]) -> bool {
 }
 
 /// [`public_point_is_valid`] in units a meter spends: the encoding at
-/// [`start`](Self::start), then `y²` and `x²`, then the curve equation.
+/// [`start`](Self::start), then `y²`, then `x²`, then the curve equation.
 pub struct PointCheck {
     x: U256,
     y: U256,
     y_sq: U256,
     x_sq: U256,
-    squared: bool,
+    /// The units run: 0, 1 once `y²` is in hand, 2 once `x²` is.
+    done: u8,
 }
 
 impl PointCheck {
+    /// No check in hand: every byte zero, so a holder that resets to it
+    /// keeps nothing of the last point it checked.
+    pub const fn empty() -> Self {
+        Self {
+            x: [0; 4],
+            y: [0; 4],
+            y_sq: [0; 4],
+            x_sq: [0; 4],
+            done: 0,
+        }
+    }
+
     /// The check of `encoded`; `None` when its encoding is refused.
     pub fn start(encoded: &[u8]) -> Option<Self> {
         let (x, y) = decode_public_coordinates(encoded)?;
@@ -1392,22 +1405,28 @@ impl PointCheck {
             y,
             y_sq: [0; 4],
             x_sq: [0; 4],
-            squared: false,
+            done: 0,
         })
     }
 
     /// The units [`step`](Self::step) takes.
-    pub const STEPS: u32 = 2;
+    pub const STEPS: u32 = 3;
 
     /// One unit; whether the point is on the curve once the last has run.
     pub fn step(&mut self) -> Option<bool> {
-        if !self.squared {
-            self.y_sq = fp_sqr(&self.y);
-            self.x_sq = fp_sqr(&self.x);
-            self.squared = true;
-            return None;
+        match self.done {
+            0 => {
+                self.y_sq = fp_sqr(&self.y);
+                self.done = 1;
+                None
+            }
+            1 => {
+                self.x_sq = fp_sqr(&self.x);
+                self.done = 2;
+                None
+            }
+            _ => Some(on_curve_with(&self.x, &self.y_sq, &self.x_sq)),
         }
-        Some(on_curve_with(&self.x, &self.y_sq, &self.x_sq))
     }
 }
 
@@ -1806,8 +1825,8 @@ pub enum Unit {
     FinishS,
     /// A derived public key's encoding.
     PublicOut,
-    /// Half the peer point's curve check (two multiplications, or one and
-    /// the comparison) and, after the second, the ladder's set-up.
+    /// A third of the peer point's curve check (`y²`, `x²`, or `x³` and
+    /// the comparison) and, after the last, the ladder's set-up.
     EcdhCheck,
     /// The shared secret's identity check and encoding.
     EcdhOut,
@@ -1868,10 +1887,10 @@ pub mod cost {
     pub const FINISH_S: u32 = 7_100;
     /// A derived public key's encoding.
     pub const PUBLIC_OUT: u32 = 850;
-    /// Half the peer point's curve check.
-    pub const ECDH_CHECK: u32 = 14_600;
+    /// A third of the peer point's curve check.
+    pub const ECDH_CHECK: u32 = 8_400;
     /// The shared secret's identity check and encoding.
-    pub const ECDH_OUT: u32 = 950;
+    pub const ECDH_OUT: u32 = 900;
     /// The dearest unit.
     pub const MAX_UNIT: u32 = max_of(&[
         NONCE_BLOCK,
@@ -2116,15 +2135,16 @@ pub enum EcdhStep {
 
 const ECDH_IDLE: u8 = 0;
 const ECDH_REFUSED: u8 = 1;
-/// `y²` and `x²`.
-const ECDH_CHECK_SQ: u8 = 2;
+/// `y²`, then `x²`.
+const ECDH_CHECK_Y: u8 = 2;
+const ECDH_CHECK_X: u8 = 3;
 /// `x³ - 3x + b == y²`, then the ladder's set-up.
-const ECDH_CHECK: u8 = 3;
-const ECDH_LADDER: u8 = 4;
-const ECDH_INV_P: u8 = 5;
-const ECDH_AFFINE_Z: u8 = 6;
-const ECDH_AFFINE_X: u8 = 7;
-const ECDH_OUT: u8 = 8;
+const ECDH_CHECK: u8 = 4;
+const ECDH_LADDER: u8 = 5;
+const ECDH_INV_P: u8 = 6;
+const ECDH_AFFINE_Z: u8 = 7;
+const ECDH_AFFINE_X: u8 = 8;
+const ECDH_OUT: u8 = 9;
 
 impl EcdhJob {
     /// No agreement in hand.
@@ -2154,7 +2174,7 @@ impl EcdhJob {
         zeroize_u256(&mut k);
         j.m.regs[X1 as usize] = x;
         j.m.regs[Y1 as usize] = y;
-        j.phase = ECDH_CHECK_SQ;
+        j.phase = ECDH_CHECK_Y;
         j
     }
 
@@ -2175,7 +2195,7 @@ impl EcdhJob {
     pub fn next_unit(&self) -> Option<Unit> {
         Some(match self.phase {
             ECDH_IDLE | ECDH_REFUSED => return None,
-            ECDH_CHECK_SQ | ECDH_CHECK => Unit::EcdhCheck,
+            ECDH_CHECK_Y | ECDH_CHECK_X | ECDH_CHECK => Unit::EcdhCheck,
             ECDH_LADDER => self.m.next_unit(),
             ECDH_INV_P => Unit::FermatP,
             ECDH_AFFINE_Z | ECDH_AFFINE_X => Unit::Affine,
@@ -2194,10 +2214,13 @@ impl EcdhJob {
                 break;
             }
             match self.phase {
-                ECDH_CHECK_SQ => {
+                ECDH_CHECK_Y => {
                     let y_sq = fp_sqr(&self.m.reg(Y1));
-                    let x_sq = fp_sqr(&self.m.reg(X1));
                     self.m.set(T0, &y_sq);
+                    self.phase = ECDH_CHECK_X;
+                }
+                ECDH_CHECK_X => {
+                    let x_sq = fp_sqr(&self.m.reg(X1));
                     self.m.set(T1, &x_sq);
                     self.phase = ECDH_CHECK;
                 }
@@ -2287,33 +2310,34 @@ pub enum VerifyStep {
 }
 
 const VER_IDLE: u8 = 0;
-/// `y²` and `x²` of the public point.
-const VER_CHECK_SQ: u8 = 1;
+/// `y²`, then `x²`, of the public point.
+const VER_CHECK_Y: u8 = 1;
+const VER_CHECK_X: u8 = 2;
 /// The curve equation.
-const VER_CHECK: u8 = 2;
+const VER_CHECK: u8 = 3;
 /// `s` into the Montgomery form mod n.
-const VER_INV_START: u8 = 3;
-const VER_INV: u8 = 4;
+const VER_INV_START: u8 = 4;
+const VER_INV: u8 = 5;
 /// `w` out of the Montgomery form.
-const VER_W: u8 = 5;
+const VER_W: u8 = 6;
 /// `u2 = r·w`, then `u1 = z·w`.
-const VER_U2: u8 = 6;
-const VER_U1: u8 = 7;
+const VER_U2: u8 = 7;
+const VER_U1: u8 = 8;
 /// The ladder `u1·G`, from its set-up.
-const VER_LADDER1_START: u8 = 8;
-const VER_LADDER1: u8 = 9;
+const VER_LADDER1_START: u8 = 9;
+const VER_LADDER1: u8 = 10;
 /// The ladder `u2·Q`, from its set-up.
-const VER_LADDER2_START: u8 = 10;
-const VER_LADDER2: u8 = 11;
+const VER_LADDER2_START: u8 = 11;
+const VER_LADDER2: u8 = 12;
 /// `R0 = u1·G`, `R1 = u2·Q`.
-const VER_SUM_START: u8 = 12;
+const VER_SUM_START: u8 = 13;
 /// `R1 = R0 + R1`, the ladder's addition one operation a unit.
-const VER_SUM: u8 = 13;
-const VER_INV_P: u8 = 14;
-const VER_AFFINE_Z: u8 = 15;
-const VER_AFFINE_X: u8 = 16;
+const VER_SUM: u8 = 14;
+const VER_INV_P: u8 = 15;
+const VER_AFFINE_Z: u8 = 16;
+const VER_AFFINE_X: u8 = 17;
 /// `x mod n` against `r`.
-const VER_OUT: u8 = 17;
+const VER_OUT: u8 = 18;
 
 /// The ladder operations that are its addition, `R1 = R0 + R1`.
 const SUM_FIRST_OP: u8 = 1;
@@ -2362,7 +2386,7 @@ impl VerifyJob {
         self.s = s;
         self.m.regs[X1 as usize] = qx;
         self.m.regs[Y1 as usize] = qy;
-        self.phase = VER_CHECK_SQ;
+        self.phase = VER_CHECK_Y;
         true
     }
 
@@ -2370,7 +2394,7 @@ impl VerifyJob {
     pub fn next_unit(&self) -> Option<Unit> {
         Some(match self.phase {
             VER_IDLE => return None,
-            VER_CHECK_SQ | VER_CHECK => Unit::EcdhCheck,
+            VER_CHECK_Y | VER_CHECK_X | VER_CHECK => Unit::EcdhCheck,
             VER_INV_START => Unit::InverseStart,
             VER_INV | VER_W => Unit::FermatN,
             VER_U2 | VER_U1 | VER_OUT => Unit::Fold,
@@ -2394,10 +2418,13 @@ impl VerifyJob {
                 break;
             }
             match self.phase {
-                VER_CHECK_SQ => {
+                VER_CHECK_Y => {
                     let y_sq = fp_sqr(&self.m.reg(Y1));
-                    let x_sq = fp_sqr(&self.m.reg(X1));
                     self.m.set(T0, &y_sq);
+                    self.phase = VER_CHECK_X;
+                }
+                VER_CHECK_X => {
+                    let x_sq = fp_sqr(&self.m.reg(X1));
                     self.m.set(T1, &x_sq);
                     self.phase = VER_CHECK;
                 }

@@ -846,12 +846,19 @@ pub fn sc_to_bytes_le(a: &U256) -> [u8; 32] {
 /// v = hi·2^252 + lo, v ≡ lo - hi·c0, with hi < 2^68 so hi·c0 < 2^193;
 /// a single conditional +L repairs the borrow and the result stays < L.
 pub fn sc_reduce_wide(t: &[u64; 8]) -> U256 {
+    let mut acc: U256 = ZERO;
+    sc_reduce_limbs(&mut acc, t, 8, 0);
+    acc
+}
+
+/// The Horner steps of [`sc_reduce_wide`] over limbs `from - 1` down to
+/// `to` of `t`, into `acc` (the steps above already in it).
+fn sc_reduce_limbs(acc: &mut U256, t: &[u64; 8], from: i32, to: i32) {
     let l = ed_load_l();
     let c0 = [l[0], l[1]]; // L - 2^252, two limbs (~125 bits)
 
-    let mut acc: U256 = ZERO;
-    let mut i: i32 = 7;
-    while i >= 0 {
+    let mut i: i32 = from - 1;
+    while i >= to && i >= 0 && i < 8 {
         // v = acc·2^64 + t[i], five limbs (< L·2^64 < 2^317).
         let v = [t[i as usize], acc[0], acc[1], acc[2], acc[3]];
         // hi = v >> 252 (< 2^65), lo = v mod 2^252.
@@ -877,18 +884,21 @@ pub fn sc_reduce_wide(t: &[u64; 8]) -> U256 {
         // routine runs over the signing nonce.
         let (d, borrow) = u256_sub(&lo, &prod);
         let repaired = u256_add(&d, &l).0;
-        acc = ct_select_u256(&d, &repaired, borrow.wrapping_neg());
+        *acc = ct_select_u256(&d, &repaired, borrow.wrapping_neg());
         i -= 1;
     }
-    acc
 }
 
 /// (a·b + c) mod L. `a` may be a full 256-bit clamped scalar (not reduced
 /// mod L); `b` and `c` must already be < L.
 pub fn sc_mul_add(a: &U256, b: &U256, c: &U256) -> U256 {
     let wide = u256_mul_wide(a, b);
-    let r = sc_reduce_wide(&wide);
-    let (sum, _) = u256_add(&r, c); // r, c < L so sum < 2L < 2^253: no carry
+    sc_add(&sc_reduce_wide(&wide), c)
+}
+
+/// (r + c) mod L for `r, c < L`.
+fn sc_add(r: &U256, c: &U256) -> U256 {
+    let (sum, _) = u256_add(r, c); // r, c < L so sum < 2L < 2^253: no carry
     let l = ed_load_l();
     // The reduction is computed unconditionally and selected under a
     // mask: `sum` carries the signing nonce.
@@ -1676,108 +1686,133 @@ pub fn x25519_shared_secret(scalar: &[u8; 32], peer_u: &[u8; 32]) -> Option<[u8;
 //
 // A key vault on a microcontroller answers each call inside its caller's
 // step (`crate::crypto::pace`), so a signature runs as units, each with a
-// pinned instruction cost, spent through a `Meter`. The units are SHA-512
-// compressions, the stages of a comb column (a doubling and a mixed
-// addition sliced to field-operation granularity, so that one stage fits a
-// Cortex-M0+ call), the squarings and multiplications of the inversion of
-// `Z`, the encoding, and the scalar arithmetic. Which unit runs next
+// pinned instruction cost, spent through a `Meter`. The units are halves
+// of SHA-512 compressions and the fingerprint's SHA-256 blocks, the stages
+// of a comb column (a doubling and a mixed addition sliced to at most two
+// field multiplications, so that one stage fits a Cortex-M0+ call), the
+// squarings and multiplications of the inversion of `Z`, the encoding, and
+// the scalar arithmetic. Which unit runs next
 // depends on the message length and the stage reached alone, never on the
 // seed or the nonce: the schedule is public.
 
 /// What each unit of a paced Ed25519 computation ([`Ed25519SignJob`],
-/// [`Ed25519PublicJob`]) costs, in instructions of the module build
-/// (`opt-level=2`, one codegen unit, ROPI): an upper bound on what the unit
-/// executes, measured under QEMU `-icount` and held within 10% below each
-/// figure. Cortex-M33 (thumbv8m.main) figures, and Cortex-M0 (thumbv6m)
-/// figures where the core lacks the M33's long multiply; cores that do the
-/// work whole spend an unbounded meter and never read them.
+/// [`Ed25519PublicJob`], [`Ed25519VerifyJob`]) costs, in instructions of
+/// the module build (`opt-level=2`, one codegen unit, ROPI): an upper bound
+/// on what the unit executes, measured under QEMU `-icount` and held within
+/// 10% below each figure. Cortex-M33 (thumbv8m.main) figures, and Cortex-M0
+/// (thumbv6m) figures where the core lacks the M33's long multiply; cores
+/// that do the work whole spend an unbounded meter and never read them.
 pub mod ed25519_cost {
     #[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
     mod figures {
-        /// One SHA-512 compression with its block assembled from the
-        /// stream (seed; prefix and message; `R`, `A` and message).
-        pub const HASH_BLOCK: u32 = 14_000;
-        /// A comb column's doubling, first stage: four squarings and the
-        /// linear combinations.
-        pub const DOUBLE_SQUARES: u32 = 2_600;
-        /// A comb column's doubling, second and third stages: two
-        /// multiplications each.
-        pub const DOUBLE_PRODUCTS: u32 = 1_400;
-        /// The masked comb lookup and the first two multiplications of
-        /// the mixed addition.
-        pub const ADD_LOOKUP: u32 = 5_850;
-        /// The mixed addition's third multiplication, its linear
-        /// combinations and the first output product.
-        pub const ADD_MIX: u32 = 1_650;
-        /// The mixed addition's last three output products.
-        pub const ADD_PRODUCTS: u32 = 2_050;
-        /// Up to [`super::super::INV_SQUARES_PER_UNIT`] squarings of the
-        /// inversion of `Z`.
+        /// A SHA-512 block's first unit: the block assembled from the
+        /// stream (seed; prefix and message; `R`, `A` and message) and the
+        /// compression's first [`super::super::HASH_SPLIT_ROUND`] rounds.
+        pub const HASH_BLOCK: u32 = 7_650;
+        /// Its second: the remaining rounds and the state's update.
+        pub const HASH_ROUNDS: u32 = 7_850;
+        /// The seed's block's second unit, the scalar and prefix taken from
+        /// its digest.
+        pub const EXPAND: u32 = 9_050;
+        /// A doubling's `X²` and `Y²`.
+        pub const DOUBLE_SQUARES: u32 = 1_050;
+        /// A doubling's `Z²` and `(X+Y)²`, and its linear combinations.
+        pub const DOUBLE_LINEAR: u32 = 1_750;
+        /// Two of a doubling's or an addition's four output products.
+        pub const PRODUCTS: u32 = 1_450;
+        /// The masked comb lookup and the mixed addition's `A`.
+        pub const ADD_LOOKUP: u32 = 5_000;
+        /// The mixed addition's `B`.
+        pub const ADD_MIX: u32 = 900;
+        /// The mixed addition's `C`, `D` and linear combinations.
+        pub const ADD_LINEAR: u32 = 1_250;
+        /// Up to [`super::super::INV_SQUARES_PER_UNIT`] squarings of an
+        /// inversion's or a square root's chain.
         pub const INV_SQUARES: u32 = 2_350;
-        /// One multiplication of the inversion's chain.
+        /// One multiplication of the chain.
         pub const INV_MUL: u32 = 950;
-        /// The affine coordinates and the point's encoding.
-        pub const ENCODE: u32 = 2_750;
+        /// The affine `x` and its sign.
+        pub const ENCODE_X: u32 = 850;
+        /// The affine `y` and the point's encoding.
+        pub const ENCODE: u32 = 2_100;
         /// A 512-bit hash reduced mod L.
         pub const REDUCE: u32 = 2_900;
-        /// `S = r + k·a` mod L and the signature's assembly.
-        pub const FINISH: u32 = 5_850;
-        /// A hash block's message bytes into the pass's SHA-256
-        /// fingerprint, and the fingerprint's close (and comparison) after
-        /// the pass's last block.
+        /// The wide product `k·a` and its reduction mod L's first half.
+        pub const FINISH_PRODUCT: u32 = 1_850;
+        /// The reduction's second half, `S = k·a + r` mod L and the
+        /// signature's assembly.
+        pub const FINISH: u32 = 4_300;
+        /// Up to [`super::super::PRINT_BYTES_PER_UNIT`] of a hash block's
+        /// message bytes into the pass's SHA-256 fingerprint.
         pub const PRINT: u32 = 6_950;
+        /// The fingerprint's padding.
+        pub const PRINT_PAD: u32 = 3_500;
+        /// The fingerprint's length block and digest (and the comparison of
+        /// the two passes').
+        pub const PRINT_CLOSE: u32 = 3_450;
+        /// A verification's 512-bit hash reduced mod L.
+        pub const VERIFY_REDUCE: u32 = 2_050;
         /// A verified point's decode, first unit: the canonical-`y` check,
-        /// `y²`, `u = y² - 1`, `v = d·y² + 1` and `v²`.
-        pub const DECODE_START: u32 = 2_000;
-        /// `v³` and `v⁷`.
-        pub const DECODE_POWERS: u32 = 1_900;
-        /// `u·v³` and the root's input `u·v⁷`.
-        pub const DECODE_BASE: u32 = 1_450;
-        /// The candidate root and `v·x²` checked against `±u`.
-        pub const DECODE_ROOT: u32 = 3_150;
+        /// `y²`, `u = y² - 1` and `v = d·y² + 1`.
+        pub const DECODE_START: u32 = 1_600;
+        /// `v²` and `v³`; then `v⁴` and `u·v³`.
+        pub const DECODE_POWERS: u32 = 1_220;
+        /// The root's input `u·v⁷ = u·v³·v⁴`.
+        pub const DECODE_BASE: u32 = 800;
+        /// The candidate root `x` and `x²`.
+        pub const DECODE_ROOT: u32 = 1_200;
+        /// `v·x²` checked against `±u`.
+        pub const DECODE_VXX: u32 = 1_400;
+        /// `x·√-1`, kept when `v·x²` came to `-u`.
+        pub const DECODE_SQRTM1: u32 = 850;
         /// The root's sign and the point's `T`.
         pub const DECODE_POINT: u32 = 1_350;
         /// The small-order test's verdict, and the table's `B`.
         pub const DECODE_CHECK: u32 = 1_250;
-        /// A complete addition's first stage: three products.
-        pub const ADD_FULL_AB: u32 = 2_700;
-        /// Its second stage: two products, the linear combinations and
-        /// `X3`.
-        pub const ADD_FULL_CD: u32 = 2_750;
-        /// Half the verification's projective comparison: two products and
-        /// two encodings.
-        pub const COMPARE: u32 = 3_550;
-        /// A verification's 512-bit hash, closed and reduced mod L.
-        pub const VERIFY_REDUCE: u32 = 2_050;
-        /// A complete addition's last three output products, its table
-        /// entry picked.
-        pub const VERIFY_ADD_PRODUCTS: u32 = 2_250;
+        /// A complete addition's `A` or `B`.
+        pub const ADD_FULL_AB: u32 = 1_060;
+        /// Its `C = T1·2d·T2`.
+        pub const ADD_FULL_C: u32 = 1_470;
+        /// Its `Z1·Z2`, `D` and linear combinations.
+        pub const ADD_FULL_D: u32 = 1_320;
+        /// A quarter of the verification's projective comparison: one
+        /// product (and, every second, a comparison).
+        pub const COMPARE: u32 = 2_800;
     }
     #[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
     mod figures {
-        pub const HASH_BLOCK: u32 = 20_100;
-        pub const DOUBLE_SQUARES: u32 = 18_300;
-        pub const DOUBLE_PRODUCTS: u32 = 13_100;
-        pub const ADD_LOOKUP: u32 = 18_800;
-        pub const ADD_MIX: u32 = 13_800;
-        pub const ADD_PRODUCTS: u32 = 19_500;
-        pub const INV_SQUARES: u32 = 20_400;
+        pub const HASH_BLOCK: u32 = 10_300;
+        pub const HASH_ROUNDS: u32 = 10_950;
+        pub const EXPAND: u32 = 12_250;
+        pub const DOUBLE_SQUARES: u32 = 8_200;
+        pub const DOUBLE_LINEAR: u32 = 10_100;
+        pub const PRODUCTS: u32 = 12_800;
+        pub const ADD_LOOKUP: u32 = 11_700;
+        pub const ADD_MIX: u32 = 7_000;
+        pub const ADD_LINEAR: u32 = 7_950;
+        pub const INV_SQUARES: u32 = 12_300;
         pub const INV_MUL: u32 = 6_900;
-        pub const ENCODE: u32 = 14_900;
+        pub const ENCODE_X: u32 = 6_950;
+        pub const ENCODE: u32 = 8_300;
         pub const REDUCE: u32 = 11_600;
-        pub const FINISH: u32 = 19_500;
-        pub const PRINT: u32 = 14_400;
-        pub const DECODE_START: u32 = 15_650;
-        pub const DECODE_POWERS: u32 = 17_100;
-        pub const DECODE_BASE: u32 = 13_050;
-        pub const DECODE_ROOT: u32 = 25_050;
+        pub const FINISH_PRODUCT: u32 = 10_700;
+        pub const FINISH: u32 = 9_250;
+        pub const PRINT: u32 = 7_500;
+        pub const PRINT_PAD: u32 = 7_400;
+        pub const PRINT_CLOSE: u32 = 7_300;
+        pub const VERIFY_REDUCE: u32 = 10_600;
+        pub const DECODE_START: u32 = 11_500;
+        pub const DECODE_POWERS: u32 = 10_650;
+        pub const DECODE_BASE: u32 = 6_650;
+        pub const DECODE_ROOT: u32 = 10_500;
+        pub const DECODE_VXX: u32 = 8_100;
+        pub const DECODE_SQRTM1: u32 = 6_700;
         pub const DECODE_POINT: u32 = 8_150;
         pub const DECODE_CHECK: u32 = 7_350;
-        pub const ADD_FULL_AB: u32 = 20_700;
-        pub const ADD_FULL_CD: u32 = 20_900;
-        pub const COMPARE: u32 = 15_700;
-        pub const VERIFY_REDUCE: u32 = 10_600;
-        pub const VERIFY_ADD_PRODUCTS: u32 = 19_650;
+        pub const ADD_FULL_AB: u32 = 7_250;
+        pub const ADD_FULL_C: u32 = 12_750;
+        pub const ADD_FULL_D: u32 = 7_900;
+        pub const COMPARE: u32 = 9_250;
     }
     pub use figures::*;
 
@@ -1785,22 +1820,30 @@ pub mod ed25519_cost {
     /// can run one.
     pub const MAX_UNIT: u32 = max_of(&[
         HASH_BLOCK,
+        HASH_ROUNDS,
+        EXPAND,
         DOUBLE_SQUARES,
-        DOUBLE_PRODUCTS,
+        DOUBLE_LINEAR,
+        PRODUCTS,
         ADD_LOOKUP,
         ADD_MIX,
-        ADD_PRODUCTS,
+        ADD_LINEAR,
         INV_SQUARES,
         INV_MUL,
+        ENCODE_X,
         ENCODE,
         REDUCE,
+        FINISH_PRODUCT,
         FINISH,
         PRINT,
+        PRINT_PAD,
+        PRINT_CLOSE,
     ]);
 
     /// The dearest unit of a verification ([`super::Ed25519VerifyJob`]).
     pub const VERIFY_MAX_UNIT: u32 = max_of(&[
         HASH_BLOCK,
+        HASH_ROUNDS,
         VERIFY_REDUCE,
         DECODE_START,
         DECODE_POWERS,
@@ -1808,13 +1851,16 @@ pub mod ed25519_cost {
         INV_SQUARES,
         INV_MUL,
         DECODE_ROOT,
+        DECODE_VXX,
+        DECODE_SQRTM1,
         DECODE_POINT,
         DECODE_CHECK,
         DOUBLE_SQUARES,
-        DOUBLE_PRODUCTS,
+        DOUBLE_LINEAR,
+        PRODUCTS,
         ADD_FULL_AB,
-        ADD_FULL_CD,
-        VERIFY_ADD_PRODUCTS,
+        ADD_FULL_C,
+        ADD_FULL_D,
         COMPARE,
     ]);
 
@@ -1831,28 +1877,50 @@ pub mod ed25519_cost {
     }
 }
 
-/// Squarings of the inversion of `Z` one unit runs at most.
+/// Squarings of an inversion's or a square root's chain one unit runs at
+/// most.
+#[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
 pub const INV_SQUARES_PER_UNIT: u8 = 5;
+#[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
+pub const INV_SQUARES_PER_UNIT: u8 = 3;
+
+/// Message bytes of a hash block one fingerprint unit takes at most: a
+/// SHA-256 compression's worth on Armv6-M, the whole block elsewhere.
+#[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
+pub const PRINT_BYTES_PER_UNIT: usize = 128;
+#[cfg(all(target_arch = "arm", not(target_has_atomic = "ptr")))]
+pub const PRINT_BYTES_PER_UNIT: usize = 64;
+
+/// The SHA-512 round a block's second unit starts from.
+pub const HASH_SPLIT_ROUND: usize = 40;
 
 /// SHA-512 blocks of a stream of `len` bytes, padding included.
 pub const fn sha512_blocks(len: usize) -> usize {
     (len + 17).div_ceil(128)
 }
 
-/// Compress block `index` of the SHA-512 stream `head ‖ msg ‖ padding`
-/// into `state`, copying the message bytes the block holds into `seen`.
-/// Whether it was the stream's last block, and how many message bytes it
-/// held.
-fn sha512_stream_block(
-    state: &mut [u64; 8],
+/// The words a SHA-512 block holds between its two units, kept in a point
+/// stage's temporaries (idle while a hash runs): the message schedule's
+/// last sixteen words, then the working variables.
+fn hash_lanes(regs: &mut [Fe; 5]) -> Option<(&mut [u64; 16], &mut [u64; 8])> {
+    let (w, rest) = regs.as_flattened_mut().split_first_chunk_mut::<16>()?;
+    Some((w, rest.first_chunk_mut::<8>()?))
+}
+
+/// A SHA-512 block's first unit: block `index` of the stream `head ‖ msg ‖
+/// padding` assembled into `regs` with `state`, and the compression's
+/// rounds up to [`HASH_SPLIT_ROUND`]; the message bytes the block holds
+/// copied into `seen`. How many it held.
+fn sha512_block_start(
+    regs: &mut [Fe; 5],
+    state: &[u64; 8],
     index: usize,
     head: &[u8],
     msg: &[u8],
     seen: &mut [u8; 128],
-) -> (bool, usize) {
+) -> usize {
     let hl = head.len();
     let len = hl + msg.len();
-    let blocks = sha512_blocks(len);
     let start = index * 128;
     let end = start + 128;
     let mut block = [0u8; 128];
@@ -1873,13 +1941,38 @@ fn sha512_stream_block(
     if len >= start && len < end {
         block[len - start] = 0x80;
     }
-    let last = index + 1 >= blocks;
-    if last {
+    if index + 1 >= sha512_blocks(len) {
         block[112..].copy_from_slice(&((len as u128) << 3).to_be_bytes());
     }
-    crate::crypto::sha384::compress512(state, &block);
+    if let Some((w, v)) = hash_lanes(regs) {
+        let mut i = 0;
+        while i < 16 {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&block[i * 8..i * 8 + 8]);
+            w[i] = u64::from_be_bytes(word);
+            i += 1;
+        }
+        *v = *state;
+        crate::crypto::sha384::rounds512(v, w, 0, HASH_SPLIT_ROUND);
+    }
     zeroize(&mut block);
-    (last, n_seen)
+    n_seen
+}
+
+/// A SHA-512 block's second unit: the remaining rounds of the compression
+/// `regs` holds, folded into `state`; `regs` wiped.
+fn sha512_block_finish(regs: &mut [Fe; 5], state: &mut [u64; 8]) {
+    if let Some((w, v)) = hash_lanes(regs) {
+        crate::crypto::sha384::rounds512(v, w, HASH_SPLIT_ROUND, 80);
+        let mut i = 0;
+        while i < 8 {
+            state[i] = state[i].wrapping_add(v[i]);
+            i += 1;
+        }
+    }
+    for f in regs.iter_mut() {
+        zeroize_fe(f);
+    }
 }
 
 /// SHA-512's initial state.
@@ -1896,6 +1989,20 @@ fn sha512_digest(state: &[u64; 8]) -> [u8; 64] {
         i += 1;
     }
     out
+}
+
+/// The clamped scalar `a` and the prefix of a seed's digest.
+fn expand_digest(regs: &mut [Fe; 5], a: &mut [u8; 32], prefix: &mut [u8; 32]) {
+    let mut h = sha512_iv();
+    sha512_block_finish(regs, &mut h);
+    let mut d = sha512_digest(&h);
+    a.copy_from_slice(&d[..32]);
+    prefix.copy_from_slice(&d[32..]);
+    a[0] &= 248;
+    a[31] &= 127;
+    a[31] |= 64;
+    zeroize(&mut d);
+    zeroize_words(&mut h);
 }
 
 fn zeroize_fe(f: &mut Fe) {
@@ -1939,25 +2046,63 @@ const fn inv_step(step: u8) -> (u8, u8, u8) {
 
 const INV_STEPS: u8 = 12;
 
+/// The first stage of a doubling of `p` (dbl-2008-hwcd, a = -1, as
+/// `ge_double`): `X²` and `Y²` into `t[0..2]`.
+fn dbl_squares(p: &[Fe; 4], t: &mut [Fe; 5]) {
+    t[0] = fe_sq(&p[0]);
+    t[1] = fe_sq(&p[1]);
+}
+
+/// Its second: `Z²`, `(X+Y)²` and the linear combinations, `E, F, G, H`
+/// into `t`.
+fn dbl_linear(p: &[Fe; 4], t: &mut [Fe; 5]) {
+    let (a, b) = (t[0], t[1]);
+    let zz = fe_sq(&p[2]);
+    let c = fe_add(&zz, &zz);
+    let xy2 = fe_sq(&fe_add(&p[0], &p[1]));
+    t[0] = fe_sub(&fe_sub(&xy2, &a), &b);
+    t[2] = fe_sub(&b, &a);
+    t[1] = fe_sub(&t[2], &c);
+    t[3] = fe_neg(&fe_add(&a, &b));
+}
+
+/// A doubling's or an addition's first two output products, its `E, F,
+/// G, H` in `t`: `X3 = E·F`, `Y3 = G·H`.
+fn products_xy(p: &mut [Fe; 4], t: &[Fe; 5]) {
+    p[0] = fe_mul(&t[0], &t[1]);
+    p[1] = fe_mul(&t[2], &t[3]);
+}
+
+/// The last two: `Z3 = F·G`, `T3 = E·H`.
+fn products_zt(p: &mut [Fe; 4], t: &[Fe; 5]) {
+    p[2] = fe_mul(&t[1], &t[2]);
+    p[3] = fe_mul(&t[0], &t[3]);
+}
+
 const WALK_DOUBLE_SQUARES: u8 = 0;
-const WALK_DOUBLE_XY: u8 = 1;
-const WALK_DOUBLE_ZT: u8 = 2;
-const WALK_ADD_LOOKUP: u8 = 3;
-const WALK_ADD_MIX: u8 = 4;
-const WALK_ADD_PRODUCTS: u8 = 5;
-const WALK_INV_SQUARES: u8 = 6;
-const WALK_INV_MUL: u8 = 7;
-const WALK_ENCODE: u8 = 8;
+const WALK_DOUBLE_LINEAR: u8 = 1;
+const WALK_DOUBLE_XY: u8 = 2;
+const WALK_DOUBLE_ZT: u8 = 3;
+const WALK_ADD_LOOKUP: u8 = 4;
+const WALK_ADD_MIX: u8 = 5;
+const WALK_ADD_LINEAR: u8 = 6;
+const WALK_ADD_XY: u8 = 7;
+const WALK_ADD_ZT: u8 = 8;
+const WALK_INV_SQUARES: u8 = 9;
+const WALK_INV_MUL: u8 = 10;
+const WALK_ENCODE_X: u8 = 11;
+const WALK_ENCODE: u8 = 12;
 
 /// `[k]B` by the comb of `ge_scalar_mul_base`, encoded as `ge_tobytes`
-/// does, as units: per column a doubling in three stages and a mixed
-/// addition in three, then the inversion of `Z` step by step, then the
-/// encoding. The scalar is given to every unit.
+/// does, as units: per column a doubling in four stages and a mixed
+/// addition in five, then the inversion of `Z` step by step, then the
+/// encoding in two. The scalar is given to every unit.
 struct BaseMulWalk {
     /// The accumulator's `X, Y, Z, T`.
     acc: [Fe; 4],
-    /// A stage's temporaries (`E, F, G, H` and the lookup's `2d·x·y`),
-    /// then the inversion's running value (`regs[0]`) and registers.
+    /// A stage's temporaries (`E, F, G, H` and the lookup's entries), then
+    /// the inversion's running value (`regs[0]`) and registers; a hash
+    /// block's words between its units ([`hash_lanes`]).
     regs: [Fe; 5],
     /// The column being walked, 63 down to 0.
     col: u8,
@@ -1983,12 +2128,14 @@ impl BaseMulWalk {
         use ed25519_cost as c;
         match self.stage {
             WALK_DOUBLE_SQUARES => c::DOUBLE_SQUARES,
-            WALK_DOUBLE_XY | WALK_DOUBLE_ZT => c::DOUBLE_PRODUCTS,
+            WALK_DOUBLE_LINEAR => c::DOUBLE_LINEAR,
+            WALK_DOUBLE_XY | WALK_DOUBLE_ZT | WALK_ADD_XY | WALK_ADD_ZT => c::PRODUCTS,
             WALK_ADD_LOOKUP => c::ADD_LOOKUP,
             WALK_ADD_MIX => c::ADD_MIX,
-            WALK_ADD_PRODUCTS => c::ADD_PRODUCTS,
+            WALK_ADD_LINEAR => c::ADD_LINEAR,
             WALK_INV_SQUARES => c::INV_SQUARES,
             WALK_INV_MUL => c::INV_MUL,
+            WALK_ENCODE_X => c::ENCODE_X,
             _ => c::ENCODE,
         }
     }
@@ -2009,56 +2156,50 @@ impl BaseMulWalk {
     fn unit(&mut self, k: &[u8; 32]) -> Option<[u8; 32]> {
         match self.stage {
             WALK_DOUBLE_SQUARES => {
-                // dbl-2008-hwcd with a = -1, as `ge_double`.
-                let [x, y, z, _] = &self.acc;
-                let a = fe_sq(x);
-                let b = fe_sq(y);
-                let zz = fe_sq(z);
-                let c = fe_add(&zz, &zz);
-                let xy2 = fe_sq(&fe_add(x, y));
-                let e = fe_sub(&fe_sub(&xy2, &a), &b);
-                let g = fe_sub(&b, &a);
-                let f = fe_sub(&g, &c);
-                let h = fe_neg(&fe_add(&a, &b));
-                self.regs[0] = e;
-                self.regs[1] = f;
-                self.regs[2] = g;
-                self.regs[3] = h;
+                dbl_squares(&self.acc, &mut self.regs);
+                self.stage = WALK_DOUBLE_LINEAR;
+            }
+            WALK_DOUBLE_LINEAR => {
+                dbl_linear(&self.acc, &mut self.regs);
                 self.stage = WALK_DOUBLE_XY;
             }
             WALK_DOUBLE_XY => {
-                self.acc[0] = fe_mul(&self.regs[0], &self.regs[1]);
-                self.acc[1] = fe_mul(&self.regs[2], &self.regs[3]);
+                products_xy(&mut self.acc, &self.regs);
                 self.stage = WALK_DOUBLE_ZT;
             }
             WALK_DOUBLE_ZT => {
-                self.acc[2] = fe_mul(&self.regs[1], &self.regs[2]);
-                self.acc[3] = fe_mul(&self.regs[0], &self.regs[3]);
+                products_zt(&mut self.acc, &self.regs);
                 self.stage = WALK_ADD_LOOKUP;
             }
             WALK_ADD_LOOKUP => {
-                // `ge_madd` with the column's comb entry.
+                // `ge_madd` with the column's comb entry: `A` now, the
+                // entry's `y+x` and `2d·x·y` kept for `B` and `C`.
                 let (ypx, ymx, xy2d) = x25519_comb_lookup(x25519_comb_index(k, self.col as usize));
-                let [x, y, _, _] = &self.acc;
-                let a = fe_mul(&fe_sub(y, x), &ymx);
-                let b = fe_mul(&fe_add(y, x), &ypx);
-                self.regs[0] = fe_sub(&b, &a);
-                self.regs[3] = fe_add(&b, &a);
+                self.regs[0] = fe_mul(&fe_sub(&self.acc[1], &self.acc[0]), &ymx);
+                self.regs[2] = ypx;
                 self.regs[4] = xy2d;
                 self.stage = WALK_ADD_MIX;
             }
             WALK_ADD_MIX => {
+                self.regs[3] = fe_mul(&fe_add(&self.acc[1], &self.acc[0]), &self.regs[2]);
+                self.stage = WALK_ADD_LINEAR;
+            }
+            WALK_ADD_LINEAR => {
                 let c = fe_mul(&self.acc[3], &self.regs[4]);
                 let d = fe_add(&self.acc[2], &self.acc[2]);
+                let (a, b) = (self.regs[0], self.regs[3]);
+                self.regs[0] = fe_sub(&b, &a);
                 self.regs[1] = fe_sub(&d, &c);
                 self.regs[2] = fe_add(&d, &c);
-                self.acc[0] = fe_mul(&self.regs[0], &self.regs[1]);
-                self.stage = WALK_ADD_PRODUCTS;
+                self.regs[3] = fe_add(&b, &a);
+                self.stage = WALK_ADD_XY;
             }
-            WALK_ADD_PRODUCTS => {
-                self.acc[1] = fe_mul(&self.regs[2], &self.regs[3]);
-                self.acc[2] = fe_mul(&self.regs[1], &self.regs[2]);
-                self.acc[3] = fe_mul(&self.regs[0], &self.regs[3]);
+            WALK_ADD_XY => {
+                products_xy(&mut self.acc, &self.regs);
+                self.stage = WALK_ADD_ZT;
+            }
+            WALK_ADD_ZT => {
+                products_zt(&mut self.acc, &self.regs);
                 if self.col == 0 {
                     self.regs[0] = self.acc[2];
                     self.enter_inv_step(0);
@@ -2098,15 +2239,20 @@ impl BaseMulWalk {
                 if self.inv_step + 1 < INV_STEPS {
                     self.enter_inv_step(self.inv_step + 1);
                 } else {
-                    self.stage = WALK_ENCODE;
+                    self.stage = WALK_ENCODE_X;
                 }
             }
-            _ => {
-                // `ge_tobytes` with `1/Z` in hand.
+            WALK_ENCODE_X => {
+                // `ge_tobytes` with `1/Z` in hand: `x`'s sign into
+                // `regs[1]`.
                 let x = fe_mul(&self.acc[0], &self.regs[0]);
+                self.regs[1] = [u64::from(fe_tobytes(&x)[0] & 1), 0, 0, 0, 0];
+                self.stage = WALK_ENCODE;
+            }
+            _ => {
                 let y = fe_mul(&self.acc[1], &self.regs[0]);
                 let mut s = fe_tobytes(&y);
-                s[31] |= (fe_tobytes(&x)[0] & 1) << 7;
+                s[31] |= ((self.regs[1][0] & 1) as u8) << 7;
                 return Some(s);
             }
         }
@@ -2140,32 +2286,41 @@ pub enum Ed25519Step {
 
 const ED_IDLE: u8 = 0;
 const ED_EXPAND: u8 = 1;
-const ED_PUBLIC: u8 = 2;
-const ED_R_HASH: u8 = 3;
-const ED_R_REDUCE: u8 = 4;
-const ED_R_WALK: u8 = 5;
-const ED_K_HASH: u8 = 6;
-const ED_K_REDUCE: u8 = 7;
-const ED_FINISH: u8 = 8;
-const ED_R_PRINT: u8 = 9;
-const ED_K_PRINT: u8 = 10;
+const ED_EXPAND_ROUNDS: u8 = 2;
+const ED_PUBLIC: u8 = 3;
+const ED_R_HASH: u8 = 4;
+const ED_R_ROUNDS: u8 = 5;
+const ED_R_PRINT: u8 = 6;
+const ED_R_PAD: u8 = 7;
+const ED_R_CLOSE: u8 = 8;
+const ED_R_REDUCE: u8 = 9;
+const ED_R_WALK: u8 = 10;
+const ED_K_HASH: u8 = 11;
+const ED_K_ROUNDS: u8 = 12;
+const ED_K_PRINT: u8 = 13;
+const ED_K_PAD: u8 = 14;
+const ED_K_CLOSE: u8 = 15;
+const ED_K_REDUCE: u8 = 16;
+const ED_PRODUCT: u8 = 17;
+const ED_FINISH: u8 = 18;
 
 /// A paced Ed25519 signature (RFC 8032 §5.1.6), byte for byte
 /// [`ed25519_sign`]: the seed's expansion, the public key `[a]B` (unless
 /// given), the nonce hash over the prefix and the message, `[r]B`, the
 /// challenge hash over `R ‖ A ‖ M` and `S`, as units of [`ed25519_cost`]
-/// run by [`advance`](Self::advance) while a [`Meter`] allows.
+/// run by [`advance`](Self::advance) while a [`Meter`] allows. Each SHA-512
+/// block is two units.
 ///
 /// The seed and the message are given again to every call rather than
 /// kept; the job keeps only what it has computed (the expanded scalar and
 /// prefix, the nonce, the walk), and [`zeroise`](Self::zeroise) wipes all
 /// of it. The message is read twice, by the nonce hash and by the
 /// challenge hash, so each pass also fingerprints (SHA-256) the message
-/// bytes its blocks held, in a unit of its own after each block; the
-/// signature is released only when the length stayed the same on every
-/// call and both fingerprints match ([`Ed25519Step::Invalid`] otherwise).
-/// A seed that changes between calls yields a signature that verifies
-/// under no key.
+/// bytes its blocks held, in units of their own after each block, then
+/// closes the fingerprint in two; the signature is released only when the
+/// length stayed the same on every call and both fingerprints match
+/// ([`Ed25519Step::Invalid`] otherwise). A seed that changes between calls
+/// yields a signature that verifies under no key.
 ///
 /// [`Meter`]: crate::crypto::pace::Meter
 pub struct Ed25519SignJob {
@@ -2174,11 +2329,13 @@ pub struct Ed25519SignJob {
     public_given: bool,
     /// The SHA-512 block reached in the current hash.
     block: u32,
+    /// The hash state, then the wide product `k·a`.
     hash: [u64; 8],
     /// The clamped secret scalar and the nonce prefix.
     a: [u8; 32],
     prefix: [u8; 32],
-    /// The nonce `r` mod L, little-endian, then `k` beside it.
+    /// The nonce `r` mod L, little-endian, then `k` beside it (then the
+    /// reduction of `k·a` under way).
     r: [u8; 32],
     k: [u8; 32],
     /// `R ‖ A`, the head of the challenge hash.
@@ -2186,9 +2343,11 @@ pub struct Ed25519SignJob {
     walk: BaseMulWalk,
     /// The message's length, fixed by the first call.
     len: usize,
-    /// The message bytes the last hash block held, for the fingerprint.
+    /// The message bytes the last hash block held, for the fingerprint,
+    /// and how many of them it has taken.
     seen: [u8; 128],
     seen_len: u8,
+    seen_at: u8,
     /// The fingerprint of the pass in hand, and the nonce pass's.
     print: crate::crypto::sha256::Sha256,
     r_print: [u8; 32],
@@ -2211,6 +2370,7 @@ impl Ed25519SignJob {
             len: 0,
             seen: [0; 128],
             seen_len: 0,
+            seen_at: 0,
             print: crate::crypto::sha256::Sha256::new(),
             r_print: [0; 32],
         }
@@ -2246,11 +2406,63 @@ impl Ed25519SignJob {
         use ed25519_cost as c;
         match self.phase {
             ED_EXPAND | ED_R_HASH | ED_K_HASH => c::HASH_BLOCK,
+            ED_EXPAND_ROUNDS => c::EXPAND,
+            ED_R_ROUNDS | ED_K_ROUNDS => c::HASH_ROUNDS,
             ED_PUBLIC | ED_R_WALK => self.walk.next_cost(),
             ED_R_REDUCE | ED_K_REDUCE => c::REDUCE,
             ED_R_PRINT | ED_K_PRINT => c::PRINT,
+            ED_R_PAD | ED_K_PAD => c::PRINT_PAD,
+            ED_R_CLOSE | ED_K_CLOSE => c::PRINT_CLOSE,
+            ED_PRODUCT => c::FINISH_PRODUCT,
             _ => c::FINISH,
         }
+    }
+
+    /// Up to [`PRINT_BYTES_PER_UNIT`] more of the last block's message
+    /// bytes into the fingerprint: whether all of them are in.
+    fn print_bytes(&mut self) -> bool {
+        let at = self.seen_at as usize;
+        let len = self.seen_len as usize;
+        let end = if at + PRINT_BYTES_PER_UNIT < len {
+            at + PRINT_BYTES_PER_UNIT
+        } else {
+            len
+        };
+        if let Some(bytes) = self.seen.get(at..end) {
+            self.print.update(bytes);
+        }
+        self.seen_at = end as u8;
+        if end < len {
+            return false;
+        }
+        zeroize(&mut self.seen);
+        true
+    }
+
+    /// The fingerprint's padding: the marker and zeros up to its length
+    /// field, at most one SHA-256 block.
+    fn print_pad(&mut self) {
+        let b = self.print.buf_len;
+        let n = if b < 56 { 56 - b } else { 120 - b };
+        let mut pad = [0u8; 64];
+        pad[0] = 0x80;
+        if let Some(p) = pad.get(..n) {
+            self.print.update(p);
+        }
+    }
+
+    /// The fingerprint's length field, which completes its last block, and
+    /// its digest: SHA-256 over the `len` message bytes.
+    fn print_close(&mut self) -> [u8; 32] {
+        self.print
+            .update(&(self.len as u64).wrapping_mul(8).to_be_bytes());
+        let mut out = [0u8; 32];
+        let mut i = 0;
+        while i < 8 {
+            out[i * 4..i * 4 + 4].copy_from_slice(&self.print.state[i].to_be_bytes());
+            i += 1;
+        }
+        out
     }
 
     /// Run units of the signature of `msg` under `seed` while `meter`
@@ -2268,18 +2480,20 @@ impl Ed25519SignJob {
         while self.phase != ED_IDLE && meter.take(self.next_unit_cost()) {
             match self.phase {
                 ED_EXPAND => {
-                    let mut h = sha512_iv();
-                    sha512_stream_block(&mut h, 0, seed, &[], &mut self.seen);
+                    sha512_block_start(
+                        &mut self.walk.regs,
+                        &sha512_iv(),
+                        0,
+                        seed,
+                        &[],
+                        &mut self.seen,
+                    );
                     self.len = msg.len();
                     self.print = crate::crypto::sha256::Sha256::new();
-                    let mut d = sha512_digest(&h);
-                    self.a.copy_from_slice(&d[..32]);
-                    self.prefix.copy_from_slice(&d[32..]);
-                    self.a[0] &= 248;
-                    self.a[31] &= 127;
-                    self.a[31] |= 64;
-                    zeroize(&mut d);
-                    zeroize_words(&mut h);
+                    self.phase = ED_EXPAND_ROUNDS;
+                }
+                ED_EXPAND_ROUNDS => {
+                    expand_digest(&mut self.walk.regs, &mut self.a, &mut self.prefix);
                     self.walk = BaseMulWalk::new();
                     self.hash = sha512_iv();
                     self.block = 0;
@@ -2297,27 +2511,40 @@ impl Ed25519SignJob {
                     }
                 }
                 ED_R_HASH => {
-                    let (_, n) = sha512_stream_block(
-                        &mut self.hash,
+                    let n = sha512_block_start(
+                        &mut self.walk.regs,
+                        &self.hash,
                         self.block as usize,
                         &self.prefix,
                         msg,
                         &mut self.seen,
                     );
                     self.seen_len = n as u8;
+                    self.seen_at = 0;
+                    self.phase = ED_R_ROUNDS;
+                }
+                ED_R_ROUNDS => {
+                    sha512_block_finish(&mut self.walk.regs, &mut self.hash);
                     self.block += 1;
                     self.phase = ED_R_PRINT;
                 }
                 ED_R_PRINT => {
-                    self.print.update(&self.seen[..self.seen_len as usize]);
-                    zeroize(&mut self.seen);
-                    if self.block as usize >= sha512_blocks(32 + self.len) {
-                        self.r_print = self.print.finalize_in_place();
-                        self.print = crate::crypto::sha256::Sha256::new();
-                        self.phase = ED_R_REDUCE;
-                    } else {
-                        self.phase = ED_R_HASH;
+                    if self.print_bytes() {
+                        self.phase = if self.block as usize >= sha512_blocks(32 + self.len) {
+                            ED_R_PAD
+                        } else {
+                            ED_R_HASH
+                        };
                     }
+                }
+                ED_R_PAD => {
+                    self.print_pad();
+                    self.phase = ED_R_CLOSE;
+                }
+                ED_R_CLOSE => {
+                    self.r_print = self.print_close();
+                    self.print = crate::crypto::sha256::Sha256::new();
+                    self.phase = ED_R_REDUCE;
                 }
                 ED_R_REDUCE => {
                     let mut d = sha512_digest(&self.hash);
@@ -2339,49 +2566,74 @@ impl Ed25519SignJob {
                     }
                 }
                 ED_K_HASH => {
-                    let (_, n) = sha512_stream_block(
-                        &mut self.hash,
+                    let n = sha512_block_start(
+                        &mut self.walk.regs,
+                        &self.hash,
                         self.block as usize,
                         &self.ra,
                         msg,
                         &mut self.seen,
                     );
                     self.seen_len = n as u8;
+                    self.seen_at = 0;
+                    self.phase = ED_K_ROUNDS;
+                }
+                ED_K_ROUNDS => {
+                    sha512_block_finish(&mut self.walk.regs, &mut self.hash);
                     self.block += 1;
                     self.phase = ED_K_PRINT;
                 }
                 ED_K_PRINT => {
-                    self.print.update(&self.seen[..self.seen_len as usize]);
-                    zeroize(&mut self.seen);
-                    if self.block as usize >= sha512_blocks(64 + self.len) {
-                        let k_print = self.print.finalize_in_place();
-                        // Compared whole, without an early exit.
-                        let mut diff = 0u8;
-                        let mut i = 0;
-                        while i < 32 {
-                            diff |= k_print[i] ^ self.r_print[i];
-                            i += 1;
-                        }
-                        if diff != 0 {
-                            self.zeroise();
-                            return Ed25519Step::Invalid;
-                        }
-                        self.phase = ED_K_REDUCE;
-                    } else {
-                        self.phase = ED_K_HASH;
+                    if self.print_bytes() {
+                        self.phase = if self.block as usize >= sha512_blocks(64 + self.len) {
+                            ED_K_PAD
+                        } else {
+                            ED_K_HASH
+                        };
                     }
+                }
+                ED_K_PAD => {
+                    self.print_pad();
+                    self.phase = ED_K_CLOSE;
+                }
+                ED_K_CLOSE => {
+                    let k_print = self.print_close();
+                    // Compared whole, without an early exit.
+                    let mut diff = 0u8;
+                    let mut i = 0;
+                    while i < 32 {
+                        diff |= k_print[i] ^ self.r_print[i];
+                        i += 1;
+                    }
+                    if diff != 0 {
+                        self.zeroise();
+                        return Ed25519Step::Invalid;
+                    }
+                    self.phase = ED_K_REDUCE;
                 }
                 ED_K_REDUCE => {
                     let d = sha512_digest(&self.hash);
                     self.k = sc_to_bytes_le(&sc_from_hash(&d));
+                    self.phase = ED_PRODUCT;
+                }
+                ED_PRODUCT => {
+                    // k·a into `hash`, its reduction's upper limbs into `k`.
+                    let k = sc_from_bytes_le(&self.k);
+                    let mut a = sc_from_bytes_le(&self.a);
+                    self.hash = u256_mul_wide(&k, &a);
+                    let mut ka = ZERO;
+                    sc_reduce_limbs(&mut ka, &self.hash, 8, 4);
+                    self.k = sc_to_bytes_le(&ka);
+                    zeroize_u256(&mut a);
+                    zeroize_u256(&mut ka);
                     self.phase = ED_FINISH;
                 }
                 _ => {
-                    let k = sc_from_bytes_le(&self.k);
-                    let mut a = sc_from_bytes_le(&self.a);
+                    let mut ka = sc_from_bytes_le(&self.k);
+                    sc_reduce_limbs(&mut ka, &self.hash, 4, 0);
                     let mut r = sc_from_bytes_le(&self.r);
-                    let s = sc_mul_add(&k, &a, &r);
-                    zeroize_u256(&mut a);
+                    let s = sc_add(&ka, &r);
+                    zeroize_u256(&mut ka);
                     zeroize_u256(&mut r);
                     let mut sig = [0u8; 64];
                     sig[..32].copy_from_slice(&self.ra[..32]);
@@ -2444,10 +2696,10 @@ impl Ed25519PublicJob {
 
     /// The figure of the unit that runs next, from [`ed25519_cost`].
     pub fn next_unit_cost(&self) -> u32 {
-        if self.phase == ED_EXPAND {
-            ed25519_cost::HASH_BLOCK
-        } else {
-            self.walk.next_cost()
+        match self.phase {
+            ED_EXPAND => ed25519_cost::HASH_BLOCK,
+            ED_EXPAND_ROUNDS => ed25519_cost::EXPAND,
+            _ => self.walk.next_cost(),
         }
     }
 
@@ -2459,22 +2711,25 @@ impl Ed25519PublicJob {
         meter: &mut crate::crypto::pace::Meter,
     ) -> Option<[u8; 32]> {
         while self.phase != ED_IDLE && meter.take(self.next_unit_cost()) {
-            if self.phase == ED_EXPAND {
-                let mut h = sha512_iv();
-                let mut unused = [0u8; 128];
-                sha512_stream_block(&mut h, 0, seed, &[], &mut unused);
-                let mut d = sha512_digest(&h);
-                self.a.copy_from_slice(&d[..32]);
-                self.a[0] &= 248;
-                self.a[31] &= 127;
-                self.a[31] |= 64;
-                zeroize(&mut d);
-                zeroize_words(&mut h);
-                self.walk = BaseMulWalk::new();
-                self.phase = ED_PUBLIC;
-            } else if let Some(pk) = self.walk.unit(&self.a) {
-                self.zeroise();
-                return Some(pk);
+            match self.phase {
+                ED_EXPAND => {
+                    let mut unused = [0u8; 128];
+                    sha512_block_start(&mut self.walk.regs, &sha512_iv(), 0, seed, &[], &mut unused);
+                    self.phase = ED_EXPAND_ROUNDS;
+                }
+                ED_EXPAND_ROUNDS => {
+                    let mut prefix = [0u8; 32];
+                    expand_digest(&mut self.walk.regs, &mut self.a, &mut prefix);
+                    zeroize(&mut prefix);
+                    self.walk = BaseMulWalk::new();
+                    self.phase = ED_PUBLIC;
+                }
+                _ => {
+                    if let Some(pk) = self.walk.unit(&self.a) {
+                        self.zeroise();
+                        return Some(pk);
+                    }
+                }
             }
         }
         None
@@ -2507,73 +2762,66 @@ const ROOT_STEPS: u8 = 12;
 
 const EV_IDLE: u8 = 0;
 const EV_HASH: u8 = 1;
-const EV_REDUCE: u8 = 2;
-const EV_DECODE_START: u8 = 3;
-const EV_DECODE_POWERS: u8 = 4;
-const EV_DECODE_BASE: u8 = 5;
-const EV_ROOT_SQUARES: u8 = 6;
-const EV_ROOT_MUL: u8 = 7;
-const EV_DECODE_ROOT: u8 = 8;
-const EV_DECODE_POINT: u8 = 9;
-const EV_ORDER: u8 = 10;
-const EV_DECODE_CHECK: u8 = 11;
-const EV_TABLE: u8 = 12;
-const EV_WALK: u8 = 13;
-const EV_COMPARE_X: u8 = 14;
-const EV_COMPARE_Y: u8 = 15;
+const EV_HASH_ROUNDS: u8 = 2;
+const EV_REDUCE: u8 = 3;
+const EV_DECODE_START: u8 = 4;
+const EV_DECODE_POWERS: u8 = 5;
+const EV_DECODE_BASE: u8 = 6;
+const EV_ROOT_SQUARES: u8 = 7;
+const EV_ROOT_MUL: u8 = 8;
+const EV_DECODE_ROOT: u8 = 9;
+const EV_DECODE_VXX: u8 = 10;
+const EV_DECODE_SQRTM1: u8 = 11;
+const EV_DECODE_POINT: u8 = 12;
+const EV_ORDER: u8 = 13;
+const EV_DECODE_CHECK: u8 = 14;
+const EV_TABLE: u8 = 15;
+const EV_WALK: u8 = 16;
+const EV_COMPARE: u8 = 17;
 
-/// A point stage's position: a doubling's three units, then (in the walk,
-/// and for the table's one addition) a complete addition's three.
+/// A point stage's position: a doubling's four units, then (in the walk,
+/// and for the table's one addition) a complete addition's six.
 const ST_DOUBLE_SQUARES: u8 = 0;
-const ST_DOUBLE_XY: u8 = 1;
-const ST_DOUBLE_ZT: u8 = 2;
-const ST_ADD_AB: u8 = 3;
-const ST_ADD_CD: u8 = 4;
-const ST_ADD_PRODUCTS: u8 = 5;
+const ST_DOUBLE_LINEAR: u8 = 1;
+const ST_DOUBLE_XY: u8 = 2;
+const ST_DOUBLE_ZT: u8 = 3;
+const ST_ADD_A: u8 = 4;
+const ST_ADD_B: u8 = 5;
+const ST_ADD_C: u8 = 6;
+const ST_ADD_D: u8 = 7;
+const ST_ADD_XY: u8 = 8;
+const ST_ADD_ZT: u8 = 9;
 
-/// The first stage of a doubling of `p` (dbl-2008-hwcd, a = -1, as
-/// `ge_double`): its four squarings and linear combinations, `E, F, G, H`
-/// into `t`.
-fn dbl_squares(p: &[Fe; 4], t: &mut [Fe; 5]) {
-    let a = fe_sq(&p[0]);
-    let b = fe_sq(&p[1]);
-    let zz = fe_sq(&p[2]);
-    let c = fe_add(&zz, &zz);
-    let xy2 = fe_sq(&fe_add(&p[0], &p[1]));
-    t[0] = fe_sub(&fe_sub(&xy2, &a), &b);
-    t[2] = fe_sub(&b, &a);
-    t[1] = fe_sub(&t[2], &c);
-    t[3] = fe_neg(&fe_add(&a, &b));
+/// Doubling stage `stage` of `p`, its temporaries in `t`.
+fn dbl_stage(stage: u8, p: &mut [Fe; 4], t: &mut [Fe; 5]) {
+    match stage {
+        ST_DOUBLE_SQUARES => dbl_squares(p, t),
+        ST_DOUBLE_LINEAR => dbl_linear(p, t),
+        ST_DOUBLE_XY => products_xy(p, t),
+        _ => products_zt(p, t),
+    }
 }
 
-/// The first stage of the complete addition `p + q` (add-2008-hwcd-3, as
-/// `ge_add`): `A`, `B` and `T1·2d` into `t[0..3]`.
-fn add_ab(p: &[Fe; 4], q: &[Fe; 4], t: &mut [Fe; 5]) {
-    t[0] = fe_mul(&fe_sub(&p[1], &p[0]), &fe_sub(&q[1], &q[0]));
-    t[1] = fe_mul(&fe_add(&p[1], &p[0]), &fe_add(&q[1], &q[0]));
-    t[2] = fe_mul(&p[3], &ed_load_d2());
-}
-
-/// Its second stage: `C`, `D`, then `E, F, G, H` into `t` and `X3` into
-/// `p[0]`.
-fn add_cd(p: &mut [Fe; 4], q: &[Fe; 4], t: &mut [Fe; 5]) {
-    let c = fe_mul(&t[2], &q[3]);
-    let zz = fe_mul(&p[2], &q[2]);
-    let d = fe_add(&zz, &zz);
-    let (a, b) = (t[0], t[1]);
-    t[0] = fe_sub(&b, &a);
-    t[1] = fe_sub(&d, &c);
-    t[2] = fe_add(&d, &c);
-    t[3] = fe_add(&b, &a);
-    p[0] = fe_mul(&t[0], &t[1]);
-}
-
-/// An addition's last three output products, its `E, F, G, H` in `t`:
-/// `Y3`, `Z3`, `T3`.
-fn stage_products(p: &mut [Fe; 4], t: &[Fe; 5]) {
-    p[1] = fe_mul(&t[2], &t[3]);
-    p[2] = fe_mul(&t[1], &t[2]);
-    p[3] = fe_mul(&t[0], &t[3]);
+/// Stage `stage` of the complete addition `p + q` (add-2008-hwcd-3, as
+/// `ge_add`) into `p`, its temporaries in `t`: `A`, `B`, `C = T1·2d·T2`,
+/// then `Z1·Z2`, `D` and `E, F, G, H`, then the output products.
+fn add_stage(stage: u8, p: &mut [Fe; 4], q: &[Fe; 4], t: &mut [Fe; 5]) {
+    match stage {
+        ST_ADD_A => t[0] = fe_mul(&fe_sub(&p[1], &p[0]), &fe_sub(&q[1], &q[0])),
+        ST_ADD_B => t[1] = fe_mul(&fe_add(&p[1], &p[0]), &fe_add(&q[1], &q[0])),
+        ST_ADD_C => t[2] = fe_mul(&fe_mul(&p[3], &ed_load_d2()), &q[3]),
+        ST_ADD_D => {
+            let zz = fe_mul(&p[2], &q[2]);
+            let d = fe_add(&zz, &zz);
+            let (a, b, c) = (t[0], t[1], t[2]);
+            t[0] = fe_sub(&b, &a);
+            t[1] = fe_sub(&d, &c);
+            t[2] = fe_add(&d, &c);
+            t[3] = fe_add(&b, &a);
+        }
+        ST_ADD_XY => products_xy(p, t),
+        _ => products_zt(p, t),
+    }
 }
 
 /// What an [`Ed25519VerifyJob::advance`] call came to.
@@ -2592,15 +2840,15 @@ pub enum Ed25519VerifyStep {
 /// with `R` as projective points.
 ///
 /// Every step is a unit of [`ed25519_cost`] that
-/// [`advance`](Self::advance) runs while a [`Meter`] allows: the hash one
-/// SHA-512 compression a unit, its reduction, each point's decode (its
-/// set-up in three units, the square root's chain in squaring and
-/// multiplication units, the root's checks, three doublings for the
-/// small-order test), the table `{B, -A, B - A}` with one complete
-/// addition, then per scalar bit pair a doubling and an addition, each in
-/// three units of at most three field products, and the comparison in two.
-/// A bit pair of zeros still spends its addition's units, so the schedule
-/// is fixed by the message's length and the budget alone.
+/// [`advance`](Self::advance) runs while a [`Meter`] allows: the hash two
+/// units a SHA-512 block, its reduction, each point's decode (its set-up in
+/// four units, the square root's chain in squaring and multiplication
+/// units, the root's checks in four, three doublings for the small-order
+/// test), the table `{B, -A, B - A}` with one complete addition, then per
+/// scalar bit pair a doubling in four units and an addition in six, each of
+/// at most two field products, and the comparison in four. A bit pair of
+/// zeros still spends its addition's units, so the schedule is fixed by the
+/// message's length and the budget alone.
 ///
 /// The message is given again to every call rather than kept: a caller
 /// must give the same bytes each time. Every input is public, so the job
@@ -2613,10 +2861,12 @@ pub struct Ed25519VerifyJob {
     stage: u8,
     /// Decoding `R` (1) or `A` (0).
     decoding_r: u8,
-    /// The small-order test's doublings done, the root chain's step,
-    /// then whether the comparison's first half held.
+    /// The decode's powers reached, the small-order test's doublings done,
+    /// the root chain's step, then whether the comparison's first half
+    /// held.
     count: u8,
-    /// Squarings left in the root chain's step.
+    /// Squarings left in the root chain's step, then whether the root is
+    /// to be taken times `√-1`, then the comparison's quarter.
     left: u8,
     /// Next scalar bit of the walk, 255 down to 0.
     bit: i16,
@@ -2635,8 +2885,9 @@ pub struct Ed25519VerifyJob {
     v: Fe,
     uv3: Fe,
     root_in: Fe,
-    /// The root chain's running value and registers, then a stage's
-    /// temporaries.
+    /// A hash block's words between its units ([`hash_lanes`]), the
+    /// decode's powers, the root chain's running value and registers, then
+    /// a stage's temporaries.
     regs: [Fe; 5],
     /// The point under the small-order test, then the walk's accumulator.
     acc: [Fe; 4],
@@ -2702,10 +2953,11 @@ impl Ed25519VerifyJob {
         use ed25519_cost as c;
         match self.stage {
             ST_DOUBLE_SQUARES => c::DOUBLE_SQUARES,
-            ST_DOUBLE_XY | ST_DOUBLE_ZT => c::DOUBLE_PRODUCTS,
-            ST_ADD_AB => c::ADD_FULL_AB,
-            ST_ADD_CD => c::ADD_FULL_CD,
-            _ => c::VERIFY_ADD_PRODUCTS,
+            ST_DOUBLE_LINEAR => c::DOUBLE_LINEAR,
+            ST_ADD_A | ST_ADD_B => c::ADD_FULL_AB,
+            ST_ADD_C => c::ADD_FULL_C,
+            ST_ADD_D => c::ADD_FULL_D,
+            _ => c::PRODUCTS,
         }
     }
 
@@ -2715,6 +2967,7 @@ impl Ed25519VerifyJob {
         use ed25519_cost as c;
         match self.phase {
             EV_HASH => c::HASH_BLOCK,
+            EV_HASH_ROUNDS => c::HASH_ROUNDS,
             EV_REDUCE => c::VERIFY_REDUCE,
             EV_DECODE_START => c::DECODE_START,
             EV_DECODE_POWERS => c::DECODE_POWERS,
@@ -2722,10 +2975,12 @@ impl Ed25519VerifyJob {
             EV_ROOT_SQUARES => c::INV_SQUARES,
             EV_ROOT_MUL => c::INV_MUL,
             EV_DECODE_ROOT => c::DECODE_ROOT,
+            EV_DECODE_VXX => c::DECODE_VXX,
+            EV_DECODE_SQRTM1 => c::DECODE_SQRTM1,
             EV_DECODE_POINT => c::DECODE_POINT,
             EV_DECODE_CHECK => c::DECODE_CHECK,
             EV_ORDER | EV_TABLE | EV_WALK => self.stage_cost(),
-            EV_COMPARE_X | EV_COMPARE_Y => c::COMPARE,
+            EV_COMPARE => c::COMPARE,
             _ => 0,
         }
     }
@@ -2764,17 +3019,24 @@ impl Ed25519VerifyJob {
             match self.phase {
                 EV_HASH => {
                     let mut seen = [0u8; 128];
-                    let (last, _) = sha512_stream_block(
-                        &mut self.hash,
+                    sha512_block_start(
+                        &mut self.regs,
+                        &self.hash,
                         self.block as usize,
                         &self.ra,
                         msg,
                         &mut seen,
                     );
+                    self.phase = EV_HASH_ROUNDS;
+                }
+                EV_HASH_ROUNDS => {
+                    sha512_block_finish(&mut self.regs, &mut self.hash);
                     self.block += 1;
-                    if last {
-                        self.phase = EV_REDUCE;
-                    }
+                    self.phase = if self.block as usize >= sha512_blocks(64 + self.len) {
+                        EV_REDUCE
+                    } else {
+                        EV_HASH
+                    };
                 }
                 EV_REDUCE => {
                     self.k = sc_to_bytes_le(&sc_from_hash(&sha512_digest(&self.hash)));
@@ -2794,20 +3056,25 @@ impl Ed25519VerifyJob {
                     let yy = fe_sq(&self.y);
                     self.u = fe_sub(&yy, &FE_ONE);
                     self.v = fe_add(&fe_mul(&ed_load_d(), &yy), &FE_ONE);
-                    // v² for the powers.
-                    self.regs[1] = fe_sq(&self.v);
+                    self.count = 0;
                     self.phase = EV_DECODE_POWERS;
                 }
                 EV_DECODE_POWERS => {
-                    let v3 = fe_mul(&self.regs[1], &self.v);
-                    self.regs[1] = v3;
-                    // v⁷ = (v³)²·v.
-                    self.regs[2] = fe_mul(&fe_sq(&v3), &self.v);
-                    self.phase = EV_DECODE_BASE;
+                    if self.count == 0 {
+                        // v² into regs[2], v³ into regs[1].
+                        self.regs[2] = fe_sq(&self.v);
+                        self.regs[1] = fe_mul(&self.regs[2], &self.v);
+                        self.count = 1;
+                    } else {
+                        // v⁴ into regs[2], and u·v³.
+                        self.regs[2] = fe_sq(&self.regs[2]);
+                        self.uv3 = fe_mul(&self.u, &self.regs[1]);
+                        self.phase = EV_DECODE_BASE;
+                    }
                 }
                 EV_DECODE_BASE => {
-                    self.uv3 = fe_mul(&self.u, &self.regs[1]);
-                    self.root_in = fe_mul(&self.u, &self.regs[2]);
+                    // u·v⁷ = u·v³·v⁴.
+                    self.root_in = fe_mul(&self.uv3, &self.regs[2]);
                     self.regs[0] = self.root_in;
                     self.root_enter(0);
                 }
@@ -2846,17 +3113,29 @@ impl Ed25519VerifyJob {
                     }
                 }
                 EV_DECODE_ROOT => {
-                    // x = u·v³·(u·v⁷)^((p-5)/8), and v·x² against ±u.
-                    let mut x = fe_mul(&self.uv3, &self.regs[0]);
-                    let vxx = fe_mul(&self.v, &fe_sq(&x));
-                    if !fe_eq(&vxx, &self.u) {
-                        if fe_eq(&vxx, &fe_neg(&self.u)) {
-                            x = fe_mul(&x, &ed_load_sqrtm1());
-                        } else {
-                            return self.done(false);
-                        }
-                    }
+                    // x = u·v³·(u·v⁷)^((p-5)/8), and x².
+                    let x = fe_mul(&self.uv3, &self.regs[0]);
                     self.regs[0] = x;
+                    self.regs[1] = fe_sq(&x);
+                    self.phase = EV_DECODE_VXX;
+                }
+                EV_DECODE_VXX => {
+                    // v·x² against ±u.
+                    let vxx = fe_mul(&self.v, &self.regs[1]);
+                    self.left = if fe_eq(&vxx, &self.u) {
+                        0
+                    } else if fe_eq(&vxx, &fe_neg(&self.u)) {
+                        1
+                    } else {
+                        return self.done(false);
+                    };
+                    self.phase = EV_DECODE_SQRTM1;
+                }
+                EV_DECODE_SQRTM1 => {
+                    let xs = fe_mul(&self.regs[0], &ed_load_sqrtm1());
+                    if self.left != 0 {
+                        self.regs[0] = xs;
+                    }
                     self.phase = EV_DECODE_POINT;
                 }
                 EV_DECODE_POINT => {
@@ -2884,24 +3163,14 @@ impl Ed25519VerifyJob {
                 }
                 EV_ORDER => {
                     // [8]P, a doubling at a time, for the small-order test.
-                    match self.stage {
-                        ST_DOUBLE_SQUARES => {
-                            dbl_squares(&self.acc, &mut self.regs);
-                            self.stage = ST_DOUBLE_XY;
-                        }
-                        ST_DOUBLE_XY => {
-                            self.acc[0] = fe_mul(&self.regs[0], &self.regs[1]);
-                            self.acc[1] = fe_mul(&self.regs[2], &self.regs[3]);
-                            self.stage = ST_DOUBLE_ZT;
-                        }
-                        _ => {
-                            self.acc[2] = fe_mul(&self.regs[1], &self.regs[2]);
-                            self.acc[3] = fe_mul(&self.regs[0], &self.regs[3]);
-                            self.stage = ST_DOUBLE_SQUARES;
-                            self.count += 1;
-                            if self.count == 3 {
-                                self.phase = EV_DECODE_CHECK;
-                            }
+                    dbl_stage(self.stage, &mut self.acc, &mut self.regs);
+                    if self.stage < ST_DOUBLE_ZT {
+                        self.stage += 1;
+                    } else {
+                        self.stage = ST_DOUBLE_SQUARES;
+                        self.count += 1;
+                        if self.count == 3 {
+                            self.phase = EV_DECODE_CHECK;
                         }
                     }
                 }
@@ -2921,89 +3190,67 @@ impl Ed25519VerifyJob {
                         self.table[0] = [bx, by, FE_ONE, fe_mul(&bx, &by)];
                         // B - A into the third entry, from B.
                         self.table[2] = self.table[0];
-                        self.stage = ST_ADD_AB;
+                        self.stage = ST_ADD_A;
                         self.phase = EV_TABLE;
                     }
                 }
                 EV_TABLE => {
-                    let q = self.table[1];
-                    match self.stage {
-                        ST_ADD_AB => {
-                            add_ab(&self.table[2], &q, &mut self.regs);
-                            self.stage = ST_ADD_CD;
-                        }
-                        ST_ADD_CD => {
-                            add_cd(&mut self.table[2], &q, &mut self.regs);
-                            self.stage = ST_ADD_PRODUCTS;
-                        }
-                        _ => {
-                            stage_products(&mut self.table[2], &self.regs);
-                            self.decoding_r = 1;
-                            self.phase = EV_DECODE_START;
-                        }
+                    let [_, neg_a, b_minus_a] = &mut self.table;
+                    add_stage(self.stage, b_minus_a, neg_a, &mut self.regs);
+                    if self.stage < ST_ADD_ZT {
+                        self.stage += 1;
+                    } else {
+                        self.decoding_r = 1;
+                        self.phase = EV_DECODE_START;
                     }
                 }
                 EV_WALK => {
-                    let i = self.bit as usize;
-                    let sb = (self.s[i / 8] >> (i % 8)) & 1;
-                    let kb = (self.k[i / 8] >> (i % 8)) & 1;
-                    // (1,0) adds B, (0,1) -A, (1,1) B - A; (0,0) nothing,
-                    // its units spent all the same.
-                    let entry = (sb | (kb << 1)) as usize;
-                    match self.stage {
-                        ST_DOUBLE_SQUARES => {
-                            dbl_squares(&self.acc, &mut self.regs);
-                            self.stage = ST_DOUBLE_XY;
+                    if self.stage <= ST_DOUBLE_ZT {
+                        dbl_stage(self.stage, &mut self.acc, &mut self.regs);
+                        self.stage += 1;
+                    } else {
+                        let i = self.bit as usize;
+                        let sb = (self.s[i / 8] >> (i % 8)) & 1;
+                        let kb = (self.k[i / 8] >> (i % 8)) & 1;
+                        // (1,0) adds B, (0,1) -A, (1,1) B - A; (0,0)
+                        // nothing, its units spent all the same.
+                        let entry = (sb | (kb << 1)) as usize;
+                        if entry != 0 {
+                            add_stage(
+                                self.stage,
+                                &mut self.acc,
+                                &self.table[entry - 1],
+                                &mut self.regs,
+                            );
                         }
-                        ST_DOUBLE_XY => {
-                            self.acc[0] = fe_mul(&self.regs[0], &self.regs[1]);
-                            self.acc[1] = fe_mul(&self.regs[2], &self.regs[3]);
-                            self.stage = ST_DOUBLE_ZT;
-                        }
-                        ST_DOUBLE_ZT => {
-                            self.acc[2] = fe_mul(&self.regs[1], &self.regs[2]);
-                            self.acc[3] = fe_mul(&self.regs[0], &self.regs[3]);
-                            self.stage = ST_ADD_AB;
-                        }
-                        ST_ADD_AB => {
-                            if entry != 0 {
-                                let q = self.table[entry - 1];
-                                add_ab(&self.acc, &q, &mut self.regs);
-                            }
-                            self.stage = ST_ADD_CD;
-                        }
-                        ST_ADD_CD => {
-                            if entry != 0 {
-                                let q = self.table[entry - 1];
-                                add_cd(&mut self.acc, &q, &mut self.regs);
-                            }
-                            self.stage = ST_ADD_PRODUCTS;
-                        }
-                        _ => {
-                            if entry != 0 {
-                                stage_products(&mut self.acc, &self.regs);
-                            }
+                        if self.stage < ST_ADD_ZT {
+                            self.stage += 1;
+                        } else {
                             self.stage = ST_DOUBLE_SQUARES;
                             self.bit -= 1;
                             if self.bit < 0 {
-                                self.phase = EV_COMPARE_X;
+                                self.left = 0;
+                                self.phase = EV_COMPARE;
                             }
                         }
                     }
                 }
-                EV_COMPARE_X => {
-                    // X1·Z2 = X2·Z1: every Z is nonzero under the complete
-                    // law, so no inversion.
-                    // The verdict waits for the second half, so that a
-                    // signature failing here ends with the rest.
-                    let (p, r) = (&self.acc, &self.r);
-                    self.count = fe_eq(&fe_mul(&p[0], &r[2]), &fe_mul(&r[0], &p[2])) as u8;
-                    self.phase = EV_COMPARE_Y;
-                }
                 _ => {
+                    // X1·Z2 = X2·Z1 and Y1·Z2 = Y2·Z1, a product a unit:
+                    // every Z is nonzero under the complete law, so no
+                    // inversion. The verdict waits for the last quarter, so
+                    // that a signature failing early ends with the rest.
                     let (p, r) = (&self.acc, &self.r);
-                    let ok = fe_eq(&fe_mul(&p[1], &r[2]), &fe_mul(&r[1], &p[2]));
-                    return self.done(ok && self.count != 0);
+                    match self.left {
+                        0 => self.regs[0] = fe_mul(&p[0], &r[2]),
+                        1 => self.count = fe_eq(&self.regs[0], &fe_mul(&r[0], &p[2])) as u8,
+                        2 => self.regs[0] = fe_mul(&p[1], &r[2]),
+                        _ => {
+                            let ok = fe_eq(&self.regs[0], &fe_mul(&r[1], &p[2]));
+                            return self.done(ok && self.count != 0);
+                        }
+                    }
+                    self.left += 1;
                 }
             }
         }

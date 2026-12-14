@@ -1766,13 +1766,13 @@ pub fn rsa_schoolbook_mul(a: &[RsaLimb], b: &[RsaLimb], out: &mut [RsaLimb]) {
 /// `q.len · RSA_LIMB_BITS` mod p; [`sub_mod`]; one product mod p;
 /// [`product_row`] × `p.len` (at `q.len` limbs); [`out`] at `n.len`
 /// limbs; [`WIPE`]. An exponentiation over `len` limbs and `bits` bits is
-/// 16 + 5·⌈bits/4⌉ + 1 products and ⌈bits/4⌉ [`select`]s; a product is
-/// `len` [`row`]s and a [`finish`].
+/// 16 + 5·⌈bits/4⌉ + 1 products and 2·⌈bits/4⌉ [`select`]s, two a
+/// window; a product is `len` [`row`]s and a [`finish`].
 ///
 /// Every figure is set by the key's limb counts, never by the message or
-/// the key's values, so the schedule is too. The dearest unit is
-/// [`select`], about six rows on the Cortex-M33 and under two on Armv6-M;
-/// [`out`], at the modulus's width, is about as dear.
+/// the key's values, so the schedule is too. The dearest units are
+/// [`select`], about three rows on the Cortex-M33 and under one on Armv6-M,
+/// and [`out`], at the modulus's width.
 pub mod rsa_cost {
     #[cfg(not(all(target_arch = "arm", not(target_has_atomic = "ptr"))))]
     mod k {
@@ -1780,8 +1780,8 @@ pub mod rsa_cost {
         pub const ROW_PER_LIMB: u32 = 25;
         pub const FINISH_BASE: u32 = 1_050;
         pub const FINISH_PER_LIMB: u32 = 41;
-        pub const SELECT_BASE: u32 = 790;
-        pub const SELECT_PER_LIMB: u32 = 164;
+        pub const SELECT_BASE: u32 = 450;
+        pub const SELECT_PER_LIMB: u32 = 82;
         pub const REDUCE_BASE: u32 = 530;
         pub const REDUCE_PER_LIMB: u32 = 41;
         pub const SUB_BASE: u32 = 360;
@@ -1813,8 +1813,8 @@ pub mod rsa_cost {
         pub const ROW_PER_LIMB: u32 = 130;
         pub const FINISH_BASE: u32 = 1_800;
         pub const FINISH_PER_LIMB: u32 = 54;
-        pub const SELECT_BASE: u32 = 1_690;
-        pub const SELECT_PER_LIMB: u32 = 185;
+        pub const SELECT_BASE: u32 = 900;
+        pub const SELECT_PER_LIMB: u32 = 86;
         pub const REDUCE_BASE: u32 = 1_100;
         pub const REDUCE_PER_LIMB: u32 = 59;
         pub const SUB_BASE: u32 = 780;
@@ -1857,7 +1857,8 @@ pub mod rsa_cost {
         linear(k::FINISH_BASE, k::FINISH_PER_LIMB, limbs)
     }
 
-    /// A window's digit and its masked read of all sixteen table entries.
+    /// One of a window's two selects over `limbs` limbs: the digit and the
+    /// masked read of half the table's entries (`RsaWindowExp::select_part`).
     pub const fn select(limbs: usize) -> u32 {
         linear(k::SELECT_BASE, k::SELECT_PER_LIMB, limbs)
     }
@@ -2002,6 +2003,9 @@ pub struct RsaWindowExp {
     /// Squarings done in the current window.
     pub squares: usize,
     pub phase: u8,
+    /// Under `RSA_WEXP_SELECT`: the half of the table the next select
+    /// reads, 0 or 1 (`select_part`).
+    pub select_half: u8,
 }
 
 pub const RSA_WEXP_TABLE: u8 = 0;
@@ -2024,6 +2028,7 @@ impl RsaWindowExp {
             windows: 0,
             squares: 0,
             phase: RSA_WEXP_DONE,
+            select_half: 0,
         }
     }
 
@@ -2045,6 +2050,7 @@ impl RsaWindowExp {
         self.windows = m.bits.div_ceil(RSA_WINDOW);
         self.window = self.windows;
         self.squares = 0;
+        self.select_half = 0;
         self.phase = RSA_WEXP_TABLE;
         self.mul.start();
     }
@@ -2061,15 +2067,21 @@ impl RsaWindowExp {
         (v as usize) & (RSA_TABLE - 1)
     }
 
-    /// Read table entry `d` into `sel` by a masked scan of every entry.
-    pub fn select(&mut self, d: usize, len: usize) {
-        let mut i = 0;
-        while i < len {
-            self.sel[i] = 0;
-            i += 1;
+    /// Read table entry `d` into `sel` by a masked scan of every entry, in
+    /// two parts: part 0 clears `sel` and scans entries 0 to 7, part 1
+    /// scans entries 8 to 15. Each part reads every entry of its half
+    /// whatever `d` is.
+    pub fn select_part(&mut self, d: usize, len: usize, part: u8) {
+        if part == 0 {
+            let mut i = 0;
+            while i < len {
+                self.sel[i] = 0;
+                i += 1;
+            }
         }
-        let mut k = 0;
-        while k < RSA_TABLE {
+        let mut k = if part == 0 { 0 } else { RSA_TABLE / 2 };
+        let end = k + RSA_TABLE / 2;
+        while k < end {
             let m = rsa_mask(((k ^ d) == 0) as RsaLimb);
             let mut i = 0;
             while i < len {
@@ -2082,7 +2094,7 @@ impl RsaWindowExp {
 
     /// Run units while `meter` admits them: rows and finishes of the
     /// table's products, the squarings, the multiplications and the
-    /// product that leaves Montgomery form, and one [`rsa_cost::select`]
+    /// product that leaves Montgomery form, and two [`rsa_cost::select`]s
     /// per window. True once `out` holds the plain-form result.
     pub fn advance(
         &mut self,
@@ -2151,8 +2163,13 @@ impl RsaWindowExp {
                         return false;
                     }
                     let d = Self::digit(exp, self.windows, self.window);
-                    self.select(d, len);
-                    self.phase = RSA_WEXP_MULTIPLY;
+                    self.select_part(d, len, self.select_half);
+                    if self.select_half == 0 {
+                        self.select_half = 1;
+                    } else {
+                        self.select_half = 0;
+                        self.phase = RSA_WEXP_MULTIPLY;
+                    }
                 }
                 RSA_WEXP_MULTIPLY => {
                     if !self.mul.advance(

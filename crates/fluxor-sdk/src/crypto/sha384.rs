@@ -322,6 +322,48 @@ pub fn compress512(state: &mut [u64; 8], block: &[u8; 128]) {
     state[7] = state[7].wrapping_add(h);
 }
 
+/// Rounds `from..to` of the SHA-512 compression, resumable between calls:
+/// `v` holds the working variables `a..h`, `w` the message schedule's last
+/// sixteen words (the block's own big-endian words before round 16), each
+/// later word computed in place as its round is reached. Rounds `0..80`
+/// from `v = state`, then `state[i] += v[i]`, are [`compress512`].
+pub fn rounds512(v: &mut [u64; 8], w: &mut [u64; 16], from: usize, to: usize) {
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *v;
+    let mut t = from;
+    while t < to && t < 80 {
+        if t >= 16 {
+            let w15 = w[(t + 1) & 15];
+            let w2 = w[(t + 14) & 15];
+            let s0 = w15.rotate_right(1) ^ w15.rotate_right(8) ^ (w15 >> 7);
+            let s1 = w2.rotate_right(19) ^ w2.rotate_right(61) ^ (w2 >> 6);
+            w[t & 15] = w[t & 15]
+                .wrapping_add(s0)
+                .wrapping_add(w[(t + 9) & 15])
+                .wrapping_add(s1);
+        }
+        let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K512[t])
+            .wrapping_add(w[t & 15]);
+        let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+        t += 1;
+    }
+    *v = [a, b, c, d, e, f, g, h];
+}
+
 pub fn sha384(data: &[u8]) -> [u8; 48] {
     let mut h = Sha384::new();
     h.update(data);

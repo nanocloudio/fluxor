@@ -59,7 +59,7 @@ heap_per_demand = { pool = "store_subs", bytes_each = 288 }
 # of a held check (an Ed25519 verification's, beside the call overhead
 # `fluxor_sdk::crypto::pace` prices). 0 where the core checks a chain
 # whole; the Cortex-M bench holds both figures to the SDK's.
-min_caller_deadline_us = { default = 0, thumbv6m = 1860, thumbv8m = 960 }
+min_caller_deadline_us = { default = 0, thumbv6m = 1997, thumbv8m = 948 }
 
 [observability]
 exempt = "provider answered inside its consumers' steps; its writes' outcomes are its callers' to report, and its replay states itself in '[store]' log lines"

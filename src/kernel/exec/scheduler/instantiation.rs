@@ -336,6 +336,7 @@ fn level_of_wire(v: u8) -> Level {
 
 /// The step deadline `idx` runs under, in microseconds: its declared
 /// `step_deadline_us`, or the default.
+#[inline(always)]
 pub fn module_step_deadline_us(idx: usize) -> u32 {
     if idx >= module_slots() {
         return crate::kernel::exec::step_guard::DEFAULT_STEP_DEADLINE_US;
@@ -351,6 +352,7 @@ pub fn module_step_deadline_us(idx: usize) -> u32 {
 /// The deadline the guard holds `idx`'s steps to, in microseconds: its
 /// step deadline, or its declared burst deadline when that is shorter, so a
 /// module sizing its work against the answer fits every step it takes.
+#[inline(always)]
 pub fn module_guard_deadline_us(idx: usize) -> u32 {
     let step = module_step_deadline_us(idx);
     if idx >= module_slots() {

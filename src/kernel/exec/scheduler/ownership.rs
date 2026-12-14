@@ -7,7 +7,7 @@ use super::*;
 // ============================================================================
 
 /// Shared reference to the workload owner table.
-#[inline]
+#[inline(always)]
 pub fn owners() -> &'static OwnerTable {
     // The raw pointer is bound to a local first so we never form a reference to
     // the `static mut` (`static_mut_refs`) nor inline-deref an address-of
@@ -28,7 +28,7 @@ pub fn owners_mut() -> &'static mut OwnerTable {
 }
 
 /// Owner handle stamped on module `module_idx`.
-#[inline]
+#[inline(always)]
 pub fn module_owner(module_idx: usize) -> OwnerHandle {
     if module_idx >= module_slots() {
         return OWNER_NODE;
@@ -68,6 +68,7 @@ pub fn caller_authority() -> OwnerHandle {
 }
 
 /// Whether module N has returned StepOutcome::Done.
+#[inline(always)]
 pub fn module_is_finished(module_idx: usize) -> bool {
     if module_idx >= module_slots() {
         return false;

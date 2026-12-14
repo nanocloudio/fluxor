@@ -340,8 +340,11 @@ pub mod hkdf_cost {
     }
     pub use figures::*;
     /// One 128-byte block of a SHA-384 `update`: the SHA-512 compression,
-    /// measured as [`crate::crypto::ed25519::ed25519_cost::HASH_BLOCK`].
-    pub const SHA384_BLOCK: u32 = crate::crypto::ed25519::ed25519_cost::HASH_BLOCK;
+    /// measured as the two units of an Ed25519 hash block
+    /// ([`crate::crypto::ed25519::ed25519_cost::HASH_BLOCK`] and
+    /// [`HASH_ROUNDS`](crate::crypto::ed25519::ed25519_cost::HASH_ROUNDS)).
+    pub const SHA384_BLOCK: u32 = crate::crypto::ed25519::ed25519_cost::HASH_BLOCK
+        + crate::crypto::ed25519::ed25519_cost::HASH_ROUNDS;
 }
 
 /// The bytes a [`DigestJob`] hashes a unit.

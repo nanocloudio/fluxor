@@ -228,8 +228,8 @@ struct EphKey {
 /// `stream_client` session carries no DTLS state, and its manifest restates
 /// the session's cost (`[variant.capacities]`).
 const SESSION_HEAP_BYTES: usize = match (cfg!(target_arch = "aarch64"), STREAM_CLIENT) {
-    (true, false) => 71502,
-    (true, true) => 69766,
+    (true, false) => 71494,
+    (true, true) => 69758,
     (false, false) => 39654,
     (false, true) => 38030,
 };

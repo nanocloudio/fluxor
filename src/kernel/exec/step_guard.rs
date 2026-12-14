@@ -410,6 +410,7 @@ impl ModuleFaultInfo {
     }
 
     /// Get the effective step deadline in microseconds.
+    #[inline(always)]
     pub fn effective_deadline_us(&self) -> u32 {
         if self.step_deadline_us > 0 {
             self.step_deadline_us
@@ -420,6 +421,7 @@ impl ModuleFaultInfo {
 
     /// Effective burst deadline override in microseconds, or `None`
     /// to use the `step_deadline_us * BURST_MULTIPLIER` fallback.
+    #[inline(always)]
     pub fn explicit_burst_deadline_us(&self) -> Option<u32> {
         if self.step_deadline_burst_us > 0 {
             Some(self.step_deadline_burst_us)
@@ -946,7 +948,7 @@ pub fn disarm() {
 /// The module whose step the guard is charging on this core, from
 /// [`arm`] to [`disarm`]: the stepped module, whatever provider frame is
 /// running inside its step. `None` outside a guarded step.
-#[inline]
+#[inline(always)]
 pub fn guarded_module() -> Option<usize> {
     let id = GUARDED_MODULE[cur_core()].load(Ordering::Acquire);
     (id != NO_MODULE).then_some(id as usize)
