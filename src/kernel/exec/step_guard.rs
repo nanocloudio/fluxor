@@ -810,8 +810,9 @@ pub(crate) fn enter<R>(f: impl FnOnce() -> R) -> Option<R> {
     }
 }
 
-/// The first module the fault machine terminated since the last take
-/// (`NO_MODULE`: none): a plain run on a process host ends with it.
+/// The first node-owned module the fault machine terminated since the last
+/// take (`NO_MODULE`: none): a plain run on a process host ends with it. A
+/// workload's module is never noted here; its owner's status reports it.
 static TERMINATED: AtomicU16 = AtomicU16::new(NO_MODULE);
 
 /// The fault policy terminated `module_idx`: a `Skip`, an exhausted

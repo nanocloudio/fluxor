@@ -2714,7 +2714,14 @@ impl Ed25519PublicJob {
             match self.phase {
                 ED_EXPAND => {
                     let mut unused = [0u8; 128];
-                    sha512_block_start(&mut self.walk.regs, &sha512_iv(), 0, seed, &[], &mut unused);
+                    sha512_block_start(
+                        &mut self.walk.regs,
+                        &sha512_iv(),
+                        0,
+                        seed,
+                        &[],
+                        &mut unused,
+                    );
                     self.phase = ED_EXPAND_ROUNDS;
                 }
                 ED_EXPAND_ROUNDS => {

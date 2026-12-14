@@ -1421,14 +1421,7 @@ mod tests {
         // activates.
         let cap = [0xCA; 16];
         let floor = 0x1234u64;
-        let body = [
-            &hb[..],
-            &2u32.to_le_bytes(),
-            &1u32.to_le_bytes(),
-            &floor.to_le_bytes(),
-            &cap,
-        ]
-        .concat();
+        let body = [&hb[..], &2u32.to_le_bytes(), &1u32.to_le_bytes(), &cap].concat();
         b.op(tc_op::ACTIVATE, &body);
         let req = b.out.auth.pop_front().expect("token check");
         assert_eq!(req[0], TCS_MSG_TOKEN_CHECK);
@@ -1441,7 +1434,11 @@ mod tests {
             b.ip.activated.is_none(),
             "nothing activates before the verdict"
         );
-        let mut v = sc_frame(TCS_MSG_TOKEN_VERDICT, &[&req[3..], &[0][..]].concat());
+        // The authority accepts, with the directory's floor for the flow.
+        let mut v = sc_frame(
+            TCS_MSG_TOKEN_VERDICT,
+            &[&req[3..], &[0][..], &floor.to_le_bytes()].concat(),
+        );
         // A verdict on the anchor's port is not the authority's.
         b.p.ctl(&v, b.now, &mut b.out);
         b.settle();
@@ -1481,7 +1478,6 @@ mod tests {
                 &hb[..],
                 &epoch.to_le_bytes(),
                 &fence.to_le_bytes(),
-                &0u64.to_le_bytes(),
                 &[0xCA; 16],
             ]
             .concat()
@@ -1501,7 +1497,10 @@ mod tests {
         // The authority refuses: its code is the reason.
         b.op(tc_op::ACTIVATE, &act(2, 1));
         let req = b.out.auth.pop_front().expect("token check");
-        let v = sc_frame(TCS_MSG_TOKEN_VERDICT, &[&req[3..], &[0x21][..]].concat());
+        let v = sc_frame(
+            TCS_MSG_TOKEN_VERDICT,
+            &[&req[3..], &[0x21][..], &0u64.to_le_bytes()].concat(),
+        );
         b.p.verdict_in(&v, b.now, &mut b.out);
         let s = b.status(tc_op::ACTIVATE);
         assert_eq!((s.status, s.reason), (tc_st::UNAUTHORIZED, 0x21));
@@ -1514,10 +1513,36 @@ mod tests {
     }
 
     #[test]
-    fn a_tls_refusal_after_ip_activated_resets_the_connection_ip_took() {
+    fn a_strict_pairing_without_a_lease_is_refused_by_name_before_either_half() {
+        let mut a = Host::new(ANCHOR_A);
+        let mut fx = [0u8; FXTC_MAX];
+        let n = fxtc_encode(&tcp_half(5000, 5000), &mut fx).expect("fxtc");
+        a.ip.live = Some(fx[..n].to_vec());
+        a.tls.live = Some(ct_tls(&tls_layout()));
+        let mut body = pair(TcRole::Primary, TcMode::CrashContinuous);
+        let at = 8 + 47;
+        body[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+        a.op(tc_op::PAIR_PREPARE, &body);
+        let s = a.status(tc_op::PAIR_PREPARE);
+        assert_eq!((s.status, s.reason), (tc_st::INVALID, tcs_why::NO_LEASE));
+        assert_eq!(
+            (a.ip.lease, a.tls.lease),
+            (None, None),
+            "neither half was asked"
+        );
+        assert!(a.p.flow(&flow()).is_none(), "the pairing never existed");
+        // A planned pairing needs no lease; a strict one with its lease pairs.
+        body[at..at + 4].copy_from_slice(&2_000u32.to_le_bytes());
+        a.op(tc_op::PAIR_PREPARE, &body);
+        assert_eq!(a.status(tc_op::PAIR_PREPARE).status, tc_st::OK);
+        assert_eq!((a.ip.lease, a.tls.lease), (Some(2_000), Some(2_000)));
+    }
+
+    #[test]
+    fn an_activate_body_carrying_a_floor_is_refused_before_the_authority_is_asked() {
         let (_a, mut b, _ha, hb) = moved_to_armed();
-        b.tls.activate_refuse = Some(sc::STATUS_NOT_READY);
-        let body = [
+        // A floor in the body: only the authority's verdict gives one.
+        let long = [
             &hb[..],
             &2u32.to_le_bytes(),
             &1u32.to_le_bytes(),
@@ -1525,9 +1550,126 @@ mod tests {
             &[0xCA; 16],
         ]
         .concat();
+        b.op(tc_op::ACTIVATE, &long);
+        let s = b.status(tc_op::ACTIVATE);
+        assert_eq!((s.status, s.reason), (tc_st::INVALID, tcs_why::BODY));
+        assert!(b.out.auth.is_empty(), "no token check");
+        assert!(b.ip.activated.is_none());
+        // The same flow still activates from the body every provider decodes.
+        let mut a = [0u8; TC_ACTIVATE_LEN];
+        TcActivate {
+            new_epoch: 2,
+            fence_gen: 1,
+            capability: [0xCA; 16],
+        }
+        .encode(&mut a);
+        b.op(tc_op::ACTIVATE, &[&hb[..], &a].concat());
+        let req = b.out.auth.pop_front().expect("token check");
+        // A verdict without the floor is not the authority's answer.
+        let floorless = sc_frame(TCS_MSG_TOKEN_VERDICT, &[&req[3..], &[0][..]].concat());
+        b.p.verdict_in(&floorless, b.now, &mut b.out);
+        b.settle();
+        assert!(b.ip.activated.is_none(), "nothing activates on it");
+        let v = sc_frame(
+            TCS_MSG_TOKEN_VERDICT,
+            &[&req[3..], &[0][..], &0u64.to_le_bytes()].concat(),
+        );
+        b.p.verdict_in(&v, b.now, &mut b.out);
+        b.settle();
+        assert_eq!(b.status(tc_op::ACTIVATE).status, tc_st::OK);
+        // An activated flow is a primary: another ACTIVATE is the wrong role.
+        b.op(tc_op::ACTIVATE, &[&hb[..], &a].concat());
+        let s = b.status(tc_op::ACTIVATE);
+        assert_eq!((s.status, s.reason), (tc_st::INVALID, tcs_why::ROLE));
+    }
+
+    #[test]
+    fn a_layer_refusal_names_the_layer_and_its_own_status() {
+        let (_a, mut b, _ha, hb) = moved_to_armed();
+        b.ip.activate_refuse = Some(sc::STATUS_CORRUPT);
+        let mut a = [0u8; TC_ACTIVATE_LEN];
+        TcActivate {
+            new_epoch: 2,
+            fence_gen: 1,
+            capability: [0xCA; 16],
+        }
+        .encode(&mut a);
+        b.op(tc_op::ACTIVATE, &[&hb[..], &a].concat());
+        let req = b.out.auth.pop_front().expect("token check");
+        let v = sc_frame(
+            TCS_MSG_TOKEN_VERDICT,
+            &[&req[3..], &[0][..], &0u64.to_le_bytes()].concat(),
+        );
+        b.p.verdict_in(&v, b.now, &mut b.out);
+        b.settle();
+        let s = b.status(tc_op::ACTIVATE);
+        assert_eq!(
+            (s.status, s.reason),
+            (tc_st::NOT_READY, tcs_why::LAYER_IP | sc::STATUS_CORRUPT),
+            "ip's CORRUPT is not tc's INVALID"
+        );
+        assert_eq!(b.p.counters.last_step, TcsStep::ActivateIp as u8);
+        // tls refusing after ip took the connection: tls is named.
+        let (_a, mut b, _ha, hb) = moved_to_armed();
+        b.tls.activate_refuse = Some(sc::STATUS_NOT_READY);
+        b.op(tc_op::ACTIVATE, &[&hb[..], &a].concat());
+        let req = b.out.auth.pop_front().expect("token check");
+        let v = sc_frame(
+            TCS_MSG_TOKEN_VERDICT,
+            &[&req[3..], &[0][..], &0u64.to_le_bytes()].concat(),
+        );
+        b.p.verdict_in(&v, b.now, &mut b.out);
+        b.settle();
+        let s = b.status(tc_op::ACTIVATE);
+        assert_eq!(
+            (s.status, s.reason),
+            (tc_st::NOT_READY, tcs_why::LAYER_TLS | sc::STATUS_NOT_READY)
+        );
+        assert_eq!(b.p.counters.last_step, TcsStep::ActivateTls as u8);
+    }
+
+    #[test]
+    fn an_exchange_whose_answer_never_comes_names_who_was_silent() {
+        let (_a, mut b, _ha, hb) = moved_to_armed();
+        let mut a = [0u8; TC_ACTIVATE_LEN];
+        TcActivate {
+            new_epoch: 2,
+            fence_gen: 1,
+            capability: [0xCA; 16],
+        }
+        .encode(&mut a);
+        b.op(tc_op::ACTIVATE, &[&hb[..], &a].concat());
+        b.out.auth.pop_front().expect("token check");
+        // The authority never answers.
+        b.p.poll(b.now + 60_000, &mut b.out);
+        let s = b.status(tc_op::ACTIVATE);
+        assert_eq!(
+            (s.status, s.reason),
+            (
+                tc_st::NOT_READY,
+                tcs_why::NO_ANSWER | tcs_why::NO_ANSWER_AUTH
+            )
+        );
+        assert_eq!(b.p.counters.last_step, TcsStep::Token as u8);
+    }
+
+    #[test]
+    fn a_tls_refusal_after_ip_activated_resets_the_connection_ip_took() {
+        let (_a, mut b, _ha, hb) = moved_to_armed();
+        b.tls.activate_refuse = Some(sc::STATUS_NOT_READY);
+        let body = [
+            &hb[..],
+            &2u32.to_le_bytes(),
+            &1u32.to_le_bytes(),
+            &[0xCA; 16],
+        ]
+        .concat();
         b.op(tc_op::ACTIVATE, &body);
         let req = b.out.auth.pop_front().expect("token check");
-        let v = sc_frame(TCS_MSG_TOKEN_VERDICT, &[&req[3..], &[0][..]].concat());
+        let v = sc_frame(
+            TCS_MSG_TOKEN_VERDICT,
+            &[&req[3..], &[0][..], &0u64.to_le_bytes()].concat(),
+        );
         b.p.verdict_in(&v, b.now, &mut b.out);
         b.settle();
         assert_eq!(b.status(tc_op::ACTIVATE).status, tc_st::NOT_READY);
@@ -1554,13 +1696,15 @@ mod tests {
             &hb[..],
             &2u32.to_le_bytes(),
             &1u32.to_le_bytes(),
-            &0u64.to_le_bytes(),
             &[0xCA; 16],
         ]
         .concat();
         b.op(tc_op::ACTIVATE, &body);
         let req = b.out.auth.pop_front().expect("token check");
-        let v = sc_frame(TCS_MSG_TOKEN_VERDICT, &[&req[3..], &[0][..]].concat());
+        let v = sc_frame(
+            TCS_MSG_TOKEN_VERDICT,
+            &[&req[3..], &[0][..], &0u64.to_le_bytes()].concat(),
+        );
         b.p.verdict_in(&v, b.now, &mut b.out);
         // ip activates, but its answer is late past the operation's deadline.
         while let Some(f) = b.out.ip.pop_front() {
@@ -1596,13 +1740,15 @@ mod tests {
             &hb[..],
             &2u32.to_le_bytes(),
             &1u32.to_le_bytes(),
-            &0u64.to_le_bytes(),
             &[0xCA; 16],
         ]
         .concat();
         b.op(tc_op::ACTIVATE, &body);
         let req = b.out.auth.pop_front().expect("token check");
-        let v = sc_frame(TCS_MSG_TOKEN_VERDICT, &[&req[3..], &[0][..]].concat());
+        let v = sc_frame(
+            TCS_MSG_TOKEN_VERDICT,
+            &[&req[3..], &[0][..], &0u64.to_le_bytes()].concat(),
+        );
         b.p.verdict_in(&v, b.now, &mut b.out);
         b.settle();
         assert_eq!(b.status(tc_op::ACTIVATE).status, tc_st::NOT_READY);
@@ -1622,14 +1768,7 @@ mod tests {
             &pair(TcRole::Standby, TcMode::PlannedOnly),
         );
         let hb = handle_of(&b.status(tc_op::PAIR_PREPARE));
-        let body = [
-            &hb[..],
-            &2u32.to_le_bytes(),
-            &1u32.to_le_bytes(),
-            &0u64.to_le_bytes(),
-            &[0; 16],
-        ]
-        .concat();
+        let body = [&hb[..], &2u32.to_le_bytes(), &1u32.to_le_bytes(), &[0; 16]].concat();
         b.op(tc_op::ACTIVATE, &body);
         let s = b.status(tc_op::ACTIVATE);
         assert_eq!(
@@ -3203,7 +3342,6 @@ mod tests {
                     &hb[..],
                     &2u32.to_le_bytes(),
                     &1u32.to_le_bytes(),
-                    &0u64.to_le_bytes(),
                     &[0xCA; 16],
                 ]
                 .concat(),

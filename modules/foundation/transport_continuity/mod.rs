@@ -109,7 +109,6 @@ struct State {
     flows: u16,
     step_count: u32,
     queue_full: u32,
-    logged_refusals: u32,
     rx: [Rx; PORTS],
     q: [Q; PORTS],
     core: TcStack,
@@ -172,6 +171,18 @@ unsafe fn flush(s: &mut State) {
                 TCS_HDR + usize::from(u16::from_le_bytes([q.buf[q.start + 1], q.buf[q.start + 2]]));
             if (sys.channel_write)(ch, q.buf.as_ptr().add(q.start), len) != len as i32 {
                 break;
+            }
+            if k == P_CTL {
+                let f = &q.buf[q.start..q.start + len];
+                if f[0] == tc_evt::STATUS {
+                    if let Some(st) = TcStatus::decode(&f[TCS_HDR..]) {
+                        if st.status != tc_st::OK {
+                            log_refusal(sys, &st, &s.core.counters);
+                            // A step names the exchange it ended only once.
+                            s.core.counters.last_step = 0;
+                        }
+                    }
+                }
             }
             q.start += len;
         }
@@ -417,40 +428,59 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         core.poll(now, &mut out);
     }
     flush(s);
-    if s.core.counters.layer_refusals != s.logged_refusals {
-        s.logged_refusals = s.core.counters.layer_refusals;
-        log_refusal(s);
-    }
     StepReturn::Continue
 }
 
-/// One line per refused operation: why, and the send side an export saw.
-unsafe fn log_refusal(s: &mut State) {
-    let c = s.core.counters;
-    let mut line = [0u8; 160];
-    let mut n = 0usize;
-    let mut put = |b: &[u8]| {
-        let k = b.len().min(line.len() - n);
-        line[n..n + k].copy_from_slice(&b[..k]);
-        n += k;
+/// One line per operation refused, as its STATUS leaves: the operation,
+/// tc's status and reason (`tcs_why`: tc's own, or the layer that refused
+/// with that layer's status), the step a failed exchange ended in, and the
+/// send side the last export refused saw.
+fn log_refusal(sys: &SyscallTable, st: &TcStatus, c: &TcsCounters) {
+    let mut l = Line {
+        b: [0u8; 192],
+        n: 0,
     };
-    put(b"[tc] refused why=0x");
-    let mut why = [0u8; 2];
-    hex::encode(&[c.last_refusal], &mut why);
-    put(&why);
-    let mut num = |label: &[u8], v: u32| {
-        put(label);
+    l.put(b"[tc] refused");
+    l.hex(b" op=0x", st.op);
+    l.hex(b" status=0x", st.status);
+    l.hex(b" why=0x", st.reason);
+    l.hex(b" step=0x", c.last_step);
+    l.num(b" una=", c.last_send[0]);
+    l.num(b" nxt=", c.last_send[1]);
+    l.num(b" retx_base=", c.last_send[2]);
+    l.num(b" retx_len=", c.last_send[3]);
+    l.num(b" anchored=", c.last_send[4]);
+    // SAFETY: the kernel's table, for the whole step.
+    unsafe { dev_log(sys, 2, l.b.as_ptr(), l.n) };
+}
+
+/// A log line being written.
+struct Line {
+    b: [u8; 192],
+    n: usize,
+}
+
+impl Line {
+    fn put(&mut self, s: &[u8]) {
+        let k = s.len().min(self.b.len() - self.n);
+        self.b[self.n..self.n + k].copy_from_slice(&s[..k]);
+        self.n += k;
+    }
+
+    fn hex(&mut self, label: &[u8], v: u8) {
+        self.put(label);
+        let mut d = [0u8; 2];
+        hex::encode(&[v], &mut d);
+        self.put(&d);
+    }
+
+    fn num(&mut self, label: &[u8], v: u32) {
+        self.put(label);
         let mut d = [0u8; 10];
         // SAFETY: ten bytes hold any u32 in decimal.
         let k = unsafe { fmt_u32_raw(d.as_mut_ptr(), v) };
-        put(&d[..k]);
-    };
-    num(b" una=", c.last_send[0]);
-    num(b" nxt=", c.last_send[1]);
-    num(b" retx_base=", c.last_send[2]);
-    num(b" retx_len=", c.last_send[3]);
-    num(b" anchored=", c.last_send[4]);
-    dev_log(&*s.syscalls, 2, line.as_ptr(), n);
+        self.put(&d[..k]);
+    }
 }
 
 fluxor_rt::wasm_entry!();

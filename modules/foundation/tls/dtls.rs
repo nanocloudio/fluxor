@@ -455,7 +455,13 @@ unsafe fn dgram_seal_drive(s: &mut TlsState, idx: usize) {
     }
     let suite = sess.driver.suite;
     let key_len = suite.key_len();
-    end_dtls_seal(suite, &sess.dgram.sn_write[..key_len], data_len, &tag, &mut sess.tx_stall);
+    end_dtls_seal(
+        suite,
+        &sess.dgram.sn_write[..key_len],
+        data_len,
+        &tag,
+        &mut sess.tx_stall,
+    );
     let total = sess.aead_total as usize;
     let mut rec = [0u8; WIRE_RECORD_MAX];
     rec[..total].copy_from_slice(&sess.tx_stall[..total]);
@@ -675,10 +681,7 @@ unsafe fn dgram_emit_flight(s: &mut TlsState, idx: usize, resend: bool) {
     }
     let mut waits = false;
     let mut i = 0;
-    while i < s.sessions[idx].dgram.flight_len as usize
-        && records < DTLS_TX_RECORDS_MAX
-        && !waits
-    {
+    while i < s.sessions[idx].dgram.flight_len as usize && records < DTLS_TX_RECORDS_MAX && !waits {
         let m = s.sessions[idx].dgram.flight[i];
         if m.sent {
             i += 1;
@@ -701,8 +704,7 @@ unsafe fn dgram_emit_flight(s: &mut TlsState, idx: usize, resend: bool) {
             let frag_len = (body_len - frag_off).min(frag_max).min(fits);
             if frag_len == 0
                 || (m.epoch != 0
-                    && record_unit(s, DTLS_HS_HEADER_LEN + frag_len + 1 + 64)
-                        != RecordUnit::Run)
+                    && record_unit(s, DTLS_HS_HEADER_LEN + frag_len + 1 + 64) != RecordUnit::Run)
             {
                 waits = true;
                 break;

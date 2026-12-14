@@ -26,7 +26,9 @@ pub const TC_HANDLE_LEN: usize = 8;
 pub mod tc_op {
     /// `[null handle 8][TcPair]` → STATUS carries the handle it issues.
     /// A primary pairs a connection it holds; a standby reserves an empty,
-    /// non-emitting shadow.
+    /// non-emitting shadow. A crash-continuous TCP/TLS pairing must carry
+    /// a non-zero `lease_ms` (the standby's lease); one without is refused
+    /// `INVALID` before either layer is touched.
     pub const PAIR_PREPARE: u8 = 1;
     /// Primary: `[handle][checkpoint_id u64]` → CHUNK… then STATUS.
     pub const CHECKPOINT_BEGIN: u8 = 2;
@@ -50,13 +52,14 @@ pub mod tc_op {
     /// Standby: `[handle]` → imported state and route identity ready,
     /// transmission still disabled.
     pub const EMISSION_ARM: u8 = 11;
-    /// Standby: `[handle][new_epoch u32][fence_gen u32][floor u64]
-    /// [capability 16]`: the provider rebuilds the per-flow emission token
-    /// (`TcFlowToken`, naming its own anchor) and enables emission only if
-    /// the verifier it was handed accepts it. `floor` is the directory's
-    /// committed floor for the flow's send counter — the end of every block
-    /// it ever granted — which a QUIC layer resumes its packet numbers from
-    /// (`session_ctrl` ACTIVATE); zero for a TCP/TLS flow.
+    /// Standby: `[handle][new_epoch u32][fence_gen u32][capability 16]`:
+    /// the provider rebuilds the per-flow emission token (`TcFlowToken`,
+    /// naming its own anchor) and enables emission only if the authority it
+    /// asks accepts it. The acceptance carries the directory's committed
+    /// floor for the flow's send counter — the end of every block it ever
+    /// granted — which a QUIC layer resumes its packet numbers from
+    /// (`session_ctrl` ACTIVATE); zero for a TCP/TLS flow. The floor comes
+    /// from that authority only, never from the anchor.
     pub const ACTIVATE: u8 = 12;
     /// `[handle]`: destroy transport keys and replicated buffers.
     pub const RETIRE: u8 = 13;

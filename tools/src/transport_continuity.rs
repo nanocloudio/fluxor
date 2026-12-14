@@ -200,10 +200,10 @@ mod tests {
     }
 
     impl TcTokenVerifier for Authority {
-        fn verify(&self, t: &[u8; TC_FLOW_TOKEN_LEN]) -> Result<(), u8> {
+        fn verify(&self, t: &[u8; TC_FLOW_TOKEN_LEN]) -> Result<u64, u8> {
             self.asked.borrow_mut().push(*t);
             if Some(*t) == self.good {
-                Ok(())
+                Ok(0)
             } else {
                 Err(0x03)
             }
@@ -359,10 +359,29 @@ mod tests {
             transport: TcTransport::TcpTls,
             mirror_generation: 1,
             service_id: [0x5E; 16],
-            lease_ms: 0,
+            lease_ms: 2_000,
         }
         .encode(&mut b);
         b
+    }
+
+    #[test]
+    fn a_crash_continuous_pairing_without_a_lease_is_refused() {
+        for role in [TcRole::Primary, TcRole::Standby] {
+            let mut h = Host::new(ANCHOR_A, 1);
+            let mut b = pair_body(role, TcMode::CrashContinuous);
+            b[47..51].copy_from_slice(&0u32.to_le_bytes());
+            let ev = h.ctl(
+                &with_handle(tc_op::PAIR_PREPARE, TcHandle::default(), &b),
+                0,
+            );
+            let s = status(&ev, tc_op::PAIR_PREPARE);
+            assert_eq!((s.status, s.reason), (tc_st::INVALID, TC_PAIR_NO_LEASE));
+            // A planned pairing needs none.
+            let mut b = pair_body(role, TcMode::PlannedOnly);
+            b[47..51].copy_from_slice(&0u32.to_le_bytes());
+            assert!(!TcPair::decode(&b).unwrap().lacks_lease());
+        }
     }
 
     /// A paired primary (host A) and a standby (host B) holding A's
@@ -908,8 +927,66 @@ mod tests {
 
     // ── import, arm, activate ─────────────────────────────────────────────
 
+    /// The ACTIVATE body as an anchor sends it.
     fn activate_body(epoch: u32, fence: u32, cap: [u8; 16]) -> Vec<u8> {
-        [&epoch.to_le_bytes()[..], &fence.to_le_bytes(), &cap].concat()
+        let mut b = [0u8; TC_ACTIVATE_LEN];
+        TcActivate {
+            new_epoch: epoch,
+            fence_gen: fence,
+            capability: cap,
+        }
+        .encode(&mut b);
+        b.to_vec()
+    }
+
+    #[test]
+    fn the_activate_body_and_the_token_verdict_are_one_layout_each() {
+        let a = TcActivate {
+            new_epoch: 0x1122_3344,
+            fence_gen: 0x5566_7788,
+            capability: [0x5A; 16],
+        };
+        let mut b = [0u8; TC_ACTIVATE_LEN];
+        a.encode(&mut b);
+        assert_eq!(&b[0..4], &0x1122_3344u32.to_le_bytes());
+        assert_eq!(&b[4..8], &0x5566_7788u32.to_le_bytes());
+        assert_eq!(&b[8..24], &[0x5A; 16]);
+        assert_eq!(TcActivate::decode(&b), Some(a));
+        assert_eq!(TcActivate::decode(&b[..23]), None);
+        assert_eq!(TcActivate::decode(&[b.as_slice(), &[0; 8]].concat()), None);
+
+        let v = TcTokenVerdict {
+            token: [0x7E; TC_FLOW_TOKEN_LEN],
+            verdict: 0,
+            floor: 0x99AA_BBCC_DDEE_FF00,
+        };
+        let mut w = [0u8; TC_TOKEN_VERDICT_LEN];
+        v.encode(&mut w);
+        assert_eq!(&w[..48], &[0x7E; 48]);
+        assert_eq!(w[48], 0);
+        assert_eq!(&w[49..57], &0x99AA_BBCC_DDEE_FF00u64.to_le_bytes());
+        assert_eq!(TcTokenVerdict::decode(&w), Some(v));
+        // The floorless verdict, `[token][verdict]`, is not one.
+        assert_eq!(TcTokenVerdict::decode(&w[..49]), None);
+    }
+
+    #[test]
+    fn a_standby_answers_an_activate_body_carrying_a_floor_invalid() {
+        let mut p = pair(TcMode::CrashContinuous);
+        let ev = p.b.ctl(&with_handle(tc_op::EMISSION_ARM, p.hb, &[]), 0);
+        assert_eq!(status(&ev, tc_op::EMISSION_ARM).status, tc_st::OK);
+        // The floor comes from the authority's verdict, never the body.
+        let long = [
+            &2u32.to_le_bytes()[..],
+            &9u32.to_le_bytes(),
+            &0u64.to_le_bytes(),
+            &[0x77; 16],
+        ]
+        .concat();
+        let ev = p.b.ctl(&with_handle(tc_op::ACTIVATE, p.hb, &long), 50);
+        assert_eq!(status(&ev, tc_op::ACTIVATE).status, tc_st::INVALID);
+        assert!(p.b.auth.asked.borrow().is_empty());
+        assert!(!p.b.p.flow(&FLOW).unwrap().emitting);
     }
 
     #[test]

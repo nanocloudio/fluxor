@@ -506,7 +506,13 @@ pub fn begin_dtls_seal(
 }
 
 /// The end of a seal `begin_dtls_seal` began: its tag and mask in place.
-pub fn end_dtls_seal(suite: CipherSuite, sn_key: &[u8], data_len: usize, tag: &[u8; 16], buf: &mut [u8]) {
+pub fn end_dtls_seal(
+    suite: CipherSuite,
+    sn_key: &[u8],
+    data_len: usize,
+    tag: &[u8; 16],
+    buf: &mut [u8],
+) {
     finish_dtls_record(suite, sn_key, data_len, tag, buf);
 }
 

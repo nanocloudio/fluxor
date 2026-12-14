@@ -114,8 +114,8 @@ impl Profile {
     /// for a core now clocked at `sys_hz_now` (0: unknown): its share of
     /// [`instructions_in_us`](Self::instructions_in_us).
     pub const fn call_instructions(&self, deadline_us: u32, sys_hz_now: u32) -> u32 {
-        let n = ((deadline_us as u64 * self.per_us_q8(sys_hz_now) as u64) >> 8)
-            / PROVIDER_SHARE as u64;
+        let n =
+            ((deadline_us as u64 * self.per_us_q8(sys_hz_now) as u64) >> 8) / PROVIDER_SHARE as u64;
         if n > u32::MAX as u64 {
             u32::MAX
         } else {

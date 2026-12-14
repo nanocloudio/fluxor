@@ -294,6 +294,16 @@ pub(crate) fn fault(
     fault_now(sched, modules, module_idx, kind, active_count, site);
 }
 
+/// A terminated module the run itself may hinge on: only the node's own. A
+/// workload's module ends with its workload's status saying so (owner
+/// facts, the workload contract's WAIT); the node and its other workloads
+/// run on.
+fn note_run_termination(module_idx: usize) {
+    if module_owner(module_idx).is_node() {
+        step_guard::note_terminated(module_idx);
+    }
+}
+
 /// Take a fault on `module_idx`: record it (counters, `MON_FAULT`, the fault
 /// ring), then apply its policy. `Tolerate` records a timeout and nothing
 /// more: a step stalled behind a device flush is late work, not a runaway. A
@@ -375,7 +385,7 @@ fn fault_now(
             FaultKind::Error(_) => site.suffix(),
         };
         finalize_module(module_idx, Some(kind.rc()), name, suffix);
-        step_guard::note_terminated(module_idx);
+        note_run_termination(module_idx);
         *active_count -= 1;
     }
     apply_quarantine(sched, modules, module_idx, active_count);
@@ -452,7 +462,7 @@ fn advance_now(
                     modules[module_idx].type_name(),
                     " (terminated)",
                 );
-                step_guard::note_terminated(module_idx);
+                note_run_termination(module_idx);
                 *active_count -= 1;
             }
             true
@@ -593,7 +603,7 @@ pub(crate) fn apply_quarantine(
         if idx < module_slots() && !sched.finished[idx] {
             sched.fault_info[idx].state = FaultState::Terminated;
             finalize_module(idx, Some(-111), modules[idx].type_name(), " (quarantined)");
-            step_guard::note_terminated(idx);
+            note_run_termination(idx);
             *active_count -= 1;
         }
     }

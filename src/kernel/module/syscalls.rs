@@ -247,7 +247,11 @@ unsafe extern "C" fn syscall_provider_query(
     let Some(word) = crate::kernel::module::op_table::word(key) else {
         return answer::UNKNOWN_OP;
     };
-    if let Some(rc) = refuse_held(caller.grants, key, crate::abi::registry::op_word::grant(word)) {
+    if let Some(rc) = refuse_held(
+        caller.grants,
+        key,
+        crate::abi::registry::op_word::grant(word),
+    ) {
         return rc;
     }
     if let Some(rc) = check_handle_grant_held(caller.grants, handle) {

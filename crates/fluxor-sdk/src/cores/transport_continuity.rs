@@ -511,10 +511,12 @@ pub trait TcRecords {
 
 /// The authority's check of a per-flow emission token (`TcFlowToken`, its
 /// 48-byte wire layout): `Ok` only for the token the committed takeover
-/// minted for this flow, epoch, anchor and fence generation; otherwise the
-/// authority's refusal code, which ACTIVATE reports as STATUS `reason`.
+/// minted for this flow, epoch, anchor and fence generation, carrying the
+/// directory's committed send-counter floor (`TcTokenVerdict::floor`);
+/// otherwise the authority's refusal code, which ACTIVATE reports as
+/// STATUS `reason`.
 pub trait TcTokenVerifier {
-    fn verify(&self, token: &[u8; TC_FLOW_TOKEN_LEN]) -> Result<(), u8>;
+    fn verify(&self, token: &[u8; TC_FLOW_TOKEN_LEN]) -> Result<u64, u8>;
 }
 
 /// ACTIVATE refusals the provider makes before asking the verifier
@@ -1305,11 +1307,12 @@ impl<const F: usize, const T: usize> TcProvider<F, T> {
                 tc_status(ev, op, tc_st::OK, 0, h, 0, flow);
             }
             tc_op::ACTIVATE => {
-                let (Some(new_epoch), Some(fence_gen), Some(cap)) = (
-                    tc_u32(body, 0),
-                    tc_u32(body, 4),
-                    body.get(8..24).and_then(|b| <[u8; 16]>::try_from(b).ok()),
-                ) else {
+                let Some(TcActivate {
+                    new_epoch,
+                    fence_gen,
+                    capability: cap,
+                }) = TcActivate::decode(body)
+                else {
                     return tc_status(ev, op, tc_st::INVALID, 0, h, 0, flow);
                 };
                 // Fail closed, cheapest first; then the authority's check
@@ -1330,6 +1333,8 @@ impl<const F: usize, const T: usize> TcProvider<F, T> {
                         capability: cap,
                     }
                     .encode(&mut t);
+                    // The floor the verdict carries is a granted counter's;
+                    // a TCP flow has none.
                     verifier.verify(&t).err()
                 };
                 if let Some(why) = refusal {
@@ -1396,6 +1401,10 @@ impl<const F: usize, const T: usize> TcProvider<F, T> {
         let flow = pair.flow_id;
         if pair.transport != TcTransport::TcpTls {
             return tc_status(ev, op, tc_st::UNSUPPORTED, 0, TcHandle::default(), 0, flow);
+        }
+        if pair.lacks_lease() {
+            let null = TcHandle::default();
+            return tc_status(ev, op, tc_st::INVALID, TC_PAIR_NO_LEASE, null, 0, flow);
         }
         let i = match pair.role {
             TcRole::Primary => {

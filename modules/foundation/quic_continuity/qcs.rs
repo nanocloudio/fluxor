@@ -53,7 +53,8 @@ pub const QCS_LAYER_MS: u64 = 2000;
 /// Deltas `quic` holds unanswered at a standby.
 const QCS_INFLIGHT: usize = 32;
 
-/// The authority's token check (as `transport_continuity`'s).
+/// The authority's token check (as `transport_continuity`'s): `[token
+/// 48]`, answered `TcTokenVerdict` (`[token 48][verdict u8][floor u64]`).
 pub const QCS_MSG_TOKEN_CHECK: u8 = 0xC2;
 pub const QCS_MSG_TOKEN_VERDICT: u8 = 0xC3;
 /// The authority's custody check: `[flow 16][epoch u32][challenge 32]
@@ -135,8 +136,8 @@ pub struct QcsFlow {
     pub armed: bool,
     pub new_epoch: u32,
     pub fence_gen: u32,
-    /// The directory's committed floor for the flow's packet numbers,
-    /// handed down with ACTIVATE and forwarded to `quic`.
+    /// The directory's committed floor for the flow's packet numbers, as
+    /// the authority's token verdict gave it, forwarded to `quic`.
     pub floor: u64,
     pub token: [u8; TC_FLOW_TOKEN_LEN],
     pub custody_challenge: [u8; 32],
@@ -592,12 +593,15 @@ impl QcStack {
                     self.layer_cut_import(i, out);
                 }
             }
-            tc_op::ACTIVATE if body.len() == 4 + 4 + 8 + 16 => {
-                let (ne, fg, floor) = (
-                    le::read_u32(body, 0),
-                    le::read_u32(body, 4),
-                    le::read_u64(body, 8),
-                );
+            tc_op::ACTIVATE => {
+                let Some(TcActivate {
+                    new_epoch: ne,
+                    fence_gen: fg,
+                    capability: cap,
+                }) = TcActivate::decode(body)
+                else {
+                    return qcs_status(out, op, tc_st::INVALID, 0, h, 0, flow);
+                };
                 let c = &self.flows[i];
                 let why = if !c.armed {
                     Some(tc_act::NOT_ARMED)
@@ -612,8 +616,6 @@ impl QcStack {
                     self.counters.rejected += 1;
                     return qcs_status(out, op, tc_st::UNAUTHORIZED, why, h, 0, flow);
                 }
-                let mut cap = [0u8; 16];
-                cap.copy_from_slice(&body[16..32]);
                 let mut t = [0u8; TC_FLOW_TOKEN_LEN];
                 TcFlowToken {
                     flow_id: flow,
@@ -627,7 +629,7 @@ impl QcStack {
                 let c = &mut self.flows[i];
                 c.new_epoch = ne;
                 c.fence_gen = fg;
-                c.floor = floor;
+                c.floor = 0;
                 c.token = t;
                 if !qcs_frame(out, QcsPort::Auth, QCS_MSG_TOKEN_CHECK, &[&t]) {
                     self.done(i, tc_st::UNAUTHORIZED, 0, 0, out);
@@ -925,16 +927,21 @@ impl QcStack {
             };
             return self.ctl(&f[..n], now, out);
         }
-        if frame.len() != TC_FRAME_HDR + TC_FLOW_TOKEN_LEN + 1 || frame[0] != QCS_MSG_TOKEN_VERDICT
-        {
+        if frame.first() != Some(&QCS_MSG_TOKEN_VERDICT) {
             return;
         }
-        let token = &frame[TC_FRAME_HDR..TC_FRAME_HDR + TC_FLOW_TOKEN_LEN];
-        let verdict = frame[TC_FRAME_HDR + TC_FLOW_TOKEN_LEN];
+        let Some(TcTokenVerdict {
+            token,
+            verdict,
+            floor,
+        }) = frame.get(TC_FRAME_HDR..).and_then(TcTokenVerdict::decode)
+        else {
+            return;
+        };
         let Some(i) = self
             .flows
             .iter()
-            .position(|c| c.live && c.step == QcsStep::Token && c.token[..] == *token)
+            .position(|c| c.live && c.step == QcsStep::Token && c.token == token)
         else {
             return;
         };
@@ -943,10 +950,12 @@ impl QcStack {
             return self.done(i, tc_st::UNAUTHORIZED, verdict, 0, out);
         }
         self.begin(i, tc_op::ACTIVATE, QcsStep::Activate, now);
+        // The directory's floor, from the authority that verified the
+        // token, goes down with the fence: `quic` resumes its packet numbers
+        // above it, never from the shadow's own view alone.
+        self.flows[i].floor = floor;
         let c = &self.flows[i];
-        let (flow, ne, fg, floor) = (c.flow, c.new_epoch, c.fence_gen, c.floor);
-        // The directory's floor goes down with the fence: `quic` resumes
-        // its packet numbers from it, never from the shadow's own view.
+        let (flow, ne, fg) = (c.flow, c.new_epoch, c.fence_gen);
         let _ = qcs_layer(
             out,
             sc::CMD_SC_ACTIVATE,

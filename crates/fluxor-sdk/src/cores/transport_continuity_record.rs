@@ -2833,9 +2833,9 @@ pub fn tc_frame_hdr(b: &[u8]) -> Option<(u8, usize)> {
     Some((b[0], usize::from(u16::from_le_bytes([b[1], b[2]]))))
 }
 
-/// The PAIR_PREPARE body after the null handle, fixed 47 bytes:
+/// The PAIR_PREPARE body after the null handle, fixed 51 bytes:
 /// `flow_id[16] flow_epoch u32 role u8 mode u8 transport u8
-///  mirror_generation u64 service_id[16]`.
+///  mirror_generation u64 service_id[16] lease_ms u32`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TcPair {
     pub flow_id: [u8; 16],
@@ -2853,6 +2853,10 @@ pub struct TcPair {
 }
 
 pub const TC_PAIR_LEN: usize = 16 + 4 + 3 + 8 + 16 + 4;
+
+/// STATUS `reason` (with `tc_st::INVALID`) refusing a PAIR_PREPARE that
+/// `TcPair::lacks_lease`.
+pub const TC_PAIR_NO_LEASE: u8 = 0x14;
 
 // ── QUIC (`TcTransport::Quic`) ───────────────────────────────────────────
 //
@@ -3094,6 +3098,16 @@ impl TcPair {
         out[47..51].copy_from_slice(&self.lease_ms.to_le_bytes());
     }
 
+    /// A crash-continuous TCP/TLS pairing without a lease, which every
+    /// provider refuses (`TC_PAIR_NO_LEASE`): its standby could never be
+    /// activated after a crash, and its primary's `tls` holds a strict
+    /// session's records against the lease.
+    pub fn lacks_lease(&self) -> bool {
+        self.mode == TcMode::CrashContinuous
+            && self.transport == TcTransport::TcpTls
+            && self.lease_ms == 0
+    }
+
     pub fn decode(b: &[u8]) -> Option<Self> {
         if b.len() != TC_PAIR_LEN {
             return None;
@@ -3230,5 +3244,81 @@ impl TcFlowToken {
         out[20..28].copy_from_slice(&self.anchor);
         out[28..32].copy_from_slice(&self.fence_gen.to_le_bytes());
         out[32..48].copy_from_slice(&self.capability);
+    }
+}
+
+/// ACTIVATE's body after the handle (`tc_op::ACTIVATE`), the one codec
+/// every provider decodes it with: the epoch the authority committed, the
+/// fence generation it named and the 16-byte capability of the flow's
+/// emission token. The send-counter floor is not here: only the authority
+/// that verifies the token gives it ([`TcTokenVerdict`]).
+///
+/// Wire layout, 24 bytes: `new_epoch u32 fence_gen u32 capability[16]`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TcActivate {
+    pub new_epoch: u32,
+    pub fence_gen: u32,
+    pub capability: [u8; 16],
+}
+
+pub const TC_ACTIVATE_LEN: usize = 24;
+
+impl TcActivate {
+    pub fn encode(&self, out: &mut [u8; TC_ACTIVATE_LEN]) {
+        out[0..4].copy_from_slice(&self.new_epoch.to_le_bytes());
+        out[4..8].copy_from_slice(&self.fence_gen.to_le_bytes());
+        out[8..24].copy_from_slice(&self.capability);
+    }
+
+    /// The body decoded; `None` unless it is exactly `TC_ACTIVATE_LEN`
+    /// bytes.
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        let b: &[u8; TC_ACTIVATE_LEN] = body.try_into().ok()?;
+        let mut cap = [0u8; 16];
+        cap.copy_from_slice(&b[8..24]);
+        Some(Self {
+            new_epoch: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            fence_gen: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            capability: cap,
+        })
+    }
+}
+
+/// The authority's answer to an ACTIVATE token check, the one codec every
+/// provider decodes it with: the token it was asked about, its verdict (0
+/// accepts; anything else is its refusal code) and, with an acceptance, the
+/// directory's committed floor for the flow's send counter — the end of
+/// every block it ever granted, which a QUIC layer resumes its packet
+/// numbers from; zero for a TCP/TLS flow. The floor reaches a provider
+/// from the authority that committed the takeover and from nowhere else.
+///
+/// Wire layout, 57 bytes: `token[48] verdict u8 floor u64`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TcTokenVerdict {
+    pub token: [u8; TC_FLOW_TOKEN_LEN],
+    pub verdict: u8,
+    pub floor: u64,
+}
+
+pub const TC_TOKEN_VERDICT_LEN: usize = TC_FLOW_TOKEN_LEN + 1 + 8;
+
+impl TcTokenVerdict {
+    pub fn encode(&self, out: &mut [u8; TC_TOKEN_VERDICT_LEN]) {
+        out[0..48].copy_from_slice(&self.token);
+        out[48] = self.verdict;
+        out[49..57].copy_from_slice(&self.floor.to_le_bytes());
+    }
+
+    /// The verdict decoded; `None` unless it is exactly
+    /// `TC_TOKEN_VERDICT_LEN` bytes.
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        let b: &[u8; TC_TOKEN_VERDICT_LEN] = b.try_into().ok()?;
+        let mut token = [0u8; TC_FLOW_TOKEN_LEN];
+        token.copy_from_slice(&b[0..48]);
+        Some(Self {
+            token,
+            verdict: b[48],
+            floor: u64::from_le_bytes([b[49], b[50], b[51], b[52], b[53], b[54], b[55], b[56]]),
+        })
     }
 }

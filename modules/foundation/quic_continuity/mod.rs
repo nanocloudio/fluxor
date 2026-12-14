@@ -7,7 +7,8 @@
 //! - 0 `tc_ctl` / `tc_evt` — the anchor's operations and the events.
 //! - 1 `quic_cont` / `quic_ctl` — from `quic.cont_out`, to `quic.cont_in`.
 //! - 2 `auth_rsp` / `auth_req` — ACTIVATE's token check (`0xC2` the 48-byte
-//!   per-flow token, `0xC3` the verdict). Unwired, nothing activates.
+//!   per-flow token, `0xC3` the verdict with the directory's packet-number
+//!   floor, `TcTokenVerdict`). Unwired, nothing activates.
 //!
 //! Params: `anchor_id` (16 hex digits); `flows` (u16, default 2): the flows
 //! this instance moves at once. Their table is taken from the module's heap

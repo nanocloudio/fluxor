@@ -233,7 +233,15 @@ impl Files {
                 best = Some((i, rc.len()));
             }
         }
-        let (i, n) = best.ok_or(answer::DENIED)?;
+        let Some((i, n)) = best else {
+            // Named, so a workload's volume lent from outside the node's
+            // volume roots is told apart from a permission refusal.
+            log::warn!(
+                "[volume] {} is beneath no volume root: refused",
+                String::from_utf8_lossy(path)
+            );
+            return Err(answer::DENIED);
+        };
         Ok((i, comps[n..].to_vec()))
     }
 

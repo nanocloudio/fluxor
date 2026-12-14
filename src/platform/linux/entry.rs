@@ -509,11 +509,12 @@ pub fn main() {
         let pass = scheduler::pass::tick_all();
         let (result, sleep_us) = (pass.result, pass.deadline_us);
 
-        // A module its fault policy terminated (a `Skip`, an exhausted
-        // `Restart`, a quarantine) ends a plain run: the run cannot finish
-        // without it, and its status says so, naming the module. A node
-        // agent's runtime keeps its other workloads running and reports the
-        // termination through its owner facts.
+        // A node-owned module its fault policy terminated (a `Skip`, an
+        // exhausted `Restart`, a quarantine) ends a plain run: the run cannot
+        // finish without it, and its status says so, naming the module. A
+        // workload's module is never latched (`step_guard::take_terminated`):
+        // its workload reports the termination through its owner facts, and
+        // the node and its other workloads run on.
         if let Some(idx) = step_guard::take_terminated() {
             if plan_path.is_none() {
                 let name = scheduler::module_type_name(idx);

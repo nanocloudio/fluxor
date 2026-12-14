@@ -397,9 +397,7 @@ fn sign_job(
         Err(e) => return e,
     };
     let input = &buf[..input_len];
-    let started = job_for(s, idx, handle, request, |s, idx| {
-        start_sign(s, idx, input)
-    });
+    let started = job_for(s, idx, handle, request, |s, idx| start_sign(s, idx, input));
     match started {
         Ok(Some(j)) => advance_job(s, j, idx, meter, input_len, buf, sig_len),
         Ok(None) => RETRY,

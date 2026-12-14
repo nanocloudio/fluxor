@@ -208,10 +208,29 @@
 /// `CAPACITY`.
 pub type TcsFlows = HeapTable<TcsFlow>;
 
-/// STATUS `reason` when an export or import is refused here (`UNSUPPORTED`
-/// / `INVALID`): which half and why; a per-layer refusal carries the
-/// module's own `STATUS_*` instead.
+/// STATUS `reason` when an operation is refused here: tc's own reason, or
+/// the layer that refused and that layer's `session_ctrl` `STATUS_*` in the
+/// low nibble (`LAYER_IP`, `LAYER_TLS`), or the party that never answered
+/// (`NO_ANSWER`) — never a layer's bare status, which would read as one of
+/// tc's.
 pub mod tcs_why {
+    /// `ip` refused (low nibble: its `STATUS_*`; `STATUS_OK` when its
+    /// answer was not one the step can use).
+    pub const LAYER_IP: u8 = 0xA0;
+    /// `tls` refused (low nibble as `LAYER_IP`).
+    pub const LAYER_TLS: u8 = 0xB0;
+    /// The step's answer never came (low nibble: `NO_ANSWER_IP`,
+    /// `NO_ANSWER_TLS`, `NO_ANSWER_AUTH`).
+    pub const NO_ANSWER: u8 = 0xC0;
+    pub const NO_ANSWER_IP: u8 = 1;
+    pub const NO_ANSWER_TLS: u8 = 2;
+    pub const NO_ANSWER_AUTH: u8 = 3;
+    /// A crash-continuous pairing without a lease (`TcPair::lacks_lease`).
+    pub const NO_LEASE: u8 = super::TC_PAIR_NO_LEASE;
+    /// The operation's body does not parse.
+    pub const BODY: u8 = 0x15;
+    /// The operation is not one the flow's role takes.
+    pub const ROLE: u8 = 0x16;
     /// A checkpoint frame from a module that does not assemble.
     pub const LAYER_FRAME: u8 = 0x50;
     /// The FXTC record does not parse (low bits: `CkptError`).
@@ -355,7 +374,9 @@ pub const TCS_CT_TLS_LABEL: [u8; 28] = *b"fluxor.tls.continuity.ct_tls";
 pub const TCS_MSG_WRAPPED: u8 = 0xC1;
 /// `[token 48]`: is this the per-flow emission token the authority minted?
 pub const TCS_MSG_TOKEN_CHECK: u8 = 0xC2;
-/// `[token 48][verdict u8]`: 0 accepts; anything else is the authority's
+/// `TcTokenVerdict` (`[token 48][verdict u8][floor u64]`): 0 accepts, with
+/// the directory's committed floor for the flow's send counter, which goes
+/// down to each half with ACTIVATE; anything else is the authority's
 /// refusal code, reported as STATUS `UNAUTHORIZED` with it as `reason`.
 pub const TCS_MSG_TOKEN_VERDICT: u8 = 0xC3;
 
@@ -1688,8 +1709,8 @@ pub struct TcsFlow {
     /// carries it, and the directory refuses ACTIVATE once it lapses
     /// without renewal.
     pub lease_ms: u32,
-    /// The directory's committed floor for the flow's send counter, handed
-    /// down with ACTIVATE and forwarded to each half.
+    /// The directory's committed floor for the flow's send counter, as the
+    /// authority's token verdict gave it, forwarded to each half.
     pub floor: u64,
     /// ABORTs sent to each half (`ip`, `tls`) outside an operation, whose
     /// `CONTINUITY{ABORTED}` answers are still to come: those are not a
@@ -2034,6 +2055,8 @@ pub struct TcsCounters {
     /// did, whose connection was reset.
     pub unwound: u32,
     pub last_refusal: u8,
+    /// The step (`TcsStep`) the last operation ended in failing.
+    pub last_step: u8,
     /// The send side of the last export refused: SND.UNA, SND.NXT, the
     /// retransmit window's base, length and anchoring.
     pub last_send: [u32; 5],
@@ -2220,6 +2243,18 @@ fn tcs_abort<O: TcsOut>(out: &mut O, port: TcsPort, flow: &[u8; 16], epoch: u32)
 /// The per-layer profile a pairing asks its halves for: strict for a
 /// crash-continuous primary, whose halves hold each transition for the
 /// horizon; planned otherwise (a standby's halves only ever import).
+/// Which party a step waits on (`tcs_why::NO_ANSWER`'s low nibble).
+fn tcs_awaited(step: TcsStep) -> u8 {
+    use TcsStep::*;
+    match step {
+        Token | CustodyAuth => tcs_why::NO_ANSWER_AUTH,
+        PrepTls | QuiesceTls | StatusTls | ExportTls | RetireTls | AbortTls | ShadowTls
+        | ImportTls | CutTls | ArmTls | ActivateTls | CustodyAttest | CustodyWrap
+        | CustodyUnwrap => tcs_why::NO_ANSWER_TLS,
+        _ => tcs_why::NO_ANSWER_IP,
+    }
+}
+
 fn tcs_profile(role: TcRole, mode: TcMode) -> u8 {
     if role == TcRole::Primary && mode == TcMode::CrashContinuous {
         sc::PROFILE_CRASH_CONTINUOUS
@@ -2284,6 +2319,7 @@ impl TcStack {
                 activations: 0,
                 unwound: 0,
                 last_refusal: 0,
+                last_step: 0,
                 last_send: [0; 5],
                 deltas_out: 0,
                 mirrors_lost: 0,
@@ -2430,15 +2466,21 @@ impl TcStack {
         if frame.first() == Some(&TCS_MSG_CUSTODY_VERDICT) {
             return self.custody_verdict(frame, now_ms, out);
         }
-        if frame.len() != TCS_HDR + TC_FLOW_TOKEN_LEN + 1 || frame[0] != TCS_MSG_TOKEN_VERDICT {
+        if frame.first() != Some(&TCS_MSG_TOKEN_VERDICT) {
             return;
         }
-        let token = &frame[TCS_HDR..TCS_HDR + TC_FLOW_TOKEN_LEN];
-        let verdict = frame[TCS_HDR + TC_FLOW_TOKEN_LEN];
+        let Some(TcTokenVerdict {
+            token,
+            verdict,
+            floor,
+        }) = frame.get(TCS_HDR..).and_then(TcTokenVerdict::decode)
+        else {
+            return;
+        };
         let Some(i) = self
             .flows
             .iter()
-            .position(|c| c.live && c.step == TcsStep::Token && c.token[..] == *token)
+            .position(|c| c.live && c.step == TcsStep::Token && c.token == token)
         else {
             return;
         };
@@ -2461,7 +2503,9 @@ impl TcStack {
         }
         let c = &mut self.flows[i];
         let flow = c.flow_id();
-        let (ne, fg, floor) = (c.new_epoch, c.fence_gen, c.floor);
+        // The floor is the authority's, carried with its acceptance.
+        c.floor = floor;
+        let (ne, fg) = (c.new_epoch, c.fence_gen);
         c.step = TcsStep::ActivateIp;
         c.deadline = now_ms + TCS_JOB_MS;
         if !tcs_layer(
@@ -2473,6 +2517,7 @@ impl TcStack {
             &[&fg.to_le_bytes(), &floor.to_le_bytes()],
         ) {
             // Never sent: nothing below changed.
+            self.counters.last_step = TcsStep::ActivateIp as u8;
             self.flows[i].step = TcsStep::Idle;
             self.fail(i, tc_st::NOT_READY, 0, now_ms, out);
         }
@@ -2675,7 +2720,8 @@ impl TcStack {
             let c = &self.flows[i];
             if c.live && c.step != TcsStep::Idle && now_ms >= c.deadline {
                 self.counters.timeouts += 1;
-                self.fail(i, tc_st::NOT_READY, 0, now_ms, out);
+                let why = tcs_why::NO_ANSWER | tcs_awaited(c.step);
+                self.fail(i, tc_st::NOT_READY, why, now_ms, out);
             }
             let c = &self.flows[i];
             if c.live && c.mirroring && (c.ip.covered > c.ip.acked || c.tls.covered > c.tls.acked) {
@@ -2981,12 +3027,12 @@ impl TcStack {
                 // DELTA_ACK: no delta stream over the modules
                 // (see the head of this file); anything else is the wrong
                 // role for the operation.
-                let st = if op == tc_op::DELTA_ACK {
-                    tc_st::UNSUPPORTED
+                let (st, why) = if op == tc_op::DELTA_ACK {
+                    (tc_st::UNSUPPORTED, 0)
                 } else {
-                    tc_st::INVALID
+                    (tc_st::INVALID, tcs_why::ROLE)
                 };
-                tcs_status(out, op, st, 0, h, 0, flow);
+                tcs_status(out, op, st, why, h, 0, flow);
             }
         }
     }
@@ -3118,6 +3164,9 @@ impl TcStack {
         }
         let c = &mut self.flows[i];
         let (op, h, flow) = (c.op, c.handle, c.flow_id());
+        if c.step != TcsStep::Idle {
+            self.counters.last_step = c.step as u8;
+        }
         c.step = TcsStep::Idle;
         if op == tc_op::PAIR_PREPARE && !c.kept {
             // The pairing never existed.
@@ -3185,12 +3234,17 @@ impl TcStack {
             if body.len() >= 16 {
                 f.copy_from_slice(&body[..16]);
             }
-            tcs_status(out, op, tc_st::INVALID, 0, null, 0, f);
+            tcs_status(out, op, tc_st::INVALID, tcs_why::BODY, null, 0, f);
             return;
         };
         let flow = pair.flow_id;
         if pair.transport != TcTransport::TcpTls {
             tcs_status(out, op, tc_st::UNSUPPORTED, 0, null, 0, flow);
+            return;
+        }
+        if pair.lacks_lease() {
+            // Refused here, by name, before either half is touched.
+            tcs_status(out, op, tc_st::INVALID, tcs_why::NO_LEASE, null, 0, flow);
             return;
         }
         let Some(i) = self
@@ -3494,13 +3548,13 @@ impl TcStack {
     ) {
         let op = tc_op::ACTIVATE;
         let flow = self.flows[i].flow_id();
-        let (Some(new_epoch), Some(fence_gen), Some(floor), Some(cap)) = (
-            body.get(0..4).map(|b| le::read_u32(b, 0)),
-            body.get(4..8).map(|b| le::read_u32(b, 0)),
-            body.get(8..16).map(|b| le::read_u64(b, 0)),
-            body.get(16..32).and_then(|b| <[u8; 16]>::try_from(b).ok()),
-        ) else {
-            tcs_status(out, op, tc_st::INVALID, 0, h, 0, flow);
+        let Some(TcActivate {
+            new_epoch,
+            fence_gen,
+            capability: cap,
+        }) = TcActivate::decode(body)
+        else {
+            tcs_status(out, op, tc_st::INVALID, tcs_why::BODY, h, 0, flow);
             return;
         };
         let c = &self.flows[i];
@@ -3533,7 +3587,7 @@ impl TcStack {
         let c = &mut self.flows[i];
         c.new_epoch = new_epoch;
         c.fence_gen = fence_gen;
-        c.floor = floor;
+        c.floor = 0;
         c.token = t;
         let mut f = [0u8; TCS_HDR + TC_FLOW_TOKEN_LEN];
         f[0] = TCS_MSG_TOKEN_CHECK;
@@ -4418,6 +4472,13 @@ impl TcStack {
         let ok = status == sc::STATUS_OK;
         use TcsStep::*;
         let on_ip = port == TcsPort::Ip;
+        // A refusal names the layer and its own status, never the bare
+        // status (which would read as one of tc's).
+        let layer_why = if on_ip {
+            tcs_why::LAYER_IP
+        } else {
+            tcs_why::LAYER_TLS
+        } | (status & 0x0F);
         // A layer's refusal ends the operation; a reply for another step
         // (a late duplicate, an unsolicited quiesce report) is not this
         // one's.
@@ -4433,7 +4494,7 @@ impl TcStack {
         match (step, on_ip, record) {
             (PrepIp, true, sc::CR_PAIR_PREPARED) => {
                 if !ok {
-                    return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
+                    return self.fail(i, tc_st::NOT_READY, layer_why, now_ms, out);
                 }
                 if body.len() < 6 {
                     // `ip` holds no live connection on that tuple and
@@ -4461,20 +4522,20 @@ impl TcStack {
             (PrepTls, false, sc::CR_PAIR_PREPARED) => {
                 if !ok {
                     let _ = self.abort_half(i, TcsPort::Ip, &flow, e, out);
-                    return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
+                    return self.fail(i, tc_st::NOT_READY, layer_why, now_ms, out);
                 }
                 self.done(i, 0, now_ms, out);
             }
             (ShadowIp, true, sc::CR_PAIR_PREPARED) => {
                 if !ok || body.len() >= 6 {
                     // Refused, or the tuple is live here: no standby.
-                    return self.fail(i, tc_st::CAPACITY, status, now_ms, out);
+                    return self.fail(i, tc_st::CAPACITY, layer_why, now_ms, out);
                 }
                 self.done(i, 0, now_ms, out);
             }
             (QuiesceIp, true, sc::CR_QUIESCED) => {
                 if !ok {
-                    return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
+                    return self.fail(i, tc_st::NOT_READY, layer_why, now_ms, out);
                 }
                 next!(
                     QuiesceTls,
@@ -4486,13 +4547,13 @@ impl TcStack {
             }
             (QuiesceTls, false, sc::CR_QUIESCED) => {
                 if !ok {
-                    return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
+                    return self.fail(i, tc_st::NOT_READY, layer_why, now_ms, out);
                 }
                 self.done(i, 0, now_ms, out);
             }
             (StatusIp, true, sc::CR_QUIESCED) => {
                 if !ok {
-                    return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
+                    return self.fail(i, tc_st::NOT_READY, layer_why, now_ms, out);
                 }
                 // Quiescent is drained: nothing stashed below `ip`'s send
                 // window, nothing gated. Bytes in flight are not waited on —
@@ -4509,7 +4570,7 @@ impl TcStack {
             }
             (StatusTls, false, sc::CR_QUIESCED) => {
                 if !ok {
-                    return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
+                    return self.fail(i, tc_st::NOT_READY, layer_why, now_ms, out);
                 }
                 let c = &self.flows[i];
                 let both =
@@ -4518,7 +4579,7 @@ impl TcStack {
             }
             (ExportIp, true, sc::CR_CUT) => {
                 if !ok || !self.tcp_rx.committed {
-                    return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
+                    return self.fail(i, tc_st::NOT_READY, layer_why, now_ms, out);
                 }
                 self.tls_rx = TcsLayerRx::new();
                 next!(
@@ -4531,17 +4592,17 @@ impl TcStack {
             }
             (ExportTls, false, sc::CR_CUT) => {
                 if !ok || !self.tls_rx.committed {
-                    return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
+                    return self.fail(i, tc_st::NOT_READY, layer_why, now_ms, out);
                 }
                 self.exported(i, now_ms, out);
             }
             (ExportIp, true, sc::CR_ABORTED) | (ExportTls, false, sc::CR_ABORTED) => {
                 self.counters.refused_compose += 1;
-                self.fail(i, tc_st::UNSUPPORTED, status, now_ms, out);
+                self.fail(i, tc_st::UNSUPPORTED, layer_why, now_ms, out);
             }
             (RetireIp, true, sc::CR_RETIRED) => {
                 if !ok {
-                    return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
+                    return self.fail(i, tc_st::NOT_READY, layer_why, now_ms, out);
                 }
                 next!(RetireTls, TcsPort::Tls, sc::CMD_SC_RETIRE, &tls_flow, &[]);
             }
@@ -4557,7 +4618,7 @@ impl TcStack {
                     self.flows[i].live = false;
                 }
                 if !ok {
-                    return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
+                    return self.fail(i, tc_st::NOT_READY, layer_why, now_ms, out);
                 }
                 let value = if cutoff {
                     u64::from(self.custody_gen)
@@ -4589,7 +4650,7 @@ impl TcStack {
             (ImportIp, true, sc::CR_CHECKPOINT_COMMITTED) => {
                 if !ok {
                     self.counters.refused_import += 1;
-                    return self.fail(i, tc_st::INVALID, status, now_ms, out);
+                    return self.fail(i, tc_st::INVALID, layer_why, now_ms, out);
                 }
                 let d = self.tcp_rx.digest;
                 next!(
@@ -4602,13 +4663,13 @@ impl TcStack {
             }
             (CutIp, true, sc::CR_IMPORTED) => {
                 if !ok {
-                    return self.fail(i, tc_st::INVALID, status, now_ms, out);
+                    return self.fail(i, tc_st::INVALID, layer_why, now_ms, out);
                 }
                 next!(ArmIp, TcsPort::Ip, sc::CMD_SC_EMISSION_ARM, &flow, &[]);
             }
             (ArmIp, true, sc::CR_ARMED) => {
                 if !ok {
-                    return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
+                    return self.fail(i, tc_st::NOT_READY, layer_why, now_ms, out);
                 }
                 let lease = self.flows[i].lease_ms.to_le_bytes();
                 next!(
@@ -4625,7 +4686,7 @@ impl TcStack {
             }
             (ShadowTls, false, sc::CR_PAIR_PREPARED) => {
                 if !ok {
-                    return self.fail(i, tc_st::CAPACITY, status, now_ms, out);
+                    return self.fail(i, tc_st::CAPACITY, layer_why, now_ms, out);
                 }
                 let Self { flows, tls_rec, .. } = self;
                 let c = &flows[i];
@@ -4645,7 +4706,7 @@ impl TcStack {
                     // `tls` could not open the sealed set: this vault does
                     // not hold the labelled key.
                     self.counters.refused_import += 1;
-                    return self.fail(i, tc_st::INVALID, status, now_ms, out);
+                    return self.fail(i, tc_st::INVALID, layer_why, now_ms, out);
                 }
                 let d = self.tls_rx.digest;
                 next!(
@@ -4658,7 +4719,7 @@ impl TcStack {
             }
             (CutTls, false, sc::CR_IMPORTED) => {
                 if !ok {
-                    return self.fail(i, tc_st::INVALID, status, now_ms, out);
+                    return self.fail(i, tc_st::INVALID, layer_why, now_ms, out);
                 }
                 next!(
                     ArmTls,
@@ -4670,7 +4731,7 @@ impl TcStack {
             }
             (ArmTls, false, sc::CR_ARMED) => {
                 if !ok {
-                    return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
+                    return self.fail(i, tc_st::NOT_READY, layer_why, now_ms, out);
                 }
                 self.flows[i].armed = true;
                 self.done(i, 0, now_ms, out);
@@ -4730,11 +4791,12 @@ impl TcStack {
             (ActivateIp, true, sc::CR_ACTIVATED) => {
                 if !ok {
                     // `ip` refused: its shadow stands, nothing to undo.
+                    self.counters.last_step = ActivateIp as u8;
                     self.flows[i].step = Idle;
-                    return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
+                    return self.fail(i, tc_st::NOT_READY, layer_why, now_ms, out);
                 }
                 if body.len() < 6 {
-                    return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
+                    return self.fail(i, tc_st::NOT_READY, layer_why, now_ms, out);
                 }
                 let conn = le::read_u16(body, 4);
                 let c = &mut self.flows[i];
@@ -4756,7 +4818,7 @@ impl TcStack {
             }
             (ActivateTls, false, sc::CR_ACTIVATED) => {
                 if !ok {
-                    return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
+                    return self.fail(i, tc_st::NOT_READY, layer_why, now_ms, out);
                 }
                 // The connection is this host's now: a live, unpaired
                 // primary at the new epoch, carrying what it carried.

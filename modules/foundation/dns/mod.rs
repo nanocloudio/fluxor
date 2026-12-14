@@ -4249,7 +4249,7 @@ fn dns64_excluded(s: &DnsState, ip: u32) -> bool {
 /// own, unbounded on a host).
 #[cfg(feature = "host-test")]
 pub fn dnssec_pace(state: *mut u8, instructions: u32) {
-    // SAFETY: the harness's live instance.
+    // SAFETY: the caller passes this module's own state.
     let s = unsafe { &mut *(state as *mut DnsState) };
     s.dnssec_pace = instructions;
 }
@@ -4259,7 +4259,7 @@ pub fn dnssec_pace(state: *mut u8, instructions: u32) {
 /// full table, held now, and steps in which a verification ran a unit.
 #[cfg(feature = "host-test")]
 pub fn dnssec_counters(state: *mut u8) -> (u32, u32, u32, usize, u32) {
-    // SAFETY: the harness's live instance.
+    // SAFETY: the caller passes this module's own state.
     let s = unsafe { &*(state as *const DnsState) };
     let held = if s.dnssec_work.is_null() {
         0

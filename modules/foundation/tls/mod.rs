@@ -536,7 +536,6 @@ const RECORD_SIZE_LIMIT_OFFER: u16 = {
 };
 const _: () = assert!(RECORD_SIZE_LIMIT_OFFER >= RECORD_SIZE_LIMIT_MIN);
 
-
 /// The application-data content this side puts in one record, before any
 /// limit the peer sets: a command's worth, and on a paced core
 /// `PACED_RECORD_CONTENT`; each record is cut further to what the step's
@@ -8621,107 +8620,101 @@ unsafe fn drive_post_handshake(s: &mut TlsState, idx: usize) {
 /// MSG_CLOSED): end its session, or mark the peer done sending on a
 /// half-closed one, and tell the consumer.
 unsafe fn transport_closed(s: &mut TlsState, conn_id: u16, kind: u8) {
-        // Clean up session (or drop a passthrough conn's entry). A
-        // passthrough conn has no session, so `find_session` is -1;
-        // dropping the entry frees it and lets the id be reused.
-        let _ = clear_passthrough(s, conn_id);
-        let si = find_session_by_conn_id(s, conn_id);
-        if si >= 0
-            && s.half_close != 0
-            && kind == CLOSED_PEER_FIN
-            && s.sessions[si as usize].state == SessionState::Ready
-            && s.sessions[si as usize].peer_closed & PEER_FIN == 0
-        {
-            // The peer is done sending; we are not. The consumer is
-            // told once (here, or already at the close_notify). A
-            // connection that is gone ends the session below,
-            // half-closed or not.
-            let sess = &mut s.sessions[si as usize];
-            sess.peer_closed |= PEER_FIN;
-            if sess.peer_closed & (PEER_CLOSED_TOLD | PEER_CLOSED_OWED) == 0 {
-                sess.peer_closed |= PEER_CLOSED_OWED;
-            }
-            return;
+    // Clean up session (or drop a passthrough conn's entry). A
+    // passthrough conn has no session, so `find_session` is -1;
+    // dropping the entry frees it and lets the id be reused.
+    let _ = clear_passthrough(s, conn_id);
+    let si = find_session_by_conn_id(s, conn_id);
+    if si >= 0
+        && s.half_close != 0
+        && kind == CLOSED_PEER_FIN
+        && s.sessions[si as usize].state == SessionState::Ready
+        && s.sessions[si as usize].peer_closed & PEER_FIN == 0
+    {
+        // The peer is done sending; we are not. The consumer is
+        // told once (here, or already at the close_notify). A
+        // connection that is gone ends the session below,
+        // half-closed or not.
+        let sess = &mut s.sessions[si as usize];
+        sess.peer_closed |= PEER_FIN;
+        if sess.peer_closed & (PEER_CLOSED_TOLD | PEER_CLOSED_OWED) == 0 {
+            sess.peer_closed |= PEER_CLOSED_OWED;
         }
-        // A session closed by its own consumer (or moved closing)
-        // ends here; that consumer is not told again.
-        let own_close = si >= 0 && s.sessions[si as usize].local_close != 0;
-        // An established session the transport ends before the
-        // peer's close_notify was truncated: its consumer may have
-        // been cut off mid-message, and is told so (RFC 8446 §6.1).
-        let truncated = si >= 0
-            && s.sessions[si as usize].state == SessionState::Ready
-            && s.sessions[si as usize].peer_closed & PEER_CLOSE_NOTIFY == 0;
-        // A dial whose handshake had not completed is answered as
-        // the connect failure it is (`tell_session_ended`): its
-        // consumer never learned the connection id a MSG_CLOSED
-        // would name.
-        if si >= 0
-            && !own_close
-            && s.sessions[si as usize].held_msg_type == NET_MSG_CONNECTED
-        {
-            let _ = tell_session_ended(s, si as usize);
-            s.free_peer_closed = s.free_peer_closed.wrapping_add(1);
-            continuity_session_ending(
-                s,
-                si as usize,
-                abi::contracts::net::session_ctrl::END_TRANSPORT,
-            );
-            s.sessions[si as usize].reset();
-            return;
-        }
-        // An accepted connection whose handshake had not reached its
-        // consumer: the consumer never learned the id, so the close
-        // is not forwarded, and this module, the only one that knows
-        // the id, answers the transport itself (net_proto's release
-        // rule). Unanswered, the transport holds the id for the grace
-        // interval, and a peer that closes straight after its
-        // handshake would fill the transport's table.
-        if si >= 0
-            && !own_close
-            && s.sessions[si as usize].held_msg_type == NET_MSG_ACCEPTED
-        {
-            s.free_peer_closed = s.free_peer_closed.wrapping_add(1);
-            continuity_session_ending(
-                s,
-                si as usize,
-                abi::contracts::net::session_ctrl::END_TRANSPORT,
-            );
-            s.sessions[si as usize].reset();
-            let _ = tls_write_or_count(
-                s,
-                s.cipher_out,
-                NET_CMD_CLOSE,
-                conn_id,
-                HOW_ORDERLY.as_ptr(),
-                1,
-            );
-            return;
-        }
-        if si >= 0 {
-            s.free_peer_closed = s.free_peer_closed.wrapping_add(1);
-            continuity_session_ending(
-                s,
-                si as usize,
-                abi::contracts::net::session_ctrl::END_TRANSPORT,
-            );
-            s.sessions[si as usize].reset();
-        }
-        if own_close {
-            return;
-        }
-        // Forward to the consumer — best-effort. A session that
-        // ended here is gone whatever the transport said, truncated
-        // if the peer never closed the TLS stream; a connection with
-        // none (a cleartext passthrough) keeps the transport's kind.
-        let fwd = if truncated {
-            CLOSED_TRUNCATED
-        } else if si >= 0 {
-            CLOSED_GONE
-        } else {
-            kind
-        };
-        let _ = tls_send_closed(s, conn_id, fwd);
+        return;
+    }
+    // A session closed by its own consumer (or moved closing)
+    // ends here; that consumer is not told again.
+    let own_close = si >= 0 && s.sessions[si as usize].local_close != 0;
+    // An established session the transport ends before the
+    // peer's close_notify was truncated: its consumer may have
+    // been cut off mid-message, and is told so (RFC 8446 §6.1).
+    let truncated = si >= 0
+        && s.sessions[si as usize].state == SessionState::Ready
+        && s.sessions[si as usize].peer_closed & PEER_CLOSE_NOTIFY == 0;
+    // A dial whose handshake had not completed is answered as
+    // the connect failure it is (`tell_session_ended`): its
+    // consumer never learned the connection id a MSG_CLOSED
+    // would name.
+    if si >= 0 && !own_close && s.sessions[si as usize].held_msg_type == NET_MSG_CONNECTED {
+        let _ = tell_session_ended(s, si as usize);
+        s.free_peer_closed = s.free_peer_closed.wrapping_add(1);
+        continuity_session_ending(
+            s,
+            si as usize,
+            abi::contracts::net::session_ctrl::END_TRANSPORT,
+        );
+        s.sessions[si as usize].reset();
+        return;
+    }
+    // An accepted connection whose handshake had not reached its
+    // consumer: the consumer never learned the id, so the close
+    // is not forwarded, and this module, the only one that knows
+    // the id, answers the transport itself (net_proto's release
+    // rule). Unanswered, the transport holds the id for the grace
+    // interval, and a peer that closes straight after its
+    // handshake would fill the transport's table.
+    if si >= 0 && !own_close && s.sessions[si as usize].held_msg_type == NET_MSG_ACCEPTED {
+        s.free_peer_closed = s.free_peer_closed.wrapping_add(1);
+        continuity_session_ending(
+            s,
+            si as usize,
+            abi::contracts::net::session_ctrl::END_TRANSPORT,
+        );
+        s.sessions[si as usize].reset();
+        let _ = tls_write_or_count(
+            s,
+            s.cipher_out,
+            NET_CMD_CLOSE,
+            conn_id,
+            HOW_ORDERLY.as_ptr(),
+            1,
+        );
+        return;
+    }
+    if si >= 0 {
+        s.free_peer_closed = s.free_peer_closed.wrapping_add(1);
+        continuity_session_ending(
+            s,
+            si as usize,
+            abi::contracts::net::session_ctrl::END_TRANSPORT,
+        );
+        s.sessions[si as usize].reset();
+    }
+    if own_close {
+        return;
+    }
+    // Forward to the consumer — best-effort. A session that
+    // ended here is gone whatever the transport said, truncated
+    // if the peer never closed the TLS stream; a connection with
+    // none (a cleartext passthrough) keeps the transport's kind.
+    let fwd = if truncated {
+        CLOSED_TRUNCATED
+    } else if si >= 0 {
+        CLOSED_GONE
+    } else {
+        kind
+    };
+    let _ = tls_send_closed(s, conn_id, fwd);
 }
 
 /// Whether session `idx` holds received bytes its consumer has not had:
