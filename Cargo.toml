@@ -41,6 +41,8 @@ fluxor-sdk = { path = "crates/fluxor-sdk" }
 # The host lane: the rings and control socket between this runtime and a
 # host provider process. Linux only.
 fluxor-host-lane = { path = "hosts/linux/lane", optional = true }
+# Where a Linux host's sealing root key is kept.
+fluxor-host-root = { path = "hosts/linux/root", optional = true }
 libc = { version = "0.2.186", optional = true }
 
 [features]
@@ -96,7 +98,7 @@ aarch64-metal = [
 
 # Linux hosted (aarch64 userspace). Uses std.
 # Loads real PIC .fmod modules and runs the same scheduler/graph model.
-host-linux = ["libc", "dep:fluxor-host-lane", "fluxor-contracts/alloc"]
+host-linux = ["libc", "dep:fluxor-host-lane", "dep:fluxor-host-root", "fluxor-contracts/alloc"]
 
 # WASM target. Builds the kernel as a wasm32-unknown-unknown library.
 # A small bootstrap shim (browser, wasmtime, edge) provides the host
@@ -157,7 +159,7 @@ split-debuginfo = "unpacked"
 opt-level = 1
 
 [workspace]
-members = ["crates/fluxor-abi", "crates/fluxor-contracts", "crates/fluxor-launcher", "crates/fluxor-rt", "crates/fluxor-sdk", "crates/fluxor-uefi-loader", "hosts/linux/eth", "hosts/linux/evdev", "hosts/linux/gpu", "hosts/linux/hsm", "hosts/linux/lane", "hosts/linux/net", "hosts/linux/playback", "hosts/linux/terminal", "hosts/linux/volume", "hosts/linux/window", "hosts/linux/workload", "tools", "tools/rig-observers"]
+members = ["crates/fluxor-abi", "crates/fluxor-contracts", "crates/fluxor-launcher", "crates/fluxor-rt", "crates/fluxor-sdk", "crates/fluxor-uefi-loader", "hosts/linux/eth", "hosts/linux/evdev", "hosts/linux/gpu", "hosts/linux/hsm", "hosts/linux/lane", "hosts/linux/net", "hosts/linux/playback", "hosts/linux/root", "hosts/linux/terminal", "hosts/linux/volume", "hosts/linux/window", "hosts/linux/workload", "tools", "tools/rig-observers"]
 # `tests/harness` is a self-contained sub-workspace (its Cargo.toml
 # declares its own `[workspace]`) that depends on the crates above
 # via path. It is intentionally not a member here — host integration

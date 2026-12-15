@@ -8,8 +8,8 @@
 //! runtime then needs no privilege at all, and [`drop_privilege`], called
 //! while it is still one thread, gives up all of it:
 //!
-//! - the sealing key is taken from the environment and held
-//!   (`hal::take_seal_key`);
+//! - the host's root key is found, from the environment, a service
+//!   credential or the user's root file, and held (`hal::take_seal_key`);
 //! - the environment keeps only what the runtime itself reads ([`KEPT_ENV`],
 //!   and the names `--proc-env` passes to node commands), never a secret
 //!   ([`SECRET_ENV`]): the spawner, started before this, has its own copy
@@ -212,7 +212,7 @@ pub fn drop_privilege(f: &RuntimeFlags) -> String {
     };
     let mode = sp::PrivilegeMode::of_this_process();
     let to = service_identity(f).unwrap_or_else(|why| fail(why));
-    super::hal::take_seal_key();
+    super::hal::take_seal_key(started_as_root()).unwrap_or_else(|why| fail(why));
     clear_environment(f, to.as_ref());
     let child = to.map(|id| ChildIdentity {
         uid: id.uid,

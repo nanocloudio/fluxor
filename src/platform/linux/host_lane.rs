@@ -24,7 +24,9 @@
 //! - **Contracts.** For each contract in `serves`, the instance is that
 //!   contract's provider: a call reaches the provider with the calling
 //!   module's identity filled in from the kernel's tables, and is answered
-//!   by the key vault's resumable rule (`fluxor_host_lane::runtime`). A
+//!   by the key vault's resumable rule (`fluxor_host_lane::runtime`). A call
+//!   `owner_fs` passes on is also filed under the workload's module it
+//!   passes it on for, so no module waits on another's. A
 //!   contract the platform serves itself as well (`fs`) is served beside
 //!   it, reached by the name `host_provider::keyed_by` gives (`volumes`).
 //!
@@ -1337,6 +1339,20 @@ fn owner_key(owner: OwnerHandle) -> u64 {
     (u64::from(owner.slot) << 32) | u64::from(owner.generation)
 }
 
+/// The module waiting for the answer to the call `caller` makes now: the
+/// one it is serving when it is the workloads' layer (`owner_fs`), which
+/// passes their calls on as its own, and `caller` itself otherwise. Another
+/// provider's nested calls are its own work, which it may begin inside one
+/// module's call and come back for in its step or in another's.
+fn requester_of(caller: usize) -> usize {
+    let serving = scheduler::caller_serving_index();
+    if serving < scheduler::module_slots() && provider::holds_workload_layer(caller) {
+        serving
+    } else {
+        caller
+    }
+}
+
 /// A served contract's call, made by the module the kernel names as the
 /// caller.
 ///
@@ -1398,6 +1414,7 @@ unsafe extern "C" fn host_lane_dispatch(
     let generation = scheduler::module_slot_generation(caller_idx);
     let owner = scheduler::module_owner(caller_idx);
     let authority = scheduler::owners().authority_of(owner);
+    let requester = requester_of(caller_idx);
     let req = CallReq {
         caller: fluxor_host_lane::frame::Caller {
             slot,
@@ -1405,7 +1422,11 @@ unsafe extern "C" fn host_lane_dispatch(
             owner_uid: uid_of(owner),
             authority_uid: uid_of(authority),
         },
-        owner: owner_key(owner),
+        requester: Some((
+            requester as u16,
+            scheduler::module_slot_generation(requester),
+        )),
+        owner: owner_key(scheduler::module_owner(requester)),
         contract,
         opcode,
         handle,

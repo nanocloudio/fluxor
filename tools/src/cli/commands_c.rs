@@ -2452,15 +2452,77 @@ fn cmd_id_table(yaml_path: &Path, out: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// `fluxor vault import|identity`.
+/// `fluxor vault init|status|recover|recovery-code`: the host's root key.
+/// The other verbs are handed back.
+fn cmd_vault_root(action: VaultAction) -> Result<Option<VaultAction>> {
+    use fluxor_tools::hosts::root;
+    let keep = |code: &str| {
+        println!("Recovery code, shown this once: {code}");
+        println!(
+            "Keep it somewhere else. It is the only way back to what is sealed here if this \
+             machine's own key is lost."
+        );
+    };
+    match action {
+        VaultAction::Init { from_env } => {
+            let given = if from_env {
+                let text = std::env::var("FLUXOR_SEAL_KEY")
+                    .map_err(|_| Error::Config("--from-env: FLUXOR_SEAL_KEY is not set".into()))?;
+                Some(
+                    fluxor_tools::vault::parse_key_hex(text.trim()).ok_or_else(|| {
+                        Error::Config("FLUXOR_SEAL_KEY must be 64 hex digits".into())
+                    })?,
+                )
+            } else {
+                None
+            };
+            match root::make(given).map_err(Error::Config)? {
+                Some(code) => keep(&code),
+                None if from_env => {
+                    return Err(Error::Config(
+                        "this account has a root key already, and it is left as it is".into(),
+                    ))
+                }
+                None => println!("This account has a root key already."),
+            }
+        }
+        VaultAction::Status => {
+            match root::open().map_err(Error::Config)? {
+                Some((_, source)) => println!("root key: {source} (opens)"),
+                None => println!("root key: none (`fluxor vault init` makes one)"),
+            }
+            match root::recovery_file() {
+                Some(p) => println!("recovery: {}", p.display()),
+                None => println!("recovery: none"),
+            }
+        }
+        VaultAction::Recover => {
+            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                eprint!("Recovery code: ");
+            }
+            let mut code = String::new();
+            std::io::stdin().read_line(&mut code)?;
+            root::recover(code.trim()).map_err(Error::Config)?;
+            println!("The root key opens on this machine.");
+        }
+        VaultAction::RecoveryCode => keep(&root::renew_code().map_err(Error::Config)?),
+        other => return Ok(Some(other)),
+    }
+    Ok(None)
+}
+
+/// `fluxor vault`.
 fn cmd_vault(action: VaultAction) -> Result<()> {
     use fluxor_tools::vault;
+    let Some(action) = cmd_vault_root(action)? else {
+        return Ok(());
+    };
     let geometry = |at: &VaultImageArgs| vault::Geometry {
         image_size: at.image_size,
         start_sector: at.start_sector,
     };
     let lib_err = |e: fluxor_tools::error::Error| Error::Config(e.to_string());
-    let seal = vault::seal_key_from_env().map_err(lib_err)?;
+    let seal = vault::seal_key().map_err(lib_err)?;
     match action {
         VaultAction::Import {
             at,
@@ -2490,6 +2552,10 @@ fn cmd_vault(action: VaultAction) -> Result<()> {
             let hex: String = public.iter().map(|b| format!("{b:02x}")).collect();
             println!("vault identity: {label} {hex}");
         }
+        VaultAction::Init { .. }
+        | VaultAction::Status
+        | VaultAction::Recover
+        | VaultAction::RecoveryCode => {}
     }
     Ok(())
 }

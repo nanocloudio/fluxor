@@ -887,6 +887,31 @@ pub fn set_caller_module(idx: usize) {
     CALLER_MODULE_PER_CORE[core].store(idx as u32, crate::arch::atomic::Ordering::Relaxed);
 }
 
+/// Per-core module index the caller of the running provider frame was itself
+/// serving: the caller of the frame around it.
+#[cfg(fluxor_process)]
+static CALLER_FOR_PER_CORE: [crate::arch::atomic::AtomicU32; MAX_DOMAINS] =
+    [const { crate::arch::atomic::AtomicU32::new(MAX_MODULES as u32) }; MAX_DOMAINS];
+
+/// Module index [`caller_module_index`] was serving when it made the call
+/// now running, or [`MAX_MODULES`] when it called from its own step. One hop
+/// only, and a fact about the stack, not about intent: a caller doing work
+/// of its own inside another's call has one too, so only a provider that
+/// knows its caller passes calls on may read it as who waits for the answer.
+#[cfg(fluxor_process)]
+pub fn caller_serving_index() -> usize {
+    let core = crate::kernel::sys::hal::core_id();
+    CALLER_FOR_PER_CORE[core].load(crate::arch::atomic::Ordering::Relaxed) as usize
+}
+
+/// Publish whom a provider frame's caller is serving, answering the value it
+/// replaces for the frame to restore.
+#[cfg(fluxor_process)]
+pub(crate) fn swap_caller_serving(idx: usize) -> usize {
+    let core = crate::kernel::sys::hal::core_id();
+    CALLER_FOR_PER_CORE[core].swap(idx as u32, crate::arch::atomic::Ordering::Relaxed) as usize
+}
+
 /// Get the state pointer for a module by index.
 /// Returns null if the slot is empty or not a dynamic module.
 /// State pointer for the module currently being instantiated (set during module_new).

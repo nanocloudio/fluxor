@@ -11,16 +11,23 @@
 //! records), a record `settle` asks to settle and a record `exit:<n>` ends
 //! the run with status `n`; `metrics` reports telemetry readings: twelve,
 //! instrument `i` reading `i` plus the port records it has echoed, its kind
-//! a counter for even `i` and an up-down for odd. Given a
+//! a counter for even `i` and an up-down for odd; `serves=<names>` serves
+//! those of `loopback` and `fs` (comma-separated, in order) rather than the
+//! loopback contract alone, `fs` as files in memory ([`MemFs`]); and
+//! `gate=<path>` takes a shared lock of that file before answering an `fs`
+//! call, so a test holding it exclusively holds the answer. Given a
 //! provider-to-provider link, it takes the owner facts its peer sends on
 //! it.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 
+use fluxor_abi::answer;
+use fluxor_abi::contracts::storage::fs;
 use fluxor_abi::contracts::telemetry as tlm;
+use fluxor_abi::registry::fs::ID as FS;
 use fluxor_abi::wire::hex::Hex;
 use fluxor_host_lane::control::{lane, metrics, wants, OwnerFact};
 use fluxor_host_lane::link;
@@ -28,8 +35,148 @@ use fluxor_host_lane::privilege::{self, named};
 use fluxor_host_lane::provider::{args, Call, Handler, Identity, Outbox, Poll, Provider, Reply};
 use fluxor_host_lane::served::loopback;
 
+/// An open file of [`MemFs`].
+struct Open {
+    caller: (u16, u32),
+    path: Vec<u8>,
+    pos: usize,
+}
+
+/// Files in memory behind the `fs` contract, as the volume provider keeps
+/// them: a handle answers the calling module that opened it alone. A path
+/// ending in `/in-use` is one the provider itself refuses `BUSY`.
+#[derive(Default)]
+struct MemFs {
+    gate: Option<std::fs::File>,
+    files: HashMap<Vec<u8>, Vec<u8>>,
+    open: Vec<Option<Open>>,
+}
+
+impl MemFs {
+    /// Wait until no test holds the gate.
+    fn pass_gate(&self) {
+        if let Some(g) = &self.gate {
+            g.lock_shared().expect("the gate is taken");
+            g.unlock().expect("the gate is let go");
+        }
+    }
+
+    fn open_count(&self) -> usize {
+        self.open.iter().flatten().count()
+    }
+
+    fn release(&mut self, caller: (u16, u32)) {
+        for o in &mut self.open {
+            if o.as_ref().is_some_and(|o| o.caller == caller) {
+                *o = None;
+            }
+        }
+    }
+
+    fn by_path(&mut self, caller: (u16, u32), opcode: u32, path: &[u8]) -> i32 {
+        if path.ends_with(b"/in-use") {
+            return answer::BUSY;
+        }
+        match opcode {
+            fs::UNLINK => self.files.remove(path).map_or(answer::NOT_FOUND, |_| 0),
+            fs::OPEN if !self.files.contains_key(path) => answer::NOT_FOUND,
+            _ => {
+                self.files.entry(path.to_vec()).or_default();
+                let i = self
+                    .open
+                    .iter()
+                    .position(Option::is_none)
+                    .unwrap_or_else(|| {
+                        self.open.push(None);
+                        self.open.len() - 1
+                    });
+                self.open[i] = Some(Open {
+                    caller,
+                    path: path.to_vec(),
+                    pos: 0,
+                });
+                i as i32
+            }
+        }
+    }
+
+    fn answer(&mut self, call: &Call<'_>, out: &mut [u8], data: &mut [u8]) -> Reply {
+        self.pass_gate();
+        let just = |rc| Reply {
+            rc,
+            out_len: 0,
+            data_len: 0,
+        };
+        let caller = (call.caller.slot, call.caller.generation);
+        if matches!(call.opcode, fs::OPEN | fs::OPEN_CREATE | fs::UNLINK) {
+            return just(self.by_path(caller, call.opcode, call.arg));
+        }
+        let Some(slot) = usize::try_from(call.handle)
+            .ok()
+            .and_then(|i| self.open.get_mut(i))
+            .filter(|o| o.as_ref().is_some_and(|o| o.caller == caller))
+        else {
+            return just(answer::BAD_HANDLE);
+        };
+        if call.opcode == fs::CLOSE {
+            *slot = None;
+            return just(0);
+        }
+        let Some(o) = slot else {
+            return just(answer::BAD_HANDLE);
+        };
+        let file = self.files.entry(o.path.clone()).or_default();
+        match call.opcode {
+            fs::READ => {
+                let left = file.get(o.pos..).unwrap_or(&[]);
+                let n = left.len().min(data.len());
+                data[..n].copy_from_slice(&left[..n]);
+                o.pos += n;
+                Reply {
+                    rc: n as i32,
+                    out_len: 0,
+                    data_len: n,
+                }
+            }
+            fs::WRITE => {
+                let end = o.pos + call.data.len();
+                if file.len() < end {
+                    file.resize(end, 0);
+                }
+                file[o.pos..end].copy_from_slice(call.data);
+                o.pos = end;
+                just(call.data.len() as i32)
+            }
+            fs::SEEK => match fs::seek::parse(call.arg) {
+                Some(at) => {
+                    o.pos = at as usize;
+                    just(0)
+                }
+                None => just(answer::INVALID),
+            },
+            fs::STAT => {
+                let st = fs::Stat {
+                    size: file.len() as u64,
+                    mtime: 0,
+                    ino: 0,
+                    nlink: 1,
+                };
+                let rc = st.answer(out);
+                Reply {
+                    rc,
+                    out_len: if rc < 0 { 0 } else { out.len() },
+                    data_len: 0,
+                }
+            }
+            fs::FSYNC => just(0),
+            _ => just(answer::UNKNOWN_OP),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Loopback {
+    fs: MemFs,
     next_handle: i32,
     destroyed: u32,
     released: u32,
@@ -75,6 +222,10 @@ impl Handler for Loopback {
     }
 
     fn call(&mut self, call: &Call<'_>, out: &mut [u8]) -> (i32, usize) {
+        if call.contract == FS {
+            let r = self.fs.answer(call, out, &mut []);
+            return (r.rc, r.out_len);
+        }
         match call.opcode {
             loopback::ECHO => (call.arg.len() as i32, call.arg.len()),
             loopback::SLOW => {
@@ -108,6 +259,7 @@ impl Handler for Loopback {
                     let _ = write!(f, "owner={s}.{g}:{pid}:{proto};");
                 }
                 let _ = write!(f, "gone={};", self.owners_gone);
+                let _ = write!(f, "open={};", self.fs.open_count());
                 for &(k, d) in &self.lanes {
                     let _ = write!(f, "lane={k}{};", if d { ":drain" } else { "" });
                 }
@@ -122,6 +274,9 @@ impl Handler for Loopback {
     }
 
     fn call_data(&mut self, call: &Call<'_>, out: &mut [u8], data: &mut [u8]) -> Reply {
+        if call.contract == FS {
+            return self.fs.answer(call, out, data);
+        }
         match call.opcode {
             loopback::SUM => {
                 let sum = call
@@ -197,7 +352,8 @@ impl Handler for Loopback {
         }
     }
 
-    fn released(&mut self, slot: u16, _generation: u32) {
+    fn released(&mut self, slot: u16, generation: u32) {
+        self.fs.release((slot, generation));
         self.released += 1;
         self.last_released = slot;
     }
@@ -301,8 +457,19 @@ fn main() {
     if words.contains(&"metrics") {
         takes |= wants::METRICS;
     }
+    let word = |k: &str| words.iter().find_map(|w| w.strip_prefix(k));
+    let contracts: Vec<u16> = word("serves=").map_or(vec![loopback::CONTRACT], |names| {
+        names
+            .split(',')
+            .map(|n| match n {
+                "fs" => FS,
+                _ => loopback::CONTRACT,
+            })
+            .collect()
+    });
+    let gate = word("gate=").map(|p| std::fs::File::open(p).expect("the gate opens"));
     let id = Identity {
-        contracts: &[loopback::CONTRACT],
+        contracts: &contracts,
         ports: loopback::PORTS,
         requires,
         wants: takes,
@@ -318,6 +485,10 @@ fn main() {
         p.receive_link(l);
     }
     let mut h = Loopback {
+        fs: MemFs {
+            gate,
+            ..MemFs::default()
+        },
         incarnation: p.incarnation(),
         ..Loopback::default()
     };

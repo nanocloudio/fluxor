@@ -11,7 +11,7 @@
 name = "vault"
 
 # ── Linux: an image file in the runtime's working directory ──────────────
-# Sealed under a key derived from the host's FLUXOR_SEAL_KEY. `image_file`
+# Sealed under a key derived from the host's root key. `image_file`
 # names another path; `fluxor vault import|identity` provision the same file.
 [[variant]]
 match = { family = "linux" }

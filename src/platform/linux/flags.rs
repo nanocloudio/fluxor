@@ -11,7 +11,7 @@
 //! provider is told. The
 //! environment keeps only what is the operating system's (`HOME`,
 //! `XDG_STATE_HOME`, `PATH`), the log filter (`FLUXOR_LOG`) and secrets
-//! (`FLUXOR_SEAL_KEY`, and what a provider's own allowlist passes it), which
+//! (`FLUXOR_SEAL_KEY` where one is given, and what a provider's own allowlist passes it), which
 //! a command line would show to every process on the host. The spawner
 //! keeps its copy of the environment for the providers it starts; the
 //! runtime takes its sealing key and then keeps only what it reads itself

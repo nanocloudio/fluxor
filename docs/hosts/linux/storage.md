@@ -70,6 +70,23 @@ it links to.
 `host_mount`'s own directory operations (mount points, `PROJECT`,
 `REMOVE_TREE`, `GROUP_TREE`, `MKDIR_MODE`) follow no link at all.
 
+A call crosses the provider's host lane and waits 2 ms for its answer. Past
+that it answers `RETRY`, and the identical call collects the answer on a
+later step:
+
+- `RETRY` also answers a call that was not started: the module's last call
+  is still out, or the lane has no room. `BUSY` is always the provider's own
+  answer, a failure of that call.
+- A workload's call passes through `owner_fs`, but waits on that module's
+  own calls only. Two modules making the same call each get an answer of
+  their own.
+- A module that gives up a call it was told to `RETRY` may have had it carried
+  out. A module that gives up a `READ` or `WRITE` seeks before it goes on.
+  Until the lane drops the call (1 s after it was last asked), the module's
+  other calls answer `RETRY`.
+- `CLOSE` answers at once and always releases the file, however busy the
+  lane is.
+
 The device ops (`NBD_ATTACH`, `NBD_DETACH`, `FLUSH`, `MKFS`, `FSCK`,
 `SIGNATURE`) run host tools by their path in the tool directory
 (`fluxor-linux --volume-tool-dir`, default `/usr/sbin`). The provider

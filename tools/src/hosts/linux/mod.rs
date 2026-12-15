@@ -4,6 +4,8 @@
 
 #![cfg(target_os = "linux")]
 
+pub mod root;
+
 use std::path::PathBuf;
 use std::process::Command;
 

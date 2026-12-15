@@ -16,16 +16,46 @@
 //!
 //! ## Calls
 //!
-//! A call is keyed on its caller's `(slot, generation)`, the contract, the
-//! opcode, the handle and the SHA-256 of its `arg`, its `data` span's length
-//! and, when the span moves in, the span's bytes. Each caller has at most
-//! one call in flight per contract: a different call from a caller whose
-//! call is still out answers `BUSY` and starts nothing, as does a call
-//! when [`CALLS_IN_FLIGHT`] calls are out. A call nobody repeats for
-//! [`fluxor_abi::contracts::key_vault::sign::JOB_IDLE_MS`] is abandoned; a
-//! caller that is gone ([`Lane::caller_gone`]) has its calls dropped and the
-//! provider told. A handle minted for a call that is never collected is
-//! destroyed at the provider, so nothing holds it.
+//! Two modules stand behind a call. Its *caller* ([`CallReq::caller`]) is
+//! the module the provider sees: the handles it opens are that module's.
+//! Its *requester* ([`CallReq::requester`]) is the module waiting for the
+//! answer. They are one module, unless the caller is a layer passing on a
+//! workload's call (`owner_fs`): then every workload's calls have one
+//! caller, and the requester tells them apart.
+//!
+//! A call is keyed on both, the contract, the opcode, the handle and the
+//! SHA-256 of its `arg`, its `data` span's length and, when the span moves
+//! in, the span's bytes. So a module collects the answers to its own calls
+//! only, whoever else makes the same call.
+//!
+//! Each requester has at most one call in flight per contract. A different
+//! call from a requester whose call is still out is refused and starts
+//! nothing, as is one the lane has no room for: [`CALLS_IN_FLIGHT`] calls
+//! of its contract are out, or the contract's ring is full. The refusal is
+//! the contract's own word for it ([`ServedContract::refusal`]): `RETRY` for
+//! `fs`, whose `BUSY` is a failure of the call, and `BUSY` for the others. A
+//! `BUSY` the provider answers is passed on as any answer is. A requester
+//! refused for want of a slot keeps its place: a slot goes to whoever has asked longest, so
+//! callers that ask again as soon as they are answered starve nobody. One
+//! that stops asking loses its place after [`CALL_IDLE`].
+//!
+//! A call nobody repeats for [`CALL_IDLE`] is abandoned, and holds up
+//! nobody but its requester meanwhile. A caller that is gone
+//! ([`Lane::caller_gone`]) has its calls dropped and the provider told; a
+//! requester that is gone ([`Lane::tick`]) has its calls dropped. A handle
+//! minted for a call that is never collected is destroyed at the provider,
+//! so nothing holds it.
+//!
+//! `fs::CLOSE` is never refused: the kernel has dropped the handle by the
+//! time it is answered, so nobody could ask again. It abandons its
+//! requester's call on that handle, is sent as soon as the ring has room,
+//! and answers 0 unless the provider's answer comes within the wait.
+//!
+//! **What `RETRY` does not say.** It answers both a call not started and one
+//! sent but not yet answered, and a caller cannot tell which. A sent call
+//! takes effect whether or not it is collected. A caller that gives up a
+//! sent `fs` `READ` or `WRITE` has moved the file's offset (and written the
+//! bytes), and must `SEEK` before it goes on.
 //!
 //! ## Owners and dynamic lanes
 //!
@@ -35,6 +65,7 @@
 //! calls. A provider that realises an owner a call admitted reports it
 //! realised or failed (`OWNER_EVENT`, [`Lane::take_owner_events`]).
 
+use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, RawFd};
 use std::time::{Duration, Instant};
 
@@ -55,7 +86,9 @@ use crate::spawner::{self, refused, RecordRef, SpawnError};
 /// Control messages one [`Lane::poll_control`] reads at most.
 pub const CONTROL_PER_POLL: usize = 64;
 
-/// Calls a lane holds out at once, across every caller.
+/// Calls of one contract a lane holds out at once, across every module.
+/// Counted for each contract, as each has its own ring: many workloads'
+/// `fs` calls never refuse the node's `host_mount`.
 pub const CALLS_IN_FLIGHT: usize = 16;
 
 /// How long a call nobody repeats is kept.
@@ -152,8 +185,11 @@ impl std::fmt::Display for OpenError {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
+    /// The caller, as the provider sees it.
     slot: u16,
     generation: u32,
+    /// Who waits for the answer: `(slot, generation)`.
+    requester: (u16, u32),
     contract: u16,
     opcode: u32,
     handle: i32,
@@ -169,7 +205,7 @@ enum State {
 struct Pending {
     id: u32,
     key: Key,
-    /// The owner the caller ran as, opaque to the lane.
+    /// The owner the requester ran as, opaque to the lane.
     owner: u64,
     state: State,
     touched: Instant,
@@ -188,11 +224,22 @@ impl Pending {
     }
 }
 
+/// A requester refused for want of a slot, and when it last asked.
+struct Waiting {
+    requester: (u16, u32),
+    contract: u16,
+    asked: Instant,
+}
+
 /// One call, as the runtime hands it over.
 #[derive(Clone, Copy, Debug)]
 pub struct CallReq {
+    /// The module the provider is told is calling.
     pub caller: Caller,
-    /// The owner the caller runs as, opaque to the lane; what
+    /// The module the caller passes the call on for, `(slot, generation)`;
+    /// `None` when the caller itself waits for the answer.
+    pub requester: Option<(u16, u32)>,
+    /// The owner the requester runs as, opaque to the lane; what
     /// [`Lane::owner_gone`] names.
     pub owner: u64,
     pub contract: u16,
@@ -200,6 +247,14 @@ pub struct CallReq {
     pub handle: i32,
     /// The owner the kernel admitted for the call, `(slot, generation)`.
     pub admitted: Option<(u16, u32)>,
+}
+
+impl CallReq {
+    /// The module waiting for the answer.
+    fn requester(&self) -> (u16, u32) {
+        self.requester
+            .unwrap_or((self.caller.slot, self.caller.generation))
+    }
 }
 
 /// What a call answered.
@@ -239,6 +294,11 @@ pub struct Lane {
     down: Vec<Option<Producer>>,
     up: Vec<Option<Consumer>>,
     calls: Vec<Pending>,
+    /// Requesters refused for want of a slot, longest waiting first.
+    waiting: Vec<Waiting>,
+    /// Destroys the ring had no room for, oldest first: `(contract, handle,
+    /// caller)`, sent as it has.
+    owed: VecDeque<(u16, i32, Caller)>,
     next_call: u32,
     closed: bool,
     scratch: Vec<u8>,
@@ -357,6 +417,8 @@ impl Lane {
             down: Vec::new(),
             up: Vec::new(),
             calls: Vec::new(),
+            waiting: Vec::new(),
+            owed: VecDeque::new(),
             next_call: 1,
             closed: false,
             scratch: Vec::new(),
@@ -821,9 +883,13 @@ impl Lane {
         let span_len = data.len().min(max);
         self.collect();
         self.expire();
+        if sc.destroy_always && req.opcode == sc.destroy {
+            return refuse(self.destroy_now(&sc, &req, wait));
+        }
         let key = Key {
             slot: req.caller.slot,
             generation: req.caller.generation,
+            requester: req.requester(),
             contract: req.contract,
             opcode: req.opcode,
             handle: req.handle,
@@ -848,14 +914,13 @@ impl Lane {
             if self.closed {
                 return refuse(answer::IO_FAILED);
             }
-            let busy = self.calls.iter().any(|p| {
+            let out = self.calls.iter().any(|p| {
                 p.collectable()
-                    && p.key.slot == key.slot
-                    && p.key.generation == key.generation
+                    && p.key.requester == key.requester
                     && p.key.contract == key.contract
             });
-            if busy || self.calls.len() >= CALLS_IN_FLIGHT {
-                return refuse(answer::BUSY);
+            if out || !self.has_turn(key.requester, key.contract) {
+                return refuse(sc.refusal);
             }
             let id = self.next_id();
             let head = CallHead {
@@ -874,9 +939,11 @@ impl Lane {
             self.scratch = rec;
             match sent {
                 Ok(()) => {}
-                Err(SendError::Full) => return refuse(answer::BUSY),
+                Err(SendError::Full) => return refuse(sc.refusal),
                 Err(_) => return refuse(answer::IO_FAILED),
             }
+            self.waiting
+                .retain(|w| (w.requester, w.contract) != (key.requester, key.contract));
             self.calls.push(Pending {
                 id,
                 key,
@@ -908,6 +975,137 @@ impl Lane {
         arg[..out.len()].copy_from_slice(&out);
         data[..back.len()].copy_from_slice(&back);
         Answer { rc, data_len }
+    }
+
+    /// Whether a slot is free for `requester` now: one is, past those kept
+    /// for the requesters that have asked longer. One refused takes its
+    /// place behind them, or keeps the place it has.
+    fn has_turn(&mut self, requester: (u16, u32), contract: u16) -> bool {
+        let out = self.calls.iter().filter(|p| p.key.contract == contract);
+        let free = CALLS_IN_FLIGHT.saturating_sub(out.count());
+        let mut ahead = 0;
+        let asked = Instant::now();
+        for w in self.waiting.iter_mut().filter(|w| w.contract == contract) {
+            if w.requester == requester {
+                w.asked = asked;
+                return ahead < free;
+            }
+            ahead += 1;
+        }
+        if ahead < free {
+            return true;
+        }
+        self.waiting.push(Waiting {
+            requester,
+            contract,
+            asked,
+        });
+        false
+    }
+
+    /// A destroy that always releases: abandon its requester's call on the
+    /// handle, send it whatever else is out, and answer what the provider
+    /// does within `wait`, or 0.
+    fn destroy_now(&mut self, sc: &ServedContract, req: &CallReq, wait: Duration) -> i32 {
+        if self.closed {
+            return answer::IO_FAILED;
+        }
+        while let Some(i) = self.calls.iter().position(|p| {
+            p.collectable()
+                && p.key.requester == req.requester()
+                && p.key.contract == req.contract
+                && p.key.handle == req.handle
+        }) {
+            let p = self.calls.swap_remove(i);
+            self.abandon(p);
+        }
+        let Some(id) = self.send_destroy(sc.id, req.handle, req.caller) else {
+            return 0;
+        };
+        // Collectable until the wait is over, then nobody's.
+        let internal = |lane: &mut Lane, on: bool| {
+            if let Some(p) = lane.calls.iter_mut().find(|p| p.id == id) {
+                p.internal = on;
+            }
+        };
+        internal(self, false);
+        self.wait_for(id, wait);
+        internal(self, true);
+        match self.calls.iter().position(|p| p.id == id) {
+            Some(i) if !matches!(self.calls[i].state, State::Sent) => {
+                match self.calls.swap_remove(i).state {
+                    State::Answered(rc, ..) => rc,
+                    State::Sent => 0,
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    /// Send `contract`'s destroy of `handle` as a call of the lane's own,
+    /// its answer nobody's. `None` when it is owed: the ring has no room, or
+    /// others are owed before it.
+    fn send_destroy(&mut self, contract: u16, handle: i32, caller: Caller) -> Option<u32> {
+        let sent = if self.owed.is_empty() {
+            self.push_destroy(contract, handle, caller)
+        } else {
+            None
+        };
+        if sent.is_none() && !self.closed {
+            self.owed.push_back((contract, handle, caller));
+        }
+        sent
+    }
+
+    fn push_destroy(&mut self, contract: u16, handle: i32, caller: Caller) -> Option<u32> {
+        let &(sc, at) = self.contracts.iter().find(|(s, _)| s.id == contract)?;
+        let id = self.next_id();
+        let head = CallHead {
+            call: id,
+            contract,
+            opcode: sc.destroy,
+            handle,
+            caller,
+            admitted: None,
+        };
+        let mut rec = std::mem::take(&mut self.scratch);
+        head.encode(&[], 0, &[], &mut rec);
+        let sent = self.push_down(at, &rec).is_ok();
+        self.scratch = rec;
+        if !sent {
+            return None;
+        }
+        self.calls.push(Pending {
+            id,
+            key: Key {
+                slot: caller.slot,
+                generation: caller.generation,
+                requester: (caller.slot, caller.generation),
+                contract,
+                opcode: sc.destroy,
+                handle,
+                arg: [0; 32],
+            },
+            owner: 0,
+            state: State::Sent,
+            touched: Instant::now(),
+            internal: true,
+            orphan: false,
+        });
+        Some(id)
+    }
+
+    /// Send the destroys owed, while the ring has room.
+    fn pay_owed(&mut self) {
+        while let Some(&(contract, handle, caller)) = self.owed.front() {
+            if self.closed {
+                self.owed.clear();
+            } else if self.push_destroy(contract, handle, caller).is_none() {
+                return;
+            } else {
+                self.owed.pop_front();
+            }
+        }
     }
 
     fn next_id(&mut self) -> u32 {
@@ -962,8 +1160,14 @@ impl Lane {
         }
     }
 
-    /// Drain every answer ring into the pending calls.
+    /// Drain every answer ring into the pending calls, and send the destroys
+    /// owed.
     fn collect(&mut self) {
+        self.take_answers();
+        self.pay_owed();
+    }
+
+    fn take_answers(&mut self) {
         for k in 0..self.contracts.len() {
             let at = self.contracts[k].1 + 1;
             loop {
@@ -1003,18 +1207,19 @@ impl Lane {
         }
     }
 
-    /// Drop calls nobody repeated for [`CALL_IDLE`].
+    /// Drop calls nobody repeated for [`CALL_IDLE`], and the places of
+    /// requesters that stopped asking. A call of the lane's own, and an
+    /// orphan whose handle is still to come, stay until answered.
     fn expire(&mut self) {
         let now = Instant::now();
+        self.waiting
+            .retain(|w| now.duration_since(w.asked) < CALL_IDLE);
         let mut i = 0;
         while i < self.calls.len() {
-            if now.duration_since(self.calls[i].touched) >= CALL_IDLE {
+            let p = &self.calls[i];
+            if p.collectable() && now.duration_since(p.touched) >= CALL_IDLE {
                 let p = self.calls.swap_remove(i);
-                // An orphan never answered in all that time has nothing a
-                // destroy could name; a call nobody repeated is abandoned.
-                if p.collectable() {
-                    self.abandon(p);
-                }
+                self.abandon(p);
             } else {
                 i += 1;
             }
@@ -1028,7 +1233,7 @@ impl Lane {
         if p.internal || self.closed {
             return;
         }
-        let Some(&(sc, at)) = self.contracts.iter().find(|(s, _)| s.id == p.key.contract) else {
+        let Some(&(sc, _)) = self.contracts.iter().find(|(s, _)| s.id == p.key.contract) else {
             return;
         };
         if !sc.mints(p.key.opcode) {
@@ -1036,33 +1241,12 @@ impl Lane {
         }
         match p.state {
             State::Answered(rc, ..) if rc >= 0 => {
-                let id = self.next_id();
-                let head = CallHead {
-                    call: id,
-                    contract: sc.id,
-                    opcode: sc.destroy,
-                    handle: rc,
-                    caller: Caller {
-                        slot: p.key.slot,
-                        generation: p.key.generation,
-                        ..Caller::default()
-                    },
-                    admitted: None,
+                let caller = Caller {
+                    slot: p.key.slot,
+                    generation: p.key.generation,
+                    ..Caller::default()
                 };
-                let mut rec = std::mem::take(&mut self.scratch);
-                head.encode(&[], 0, &[], &mut rec);
-                if self.push_down(at, &rec).is_ok() {
-                    self.calls.push(Pending {
-                        id,
-                        key: p.key,
-                        owner: p.owner,
-                        state: State::Sent,
-                        touched: Instant::now(),
-                        internal: true,
-                        orphan: false,
-                    });
-                }
-                self.scratch = rec;
+                self.send_destroy(sc.id, rc, caller);
             }
             State::Sent => {
                 // Still out: when it is answered, the answer is a handle
@@ -1081,22 +1265,35 @@ impl Lane {
     /// provider, which frees what it holds for it.
     pub fn caller_gone(&mut self, slot: u16, generation: u32) {
         self.collect();
-        let mut i = 0;
-        while i < self.calls.len() {
-            let k = self.calls[i].key;
-            if self.calls[i].collectable() && k.slot == slot && k.generation == generation {
-                let p = self.calls.swap_remove(i);
-                self.abandon(p);
-            } else {
-                i += 1;
-            }
-        }
+        self.drop_calls(|p| (p.key.slot, p.key.generation) == (slot, generation));
+        self.requester_gone(slot, generation);
         if self.closed {
             return;
         }
         let msg = control::slot_gen(control::RELEASED, slot, generation);
         if self.ctl.send(&msg, &[]).is_err() {
             self.close();
+        }
+    }
+
+    /// Requester `(slot, generation)` is gone: drop its calls and its places
+    /// in the queue. The provider, which knows its callers alone, is told
+    /// nothing.
+    fn requester_gone(&mut self, slot: u16, generation: u32) {
+        self.drop_calls(|p| p.key.requester == (slot, generation));
+        self.waiting.retain(|w| w.requester != (slot, generation));
+    }
+
+    /// Abandon every collectable call `which` names.
+    fn drop_calls(&mut self, which: impl Fn(&Pending) -> bool) {
+        let mut i = 0;
+        while i < self.calls.len() {
+            if self.calls[i].collectable() && which(&self.calls[i]) {
+                let p = self.calls.swap_remove(i);
+                self.abandon(p);
+            } else {
+                i += 1;
+            }
         }
     }
 
@@ -1292,19 +1489,12 @@ impl Lane {
     /// Owner `owner` is gone: drop the calls its modules made.
     pub fn owner_gone(&mut self, owner: u64) {
         self.collect();
-        let mut i = 0;
-        while i < self.calls.len() {
-            if self.calls[i].collectable() && self.calls[i].owner == owner {
-                let p = self.calls.swap_remove(i);
-                self.abandon(p);
-            } else {
-                i += 1;
-            }
-        }
+        self.drop_calls(|p| p.owner == owner);
     }
 
     /// Housekeeping between calls: answers in, idle calls out, and calls
-    /// whose caller `live` says is gone dropped (and the provider told).
+    /// whose caller or requester `live` says is gone dropped (and the
+    /// provider told of the caller).
     pub fn tick(&mut self, live: impl Fn(u16, u32) -> bool) {
         self.poll_control();
         self.collect();
@@ -1320,6 +1510,19 @@ impl Lane {
         gone.dedup();
         for (s, g) in gone {
             self.caller_gone(s, g);
+        }
+        let mut gone: Vec<(u16, u32)> = self
+            .calls
+            .iter()
+            .filter(|p| p.collectable())
+            .map(|p| p.key.requester)
+            .chain(self.waiting.iter().map(|w| w.requester))
+            .filter(|&(s, g)| !live(s, g))
+            .collect();
+        gone.sort_unstable();
+        gone.dedup();
+        for (s, g) in gone {
+            self.requester_gone(s, g);
         }
     }
 

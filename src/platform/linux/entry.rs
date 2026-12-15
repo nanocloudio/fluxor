@@ -97,6 +97,34 @@ use crate::platform::linux::owner_facts::OwnerFactsWriter;
 // Graph construction (shared by boot and live rebuild)
 // ============================================================================
 
+/// End the process over something it cannot run with, naming why: the
+/// terminal's modes put back, the reason on stderr, status 1.
+pub(super) fn refuse(why: impl std::fmt::Display) -> ! {
+    super::terminal_modes::restore();
+    eprintln!("error: {why}");
+    process::exit(1);
+}
+
+/// Whether someone is running an applet at a terminal, there to read what
+/// [`show_recovery_code`] shows once.
+pub(super) fn applet_at_terminal() -> bool {
+    flags::get().exec.is_some() && std::io::IsTerminal::is_terminal(&std::io::stderr())
+}
+
+/// Show the recovery code of the root key just made at `root`, which nothing
+/// keeps. A provider may hold the terminal in raw mode, so each line returns
+/// the carriage itself.
+pub(super) fn show_recovery_code(root: &std::path::Path, code: &fluxor_host_root::Code) {
+    eprintln!(
+        "fluxor made this account's root key, {}\r\n\
+         Recovery code, shown this once: {}\r\n\
+         Keep it somewhere else. It is the only way back to what is sealed here if this \
+         machine's own key is lost.\r",
+        root.display(),
+        code.text()
+    );
+}
+
 /// Prepare and instantiate the installed `STATIC_CONFIG`: the splice stages
 /// it, the owner plan is applied, every module instantiates (a load that
 /// completes later is polled within the shared budget, the thread yielding
@@ -107,8 +135,7 @@ fn build_graph_linux() -> usize {
     let staged = match scheduler::prepare_graph() {
         Ok(st) => st,
         Err(rc) => {
-            eprintln!("error: graph refused at preparation (rc={rc})");
-            process::exit(1);
+            refuse(format_args!("graph refused at preparation (rc={rc})"));
         }
     };
 
@@ -119,16 +146,15 @@ fn build_graph_linux() -> usize {
     // isolation). Fail closed: a staged-but-invalid plan refuses the graph
     // rather than running it node-owned.
     if let Err(e) = crate::kernel::workload::owner_plan::apply_staged() {
-        eprintln!("error: staged owner plan invalid ({e:?}); refusing to run the graph with ownership isolation disabled");
-        process::exit(1);
+        refuse(format_args!("staged owner plan invalid ({e:?}); refusing to run the graph with ownership isolation disabled"));
     }
 
     let count = match scheduler::instantiate_graph(staged, &mut thread::yield_now, &mut |_| {}) {
         Ok(n) => n,
         Err(rc) => {
-            eprintln!("error: graph refused at instantiation (rc={rc}); the log names the module");
-            super::terminal_modes::restore();
-            process::exit(1);
+            refuse(format_args!(
+                "graph refused at instantiation (rc={rc}); the log names the module"
+            ));
         }
     };
     crate::info!("[inst] {count} modules");
@@ -196,12 +222,11 @@ fn check_abi_floor() {
     .map(|(_, name)| name)
     .collect();
     if !missing.is_empty() {
-        eprintln!(
-            "error: this CPU lacks {} — the aarch64 module ABI needs ARMv8.0-A with AES, SHA2 \
+        refuse(format_args!(
+            "this CPU lacks {} — the aarch64 module ABI needs ARMv8.0-A with AES, SHA2 \
              and NEON",
             missing.join(", ")
-        );
-        process::exit(1);
+        ));
     }
 }
 
@@ -258,13 +283,11 @@ pub fn main() {
         .and_then(fluxor_host_lane::spawner::Client::take_image)
         .map(fs::File::from)
         .unwrap_or_else(|e| {
-            eprintln!("error: failed to open image {}: {}", args.image, e);
-            process::exit(1);
+            refuse(format_args!("failed to open image {}: {}", args.image, e));
         });
     let image_len = image_file.metadata().map(|m| m.len()).unwrap_or(0) as usize;
     if image_len == 0 {
-        eprintln!("error: image {} is empty", args.image);
-        process::exit(1);
+        refuse(format_args!("image {} is empty", args.image));
     }
     // SAFETY: `mmap` with a valid fd, a non-zero length and PRIVATE|EXEC
     // flags: the kernel returns a valid mapping or MAP_FAILED (checked below).
@@ -279,8 +302,7 @@ pub fn main() {
         )
     };
     if image_ptr == libc::MAP_FAILED {
-        eprintln!("error: failed to mmap image {}", args.image);
-        process::exit(1);
+        refuse(format_args!("failed to mmap image {}", args.image));
     }
     // SAFETY: the mapping above covers `image_len` bytes and is never
     // unmapped.
@@ -302,8 +324,11 @@ pub fn main() {
     // build the graph.
     let own_pin = crate::kernel::boot::node_image::own_abi_pin();
     let header = crate::kernel::boot::node_image::admit(image, &own_pin).unwrap_or_else(|why| {
-        eprintln!("error: node image {} refused: {}", args.image, why.reason());
-        process::exit(1);
+        refuse(format_args!(
+            "node image {} refused: {}",
+            args.image,
+            why.reason()
+        ));
     });
     crate::info!(
         "[image] {} bytes from {} at {:p}: modules {} B, config {} B",
@@ -326,8 +351,7 @@ pub fn main() {
             modules.len(),
         )
     } {
-        eprintln!("error: {msg}");
-        process::exit(1);
+        refuse(msg);
     }
 
     // SAFETY: `static_config()` returns a reference into the static config

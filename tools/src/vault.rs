@@ -7,9 +7,8 @@
 //! `start_sector` (512-byte sectors). The tool loads the valid slot with the
 //! higher sequence, changes the record, and writes the next image to the
 //! other slot, as the vault does. Records are sealed under the key the vault
-//! derives (`SEAL_KEY_DERIVE`, context `records`) from `FLUXOR_SEAL_KEY`, the
-//! host's sealing key: `fluxor_sdk::crypto::seal::derive`, the function the
-//! kernel answers with.
+//! derives (`SEAL_KEY_DERIVE`, context `records`) from the host's root key:
+//! `fluxor_sdk::crypto::seal::derive`, the function the kernel answers with.
 
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -50,11 +49,13 @@ fn err(msg: impl Into<String>) -> Error {
     Error::Config(msg.into())
 }
 
-/// The host's sealing key from `FLUXOR_SEAL_KEY` (64 hex digits).
-pub fn seal_key_from_env() -> Result<[u8; 32]> {
-    let hex = std::env::var("FLUXOR_SEAL_KEY")
-        .map_err(|_| err("FLUXOR_SEAL_KEY is not set (64 hex digits, the host's sealing key)"))?;
-    parse_key_hex(hex.trim()).ok_or_else(|| err("FLUXOR_SEAL_KEY must be 64 hex digits"))
+/// The host's sealing key, from wherever a runtime started here would take
+/// it (`crate::hosts::root`).
+pub fn seal_key() -> Result<[u8; 32]> {
+    crate::hosts::root::open()
+        .map_err(err)?
+        .map(|(key, _)| key)
+        .ok_or_else(|| err("this host has no root key: `fluxor vault init` makes one"))
 }
 
 /// 32 bytes from 64 hex digits.
@@ -218,7 +219,7 @@ fn read_key(
     }
     let mut key = [0u8; record::MAX_KEY];
     let k = record::open(record_key, &header[..h], &rec[h..n], &mut key)
-        .ok_or_else(|| err("the record filed there does not open under this FLUXOR_SEAL_KEY"))?;
+        .ok_or_else(|| err("the record filed there does not open under this host's root key"))?;
     Ok(Some((suite, usage, key[..k].to_vec())))
 }
 

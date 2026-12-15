@@ -14,6 +14,7 @@
 //! carries of one span ([`ServedContract::data_max`]): a bound on the
 //! lane's mailbox, above any table its providers keep.
 
+use fluxor_abi::answer;
 use fluxor_abi::contracts::key_custody;
 use fluxor_abi::registry::gate::{self, Bound, Dir};
 use fluxor_contracts::channel_table::Entry;
@@ -46,6 +47,16 @@ pub struct ServedContract {
     pub mints: &'static [u32],
     /// The op that frees such a handle (handle = it, no arg).
     pub destroy: u32,
+    /// What the lane itself answers a call it did not start, its caller's
+    /// call being out or the lane full: the contract's own word for "nothing
+    /// was taken, ask again". `fs` says it `RETRY`, and gives `BUSY` to a
+    /// failure of the call; the others resume by the key vault's rule, whose
+    /// word for it is `BUSY`.
+    pub refusal: i32,
+    /// Whether `destroy` always releases and its caller never asks it again
+    /// (`fs::CLOSE`): the lane then sees it to the provider however busy it
+    /// is.
+    pub destroy_always: bool,
 }
 
 impl ServedContract {
@@ -198,6 +209,8 @@ pub fn served(id: u16) -> Option<ServedContract> {
             data_max: workload::DATA_MAX,
             mints: workload::MINTS,
             destroy: fluxor_abi::registry::workload::DESTROY,
+            refusal: answer::BUSY,
+            destroy_always: false,
         });
     }
     if id == fluxor_abi::registry::host_process::ID {
@@ -209,6 +222,8 @@ pub fn served(id: u16) -> Option<ServedContract> {
             data_max: 0,
             mints: &[],
             destroy: u32::MAX,
+            refusal: answer::BUSY,
+            destroy_always: false,
         });
     }
     if id == fluxor_abi::registry::host_mount::ID {
@@ -220,6 +235,8 @@ pub fn served(id: u16) -> Option<ServedContract> {
             data_max: volume::MOUNT_DATA_MAX,
             mints: &[],
             destroy: u32::MAX,
+            refusal: answer::BUSY,
+            destroy_always: false,
         });
     }
     if id == fluxor_abi::registry::host_tree::ID {
@@ -231,6 +248,8 @@ pub fn served(id: u16) -> Option<ServedContract> {
             data_max: volume::TREE_DATA_MAX,
             mints: volume::TREE_MINTS,
             destroy: fluxor_abi::registry::host_tree::CLOSE,
+            refusal: answer::BUSY,
+            destroy_always: false,
         });
     }
     if id == fluxor_abi::registry::fs::ID {
@@ -242,6 +261,8 @@ pub fn served(id: u16) -> Option<ServedContract> {
             data_max: volume::FS_DATA_MAX,
             mints: volume::FS_MINTS,
             destroy: fluxor_abi::registry::fs::CLOSE,
+            refusal: answer::RETRY,
+            destroy_always: true,
         });
     }
     if id == fluxor_abi::registry::stream_clock::ID {
@@ -253,6 +274,8 @@ pub fn served(id: u16) -> Option<ServedContract> {
             data_max: 0,
             mints: &[],
             destroy: u32::MAX,
+            refusal: answer::BUSY,
+            destroy_always: false,
         });
     }
     if id == fluxor_abi::registry::key_custody::ID {
@@ -264,6 +287,8 @@ pub fn served(id: u16) -> Option<ServedContract> {
             data_max: 0,
             mints: &[key_custody::GENERATE, key_custody::FIND],
             destroy: key_custody::DESTROY,
+            refusal: answer::BUSY,
+            destroy_always: false,
         });
     }
     if id == fluxor_abi::registry::net_route::ID {
@@ -275,6 +300,8 @@ pub fn served(id: u16) -> Option<ServedContract> {
             data_max: net::DATA_MAX,
             mints: &[],
             destroy: u32::MAX,
+            refusal: answer::BUSY,
+            destroy_always: false,
         });
     }
     if id == fluxor_abi::registry::net_policy::ID {
@@ -286,6 +313,8 @@ pub fn served(id: u16) -> Option<ServedContract> {
             data_max: net::DATA_MAX,
             mints: &[],
             destroy: u32::MAX,
+            refusal: answer::BUSY,
+            destroy_always: false,
         });
     }
     if id == loopback::CONTRACT {
@@ -297,6 +326,8 @@ pub fn served(id: u16) -> Option<ServedContract> {
             data_max: loopback::DATA_MAX,
             mints: &[loopback::MINT],
             destroy: loopback::DESTROY,
+            refusal: answer::BUSY,
+            destroy_always: false,
         });
     }
     None

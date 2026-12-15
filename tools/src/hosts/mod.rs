@@ -14,7 +14,10 @@
 //! * `own_exe()`: a path that execs this process's own image, where the host
 //!   has one beyond `std::env::current_exe`;
 //! * `PLAYWRIGHT_CHROMIUM`: where a Playwright Chromium revision directory
-//!   holds its browser on this host, if Playwright ships one for it.
+//!   holds its browser on this host, if Playwright ships one for it;
+//! * `root`: where the host keeps its sealing root key: `open()` it,
+//!   `make(given)` one, name its `recovery_file()`, `recover(code)` it and
+//!   `renew_code()`.
 
 mod linux;
 mod none;

@@ -5,7 +5,7 @@
 use crate::kernel::sys::hal::{Boot, Console, HalOps, Irq, Mem, Seal, Time};
 use crate::platform::linux::param_store;
 use crate::platform::linux::workload::linux_workload_dispatch;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 
 /// The instant on `CLOCK_MONOTONIC` the runtime's time counts from, in
@@ -73,17 +73,12 @@ fn linux_wall_clock() -> (u64, Option<(bool, u64)>) {
 /// Where the Linux sealing key comes from.
 ///
 /// `HostReadable`, and that is the honest answer rather than a placeholder.
-/// The key is `FLUXOR_SEAL_KEY`, readable by anything running as this user.
-/// Sealing under it protects a stored key from a compromised MODULE and not
-/// from a compromised HOST, and the vault's custody stays `SOFTWARE`
-/// because of it.
-///
-/// A Linux box with a TPM could report `DeviceUnique` by sealing to the
-/// storage root key. That is a real path and deliberately not taken here on
-/// the quiet: claiming it requires actually talking to the TPM, and a
-/// provenance that overstates itself is worse than no sealing at all — it
-/// raises a vault's custody and, with it, what a deployment believes about
-/// keys it has not actually protected.
+/// Whatever source the host keeps it in (`fluxor_host_root`), anything
+/// running as this user can obtain it. Sealing under it protects a stored
+/// key from a compromised MODULE and from whoever copies the disk, not from
+/// a compromised HOST, and the vault's custody stays `SOFTWARE` because of
+/// it. A TPM behind `systemd-creds` does not change that: it binds the key
+/// to the machine, and the machine still hands it to this user.
 fn linux_seal_provenance() -> crate::kernel::sys::seal_provenance::SealProvenance {
     if linux_seal_key().is_some() {
         crate::kernel::sys::seal_provenance::SealProvenance::HostReadable
@@ -92,29 +87,100 @@ fn linux_seal_provenance() -> crate::kernel::sys::seal_provenance::SealProvenanc
     }
 }
 
-/// The sealing key, taken from the environment once ([`take_seal_key`]).
+/// What [`take_seal_key`] found at start, for the first ask for the key.
+enum SealRoot {
+    /// None, and nowhere this runtime may make one.
+    None,
+    /// None yet: a user's root would lie in this directory.
+    Absent(std::path::PathBuf),
+    /// A source, not yet opened.
+    Found(fluxor_host_root::Found),
+}
+
+static SEAL_ROOT: Mutex<SealRoot> = Mutex::new(SealRoot::None);
+
+/// The sealing key, opened by the first ask for it ([`linux_seal_key`]).
 static SEAL_KEY: OnceLock<Option<[u8; 32]>> = OnceLock::new();
 
 /// The environment variable the sealing key comes in.
-pub(super) const SEAL_KEY_ENV: &str = "FLUXOR_SEAL_KEY";
+pub(super) const SEAL_KEY_ENV: &str = fluxor_host_root::KEY_ENV;
 
-/// Take the sealing key from `FLUXOR_SEAL_KEY` (64 hex characters) and
-/// hold it for the run, before the runtime gives up its privilege and
-/// clears its environment (`service::drop_privilege`). The first call wins.
-pub(super) fn take_seal_key() {
-    let _ = SEAL_KEY.set(
-        std::env::var(SEAL_KEY_ENV)
-            .ok()
-            .and_then(|text| crate::abi::wire::hex::decode_fixed::<32>(text.as_bytes())),
-    );
+/// Find the host's root key (`fluxor_host_root::find`) before the runtime
+/// gives up its privilege and clears its environment
+/// (`service::drop_privilege`). A source that is present and cannot be used
+/// is the error; none is not.
+pub(super) fn take_seal_key(as_root: bool) -> Result<(), String> {
+    let env = |name: &str| std::env::var_os(name);
+    let root = match fluxor_host_root::find(&env, as_root)? {
+        Some(found) => SealRoot::Found(found),
+        None if as_root => SealRoot::None,
+        None => fluxor_host_root::user_dir(&env).map_or(SealRoot::None, SealRoot::Absent),
+    };
+    *SEAL_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = root;
+    Ok(())
 }
 
-/// The sealing key, or `None` when this deployment configured none.
-/// Absent rather than defaulted: a built-in constant would make every
-/// fluxor install share one sealing key, which is indistinguishable from
-/// not sealing while looking like it seals.
+/// The user's root, made in `dir` for an applet someone is running at a
+/// terminal: they are there to keep the recovery code, which is shown once.
+/// Any other run goes without one, and says so through what it refuses; a
+/// node never makes a root nobody has the code of.
+fn make_root(dir: &std::path::Path) -> Option<Result<fluxor_host_root::Key, String>> {
+    use fluxor_host_root as root;
+    if !super::entry::applet_at_terminal() {
+        return None;
+    }
+    let tool = std::ffi::OsStr::new(root::TOOL);
+    let made = root::create(dir, None, tool).and_then(|code| {
+        if let Some(code) = code {
+            super::entry::show_recovery_code(&dir.join(root::ROOT_FILE), &code);
+        }
+        // Read as any run reads it, whichever process made it.
+        let data = dir.parent().map(|d| d.as_os_str().to_os_string());
+        root::find(
+            &|n| (n == "XDG_DATA_HOME").then(|| data.clone()).flatten(),
+            false,
+        )?
+        .ok_or_else(|| "the root key just made is gone".to_string())?
+        .open(tool)
+    });
+    Some(made)
+}
+
+/// The sealing key, or `None` when this host keeps none. Absent rather than
+/// defaulted: a built-in constant would make every fluxor install share one
+/// sealing key, which is indistinguishable from not sealing while looking
+/// like it seals.
+///
+/// Opened by the first module that asks, as it is constructed, so a graph
+/// that seals nothing never opens it. A root that is there and does not
+/// open ends the run: without it, what is sealed under it would read as
+/// absent, and be made again under nothing.
 fn linux_seal_key() -> Option<[u8; 32]> {
-    *SEAL_KEY.get_or_init(|| None)
+    *SEAL_KEY.get_or_init(|| {
+        let root = core::mem::replace(
+            &mut *SEAL_ROOT.lock().unwrap_or_else(|e| e.into_inner()),
+            SealRoot::None,
+        );
+        let opened = match root {
+            SealRoot::None => return None,
+            SealRoot::Absent(dir) => {
+                let made = make_root(&dir);
+                if made.is_none() {
+                    crate::error!(
+                        "[seal] this account has no root key ({} is not there): `fluxor vault \
+                         init` makes one",
+                        dir.join(fluxor_host_root::ROOT_FILE).display()
+                    );
+                }
+                made?
+            }
+            SealRoot::Found(found) => found.open(std::ffi::OsStr::new(fluxor_host_root::TOOL)),
+        };
+        match opened {
+            Ok(key) => Some(*key.bytes()),
+            Err(why) => super::entry::refuse(format_args!("the host's root key: {why}")),
+        }
+    })
 }
 
 pub(super) fn linux_now_micros() -> u64 {

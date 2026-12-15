@@ -281,7 +281,7 @@ to persist is kept as a sealed record.
   are sealed under a key the vault derives from the platform's sealing key
   (`SEAL_KEY_DERIVE`: HKDF-SHA256 bound to the vault's module type; the
   platform key never leaves the kernel) — the Pi 5's OTP device key, the
-  RP2350's OTP seal key once provisioned, a process host's `FLUXOR_SEAL_KEY`.
+  RP2350's OTP seal key once provisioned, a process host's root key.
   The composer refuses `hardware` on a target with no sealing key (RP2040,
   UEFI). `owner`: the record key is derived from a 32-byte key the node agent
   writes to the vault's `seal_in` port over the caller lane the composer

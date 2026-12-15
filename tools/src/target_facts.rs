@@ -83,8 +83,8 @@ pub fn key_vault_suites(features: &[String]) -> Vec<u16> {
 pub mod seal_provenance {
     /// Read from the device's own one-time-programmable fuses.
     pub const DEVICE_UNIQUE: &str = "device_unique";
-    /// Supplied by the host (`FLUXOR_SEAL_KEY`), readable to whoever
-    /// administers it.
+    /// Kept by the host (`systemd-creds`, or whatever the service was
+    /// given), readable to whoever runs as the node's account.
     pub const HOST_READABLE: &str = "host_readable";
 }
 

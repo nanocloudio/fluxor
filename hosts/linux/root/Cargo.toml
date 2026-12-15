@@ -1,0 +1,24 @@
+[package]
+name              = "fluxor-host-root"
+version.workspace = true
+edition           = "2021"
+license           = "Apache-2.0"
+repository        = "https://github.com/nanocloudio/fluxor"
+description       = "Where a Linux host's sealing root key is kept and how it is opened"
+
+# The runtime opens the root; the CLI makes it, reports on it and recovers it.
+# Both link this one crate, so they never look in different places.
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+fluxor-abi = { path = "../../../crates/fluxor-abi" }
+# The AEAD and HKDF the recovery file is sealed with.
+fluxor-sdk = { path = "../../../crates/fluxor-sdk" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

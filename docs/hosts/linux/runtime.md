@@ -29,7 +29,57 @@ It runs a node image with `--image`, and takes:
 
 `fluxor run --ca <pem>` and `fluxor exec --ca <pem>` add the PEM's
 certificates to the anchors of every client-mode `tls` and `quic` instance
-for that run. The node seals with `FLUXOR_SEAL_KEY`.
+for that run.
+
+## The root key
+
+Everything a node seals at rest, its vault's records first, is sealed under
+keys derived from one 32-byte root. The first source that is present supplies
+it:
+
+| | Source | For |
+|---|---|---|
+| 1 | `FLUXOR_SEAL_KEY`, 64 hex digits | CI, containers |
+| 2 | `$CREDENTIALS_DIRECTORY/fluxor-root`, 32 bytes or 64 hex digits | a system service |
+| 3 | `$XDG_DATA_HOME/fluxor/root.cred` (`~/.local/share/fluxor/` by default) | applets and user services |
+
+A source that is present and unusable ends the run; the next is never tried,
+since records sealed under another root would be lost. A graph that seals
+nothing never opens the root.
+
+**An account's root.** `systemd-creds --user` (systemd 256) keeps `root.cred`
+encrypted to this machine and this account, with the machine's TPM where it has
+one. An applet run at a terminal makes it the first time a module needs it, and
+shows a recovery code once; a service never makes one.
+
+```text
+fluxor vault init                 make it now
+fluxor vault init --from-env      keep the key in FLUXOR_SEAL_KEY
+fluxor vault status               where it is, and whether it opens
+fluxor vault recover              open it on this machine again, by its code
+fluxor vault recovery-code        a new code; the old one stops working
+```
+
+A node run as a user service finds the same root its user's applets do. It
+needs no unit setting: a user's service manager cannot open an encrypted
+credential, so the runtime asks `systemd-creds` itself.
+
+**A system service** runs as no user of its own, so its unit hands it the root:
+
+```text
+head -c32 /dev/urandom | systemd-creds encrypt --name=fluxor-root - /etc/fluxor/root.cred
+```
+
+```ini
+[Service]
+LoadCredentialEncrypted=fluxor-root:/etc/fluxor/root.cred
+```
+
+**What it protects.** A copied store, backup or home directory opens nowhere
+else. Without a TPM the machine's key is a file on its disk
+(`/var/lib/systemd/credential.secret`), so whoever takes the whole unencrypted
+disk has both. Anything running as the account can obtain the root, so a
+vault's custody here is `SOFTWARE` whatever the source.
 
 ## Privilege modes
 

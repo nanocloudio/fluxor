@@ -1562,7 +1562,11 @@ pub(crate) fn in_provider_frame<R>(module_idx: usize, f: impl FnOnce() -> R) -> 
     let saved_caller = scheduler::caller_module_index();
     scheduler::set_caller_module(saved_current);
     scheduler::set_current_module(module_idx);
+    #[cfg(fluxor_process)]
+    let saved_serving = scheduler::swap_caller_serving(saved_caller);
     let result = f();
+    #[cfg(fluxor_process)]
+    scheduler::swap_caller_serving(saved_serving);
     scheduler::set_current_module(saved_current);
     scheduler::set_caller_module(saved_caller);
     result

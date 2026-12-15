@@ -34,3 +34,28 @@ pub const PLAYWRIGHT_CHROMIUM: Option<&str> = None;
 pub fn own_exe() -> Option<PathBuf> {
     None
 }
+
+/// No place this host keeps a root key that the tools know of.
+pub mod root {
+    const NONE: &str = "this host has no root key binding (no `tools/src/hosts/<os>/`)";
+
+    pub fn open() -> Result<Option<([u8; 32], String)>, String> {
+        Err(NONE.into())
+    }
+
+    pub fn make(_given: Option<[u8; 32]>) -> Result<Option<String>, String> {
+        Err(NONE.into())
+    }
+
+    pub fn recovery_file() -> Option<std::path::PathBuf> {
+        None
+    }
+
+    pub fn recover(_code: &str) -> Result<(), String> {
+        Err(NONE.into())
+    }
+
+    pub fn renew_code() -> Result<String, String> {
+        Err(NONE.into())
+    }
+}

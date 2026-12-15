@@ -536,9 +536,12 @@ enum Commands {
         action: ImageAction,
     },
 
-    /// Provision a `key_vault` store image off the device: records sealed
-    /// exactly as the vault seals a key it made, under the key it derives
-    /// from `FLUXOR_SEAL_KEY`.
+    /// The host's root key, and `key_vault` store images sealed under it.
+    ///
+    /// Every vault on a process host seals its records under a key derived
+    /// from the root. `init`, `status`, `recover` and `recovery-code` keep
+    /// it; `import` and `identity` provision a store image off the device,
+    /// exactly as the vault files a key it made.
     Vault {
         #[command(subcommand)]
         action: VaultAction,
@@ -1061,6 +1064,21 @@ struct VaultImageArgs {
 
 #[derive(Subcommand)]
 enum VaultAction {
+    /// Make this account's root key, kept encrypted to this machine and
+    /// account by `systemd-creds`, and print its recovery code, once.
+    Init {
+        /// Keep the key in `FLUXOR_SEAL_KEY` instead of a new one: records
+        /// are already sealed under it.
+        #[arg(long)]
+        from_env: bool,
+    },
+    /// Say where the root key comes from and whether it opens.
+    Status,
+    /// Make the root key open on this machine again. Reads the recovery code
+    /// from standard input.
+    Recover,
+    /// Print a new recovery code; the one before it opens nothing any more.
+    RecoveryCode,
     /// File a 32-byte symmetric key for a module type under a label: a
     /// secret another party also holds (a TSIG key, a shared AEAD key).
     Import {

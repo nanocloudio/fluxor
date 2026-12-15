@@ -725,6 +725,10 @@ pub(crate) use setup::{
     register_isr_module, resolved_isr_budget_cycles, set_module_irq, set_module_isr_budget_cycles,
     wire_isr_bridges, IsrRegistration,
 };
+#[cfg(fluxor_process)]
+pub use state::caller_serving_index;
+#[cfg(fluxor_process)]
+pub(crate) use state::swap_caller_serving;
 pub(crate) use state::{as_module_step, ArenaInfo, MonLine, SCHED};
 pub use state::{
     caller_module_index, clear_instantiation_state, copy_module_params, current_module_grants,
