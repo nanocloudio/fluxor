@@ -595,6 +595,28 @@ pub fn references(project_root: &Path) -> Result<References> {
                 )));
             }
         }
+        // So does a step that gives a param its bytes, in a graph or in a
+        // stack document.
+        let Ok(doc) = serde_json::to_value(&doc) else {
+            continue;
+        };
+        for site in crate::build_step::sites(&doc) {
+            let build = site.step(&doc).get(crate::build_step::BUILD_KEY);
+            let bound = build
+                .and_then(serde_json::Value::as_str)
+                .and_then(crate::stack::bound_name);
+            let why = match bound {
+                Some(bound) => crate::stack::resolve_binding(bound, project_root).err(),
+                None => Some("a step builds through a bound name, `build: \"@<name>\"`".into()),
+            };
+            if let Some(why) = why {
+                return Err(Error::Config(format!(
+                    "{}: {}: {why}",
+                    path.display(),
+                    site.label(&doc)
+                )));
+            }
+        }
     }
     for (bound, stack) in bindings {
         if !crate::packaging::stack_path(project_root, &stack).is_file() {

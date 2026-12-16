@@ -3,12 +3,15 @@
 //! `paths` is newline-separated; a line's index is its asset's. `stream`
 //! serves `stream_select`: a consumer's `SELECT(idx)` makes that asset the
 //! one the next steps stream, read through the node's `fs` provider
-//! (`fs::OPEN`, `fs::READ`), and its end — end of file, a read error, or a
-//! file that cannot be opened — is the stream's HUP, which the consumer's
-//! `FLUSH` before its next `SELECT` clears. Bytes the channel cannot take
-//! are kept and written first on the next step.
+//! (`fs::OPEN`, `fs::READ`), and its end of file is the stream's HUP, which
+//! the consumer's `FLUSH` before its next `SELECT` clears. Bytes the channel
+//! cannot take are kept and written first on the next step.
+//!
+//! An asset that cannot be opened or read to its end is an error the step
+//! returns, with the asset named in the log: the module faults, and the
+//! consumer reads ERR beside HUP, never the HUP of a whole asset.
 
-#![no_std]
+#![cfg_attr(not(feature = "host-test"), no_std)]
 
 use core::ffi::c_void;
 
@@ -142,7 +145,7 @@ fn close(s: &mut State, sys: &SyscallTable) {
     s.current = NONE;
 }
 
-/// The asset is over: its stream ends.
+/// The asset is whole: its stream ends.
 fn end(s: &mut State, sys: &SyscallTable) {
     close(s, sys);
     // SAFETY: the module's own output channel.
@@ -155,7 +158,7 @@ fluxor_rt::module_facts! { state: State }
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`
 /// the config TLV blob of `params_len` bytes (may be null when it is empty).
-#[no_mangle]
+#[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_new"]
 pub unsafe extern "C" fn module_new(
     _in_chan: i32,
@@ -189,7 +192,7 @@ pub unsafe extern "C" fn module_new(
     0
 }
 
-#[no_mangle]
+#[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_step"]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the state `module_new` built, the step's alone for its duration.
@@ -239,14 +242,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if file < 0 {
             log(
                 sys,
-                2,
+                1,
                 b"[host_asset_index] open '",
                 None,
                 path,
                 b"' failed",
             );
-            end(s, sys);
-            return StepReturn::Continue;
+            return StepReturn::error(file);
         }
         log(
             sys,
@@ -277,10 +279,21 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if n == answer::RETRY {
         return StepReturn::Continue;
     }
-    if n <= 0 {
-        if n < 0 {
-            log(sys, 2, b"[host_asset_index] read error", None, b"", b"");
-        }
+    if n < 0 {
+        let (a, len) = s.entries[usize::from(s.current)];
+        let path = &s.paths[usize::from(a)..usize::from(a) + usize::from(len)];
+        log(
+            sys,
+            1,
+            b"[host_asset_index] read '",
+            None,
+            path,
+            b"' failed",
+        );
+        close(s, sys);
+        return StepReturn::error(n);
+    }
+    if n == 0 {
         end(s, sys);
         return StepReturn::Continue;
     }
@@ -304,7 +317,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 /// Kernel provider-dispatch entry point: `state` is the instance block this
 /// module's `module_new` initialised; `arg[..arg_len]` is valid for the
 /// call.
-#[no_mangle]
+#[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_provider_dispatch"]
 pub unsafe extern "C" fn module_provider_dispatch(
     state: *mut u8,

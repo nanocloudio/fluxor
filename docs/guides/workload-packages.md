@@ -334,14 +334,37 @@ as `graph.<i>.yaml` and `resources.<i>.json`, `<i>` its index in
 the package is published, materialised and launched; a target with one
 implementation keeps `graph.yaml` and `resources.json`, byte for byte.
 
-A graph's build steps (`assets:` `build:`) run in the launch's composition
+A graph's build steps run at one of two times, by where they stand
+([stacks.md](../architecture/stacks.md#build-time-assets)):
+
+| Form | Runs | The package carries |
+|---|---|---|
+| `build:` on a blob param | when the package is emitted or published | the bytes, as `{ hex: … }` in its `graph.yaml` |
+| `assets:` with `build:` | at each launch | the stack it builds through, pinned |
+
+Use `build:` on a blob param for bytes fixed when the package is made. Use
+`assets:` for a file the module opens, and for anything built from a param
+the launch gives.
+
+A step on a blob param leaves nothing else in the package: no source, stack
+or module, and no `buildStacks` entry. One whose `from` or `params` depends
+on a `${param:}` is refused when the package is emitted, naming the param,
+because its value is known only at launch. A secret is never a build input
+or output: the bytes lie unencrypted in the asset cache and the package.
+
+A package carries no files beside its graph, so a relative `path:` or
+`from:` under `assets:` is refused when the package is emitted. Take the
+file as a `file` param (`from: ${param:document}`).
+
+The steps under `assets:` run in the launch's composition
 and write the assets they build under the launch's private directory, never
 the installing project's `target/assets/`: concurrent runs with different
 inputs each get their own. The stacks they build through are pinned in the
 package: emitting it resolves each `@<name>` a graph's build steps name as
 the emitting project binds it, and the package carries the stack's document
 as `stack.<name>.yaml` beside the graph, pinned under the implementation's
-`buildStacks` (`binding`, `stack`, `digest`), with the stack's modules among
+`buildStacks` (`binding`, `stack`, `digest`), any step on a blob param of its
+own already replaced by its bytes, with the stack's modules among
 the implementation's `modules`. In the store the document is a layer of
 media type `application/vnd.nanocloud.fluxor.stack.v1+yaml` titled with its
 file. A launch holds each document to its pin and composes its steps from

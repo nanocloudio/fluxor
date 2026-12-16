@@ -1,14 +1,23 @@
-//! Transition plan computation for live graph reconfigure.
+//! The transition plan between two graphs: what each module instance of
+//! the running graph and of the new one is to the other. `fluxor inspect
+//! <new> --against <old>` prints it.
 //!
-//! Computes the diff between two graph configs and classifies each module
-//! as survive, drain, or terminate. Used by `fluxor inspect --against` and
-//! at runtime by the scheduler.
+//! The plan compares composed graphs ([`ComposedConfig`]), the records a
+//! kernel loads: instances by name, each held to the module it runs, the
+//! params and budget of its record, the contents of the files it is given
+//! and the edges at its ports. Two spellings of one graph are one graph, and
+//! whatever composition adds (a platform stack's modules, a fan) is compared
+//! as the graph's own modules are.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
+use fluxor_contracts::graph::{self, EdgeRecord, Endpoint, ModuleRecord};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
-use crate::hash::fnv1a_hash;
+use crate::error::{Error, Result};
+use crate::module_resolver::{entry_identity, ModuleResolver};
 
 // ============================================================================
 // Transition Plan Types
@@ -17,7 +26,7 @@ use crate::hash::fnv1a_hash;
 /// Classification of a module during live reconfigure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModuleAction {
-    /// Module unchanged — same binary, config, and wiring, so it carries into
+    /// Module unchanged — same module, config, and wiring, so it carries into
     /// the new graph without a drain. Its state is re-instantiated like every
     /// other module's: the migration resets the arenas and re-creates the
     /// whole graph, so nothing survives but membership.
@@ -47,18 +56,16 @@ impl ModuleAction {
 /// Per-module transition plan entry.
 #[derive(Debug, Clone)]
 pub struct ModulePlanEntry {
-    /// Module name (from config type field).
+    /// The instance: its name, after its workload's and a `/` in one.
     pub name: String,
-    /// Module id in the old config (None if new).
-    pub old_id: Option<u8>,
-    /// Module id in the new config (None if removed).
-    pub new_id: Option<u8>,
+    /// Its index in the old graph, or workload (None if new).
+    pub old_id: Option<u16>,
+    /// Its index in the new graph, or workload (None if removed).
+    pub new_id: Option<u16>,
     /// Transition action.
     pub action: ModuleAction,
-    /// Whether the module binary exports module_drain.
+    /// Whether the module the old graph runs exports module_drain.
     pub drain_capable: bool,
-    /// Per-module drain timeout override (ms), 0 = use global.
-    pub drain_timeout_ms: u32,
 }
 
 /// Complete transition plan for a live reconfigure.
@@ -118,134 +125,277 @@ impl TransitionPlan {
 }
 
 // ============================================================================
-// Module Identity
+// Instances
 // ============================================================================
 
-/// Identity of a module for comparison across configs.
-///
-/// A module is "the same" if name_hash, config_hash, and wiring_hash all match.
-#[derive(Debug, Clone)]
-struct ModuleIdentity {
-    name: String,
-    id: u8,
-    name_hash: u32,
-    config_hash: u32,
-    wiring_hash: u32,
+/// A graph composed as a build composes it.
+pub struct ComposedConfig {
+    /// The graph, its includes and platform stacks expanded.
+    pub config: Value,
+    /// What its modules resolved by.
+    pub resolver: ModuleResolver,
+    /// The boot config a kernel loads.
+    pub data: Vec<u8>,
 }
 
-/// Compute FNV-1a hash of a module's config params.
-///
-/// Hashes the module's parameters (everything except id, type, and drain config)
-/// to detect config-only changes.
-fn compute_config_hash(module: &Value) -> u32 {
-    // Serialize the module value to a canonical string for hashing.
-    // Exclude keys that don't affect module behavior: id, type, drain.
-    let mut hasher_input = Vec::new();
+/// Params tag of `quarantine_partner`: the partner's index in its graph.
+const QUARANTINE_PARTNER_TAG: u8 = 0xF7;
 
-    if let Some(obj) = module.as_object() {
-        // Sort keys for deterministic hashing
-        let mut keys: Vec<&String> = obj.keys().collect();
-        keys.sort();
+/// One module instance, with nothing in it that depends on where in its
+/// graph the instance stands.
+struct Instance {
+    id: u16,
+    drain_capable: bool,
+    identity: Identity,
+}
 
-        for key in keys {
-            // Skip identity/metadata keys that don't affect module config
-            if key == "id" || key == "type" || key == "drain" {
-                continue;
-            }
-            hasher_input.extend_from_slice(key.as_bytes());
-            hasher_input.push(b'=');
-            let val_str = obj[key].to_string();
-            hasher_input.extend_from_slice(val_str.as_bytes());
-            hasher_input.push(b';');
-        }
+/// What makes an instance of one graph the same as one of another.
+#[derive(PartialEq, Eq)]
+struct Identity {
+    /// The module it runs: its artefact, and the packed module's digest
+    /// where it has one (a host provider's module is the host's).
+    module: (String, Option<[u8; 32]>),
+    /// Its record but for its params: domain, budget and fault policy.
+    record: ModuleRecord<'static>,
+    /// Its params, a reference to another module by name.
+    params: Vec<u8>,
+    partner: Option<String>,
+    /// The content of each asset and program it is given, by name.
+    files: BTreeMap<String, [u8; 32]>,
+    /// The edges at its ports.
+    wiring: BTreeSet<String>,
+}
+
+/// Every instance of `c`, the graph read from `path`: the node graph's, then
+/// each resident workload's under `<workload>/`.
+fn instances(c: &ComposedConfig, path: &Path) -> Result<Vec<(String, Instance)>> {
+    let bad = |e: String| Error::Config(format!("{}: {e}", path.display()));
+    let boot = fluxor_contracts::boot_config::decode(&c.data).map_err(|e| bad(e.to_string()))?;
+    let assets = crate::graph_assets::files(&c.config, path, c.resolver.project_root())?;
+    let mut programs: HashMap<String, BTreeMap<String, [u8; 32]>> = HashMap::new();
+    for p in crate::modules::collect_programs(&c.config)? {
+        let mut h = Sha256::new();
+        h.update(p.kind.to_le_bytes());
+        h.update(p.format);
+        h.update(&p.bytes);
+        programs
+            .entry(p.owner)
+            .or_default()
+            .insert(format!("program {}", p.slot), h.finalize().into());
     }
-
-    fnv1a_hash(&hasher_input)
+    let list = |v: Option<&Value>| v.and_then(Value::as_array).cloned().unwrap_or_default();
+    let graph = Composed {
+        resolver: &c.resolver,
+        assets: &assets,
+        programs: &programs,
+    };
+    let mut out = graph
+        .instances(&list(c.config.get("modules")), &boot.graph().composed())
+        .map_err(bad)?;
+    let workloads = list(c.config.get(fluxor_tools::stack::WORKLOADS_KEY));
+    let records = boot.workloads();
+    for (i, record) in records.iter().flat_map(|w| w.iter()).enumerate() {
+        let entry = workloads.get(i).unwrap_or(&Value::Null);
+        let name = match entry.get("name").and_then(Value::as_str) {
+            Some(n) => n.to_string(),
+            None => format!("workload{i}"),
+        };
+        let composed = graph::decode(record.blob).map_err(|e| bad(format!("{name}: {e}")))?;
+        let inner = Composed {
+            programs: &HashMap::new(),
+            ..graph
+        }
+        .instances(&list(entry.get("modules")), &composed)
+        .map_err(|e| bad(format!("{name}: {e}")))?;
+        out.extend(inner.into_iter().map(|(n, m)| (format!("{name}/{n}"), m)));
+    }
+    Ok(out)
 }
 
-/// Compute wiring hash for a module from the wiring section.
-///
-/// Hashes all edges connected to this module (both as source and destination).
-fn compute_wiring_hash(module_name: &str, wiring: &Value) -> u32 {
-    let mut hasher_input = Vec::new();
+/// What the instances of one composed graph are read with.
+#[derive(Clone, Copy)]
+struct Composed<'a> {
+    resolver: &'a ModuleResolver,
+    /// The graph's assets and their files.
+    assets: &'a [(String, std::path::PathBuf)],
+    /// Each instance's programs by slot, their digests.
+    programs: &'a HashMap<String, BTreeMap<String, [u8; 32]>>,
+}
 
-    if let Some(wires) = wiring.as_array() {
-        for wire in wires {
-            let wire_str = wire.as_str().unwrap_or("");
-            // Check if this module is mentioned in the wiring entry
-            // Wiring format: "from.port -> to.port" or "from -> to"
-            let parts: Vec<&str> = wire_str.split("->").map(|s| s.trim()).collect();
-            if parts.len() == 2 {
-                let from_module = parts[0].split('.').next().unwrap_or("");
-                let to_module = parts[1].split('.').next().unwrap_or("");
-                if from_module == module_name || to_module == module_name {
-                    hasher_input.extend_from_slice(wire_str.as_bytes());
-                    hasher_input.push(b'\n');
+impl Composed<'_> {
+    /// The instances of `g`, whose first records are `entries`' in order and
+    /// whose others are its fans.
+    fn instances(
+        &self,
+        entries: &[Value],
+        g: &graph::ComposedGraph<'_>,
+    ) -> std::result::Result<Vec<(String, Instance)>, String> {
+        let records: Vec<ModuleRecord<'_>> = g.modules().collect();
+        let edges: Vec<EdgeRecord> = g.edges().collect();
+        let mut names = Vec::with_capacity(records.len());
+        let mut types = Vec::with_capacity(records.len());
+        for (i, record) in records.iter().enumerate() {
+            let (name, ty, variant) = match entries.get(i) {
+                Some(entry) => {
+                    let (name, ty, variant) =
+                        entry_identity(entry).ok_or("a module with no name or type")?;
+                    (name.to_string(), ty, variant)
+                }
+                None => {
+                    let (name, ty) = fan(i, record, &edges, entries)?;
+                    (name, ty, None)
+                }
+            };
+            if crate::hash::fnv1a_hash(ty.as_bytes()) != record.name_hash {
+                return Err(format!("module '{name}' is not record {i} of its config"));
+            }
+            names.push(name);
+            types.push((ty, variant));
+        }
+        let mut wiring = vec![BTreeSet::new(); records.len()];
+        for e in &edges {
+            // A mailbox's group number is the composer's to give; that the
+            // edge is one is the edge's own.
+            let edge = format!(
+                "{}.out{} -> {}.{}{} {:?} rate={} mailbox={} wake={} retains={} bytes={}",
+                end(e.from, &names),
+                e.from_port,
+                end(e.to, &names),
+                if e.to_ctrl { "ctrl" } else { "in" },
+                e.to_port,
+                e.class,
+                e.rate_class,
+                e.buffer_group != 0,
+                e.wake_on_write,
+                e.retains_send,
+                e.buffer_bytes,
+            );
+            for i in [e.from, e.to].into_iter().filter_map(Endpoint::new_index) {
+                if let Some(w) = wiring.get_mut(i) {
+                    w.insert(edge.clone());
                 }
             }
         }
+        let mut out = Vec::with_capacity(records.len());
+        for (i, (record, wiring)) in records.iter().zip(wiring).enumerate() {
+            let (ty, variant) = types[i];
+            let module = self
+                .resolver
+                .require(&names[i], ty, variant)
+                .map_err(|e| e.to_string())?;
+            let info = module.module_info().map_err(|e| e.to_string())?;
+            let (params, partner) = settled_params(record.params, &names);
+            let mut files = self.programs.get(&names[i]).cloned().unwrap_or_default();
+            let entry = entries.get(i).map(Value::to_string).unwrap_or_default();
+            for (name, file) in self.assets {
+                if names_asset(entry.as_bytes(), name, self.assets)
+                    || names_asset(record.params, name, self.assets)
+                {
+                    files.insert(
+                        format!("asset {name}"),
+                        crate::graph_assets::content_digest(file)?,
+                    );
+                }
+            }
+            out.push((
+                names[i].clone(),
+                Instance {
+                    id: i as u16,
+                    drain_capable: info.is_some_and(|m| m.drain_capable),
+                    identity: Identity {
+                        module: (
+                            module.artifact.clone(),
+                            info.map(|m| Sha256::digest(&m.data).into()),
+                        ),
+                        record: ModuleRecord {
+                            params: &[],
+                            ..*record
+                        },
+                        params,
+                        partner,
+                        files,
+                        wiring,
+                    },
+                },
+            ));
+        }
+        Ok(out)
     }
-
-    fnv1a_hash(&hasher_input)
 }
 
-/// Extract module identities from a config.
-fn extract_identities(config: &Value) -> Vec<ModuleIdentity> {
-    let mut identities = Vec::new();
-
-    let modules = match config.get("modules").and_then(|m| m.as_array()) {
-        Some(m) => m,
-        None => return identities,
+/// The name and type of the fan at index `i`: the port it serves, which is
+/// a declared module's, so a fan is the same one wherever it stands.
+fn fan(
+    i: usize,
+    record: &ModuleRecord<'_>,
+    edges: &[EdgeRecord],
+    entries: &[Value],
+) -> std::result::Result<(String, &'static str), String> {
+    let of = |e: Endpoint| match e.new_index().and_then(|m| entries.get(m)) {
+        Some(entry) => entry_identity(entry).map_or("?", |(n, _, _)| n).to_string(),
+        None => format!("{e:?}"),
     };
-
-    let wiring = config
-        .get("wiring")
-        .cloned()
-        .unwrap_or(Value::Array(Vec::new()));
-
-    for module in modules {
-        let name = module
-            .get("type")
-            .and_then(|t| t.as_str())
-            .unwrap_or("unknown")
-            .to_string();
-        let id = module.get("id").and_then(|i| i.as_u64()).unwrap_or(0) as u8;
-        let name_hash = fnv1a_hash(name.as_bytes());
-        let config_hash = compute_config_hash(module);
-        let wiring_hash = compute_wiring_hash(&name, &wiring);
-
-        identities.push(ModuleIdentity {
-            name,
-            id,
-            name_hash,
-            config_hash,
-            wiring_hash,
-        });
-    }
-
-    identities
+    let at = |e: Endpoint| e.new_index() == Some(i);
+    let named = if record.name_hash == graph::TEE_NAME_HASH {
+        edges.iter().find(|e| at(e.to)).map(|e| {
+            let name = format!("tee({}.out{})", of(e.from), e.from_port);
+            (name, "tee")
+        })
+    } else if record.name_hash == graph::MERGE_NAME_HASH {
+        edges.iter().find(|e| at(e.from)).map(|e| {
+            let dir = if e.to_ctrl { "ctrl" } else { "in" };
+            (format!("merge({}.{dir}{})", of(e.to), e.to_port), "merge")
+        })
+    } else {
+        None
+    };
+    named.ok_or_else(|| format!("record {i} is neither a declared module nor a wired fan"))
 }
 
-/// Whether the instance `name` of `config` is drain-capable: the header flag
-/// of the built artefact its type resolves to.
-fn is_drain_capable(
-    name: &str,
-    config: &Value,
-    r: &crate::module_resolver::ModuleResolver,
-) -> bool {
-    let entry = config
-        .get("modules")
-        .and_then(|m| m.as_array())
-        .into_iter()
-        .flatten()
-        .find(|m| crate::module_resolver::entry_identity(m).is_some_and(|(n, _, _)| n == name));
-    let Some((_, ty, variant)) = entry.and_then(crate::module_resolver::entry_identity) else {
-        return false;
-    };
-    let Ok(Some(a)) = r.resolve(ty, variant) else {
-        return false;
-    };
-    matches!(a.module_info(), Ok(Some(info)) if info.drain_capable)
+/// An edge's end by name.
+fn end(e: Endpoint, names: &[String]) -> String {
+    match e.new_index().and_then(|i| names.get(i)) {
+        Some(n) => n.clone(),
+        None => format!("{e:?}"),
+    }
+}
+
+/// A record's params with the partner index of a quarantine pair taken out,
+/// and that partner's name.
+fn settled_params(params: &[u8], names: &[String]) -> (Vec<u8>, Option<String>) {
+    let mut out = params.to_vec();
+    let mut partner = None;
+    let mut entries = fluxor_contracts::params_tlv::entries(params);
+    loop {
+        let at = entries.offset();
+        let Some((tag, value)) = entries.next() else {
+            return (out, partner);
+        };
+        if let (QUARANTINE_PARTNER_TAG, &[lo, hi]) = (tag, value) {
+            partner = names
+                .get(usize::from(u16::from_le_bytes([lo, hi])))
+                .cloned();
+            out[at + 2..at + 4].fill(0);
+        }
+    }
+}
+
+/// Whether `text` names asset `name` (`asset://<name>`, or a file under it),
+/// and not one of `assets` whose name merely begins with it.
+fn names_asset(text: &[u8], name: &str, assets: &[(String, std::path::PathBuf)]) -> bool {
+    const URL: &[u8] = b"asset://";
+    text.windows(URL.len())
+        .enumerate()
+        .filter(|(_, w)| *w == URL)
+        .any(|(at, _)| {
+            let rest = &text[at + URL.len()..];
+            assets
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .filter(|n| rest.starts_with(n.as_bytes()))
+                .max_by_key(|n| n.len())
+                == Some(name)
+        })
 }
 
 // ============================================================================
@@ -275,142 +425,53 @@ fn parse_reconfigure_settings(config: &Value) -> (ReconfigureMode, u32) {
     (mode, drain_timeout)
 }
 
-/// Parse per-module drain timeout from config.
-fn parse_module_drain_timeout(module: &Value) -> u32 {
-    module
-        .get("drain")
-        .and_then(|d| d.get("timeout"))
-        .and_then(|t| t.as_u64())
-        .unwrap_or(0) as u32
-}
-
-/// Parse per-module drain policy from config.
-fn parse_module_drain_policy(module: &Value) -> Option<&str> {
-    module
-        .get("drain")
-        .and_then(|d| d.get("policy"))
-        .and_then(|p| p.as_str())
-}
-
-/// Compute a transition plan between two configs.
-///
-/// Classifies each module as survive, drain, terminate, add, or remove.
+/// The transition from the graph `old` to the graph `new`, each with the
+/// file it was read from: the new graph's instances in its order, then the
+/// old one's that are gone in theirs.
 pub fn compute_transition_plan(
-    old_config: &Value,
-    new_config: &Value,
-    r: &crate::module_resolver::ModuleResolver,
-) -> TransitionPlan {
-    let old_ids = extract_identities(old_config);
-    let new_ids = extract_identities(new_config);
-    let (mode, drain_timeout_ms) = parse_reconfigure_settings(new_config);
-
-    // Build lookup by (name_hash, id) for old modules
-    let old_by_id: HashMap<u8, &ModuleIdentity> = old_ids.iter().map(|m| (m.id, m)).collect();
-
-    let new_by_id: HashMap<u8, &ModuleIdentity> = new_ids.iter().map(|m| (m.id, m)).collect();
-
-    // Get new config modules for per-module settings
-    let new_modules: Vec<&Value> = new_config
-        .get("modules")
-        .and_then(|m| m.as_array())
-        .map(|a| a.iter().collect())
-        .unwrap_or_default();
-
-    let new_module_by_id: HashMap<u8, &Value> = new_modules
-        .iter()
-        .filter_map(|m| {
-            let id = m.get("id").and_then(|i| i.as_u64())? as u8;
-            Some((id, *m))
-        })
-        .collect();
-
+    (old, old_path): (&ComposedConfig, &Path),
+    (new, new_path): (&ComposedConfig, &Path),
+) -> Result<TransitionPlan> {
+    let (mode, drain_timeout_ms) = parse_reconfigure_settings(&new.config);
+    let before = instances(old, old_path)?;
+    let after = instances(new, new_path)?;
+    let running: HashMap<&str, &Instance> = before.iter().map(|(n, m)| (n.as_str(), m)).collect();
     let mut entries = Vec::new();
-
-    // Process modules in new config
-    for new_mod in &new_ids {
-        if let Some(old_mod) = old_by_id.get(&new_mod.id) {
-            // Module exists in both configs — check identity
-            let same_binary = old_mod.name_hash == new_mod.name_hash;
-            let same_config = old_mod.config_hash == new_mod.config_hash;
-            let same_wiring = old_mod.wiring_hash == new_mod.wiring_hash;
-
-            if same_binary && same_config && same_wiring {
-                entries.push(ModulePlanEntry {
-                    name: new_mod.name.clone(),
-                    old_id: Some(old_mod.id),
-                    new_id: Some(new_mod.id),
-                    action: ModuleAction::Survive,
-                    drain_capable: false,
-                    drain_timeout_ms: 0,
-                });
+    for (name, m) in &after {
+        let was = running.get(name.as_str());
+        let drain_capable = was.is_some_and(|w| w.drain_capable);
+        entries.push(ModulePlanEntry {
+            name: name.clone(),
+            old_id: was.map(|w| w.id),
+            new_id: Some(m.id),
+            action: match was {
+                None => ModuleAction::Add,
+                Some(w) if w.identity == m.identity => ModuleAction::Survive,
+                Some(_) if drain_capable => ModuleAction::Drain,
+                Some(_) => ModuleAction::Terminate,
+            },
+            drain_capable,
+        });
+    }
+    let kept: BTreeSet<&str> = after.iter().map(|(n, _)| n.as_str()).collect();
+    for (name, m) in before.iter().filter(|(n, _)| !kept.contains(n.as_str())) {
+        entries.push(ModulePlanEntry {
+            name: name.clone(),
+            old_id: Some(m.id),
+            new_id: None,
+            action: if m.drain_capable {
+                ModuleAction::Drain
             } else {
-                // Module changed — check if drain-capable
-                let drain_capable = is_drain_capable(&new_mod.name, new_config, r);
-                let policy = new_module_by_id
-                    .get(&new_mod.id)
-                    .and_then(|m| parse_module_drain_policy(m));
-                let forced_immediate = policy == Some("immediate");
-                let per_module_timeout = new_module_by_id
-                    .get(&new_mod.id)
-                    .map(|m| parse_module_drain_timeout(m))
-                    .unwrap_or(0);
-
-                let action = if drain_capable && !forced_immediate {
-                    ModuleAction::Drain
-                } else {
-                    ModuleAction::Terminate
-                };
-
-                entries.push(ModulePlanEntry {
-                    name: new_mod.name.clone(),
-                    old_id: Some(old_mod.id),
-                    new_id: Some(new_mod.id),
-                    action,
-                    drain_capable,
-                    drain_timeout_ms: per_module_timeout,
-                });
-            }
-        } else {
-            // New module
-            entries.push(ModulePlanEntry {
-                name: new_mod.name.clone(),
-                old_id: None,
-                new_id: Some(new_mod.id),
-                action: ModuleAction::Add,
-                drain_capable: false,
-                drain_timeout_ms: 0,
-            });
-        }
+                ModuleAction::Remove
+            },
+            drain_capable: m.drain_capable,
+        });
     }
-
-    // Process removed modules (in old but not in new)
-    for old_mod in &old_ids {
-        if !new_by_id.contains_key(&old_mod.id) {
-            let drain_capable = is_drain_capable(&old_mod.name, old_config, r);
-
-            entries.push(ModulePlanEntry {
-                name: old_mod.name.clone(),
-                old_id: Some(old_mod.id),
-                new_id: None,
-                action: if drain_capable {
-                    ModuleAction::Drain
-                } else {
-                    ModuleAction::Remove
-                },
-                drain_capable,
-                drain_timeout_ms: 0,
-            });
-        }
-    }
-
-    // Sort entries by id for stable display
-    entries.sort_by_key(|e| e.new_id.or(e.old_id).unwrap_or(255));
-
-    TransitionPlan {
+    Ok(TransitionPlan {
         entries,
         drain_timeout_ms,
         mode,
-    }
+    })
 }
 
 /// Format transition plan for display.
@@ -428,13 +489,21 @@ pub fn format_plan(plan: &TransitionPlan) -> String {
     out.push_str(&format!("Drain timeout: {}ms\n\n", plan.drain_timeout_ms));
 
     // Table header
+    let width = plan
+        .entries
+        .iter()
+        .map(|e| e.name.len())
+        .fold(16, usize::max);
     out.push_str(&format!(
-        "{:<4}  {:<16}  {:<12}  {:<8}\n",
+        "{:<4}  {:<width$}  {:<12}  {:<8}\n",
         "ID", "Module", "Action", "Drain"
     ));
     out.push_str(&format!(
-        "{:<4}  {:<16}  {:<12}  {:<8}\n",
-        "----", "----------------", "------------", "--------"
+        "{:<4}  {:<width$}  {:<12}  {:<8}\n",
+        "----",
+        "-".repeat(width),
+        "------------",
+        "--------"
     ));
 
     // Entries
@@ -446,13 +515,7 @@ pub fn format_plan(plan: &TransitionPlan) -> String {
             .unwrap_or_else(|| "-".to_string());
 
         let drain_str = match entry.action {
-            ModuleAction::Drain => {
-                if entry.drain_timeout_ms > 0 {
-                    format!("{}ms", entry.drain_timeout_ms)
-                } else {
-                    "graceful".to_string()
-                }
-            }
+            ModuleAction::Drain => "graceful".to_string(),
             ModuleAction::Survive => "n/a".to_string(),
             _ => if entry.drain_capable {
                 "capable"
@@ -463,7 +526,7 @@ pub fn format_plan(plan: &TransitionPlan) -> String {
         };
 
         out.push_str(&format!(
-            "{:<4}  {:<16}  {:<12}  {:<8}\n",
+            "{:<4}  {:<width$}  {:<12}  {:<8}\n",
             id_str,
             entry.name,
             entry.action.label(),

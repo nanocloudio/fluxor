@@ -24,6 +24,7 @@ pub mod agent_logs;
 pub mod agent_protocol;
 pub mod applet_verbs;
 pub mod asset_bank;
+pub mod build_step;
 pub mod ci;
 pub mod collect;
 // `fluxor.toml`'s schema, gated by `fluxor ci`'s `fluxor-toml-schema`

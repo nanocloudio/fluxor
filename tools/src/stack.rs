@@ -79,6 +79,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::build_step;
 use crate::error::{Error, Result};
 use crate::oci_store::{OciStore, MT_FLUXOR_STACK, MT_FLUXOR_STACK_MODULES};
 use crate::params::{self, ParamSpec, ParamType, ParamValue};
@@ -452,6 +453,15 @@ impl Stack {
             }
         }
 
+        // A build step that gives a param its bytes is the stack's shape: it
+        // stands where one may, and names its binding literally.
+        if let Ok(modules) = serde_json::to_value(&modules) {
+            let doc = serde_json::json!({ "modules": modules });
+            if let Err(e) = build_step::check_written(&doc, true) {
+                errors.push(e);
+            }
+        }
+
         // Wiring: object form, internal endpoints only.
         let endpoint_ok = |spec: &str, what: &str, errors: &mut Vec<String>| {
             if has_placeholder(spec) {
@@ -581,10 +591,47 @@ impl Stack {
 
     /// Render the stack with its defaults and examples, the values a
     /// check without a consumer uses. A file example names a sample
-    /// relative to `dir`, the stack's own directory.
-    pub fn check_render(&self, dir: &Path) -> std::result::Result<(), String> {
+    /// relative to `dir`, the stack's own directory. Returns the modules,
+    /// their inline build steps settled.
+    pub fn check_render(&self, dir: &Path) -> std::result::Result<Value, String> {
         let values = params::check_values(&self.params, dir)?;
-        self.render(&values).map(|_| ())
+        let (modules, _) = self.render(&values)?;
+        let mut graph = serde_json::json!({ "modules": modules });
+        build_step::settle(&mut graph, dir)?;
+        Ok(graph)
+    }
+
+    /// How a refusal names the first build step that gives one of the
+    /// stack's params its bytes; `None` when it has none.
+    fn inline_step(&self) -> Option<String> {
+        let modules = serde_json::to_value(&self.modules).ok()?;
+        let graph = serde_json::json!({ "modules": modules });
+        build_step::sites(&graph).first().map(|s| s.label(&graph))
+    }
+
+    /// The stack's modules as a graph holds them, placeholders unrendered,
+    /// when a build step gives one of their params its bytes.
+    pub fn with_inline_steps(&self) -> Option<Value> {
+        self.inline_step()?;
+        Some(serde_json::json!({ "modules": serde_json::to_value(&self.modules).ok()? }))
+    }
+
+    /// Record `dir`, the directory of the stack's document, on its inline
+    /// build steps, so that each `from` stays relative to the document once
+    /// the stack's modules are in a graph elsewhere.
+    fn mark_steps(&mut self, dir: &Path) -> std::result::Result<(), String> {
+        let Some(mut graph) = self.with_inline_steps() else {
+            return Ok(());
+        };
+        let modules = match graph["modules"].take() {
+            Value::Array(m) => m,
+            _ => return Ok(()),
+        };
+        self.modules = build_step::mark(modules, dir)
+            .into_iter()
+            .map(|m| serde_yaml::to_value(m).map_err(|e| e.to_string()))
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(())
     }
 
     /// Modules and wiring with `values` substituted, as JSON.
@@ -1400,7 +1447,9 @@ fn load_document(
     let read_file = |path: &Path| {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("read stack {}: {e}", path.display()))?;
-        let stack = Stack::parse(&text).map_err(|e| format!("{}:\n{e}", path.display()))?;
+        let at = |e: String| format!("{}:\n{e}", path.display());
+        let mut stack = Stack::parse(&text).map_err(at)?;
+        stack.mark_steps(graph_dir(path)).map_err(at)?;
         Ok((stack, text))
     };
     if is_path_reference(reference) {
@@ -1490,6 +1539,13 @@ fn load_document(
             entry.digest, stack.name
         ));
     }
+    if let Some(step) = stack.inline_step() {
+        return Err(format!(
+            "pinned stack '{reference}' ({}): {step}: a published stack carries no source to \
+             build from; its publisher writes the bytes out, as `{{hex: …}}`",
+            entry.digest
+        ));
+    }
     Ok((stack, p.text))
 }
 
@@ -1501,7 +1557,9 @@ fn load_document(
 /// rendered: parsed and checked ([`params::parse_graph`]), its includes
 /// expanded against its own directory and `project_root`, forwarding its
 /// own params. Returns the expanded document, without `params:`, and the
-/// graph's params.
+/// graph's params. Its inline build steps are not settled
+/// ([`build_step::settle`]): the caller renders the params first, or bakes
+/// the graph for a package ([`build_step::settle_for_package`]).
 pub fn read_expanded(
     path: &Path,
     project_root: &Path,
@@ -1512,6 +1570,7 @@ pub fn read_expanded(
     let graph = params::parse_graph(&text)?;
     let mut doc: Value =
         serde_json::to_value(&graph.doc).map_err(|e| format!("parse graph: {e}"))?;
+    build_step::check_written(&doc, false)?;
     expand_includes(
         &mut doc,
         &IncludeContext {
@@ -1526,15 +1585,18 @@ pub fn read_expanded(
 
 /// A graph file read for a build or a run: [`read_expanded`], then
 /// rendered with the values this process renders graphs with
-/// ([`params::values_for`]).
+/// ([`params::values_for`]), then its inline build steps settled
+/// ([`build_step::settle`]). No step runs here.
 pub fn load_graph(path: &Path, project_root: &Path) -> std::result::Result<Value, String> {
-    let (doc, declared) = read_expanded(path, project_root, None)?;
-    if declared.is_empty() {
-        return Ok(doc);
+    let (mut doc, declared) = read_expanded(path, project_root, None)?;
+    if !declared.is_empty() {
+        let values = params::values_for(&declared, graph_dir(path))?;
+        let yaml = serde_yaml::to_value(&doc).map_err(|e| format!("render graph: {e}"))?;
+        doc = serde_json::to_value(params::render(&yaml, &values)?)
+            .map_err(|e| format!("render graph: {e}"))?;
     }
-    let values = params::values_for(&declared, graph_dir(path))?;
-    let yaml = serde_yaml::to_value(&doc).map_err(|e| format!("render graph: {e}"))?;
-    serde_json::to_value(params::render(&yaml, &values)?).map_err(|e| format!("render graph: {e}"))
+    build_step::settle(&mut doc, graph_dir(path))?;
+    Ok(doc)
 }
 
 /// The directory a graph's relative references resolve against.
@@ -1873,6 +1935,14 @@ pub fn read_for_publish(path: &Path) -> Result<(Stack, Vec<u8>)> {
     if stack.version.is_none() {
         return Err(Error::Config(format!(
             "{}: a published stack declares `version:`",
+            path.display()
+        )));
+    }
+    if let Some(step) = stack.inline_step() {
+        return Err(Error::Config(format!(
+            "{}: {step}: a published stack carries its document and not the file the step \
+             builds from. Write the bytes out, as `{{hex: …}}`, or keep the stack outside \
+             `packaging/stack/` and include it by path",
             path.display()
         )));
     }

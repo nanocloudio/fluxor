@@ -406,8 +406,11 @@ pub fn check_package(path: &Path, project_root: &Path) -> Result<Vec<(PathBuf, S
     }
     let mut read = Vec::new();
     for (graph, verb) in &hosted {
-        let (doc, declared) = crate::stack::read_expanded(graph, project_root, None)
-            .map_err(|e| format!("{}: {e}", graph.display()))?;
+        let at = |e: String| format!("{}: {e}", graph.display());
+        let (mut doc, declared) =
+            crate::stack::read_expanded(graph, project_root, None).map_err(at)?;
+        crate::build_step::settle_for_package(&mut doc, crate::stack::graph_dir(graph))
+            .map_err(at)?;
         read.push((*graph, *verb, doc, declared));
     }
     let declared: Vec<_> = read.iter().map(|(_, v, _, p)| (*v, p)).collect();

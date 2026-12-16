@@ -320,6 +320,19 @@ documents the interfaces it composes against: `@file_server`
 
 ### Build-time assets
 
+A build step runs a stack the project binds over a source file and keeps
+what it writes. A graph uses the result in one of two ways:
+
+- **`assets:` gives a file the module opens**: a font pack, a document, an
+  image. The param carries a reference, `${asset:<name>}`.
+- **`build:` on a blob param gives bytes inside the config**: a compiled
+  table or program the module reads from its params, at most 65,535 bytes
+  ([Bytes in a blob param](#bytes-in-a-blob-param)).
+
+**A secret is never a build input or output.** Results lie unencrypted in
+the asset cache, under `target/`, and in the images and packages that
+carry them.
+
 A graph declares the files it carries under `assets:`. An entry is a path,
 relative to the graph's directory, or a map:
 
@@ -452,10 +465,12 @@ change (the build records such params under `asset_list_params`); a param
 marked `"list"` also takes a single asset, and a required one is satisfied
 by an empty list.
 
-A name `assets:` does not declare is refused, naming the graph. Resolving
-a placeholder never builds anything, so a check (`fluxor build --check`,
-`fluxor ci`, `fluxor run --validate-only`) renders the path a build would
-write without running a build step.
+A name `assets:` does not declare is refused, naming the graph. So is an
+entry whose `path:` does not open or whose `from:` does not exist, by a
+check as by a build. Resolving a placeholder never builds anything, so a
+check (`fluxor build --check`, `fluxor ci`,
+`fluxor run --validate-only`) renders the path a build would write
+without running a build step.
 
 **Limits on a board.** Assets count as programs: 255 a node image and 256
 an instance, and the refusal names the asset that crossed. An RP node
@@ -526,8 +541,9 @@ the same bytes for the same inputs. `FLUXOR_ASSET_CACHE` chooses the cache's use
 entry). `fluxor ci` runs with `verify`, so a step that is not
 deterministic fails there rather than as a stale asset later.
 
-**In a package.** A workload package pins the stacks its graphs' build
-steps name: emitting it resolves each `@<name>` as the emitting project
+**In a package.** A step on a blob param runs when the package is emitted,
+and the package carries its bytes. The steps under `assets:` run at launch, so a
+workload package pins the stacks they name: emitting it resolves each `@<name>` as the emitting project
 binds it and carries the stack's document (`stack.<name>.yaml`, pinned
 under the implementation's `buildStacks`) and the stack's modules. A launch
 of the package composes its steps from those alone, never from the
@@ -573,6 +589,59 @@ provider is usually the project's own stack
 another project. Typical providers: a document compiler that turns an
 application's HTML and CSS into a document image, a package packer, a
 font-atlas generator.
+
+### Bytes in a blob param
+
+A blob param's value is its bytes written out, `{ hex: "…" }` or
+`{ bytes: [ … ] }`, or a build step that gives them:
+
+```yaml
+modules:
+  - name: rules
+    type: pkt_filter
+    rule_0:
+      build: "@rule_compiler"
+      from: ../rules/web.rule
+      params: { port: 80 }
+```
+
+The step takes `build`, `from`, `params` and `timeout_s`, as an `assets:`
+entry does, and no other key; `from` is one path. It runs as an asset's
+step does: the same interface, cache and `FLUXOR_ASSET_CACHE` modes. The
+image built is the one the same bytes written as `hex` give.
+
+- **Where it stands.** It is the whole value of a blob param, directly on
+  the module or under its `params:`, or one element of a blob list, in the
+  node graph's modules or a workload's, for any target. Anywhere else
+  (`data:`, `presets:`, inside another value) it is refused, as it is on a
+  param of another type.
+- **What `from` is relative to.** The file the step is written in: the
+  graph, or the project's stack document an include brings in.
+- **Placeholders.** `${param:}` in `from` and `params` is rendered as
+  anywhere in a graph or stack. `${asset:}` is refused: a step that builds
+  from another step's output is an `assets:` entry.
+- **Once per command.** Steps alike in binding, source and params run once
+  in a command, however many params they give.
+- **Checks.** Before any step runs, each one's binding, its `from` and its
+  param's type are checked. `fluxor build --check` stops there: it runs no
+  step, reads no earlier output, and checks the config with a stand-in of
+  1,024 bytes, or the nearest size the param's bounds allow, and says so.
+  A stack checked on its own has no target, so the param's type is read
+  from every build the project has of the module. With none built, the check
+  says the type was not checked.
+- **Comparing graphs.** `fluxor inspect <graph> --against <graph>` builds
+  the steps of both and compares the bytes
+  ([reconfigure.md](reconfigure.md#module-classification)).
+- **Stacks.** `fluxor update` checks and pins the binding of a step in a
+  graph or in the project's own stack. A published stack carries no source
+  to build from, so `fluxor publish` refuses a stack with such a step. Keep
+  one outside `packaging/stack/` and include it by path.
+
+The stack a step builds through may take steps on its own params. They are
+held to the same rules before anything runs, for an `assets:` step's stack
+too, and one that builds through itself is refused, naming the chain. Each
+refusal names the graph, the module instance, the param, the binding and
+`from`.
 
 ### Module packs and pins
 
@@ -747,7 +816,9 @@ the rendered graph loads against those references, so a stack's module
 the package does not pin is refused rather than loaded unverified. A package
 graph that still carries `include:` is refused. A placeholder the graph
 forwards into an include survives the expansion for a run to render. A
-graph without includes is carried as written.
+build step on a blob param is carried as the bytes it wrote
+([Bytes in a blob param](#bytes-in-a-blob-param)). A graph with neither an
+include nor such a step is carried as written.
 
 ## Publishing
 
@@ -781,7 +852,7 @@ The publish:
 1. Checks the document. It must be the project's
    `packaging/stack/<name>.yaml`, parse, declare a `version`, and render
    with its defaults and examples (a `file` example names a sample relative
-   to the stack).
+   to the stack). A stack with a build step on a blob param is refused.
 2. Resolves the stack's module references through the publishing
    project. For each distinct module type, it takes the project's own
    published modules (`<project>/meta:latest`), every target, or, failing

@@ -10,8 +10,9 @@
 //! (`fs::READ`); on a Linux node that is the host's own filesystem. Bytes
 //! the channel cannot take are kept and written first on the next step, so
 //! a consumer that pushes back loses nothing and sees the files in order.
-//! The module is done after the last file's end, on a read error, and when
-//! a file cannot be opened (reported).
+//! The module is done after the last file's end. A file that cannot be
+//! opened or read to its end is an error the step returns, with the file
+//! named in the log, so a stream cut short is never taken for a whole one.
 
 #![no_std]
 
@@ -230,9 +231,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
         let path = s.path.get(at..at + len).unwrap_or_default();
         if file < 0 {
-            log(sys, 2, b"[host_asset] open '", path, b"' failed");
-            s.done = 1;
-            return StepReturn::Done;
+            log(sys, 1, b"[host_asset] open '", path, b"' failed");
+            return StepReturn::error(file);
         }
         log(sys, 3, b"[host_asset] streaming ", path, b"");
         s.file = file;
@@ -254,12 +254,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         return StepReturn::Continue;
     }
     if n <= 0 {
-        let eof = n == 0;
-        if eof {
-            log(sys, 3, b"[host_asset] eof", b"", b"");
-        } else {
-            log(sys, 2, b"[host_asset] read error", b"", b"");
-        }
         // SAFETY: a handle this module opened; no spans.
         unsafe {
             (sys.provider_call)(
@@ -272,8 +266,15 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             )
         };
         s.file = -1;
+        if n < 0 {
+            let (at, len) = item(s, s.item).unwrap_or_default();
+            let path = s.path.get(at..at + len).unwrap_or_default();
+            log(sys, 1, b"[host_asset] read '", path, b"' failed");
+            return StepReturn::error(n);
+        }
+        log(sys, 3, b"[host_asset] eof", b"", b"");
         // At a file's end the next one of the list opens.
-        if eof && item(s, s.item.wrapping_add(1)).is_some() {
+        if item(s, s.item.wrapping_add(1)).is_some() {
             s.item += 1;
             s.opened = 0;
             return StepReturn::Burst;

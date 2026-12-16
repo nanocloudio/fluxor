@@ -24,13 +24,6 @@ runs as `Running`.
 reconfigure:
   mode: live              # "live" or "atomic" (default: atomic)
   drain_timeout_ms: 5000  # max drain wait (default: 5000)
-
-modules:
-  - name: web
-    type: http_server
-    drain:
-      timeout: 3000      # per-module override
-      policy: graceful   # "graceful" (default) or "immediate"
 ```
 
 ## Module Classification
@@ -39,13 +32,13 @@ Each module is classified as one of:
 
 | Status    | Criteria | During DRAINING | Across MIGRATING |
 |-----------|----------|-----------------|------------------|
-| Survive   | Same binary + config + wiring | Normal stepping | Unchanged graph membership, re-instantiated state |
+| Survive   | Same module + config + wiring | Normal stepping | Unchanged graph membership, re-instantiated state |
 | Drain     | Changed, exports `module_drain` | drain() called, then normal stepping until Done | Replaced by the new definition, re-instantiated state |
 | Terminate | Changed, no drain | Continues stepping, force-stopped in MIGRATING | Replaced by the new definition, re-instantiated state |
 
 `Survive` names a property of the transition plan, not of the module
-instance. A surviving module is one whose three identity hashes are
-unchanged, so it appears in the new graph with the same binary,
+instance. A surviving module is one whose three identities are
+unchanged, so it appears in the new graph with the same module,
 parameters, and wiring, is not asked to drain, and is not force-stopped.
 Its RAM state does not carry across: `prepare_graph` resets the state
 arena, the channel and buffer registries, and the name arena for every
@@ -55,10 +48,20 @@ provider layers afresh).
 The status therefore predicts what the new graph looks like, not what
 the running instance keeps.
 
-Module identity is defined by three hashes:
-- **Binary identity**: module name hash (resolves to the same `.fmod`)
-- **Config identity**: FNV-1a of serialised params (detects config-only changes)
-- **Wiring identity**: FNV-1a of connected edges (detects topology changes)
+Instances are matched by name, a workload's under `<workload>/`, whatever
+their order. Two with one name are compared on three identities, read from
+the composed graphs, the records a kernel loads:
+
+- **Module identity**: the artefact the instance runs and its `.fmod`'s
+  digest.
+- **Config identity**: its params as encoded, its domain, step budget and
+  fault policy, and the content of every asset and program it is given.
+- **Wiring identity**: every edge at its ports, with each end named.
+
+A graph written another way is therefore the same graph. The modules
+composition adds, a platform stack's or the `tee` and `merge` of a port
+wired to several, are compared like any other. `drain()` is the running
+module's, so whether a changed module drains is read from the old graph.
 
 ## Adding Drain Support to a Module
 
@@ -282,12 +285,15 @@ ID    Module            Action        Drain
 ----  ----------------  ------------  --------
 0     cyw43             survive       n/a
 1     ip                survive       n/a
-2     tcp_listen        survive       n/a
-3     http_server       drain         3000ms
-4     my_handler        terminate     none
+2     web               drain         graceful
+3     my_handler        terminate     none
 
-Summary: 3 survive, 1 drain, 1 terminate, 0 add, 0 remove
+Summary: 2 survive, 1 drain, 1 terminate, 0 add, 0 remove
 ```
+
+Both graphs are composed as a build composes them, their build steps run, so
+every module they name must be built. `ID` is the instance's index in its
+graph, or in its workload.
 
 ## Drain Ordering
 

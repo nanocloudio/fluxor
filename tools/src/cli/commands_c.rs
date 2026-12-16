@@ -2366,12 +2366,14 @@ fn cmd_build_dispatch(path: Option<&PathBuf>, flags: BuildFlags, verbose: bool) 
             flags.output.as_deref(),
             flags.module_root.as_deref(),
             false,
+            verbose,
         ),
         Some("bin") => cmd_generate(
             path,
             flags.output.as_deref(),
             flags.module_root.as_deref(),
             true,
+            verbose,
         ),
         Some("firmware") => {
             let firmware = flags
@@ -2401,7 +2403,7 @@ fn cmd_build_dispatch(path: Option<&PathBuf>, flags: BuildFlags, verbose: bool) 
         }
         Some("table") => {
             let output = require_output("table")?;
-            cmd_mktable_config(path, flags.module_root.as_deref(), &output)
+            cmd_mktable_config(path, flags.module_root.as_deref(), &output, verbose)
         }
         Some("workload") => {
             let output = require_output("workload")?;

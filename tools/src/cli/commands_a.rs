@@ -416,8 +416,9 @@ fn cmd_generate(
     output: Option<&std::path::Path>,
     module_root: Option<&std::path::Path>,
     binary: bool,
+    verbose: bool,
 ) -> Result<()> {
-    let binary_data = generate_config_bytes(config_path, module_root)?;
+    let binary_data = generate_config_bytes(config_path, module_root, verbose)?;
     eprintln!("Config size: {} bytes", binary_data.len());
     eprintln!("Note: Use 'combine' command to create a complete UF2 with the node image");
 
@@ -454,19 +455,37 @@ fn cmd_generate(
 fn generate_config_bytes(
     config_path: &Path,
     module_root: Option<&std::path::Path>,
+    verbose: bool,
 ) -> Result<Vec<u8>> {
+    compose_config(config_path, module_root, None, verbose).map(|c| c.data)
+}
+
+/// [`generate_config_bytes`] for `target_override` when given, with the graph
+/// it composed and what it resolved by.
+fn compose_config(
+    config_path: &Path,
+    module_root: Option<&std::path::Path>,
+    target_override: Option<&str>,
+    verbose: bool,
+) -> Result<reconfigure::ComposedConfig> {
     let project_root = crate::project::root_for_config(config_path);
     let mut config = stack_expand::load_graph(config_path, &project_root)?;
     let yaml_dir = config_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."));
     inline_route_body_files(&mut config, yaml_dir)?;
-    let target_desc = resolve_target(&config, None, &project_root)?;
+    let target_desc = resolve_target(&config, target_override, &project_root)?;
     let r = crate::module_resolver::ModuleResolver::for_graph(
         &config,
         config_path,
         Some(&target_desc),
         module_root,
+    )?;
+    crate::graph_assets::build_graph(
+        &mut config,
+        config_path,
+        &r,
+        crate::graph_assets::Steps::Run { verbose },
     )?;
     stack_expand::expand_platform_stacks(&mut config, &target_desc, &r)?;
 
@@ -500,7 +519,11 @@ fn generate_config_bytes(
     // against the target's arenas, as an image build does.
     check_arenas_unbuilt(&config, &binary_data, &r, &target_desc, false)?;
 
-    Ok(binary_data)
+    Ok(reconfigure::ComposedConfig {
+        config,
+        resolver: r,
+        data: binary_data,
+    })
 }
 
 /// Refuse a module whose code is over the loader's ceiling for the target.
@@ -1386,6 +1409,12 @@ fn cmd_combine(
         Some(&target_desc),
         module_root,
     )?;
+    crate::graph_assets::build_graph(
+        &mut config,
+        config_path,
+        &r,
+        crate::graph_assets::Steps::Run { verbose },
+    )?;
     let stack_added = stack_expand::expand_platform_stacks(&mut config, &target_desc, &r)?;
     if verbose && !stack_added.is_empty() {
         eprintln!("Auto-added from platform: {}", stack_added.join(", "));
@@ -1815,6 +1844,12 @@ pub fn cmd_workload_image(
         Some(&target_desc),
         module_root,
     )?;
+    crate::graph_assets::build_graph(
+        &mut config,
+        config_path,
+        &r,
+        crate::graph_assets::Steps::Run { verbose },
+    )?;
     stack_expand::expand_platform_stacks(&mut config, &target_desc, &r)?;
     let abi = target_desc.module_abi();
 
@@ -1956,6 +1991,12 @@ fn cmd_node_image(
         config_path,
         Some(&target_desc),
         module_root,
+    )?;
+    crate::graph_assets::build_graph(
+        &mut config,
+        config_path,
+        &r,
+        crate::graph_assets::Steps::Run { verbose },
     )?;
     stack_expand::expand_platform_stacks(&mut config, &target_desc, &r)?;
 

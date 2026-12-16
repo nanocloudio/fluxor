@@ -42,4 +42,7 @@ the manifest-schema design.
 - Default chunk size: 1024 bytes (sized below the smallest channel
   ring buffer so writes never get rejected for being too large).
 - On EOF: returns `Done` and stops emitting.
-- On open failure or a read error: logs once and returns `Done`.
+- On open failure or a read error: logs the file's name and returns the
+  error, which faults the module. Under the default fault policy a plain run
+  then exits non-zero, so a build step that reads through this module fails
+  rather than giving part of its input.

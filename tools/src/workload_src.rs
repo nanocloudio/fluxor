@@ -196,12 +196,15 @@ fn package_modules(
 /// The build-step stacks a package graph's `assets:` name (`build:
 /// "@<binding>"`), each resolved as `project_root` binds it and pinned by
 /// the digest of its document, with the document; and the modules those
-/// stacks compose, resolved by `r` as the graph's own are.
+/// stacks compose, resolved by `r` as the graph's own are. A stack whose own
+/// params take build steps is carried with their bytes written out, as the
+/// graph is.
 fn build_step_stacks(
     template: &str,
     graph_path: &Path,
     project_root: &Path,
     r: &crate::module_resolver::ModuleResolver,
+    verbose: bool,
 ) -> Result<(
     Vec<(fluxor_tools::workload::BuildStackRef, String)>,
     PackageModules,
@@ -220,6 +223,15 @@ fn build_step_stacks(
     for binding in crate::graph_assets::build_bindings(&doc) {
         let (stack, text) = fluxor_tools::stack::bound_document(&binding, &ctx)
             .map_err(|e| at(format!("build step `@{binding}`: {e}")))?;
+        let text = match stack.with_inline_steps() {
+            Some(modules) => bake_stack(modules, &text, graph_path, r, verbose).map_err(|e| {
+                at(format!(
+                    "build step `@{binding}`, stack '{}': {e}",
+                    stack.name
+                ))
+            })?,
+            None => text,
+        };
         entries.extend(stack.module_identities());
         pins.push((
             fluxor_tools::workload::BuildStackRef {
@@ -237,6 +249,29 @@ fn build_step_stacks(
         edges: 0,
     };
     Ok((pins, package_modules(&facts, r)?))
+}
+
+/// A stack document's `text` with the bytes of its inline build steps
+/// written out: `modules` is the stack's, its steps marked with the
+/// document's directory.
+fn bake_stack(
+    mut modules: serde_json::Value,
+    text: &str,
+    graph_path: &Path,
+    r: &crate::module_resolver::ModuleResolver,
+    verbose: bool,
+) -> std::result::Result<String, String> {
+    crate::build_step::settle_for_package(&mut modules, Path::new("."))?;
+    crate::graph_assets::build_params(
+        &mut modules,
+        graph_path,
+        r,
+        crate::graph_assets::Steps::Run { verbose },
+    )
+    .map_err(|e| e.to_string())?;
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(text).map_err(|e| e.to_string())?;
+    doc["modules"] = serde_yaml::to_value(&modules["modules"]).map_err(|e| e.to_string())?;
+    serde_yaml::to_string(&doc).map_err(|e| e.to_string())
 }
 
 /// The modules one target directory carries: each artefact's bytes, and
@@ -333,8 +368,12 @@ fn includes_stacks(doc: &serde_yaml::Value) -> bool {
 
 /// The graph a package carries for the graph file at `graph_path`, whose text
 /// is `written`, and the graph's params: the text as written when it
-/// includes no stack, else the graph with every include expanded against
-/// the graph's own location and `project_root`'s pins, its `params:` kept.
+/// includes no stack and gives no param its bytes by a build step, else the
+/// graph with every include expanded against the graph's own location and
+/// `project_root`'s pins, and the bytes of every such step written out
+/// (`{hex: …}`), its `params:` kept. The steps run here, whatever the
+/// emission is for, so the package needs nothing of theirs: no source, no
+/// stack, no module.
 ///
 /// The expansion reads the graph as the build does, so a package's graph is
 /// what building the source graph would have built, and its
@@ -344,16 +383,35 @@ fn package_graph(
     graph_path: &Path,
     written: String,
     project_root: &Path,
+    host: &crate::target::TargetDescriptor,
+    module_root: Option<&Path>,
+    verbose: bool,
 ) -> Result<(String, BTreeMap<String, ParamSpec>)> {
     let at = |e: String| Error::Config(format!("{}: {e}", graph_path.display()));
-    let (doc, declared) =
+    let (mut doc, declared) =
         fluxor_tools::stack::read_expanded(graph_path, project_root, None).map_err(at)?;
+    crate::build_step::settle_for_package(&mut doc, fluxor_tools::stack::graph_dir(graph_path))
+        .map_err(at)?;
+    let builds = !crate::build_step::sites(&doc).is_empty();
     let raw: serde_yaml::Value =
         serde_yaml::from_str(&written).map_err(|e| at(format!("parse graph: {e}")))?;
-    if !includes_stacks(&raw) {
+    if !includes_stacks(&raw) && !builds {
         return Ok((written, declared));
     }
-    let mut doc = doc;
+    if builds {
+        let r = crate::module_resolver::ModuleResolver::for_graph(
+            &doc,
+            graph_path,
+            Some(host),
+            module_root,
+        )?;
+        crate::graph_assets::build_params(
+            &mut doc,
+            graph_path,
+            &r,
+            crate::graph_assets::Steps::Run { verbose },
+        )?;
+    }
     // Only a platform stack reads the mark, and a graph without one has
     // nothing to carry it to.
     if doc.get("platform").is_none() {
@@ -441,7 +499,8 @@ pub fn emit_package(
     let mut package_own: Vec<String> = Vec::new();
     let mut abi: Option<String> = None;
 
-    // graph.yaml: the graph file as written, its includes expanded — its
+    // graph.yaml: the graph file as written, its includes expanded and the
+    // bytes of its params' build steps written out — its
     // bytes are the digest the agent verifies at commit. For a graph with
     // params it is the template; a run renders it. Everything below reads
     // the expanded graph, so the module references, the state sum and the
@@ -461,7 +520,14 @@ pub fn emit_package(
         let graph_path = manifest_dir.join(&imp.graph);
         let written = std::fs::read_to_string(&graph_path)
             .map_err(|e| Error::Config(format!("read graph {}: {e}", graph_path.display())))?;
-        let (template, declared) = package_graph(&graph_path, written, &project_root)?;
+        let (template, declared) = package_graph(
+            &graph_path,
+            written,
+            &project_root,
+            &host,
+            module_root,
+            verbose,
+        )?;
         graphs.push((imp, host, graph_path, template, declared));
     }
     let verbs = src.verbs();
@@ -536,7 +602,8 @@ pub fn emit_package(
             .map_err(|e| Error::Config(format!("{}: {e}", manifest_path.display())))?;
         // The build-step stacks its graph's assets name, pinned with their
         // modules, so a launch composes its steps from the package alone.
-        let (build_stacks, step) = build_step_stacks(&template, &graph_path, &project_root, &r)?;
+        let (build_stacks, step) =
+            build_step_stacks(&template, &graph_path, &project_root, &r, verbose)?;
         let (mut modules, mut manifests, mut own) = (modules, manifests, own);
         for ((name, bytes), text) in step.artefacts.into_iter().zip(step.manifests) {
             if !modules.iter().any(|(n, _)| *n == name) {
@@ -1828,28 +1895,31 @@ fn compose_for_launch(
     report: ComposeReport,
     verbose: bool,
 ) -> Result<()> {
+    // The child has another working directory, so every path it is given is
+    // absolute.
     let mut cmd = crate::ci::self_invoke();
-    cmd.arg("compose-launch")
-        .arg(c.graph)
-        .arg("--output")
-        .arg(c.output)
-        .arg("--package-modules")
-        .arg(c.package_modules)
-        .arg("--package-stacks")
-        .arg(c.package_stacks)
-        .arg("--runtime")
-        .arg(c.runtime)
-        .arg("--assets-dir")
-        .arg(c.assets);
+    cmd.arg("compose-launch").arg(std::path::absolute(c.graph)?);
+    for (flag, path) in [
+        ("--output", c.output),
+        ("--package-modules", c.package_modules),
+        ("--package-stacks", c.package_stacks),
+        ("--runtime", c.runtime),
+        ("--assets-dir", c.assets),
+    ] {
+        cmd.arg(flag).arg(std::path::absolute(path)?);
+    }
     if let Some(name) = c.applet {
         cmd.arg("--applet").arg(name);
     }
     if verbose {
         cmd.arg("--verbose");
     }
-    cmd.env(crate::project::ENV_PROJECT_ROOT, c.project_root)
-        .current_dir(c.graph.parent().unwrap_or(Path::new(".")))
-        .stdin(std::process::Stdio::null());
+    cmd.env(
+        crate::project::ENV_PROJECT_ROOT,
+        std::path::absolute(c.project_root)?,
+    )
+    .current_dir(c.graph.parent().unwrap_or(Path::new(".")))
+    .stdin(std::process::Stdio::null());
     match report {
         ComposeReport::OnStderr => {
             cmd.stdout(std::io::stderr());
@@ -2541,7 +2611,19 @@ buffer_bytes = 32768
                     as: s\n    modules: []\n",
         );
         std::fs::write(&graph, text).unwrap();
-        let (carried, _) = package_graph(&graph, text.to_string(), dir.path()).unwrap();
+        let (carried, _) = package_graph(
+            &graph,
+            text.to_string(),
+            dir.path(),
+            &crate::target::load_target(
+                crate::test_host::host(),
+                Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/..")),
+            )
+            .unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
         let doc: serde_yaml::Value = serde_yaml::from_str(&carried).unwrap();
         let w = &doc["workloads"][0];
         assert!(w.get("include").is_none(), "{carried}");

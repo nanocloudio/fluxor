@@ -3,11 +3,12 @@ hardware_targets = ["linux"]
 
 # Host files as one byte stream on `stream`, in order, read through the
 # node's `fs` provider (on a Linux node, the host's own filesystem). Done
-# after the last file's end, on a read error, and when a file cannot be
-# opened (reported). `path` may name a graph asset (`${asset:<name>}`),
-# which a process host gives as `asset://<name>`, opened through the node
-# image's asset table, or a list asset (`${asset:<list>}`), its assets
-# joined by `,`, streamed one after another; an empty list streams nothing.
+# after the last file's end. A file that cannot be opened or read to its
+# end is reported and faults the module. `path` may name a graph asset
+# (`${asset:<name>}`), which a process host gives as `asset://<name>`,
+# opened through the node image's asset table, or a list asset
+# (`${asset:<list>}`), its assets joined by `,`, streamed one after
+# another; an empty list streams nothing.
 
 [[ports]]
 name = "stream"

@@ -25,6 +25,7 @@ mod agent_cli;
 pub(crate) use fluxor_tools::asset_bank;
 pub(crate) use fluxor_tools::b64;
 mod board;
+pub(crate) use fluxor_tools::build_step;
 mod capability;
 pub(crate) use fluxor_tools::capacity;
 pub(crate) use fluxor_tools::ci;
@@ -342,6 +343,7 @@ fn main() {
                 against,
                 target,
                 store,
+                verbose,
             },
         ),
         Commands::Lint {

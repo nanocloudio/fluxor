@@ -11,9 +11,10 @@ fn cmd_validate(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        stack
+        let modules = stack
             .check_render(dir)
             .map_err(|e| Error::Config(format!("{}: {e}", config_path.display())))?;
+        crate::graph_assets::check_stack_steps(&modules, config_path)?;
         println!(
             "Stack '{}' is well-formed: {} module(s), {} param(s), {} export(s).",
             stack.name,
@@ -34,6 +35,12 @@ fn cmd_validate(
         config_path,
         Some(&target_desc),
         module_root,
+    )?;
+    crate::graph_assets::build_graph(
+        &mut config,
+        config_path,
+        &r,
+        crate::graph_assets::Steps::StandIn,
     )?;
     stack_expand::expand_platform_stacks(&mut config, &target_desc, &r)?;
 
@@ -1314,8 +1321,13 @@ fn module_resolution(
     (r.searched(), refusals)
 }
 
-fn cmd_mktable_config(config_path: &Path, module_root: Option<&Path>, output: &Path) -> Result<()> {
-    let config_data = generate_config_bytes(config_path, module_root)?;
+fn cmd_mktable_config(
+    config_path: &Path,
+    module_root: Option<&Path>,
+    output: &Path,
+    verbose: bool,
+) -> Result<()> {
+    let config_data = generate_config_bytes(config_path, module_root, verbose)?;
     let (table, modules) = module_table_bytes(config_path, module_root, &config_data)?;
     std::fs::write(output, &table)?;
     println!(
@@ -1335,7 +1347,9 @@ type ModuleTable = (Vec<u8>, Vec<(String, usize)>);
 
 /// The module table a hosted build packs for the graph at `config_path`,
 /// compiled to `config_data`, with each module's name and size: the modules
-/// the graph names, and the fans its composed graphs run.
+/// the graph names, and the fans its composed graphs run. It encodes no param
+/// and runs no build step: [`generate_config_bytes`], which compiled
+/// `config_data`, built the files the programs it packs are read from.
 fn module_table_bytes(
     config_path: &Path,
     module_root: Option<&Path>,
@@ -1376,25 +1390,22 @@ fn module_table_bytes(
     ))
 }
 
-fn cmd_diff(old_path: &Path, new_path: &Path, target_override: Option<&str>) -> Result<()> {
-    let old_config =
-        stack_expand::load_graph(old_path, &crate::project::root_for_config(old_path))?;
-    let new_config =
-        stack_expand::load_graph(new_path, &crate::project::root_for_config(new_path))?;
-
-    let project_root = crate::project::root_for_config(new_path);
-    let target_desc = resolve_target(&new_config, target_override, &project_root)?;
-    let r = crate::module_resolver::ModuleResolver::for_graph(
-        &new_config,
-        new_path,
-        Some(&target_desc),
-        None,
-    )?;
-
-    let plan = reconfigure::compute_transition_plan(&old_config, &new_config, &r);
-
+/// `fluxor inspect <new> --against <old>`: compose both graphs, their build
+/// steps run, and print what each module of one is to the other.
+fn cmd_diff(
+    old_path: &Path,
+    new_path: &Path,
+    target_override: Option<&str>,
+    verbose: bool,
+) -> Result<()> {
+    let compose = |path: &Path| {
+        crate::report::held(verbose, || {
+            compose_config(path, None, target_override, verbose)
+        })
+    };
+    let (old, new) = (compose(old_path)?, compose(new_path)?);
+    let plan = reconfigure::compute_transition_plan((&old, old_path), (&new, new_path))?;
     print!("{}", reconfigure::format_plan(&plan));
-
     Ok(())
 }
 
@@ -1500,10 +1511,15 @@ fn build_one_from(
         Some(&target_desc),
         module_root,
     )?;
-    // Assets the graph builds through a bound stack are built first, for
-    // every target: a process host's graph reads the file, a wasm bundle
-    // bakes it.
-    crate::graph_assets::build_all(&config, yaml_path, verbose)?;
+    // What the graph builds through bound stacks is built first, for every
+    // target: a process host's graph reads an asset's file, a wasm bundle
+    // bakes it, and a blob param takes its bytes.
+    crate::graph_assets::build_graph(
+        &mut config,
+        yaml_path,
+        &r,
+        crate::graph_assets::Steps::Run { verbose },
+    )?;
     stack_expand::expand_platform_stacks(&mut config, &target_desc, &r)?;
     let family = target_desc.family.clone();
     // A process host's image runs on the runtime binary its target names.
@@ -1685,7 +1701,7 @@ fn build_one_from(
             // refuses (an anchor file that does not load, say) leaves nothing
             // behind. Signed with the workspace key when there is one, which
             // a runtime whose image carries that key's root requires.
-            let config_data = generate_config_bytes(yaml_path, Some(modules_dir.as_path()))?;
+            let config_data = generate_config_bytes(yaml_path, Some(modules_dir.as_path()), verbose)?;
             let (table, _) = module_table_bytes(yaml_path, Some(&modules_dir), &config_data)?;
             let seed = crate::signing::seed(None, &project_root)?;
             let image = crate::node_image::compose(&table, &config_data, 0, seed.as_ref())?;
@@ -1737,7 +1753,7 @@ fn build_one_from(
             let modules_bin_path = work_dir.join(format!("{name}.modules.bin"));
             let config_bin_path = work_dir.join(format!("{name}.config.bin"));
 
-            let config_bin = generate_config_bytes(yaml_path, Some(modules_dir.as_path()))?;
+            let config_bin = generate_config_bytes(yaml_path, Some(modules_dir.as_path()), verbose)?;
             std::fs::write(&config_bin_path, &config_bin)?;
             let (modules_bin, _) = module_table_bytes(yaml_path, Some(&modules_dir), &config_bin)?;
             std::fs::write(&modules_bin_path, &modules_bin)?;
@@ -1803,6 +1819,7 @@ struct InspectFlags {
     against: Option<PathBuf>,
     target: Option<String>,
     store: bool,
+    verbose: bool,
 }
 
 /// Route an `inspect` subject: no subject → project info; an existing
@@ -1846,7 +1863,7 @@ fn cmd_inspect_dispatch(subject: Option<&str>, flags: InspectFlags) -> Result<()
             }
         }
         if let Some(old) = flags.against.as_ref() {
-            return cmd_diff(old, &pb, flags.target.as_deref());
+            return cmd_diff(old, &pb, flags.target.as_deref(), flags.verbose);
         }
         return cmd_inspect(Some(path), flags.json);
     }

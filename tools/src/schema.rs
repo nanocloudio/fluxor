@@ -1600,6 +1600,13 @@ fn resolve_preset_blob(
     // so a param that is a program (a Chronicle decision, say) sits beside
     // the line saying where it came from.
     if preset_ref.is_object() {
+        if preset_ref.get(crate::build_step::BUILD_KEY).is_some() {
+            return Err(
+                "a build step names a bound stack, `build: \"@<name>\"`, with the `from:` it \
+                 builds from"
+                    .into(),
+            );
+        }
         return blob_entry_bytes(preset_ref, "inline blob");
     }
 
@@ -1621,7 +1628,8 @@ fn resolve_preset_blob(
     }
 
     Err(
-        "blob preset must be a string name, an array of byte values, or a {hex}/{bytes} mapping"
+        "blob preset must be a string name, an array of byte values, a {hex}/{bytes} mapping or \
+         a build step"
             .into(),
     )
 }

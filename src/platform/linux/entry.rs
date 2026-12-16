@@ -105,6 +105,27 @@ pub(super) fn refuse(why: impl std::fmt::Display) -> ! {
     process::exit(1);
 }
 
+/// End a plain run whose node-owned module its fault policy terminated (a
+/// `Skip`, an exhausted `Restart`, a quarantine): the run cannot finish
+/// without it, and its status says so, naming the module. A workload's module
+/// is never latched ([`step_guard::take_terminated`]): its workload reports
+/// the termination through its owner facts, and the node and its other
+/// workloads run on.
+///
+/// Called after every pass that steps modules. The module's end also ends the
+/// streams it fed, and the first status to end a run stands: asked later, the
+/// terminal's 0 for an output cut short could come first.
+fn end_if_terminated() {
+    if let Some(idx) = step_guard::take_terminated() {
+        let name = scheduler::module_type_name(idx);
+        eprintln!(
+            "error: module {idx} ({name}) was terminated by its fault policy; the run cannot \
+             finish"
+        );
+        crate::platform::linux::host_lane::end_run(EXIT_MODULE_TERMINATED);
+    }
+}
+
 /// Whether someone is running an applet at a terminal, there to read what
 /// [`show_recovery_code`] shows once.
 pub(super) fn applet_at_terminal() -> bool {
@@ -545,21 +566,8 @@ pub fn main() {
         let pass = scheduler::pass::tick_all();
         let (result, sleep_us) = (pass.result, pass.deadline_us);
 
-        // A node-owned module its fault policy terminated (a `Skip`, an
-        // exhausted `Restart`, a quarantine) ends a plain run: the run cannot
-        // finish without it, and its status says so, naming the module. A
-        // workload's module is never latched (`step_guard::take_terminated`):
-        // its workload reports the termination through its owner facts, and
-        // the node and its other workloads run on.
-        if let Some(idx) = step_guard::take_terminated() {
-            if plan_path.is_none() {
-                let name = scheduler::module_type_name(idx);
-                eprintln!(
-                    "error: module {idx} ({name}) was terminated by its fault policy; the run \
-                     cannot finish"
-                );
-                crate::platform::linux::host_lane::end_run(EXIT_MODULE_TERMINATED);
-            }
+        if plan_path.is_none() {
+            end_if_terminated();
         }
 
         // A plain run ends when every module is done, or when the run's
@@ -602,6 +610,9 @@ pub fn main() {
         // events) are stepped now, each domain's from its own mask, rather
         // than waiting out the next tick.
         scheduler::pass::wake_all();
+        if plan_path.is_none() {
+            end_if_terminated();
+        }
 
         tick += 1;
 
@@ -653,6 +664,9 @@ pub fn main() {
         // (or between the first drain and the spin) is stepped before the
         // next tick.
         scheduler::pass::wake_all();
+        if plan_path.is_none() {
+            end_if_terminated();
+        }
 
         // Detect chronic host oversleep. `thread::park_timeout`
         // contracts with the OS scheduler; under `CONFIG_HZ=100` or
