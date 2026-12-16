@@ -385,8 +385,8 @@ pub mod answer {
 // direct syscalls on the SyscallTable; the opcodes below are the rest of the
 // object. Every op is checked against the caller's end: reads, peeks,
 // discards, `RECORD_LEN` and the read and in-place lends are the consumer's;
-// writes, `SET_HUP`, `WRITABLE` and the write lend the producer's; `POLL` and
-// `FLUSH` either end's. `BAD_HANDLE` for anyone else.
+// writes, `SET_HUP`, `SET_ERR`, `WRITABLE` and the write lend the producer's;
+// `POLL` and `FLUSH` either end's. `BAD_HANDLE` for anyone else.
 //
 // Records. Every write is one record (a write over 65535 bytes is several),
 // and a ring keeps each record's boundary: `RECORD_LEN` answers the unread
@@ -420,8 +420,8 @@ pub mod channel {
     pub use super::super::registry::channel::FACTS;
     /// Either end: drop what is buffered and start the stream over — the
     /// ring's bytes or the mailbox's READY record, the owed discard and
-    /// `WROTE`, and `HUP` unless the producer is gone (`ERR` stays). `BUSY`
-    /// while the mailbox record is lent.
+    /// `WROTE`, and the `HUP` and `ERR` the producer stated; those of a
+    /// producer that is gone stay. `BUSY` while the mailbox record is lent.
     pub use super::super::registry::channel::FLUSH;
     /// `arg` = the ring's capacity in bytes, `u32` LE, a power of two within
     /// the ring bounds; empty for the default ring. The opener is both ends.
@@ -440,6 +440,12 @@ pub mod channel {
     /// kept). A length of `0` cancels the lend (WRITING → IDLE), publishes
     /// nothing and returns 0. `BUSY` from anyone but the lend's holder.
     pub use super::super::registry::channel::RELEASE_WRITE;
+    /// The producer: the stream ended short of its whole, seen as
+    /// `poll::HUP` and `poll::ERR` together (a tap of the channel sees them
+    /// too). A consumer that takes a stream's end for the end of a whole
+    /// item reads both bits. The producer runs on, and a `FLUSH` starts its
+    /// next stream. No argument.
+    pub use super::super::registry::channel::SET_ERR;
     /// The producer: end of stream, seen as `poll::HUP` (a tap of the
     /// channel sees it too). No argument.
     pub use super::super::registry::channel::SET_HUP;

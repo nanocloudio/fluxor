@@ -1,9 +1,6 @@
 version = "1.0.0"
-# timer_class: the drain window counts scheduler ticks as ms (elapsed vs
-# drain_timeout_ms), so it warps the moment a mechanism-(b) domain varies the
-# tick period and stalls entirely under mechanism-(a) idle-sleep. Keep this
-# module on a fixed-cadence domain unless it is reworked to read dev_millis.
-timer_class = "tick_counted"
+# The drain window is measured on `dev_millis`, whatever the tick period.
+timer_class = "wall_clock"
 hardware_targets = ["rp2350", "rp2040", "bcm2712"]
 grants = ["reconfigure", "monitor"]
 deferred_ready = true
@@ -18,6 +15,13 @@ required = true
 name = "status"
 direction = "output"
 content_type = "OctetStream"
+
+# To `graph_slot.requests`: the staged slot is activated before the rebuild.
+[[ports]]
+name = "gs_req"
+index = 1
+direction = "output"
+content_type = "FmpMessage"
 
 # Module-scope observability — exempt.
 [observability]

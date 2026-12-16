@@ -29,8 +29,8 @@
 //! Every op is checked against the caller's end of the channel, by op side:
 //! reads, peeks, discards, `RECORD_LEN` and the read and in-place lends are
 //! the consumer's (or an alias chain's in-place relay's); writes, `SET_HUP`,
-//! `WRITABLE` and the write lend the producer's; poll, flush and close either
-//! end's. The kernel (`NO_MODULE`) acts on every channel. The `channel_*`
+//! `SET_ERR`, `WRITABLE` and the write lend the producer's; poll, flush and
+//! close either end's. The kernel (`NO_MODULE`) acts on every channel. The `channel_*`
 //! functions here are the kernel's own; a module's calls come through the
 //! syscall-table entries and the channel provider, which pass the caller.
 //!
@@ -97,13 +97,15 @@ const EV_HUP: u8 = POLL_HUP as u8;
 
 /// `wake_module` when no consumer is bound to be woken by a write.
 const NO_WAKE: i16 = -1;
-/// `events` bits: the producer failed.
+/// `events` bits: the stream ended short, as the producer stated it.
 const EV_ERR: u8 = POLL_ERR as u8;
+/// `events` bits: the producer itself failed, which no flush clears.
+const EV_PRODUCER_FAILED: u8 = 0x80;
 
 /// The side of the channel an op acts from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum End {
-    /// Writes, `SET_HUP`, `WRITABLE`, the write lend.
+    /// Writes, `SET_HUP`, `SET_ERR`, `WRITABLE`, the write lend.
     Producer,
     /// Reads, peeks, discards, `RECORD_LEN`, the read and in-place lends.
     Consumer,
@@ -984,8 +986,8 @@ fn wake_consumer_if_flagged(slot: &ChannelSlot) {
 /// The `events` that hold on `handle`, as `caller` (either end): IN when a
 /// record (or a ring byte) is buffered, OUT when a write fits (or the reader
 /// is gone, when every write does), HUP when the producer ended the stream
-/// or is gone, ERR when it failed, WROTE when anything was written since the
-/// last flush.
+/// or is gone, ERR when it ended the stream short or failed, WROTE when
+/// anything was written since the last flush.
 pub fn poll_as(handle: i32, caller: ModuleId, events: u32) -> i32 {
     let slot = match resolve_as(handle, caller, End::Either) {
         Ok(s) => s,
@@ -1015,7 +1017,7 @@ pub fn poll_as(handle: i32, caller: ModuleId, events: u32) -> i32 {
     if events & POLL_HUP != 0 && (ev & EV_HUP != 0 || slot.producer_gone.load(Ordering::Acquire)) {
         ready |= POLL_HUP;
     }
-    if events & POLL_ERR != 0 && ev & EV_ERR != 0 {
+    if events & POLL_ERR != 0 && ev & (EV_ERR | EV_PRODUCER_FAILED) != 0 {
         ready |= POLL_ERR;
     }
     // HUP with WROTE is a stream that ended, HUP without it one that never
@@ -1061,8 +1063,8 @@ pub fn channel_record_len(handle: i32) -> i32 {
 
 /// Start the stream over, as `caller` (either end): drop the ring's bytes or
 /// the mailbox's READY record (`BUSY` while the record is lent, and nothing
-/// changes), the owed discard and WROTE, and the stated HUP — which the
-/// producer's retirement still answers. ERR stays.
+/// changes), the owed discard and WROTE, and the stated HUP and ERR — which
+/// the producer's retirement and failure still answer.
 pub fn flush_as(handle: i32, caller: ModuleId) -> i32 {
     let slot = match resolve_as(handle, caller, End::Either) {
         Ok(s) => s,
@@ -1079,7 +1081,7 @@ pub fn flush_as(handle: i32, caller: ModuleId) -> i32 {
             slot.discard_owed.store(0, Ordering::Relaxed);
         });
     }
-    slot.events.fetch_and(!EV_HUP, Ordering::AcqRel);
+    slot.events.fetch_and(!(EV_HUP | EV_ERR), Ordering::AcqRel);
     slot.ever_written.store(false, Ordering::Release);
     debug!("chan h={handle} FLUSH");
     CHAN_OK
@@ -1093,13 +1095,25 @@ pub fn channel_flush(handle: i32) -> i32 {
 /// End the stream, as `caller` (the producer): HUP, seen by the channel's
 /// tap too, so a pipeline observing a finite stream completes by EOF.
 pub fn set_hup_as(handle: i32, caller: ModuleId) -> i32 {
+    end_as(handle, caller, EV_HUP)
+}
+
+/// End the stream short of its whole, as `caller` (the producer): HUP and
+/// ERR, seen by the channel's tap too. The producer runs on.
+pub fn set_err_as(handle: i32, caller: ModuleId) -> i32 {
+    end_as(handle, caller, EV_HUP | EV_ERR)
+}
+
+/// State `how` the stream ended, in one store: no poll sees HUP without the
+/// ERR stated beside it.
+fn end_as(handle: i32, caller: ModuleId, how: u8) -> i32 {
     let slot = match resolve_as(handle, caller, End::Producer) {
         Ok(s) => s,
         Err(e) => return e,
     };
-    slot.events.fetch_or(EV_HUP, Ordering::AcqRel);
+    slot.events.fetch_or(how, Ordering::AcqRel);
     if let Some((_, tap)) = resolve(slot.mirror.load(Ordering::Acquire)) {
-        tap.events.fetch_or(EV_HUP, Ordering::AcqRel);
+        tap.events.fetch_or(how, Ordering::AcqRel);
     }
     CHAN_OK
 }
@@ -1180,7 +1194,7 @@ pub fn channel_producer_gone(handle: i32, errored: bool) {
         return;
     };
     if errored {
-        slot.events.fetch_or(EV_ERR, Ordering::AcqRel);
+        slot.events.fetch_or(EV_PRODUCER_FAILED, Ordering::AcqRel);
     }
     slot.producer_gone.store(true, Ordering::Release);
 }

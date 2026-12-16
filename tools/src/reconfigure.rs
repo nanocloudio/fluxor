@@ -31,9 +31,10 @@ pub enum ModuleAction {
     /// other module's: the migration resets the arenas and re-creates the
     /// whole graph, so nothing survives but membership.
     Survive,
-    /// Module changed but exports module_drain — graceful drain then replace.
+    /// Module changed but exports module_drain, in a graph that drains —
+    /// graceful drain then replace.
     Drain,
-    /// Module changed, no drain support — immediate termination in MIGRATING.
+    /// Module changed, with no drain — immediate termination in MIGRATING.
     Terminate,
     /// Module is new in the new config — instantiate during MIGRATING.
     Add,
@@ -72,19 +73,17 @@ pub struct ModulePlanEntry {
 #[derive(Debug, Clone)]
 pub struct TransitionPlan {
     pub entries: Vec<ModulePlanEntry>,
-    /// Global drain timeout in ms.
-    pub drain_timeout_ms: u32,
-    /// Reconfigure mode from config.
+    /// How the old graph gives way.
     pub mode: ReconfigureMode,
 }
 
-/// Reconfigure mode declared in config.
+/// How a running graph gives way to another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconfigureMode {
-    /// Full destructive reconfigure (existing behavior, default).
+    /// Rebuilt at once: the graph runs no `reconfigure` module.
     Atomic,
-    /// Live reconfigure with drain.
-    Live,
+    /// Drained by its `reconfigure` module first, for at most this long.
+    Live { drain_timeout_ms: u32 },
 }
 
 impl TransitionPlan {
@@ -402,27 +401,29 @@ fn names_asset(text: &[u8], name: &str, assets: &[(String, std::path::PathBuf)])
 // Plan Computation
 // ============================================================================
 
-/// Parse reconfigure settings from config.
-fn parse_reconfigure_settings(config: &Value) -> (ReconfigureMode, u32) {
-    let reconfig = config
-        .get("reconfigure")
-        .or_else(|| config.get("graph").and_then(|g| g.get("reconfigure")));
+/// The type of the module that drains a graph before it is rebuilt.
+const RECONFIGURE_TYPE: &str = "reconfigure";
+const DRAIN_TIMEOUT_PARAM: &str = "drain_timeout_ms";
 
-    let mode = reconfig
-        .and_then(|r| r.get("mode"))
-        .and_then(|m| m.as_str())
-        .map(|m| match m {
-            "live" => ReconfigureMode::Live,
-            _ => ReconfigureMode::Atomic,
-        })
-        .unwrap_or(ReconfigureMode::Atomic);
-
-    let drain_timeout = reconfig
-        .and_then(|r| r.get("drain_timeout_ms").or_else(|| r.get("drain_timeout")))
-        .and_then(|t| t.as_u64())
-        .unwrap_or(5000) as u32;
-
-    (mode, drain_timeout)
+/// How the running graph `c` gives way: by the drain its `reconfigure`
+/// module runs, or at once where it runs none.
+fn reconfigure_mode(c: &ComposedConfig) -> Result<ReconfigureMode> {
+    let modules = c.config.get("modules").and_then(Value::as_array);
+    let Some(entry) = modules
+        .into_iter()
+        .flatten()
+        .find(|m| entry_identity(m).is_some_and(|(_, ty, _)| ty == RECONFIGURE_TYPE))
+    else {
+        return Ok(ReconfigureMode::Atomic);
+    };
+    let drain_timeout_ms = crate::schema::entry_schema(entry, &c.resolver)?
+        .and_then(|s| crate::schema::effective_param_value(entry, &s, DRAIN_TIMEOUT_PARAM))
+        .ok_or_else(|| {
+            Error::Config(format!(
+                "the `{RECONFIGURE_TYPE}` module declares no `{DRAIN_TIMEOUT_PARAM}` param"
+            ))
+        })?;
+    Ok(ReconfigureMode::Live { drain_timeout_ms })
 }
 
 /// The transition from the graph `old` to the graph `new`, each with the
@@ -432,7 +433,8 @@ pub fn compute_transition_plan(
     (old, old_path): (&ComposedConfig, &Path),
     (new, new_path): (&ComposedConfig, &Path),
 ) -> Result<TransitionPlan> {
-    let (mode, drain_timeout_ms) = parse_reconfigure_settings(&new.config);
+    let mode = reconfigure_mode(old)?;
+    let drains = mode != ReconfigureMode::Atomic;
     let before = instances(old, old_path)?;
     let after = instances(new, new_path)?;
     let running: HashMap<&str, &Instance> = before.iter().map(|(n, m)| (n.as_str(), m)).collect();
@@ -447,7 +449,7 @@ pub fn compute_transition_plan(
             action: match was {
                 None => ModuleAction::Add,
                 Some(w) if w.identity == m.identity => ModuleAction::Survive,
-                Some(_) if drain_capable => ModuleAction::Drain,
+                Some(_) if drains && drain_capable => ModuleAction::Drain,
                 Some(_) => ModuleAction::Terminate,
             },
             drain_capable,
@@ -459,7 +461,7 @@ pub fn compute_transition_plan(
             name: name.clone(),
             old_id: Some(m.id),
             new_id: None,
-            action: if m.drain_capable {
+            action: if drains && m.drain_capable {
                 ModuleAction::Drain
             } else {
                 ModuleAction::Remove
@@ -467,11 +469,7 @@ pub fn compute_transition_plan(
             drain_capable: m.drain_capable,
         });
     }
-    Ok(TransitionPlan {
-        entries,
-        drain_timeout_ms,
-        mode,
-    })
+    Ok(TransitionPlan { entries, mode })
 }
 
 /// Format transition plan for display.
@@ -479,14 +477,12 @@ pub fn format_plan(plan: &TransitionPlan) -> String {
     let mut out = String::new();
 
     // Header
-    out.push_str(&format!(
-        "Reconfigure mode: {}\n",
-        match plan.mode {
-            ReconfigureMode::Live => "live",
-            ReconfigureMode::Atomic => "atomic",
+    out.push_str(&match plan.mode {
+        ReconfigureMode::Live { drain_timeout_ms } => {
+            format!("Reconfigure mode: live\nDrain timeout: {drain_timeout_ms}ms\n\n")
         }
-    ));
-    out.push_str(&format!("Drain timeout: {}ms\n\n", plan.drain_timeout_ms));
+        ReconfigureMode::Atomic => "Reconfigure mode: atomic\n\n".to_string(),
+    });
 
     // Table header
     let width = plan

@@ -4,7 +4,8 @@
 // Layer: a module skeleton, expanded at a consumer module's top level by
 // `fluxor_rt::bank_stream!()`, so it shares the module's runtime scope —
 // `drain_pending`, `track_pending`, `msg_read`, `msg_write`, `dev_log`,
-// `dev_millis`, `dev_channel_flush` / `dev_channel_set_hup`, the `POLL_*` / `MSG_*`
+// `dev_millis`, `dev_channel_flush` / `dev_channel_set_hup` /
+// `dev_channel_set_err`, the `POLL_*` / `MSG_*`
 // opcodes and the `$crate::define_params!` machinery). NOT a wire contract.
 //
 // Owns everything a bank needs that does not depend on the
@@ -68,11 +69,13 @@ macro_rules! bank_stream {
         /// Outcome of one `backend_stream` pump. `Yield(code)` means the pump
         /// made a decision this step and `module_step` should return `code`
         /// immediately (data flowing, backpressure, or a not-ready yield).
-        /// `EndOfStream` means the current handle reached EOF or a hard error;
-        /// `module_step` runs the shared close + auto-advance tail.
+        /// `EndOfStream` means the current handle reached EOF, and `Failed` that
+        /// a read was refused with this answer, so what was sent is not the whole
+        /// item; `module_step` runs the shared close + auto-advance tail on both.
         pub enum ReadOutcome {
             Yield(i32),
             EndOfStream,
+            Failed(i32),
         }
 
         // ============================================================================
@@ -498,6 +501,30 @@ macro_rules! bank_stream {
             }
         }
 
+        /// Tell the consumer that the item at `s.index` ended short of its whole
+        /// (HUP with ERR beside it), and the log which one and why.
+        #[inline(never)]
+        pub unsafe fn signal_stream_failed(s: &BankState, rc: i32) {
+            if s.out_chans[0] >= 0 {
+                dev_channel_set_err(s.sys(), s.out_chans[0]);
+            }
+            const PREFIX: &[u8] = b"[bank] read failed rc=-";
+            let mut buf = [0u8; PREFIX.len() + 10 + 1 + MAX_PATH_LEN];
+            buf[..PREFIX.len()].copy_from_slice(PREFIX);
+            let p = buf.as_mut_ptr();
+            let mut q = PREFIX.len();
+            q += fmt_u32_raw(p.add(q), rc.unsigned_abs());
+            *p.add(q) = b' ';
+            q += 1;
+            let i = s.index as usize;
+            if i < MAX_PATHS {
+                let n = (s.path_lens[i] as usize).min(MAX_PATH_LEN);
+                core::ptr::copy_nonoverlapping(s.paths[i].as_ptr(), p.add(q), n);
+                q += n;
+            }
+            dev_log(s.sys(), 2, p, q);
+        }
+
         // ============================================================================
         // Navigation helpers
         // ============================================================================
@@ -920,15 +947,20 @@ macro_rules! bank_stream {
 
                     // Backend read pump: moves chunks and reports whether to
                     // yield now or run the shared end-of-stream tail.
-                    match backend_stream(s) {
+                    let failed = match backend_stream(s) {
                         ReadOutcome::Yield(code) => return code,
-                        ReadOutcome::EndOfStream => {}
-                    }
+                        ReadOutcome::EndOfStream => None,
+                        ReadOutcome::Failed(rc) => Some(rc),
+                    };
 
-                    // EOF or hard error: close and either auto-advance or pause
-                    // per policy.
+                    // The item is over, whole or not: close and either
+                    // auto-advance or pause per policy. A failure is its own
+                    // item's alone.
                     backend_close(s);
-                    signal_stream_eof(s);
+                    match failed {
+                        Some(rc) => signal_stream_failed(s, rc),
+                        None => signal_stream_eof(s),
+                    }
                     if s.auto_advance != 0 {
                         // Optional inter-cycle pause — gives downstream
                         // consumers (image codec, audio decoder) time to

@@ -13,8 +13,8 @@ hardware_targets = ["linux"]
 # `stream` serves `stream_select`: the consumer binds it through the input
 # port it reads the stream on and calls `SELECT(idx)`, where idx is the
 # path's line in `paths` (the route's source_index). Each asset ends with
-# the stream's HUP. One that cannot be opened or read to its end is reported
-# and faults the module.
+# the stream's HUP. One that cannot be opened or read to its end is logged and
+# ends with ERR beside the HUP, which fails that selection alone.
 provider_contracts = ["stream_select"]
 
 [[ports]]

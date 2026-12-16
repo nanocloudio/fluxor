@@ -886,6 +886,7 @@ fn channel_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: Us
         }
         dev_channel::FLUSH => channel::flush_as(handle, me),
         dev_channel::SET_HUP => channel::set_hup_as(handle, me),
+        dev_channel::SET_ERR => channel::set_err_as(handle, me),
         dev_channel::WRITABLE => {
             let Some(out) = arg.get_mut(..4) else {
                 return answer::INVALID;

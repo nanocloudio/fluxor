@@ -7,9 +7,9 @@
 //! the consumer's `FLUSH` before its next `SELECT` clears. Bytes the channel
 //! cannot take are kept and written first on the next step.
 //!
-//! An asset that cannot be opened or read to its end is an error the step
-//! returns, with the asset named in the log: the module faults, and the
-//! consumer reads ERR beside HUP, never the HUP of a whole asset.
+//! An asset that cannot be opened or read to its end ends its stream with
+//! ERR beside the HUP, and is named in the log. It fails that selection
+//! alone: the next one streams as any other.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
@@ -145,6 +145,13 @@ fn close(s: &mut State, sys: &SyscallTable) {
     s.current = NONE;
 }
 
+/// The asset could not be given whole: its stream ends saying so.
+fn fail(s: &mut State, sys: &SyscallTable) {
+    close(s, sys);
+    // SAFETY: the module's own output channel.
+    unsafe { dev_channel_set_err(sys, s.out_chan) };
+}
+
 /// The asset is whole: its stream ends.
 fn end(s: &mut State, sys: &SyscallTable) {
     close(s, sys);
@@ -242,13 +249,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if file < 0 {
             log(
                 sys,
-                1,
+                2,
                 b"[host_asset_index] open '",
                 None,
                 path,
                 b"' failed",
             );
-            return StepReturn::error(file);
+            fail(s, sys);
+            return StepReturn::Continue;
         }
         log(
             sys,
@@ -284,14 +292,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let path = &s.paths[usize::from(a)..usize::from(a) + usize::from(len)];
         log(
             sys,
-            1,
+            2,
             b"[host_asset_index] read '",
             None,
             path,
             b"' failed",
         );
-        close(s, sys);
-        return StepReturn::error(n);
+        fail(s, sys);
+        return StepReturn::Continue;
     }
     if n == 0 {
         end(s, sys);

@@ -391,6 +391,13 @@ pub unsafe fn dev_channel_flush(sys: &SyscallTable, handle: i32) -> i32 {
     channel_op(sys, handle, abi::kernel_abi::channel::FLUSH)
 }
 
+/// End the stream short of its whole (`kernel_abi::channel::SET_ERR`): the
+/// producer.
+#[inline(always)]
+pub unsafe fn dev_channel_set_err(sys: &SyscallTable, handle: i32) -> i32 {
+    channel_op(sys, handle, abi::kernel_abi::channel::SET_ERR)
+}
+
 /// End the stream (`kernel_abi::channel::SET_HUP`): the producer.
 #[inline(always)]
 pub unsafe fn dev_channel_set_hup(sys: &SyscallTable, handle: i32) -> i32 {

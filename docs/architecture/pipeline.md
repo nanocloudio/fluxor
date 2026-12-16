@@ -52,7 +52,6 @@ stacks (see [capability_surface.md](capability_surface.md)).
 - `wiring` — directed edges between module ports
 - `data` — optional inline assets referenced by modules
 - `execution` — optional domains: each one's exec mode and cadence (see [scheduler.md](scheduler.md#where-the-execution-mode-is-declared))
-- `reconfigure` — optional drain timeout and policy
 
 ### Wiring
 
@@ -295,7 +294,7 @@ the caller's end:
 | Side | Ops |
 |------|-----|
 | Consumer | `channel_read`, `channel_peek`, `channel_discard`, `RECORD_LEN`, `ACQUIRE_READ`, `RELEASE_READ`, `ACQUIRE_INPLACE` |
-| Producer | `channel_write`, `SET_HUP`, `WRITABLE`, `ACQUIRE_WRITE` |
+| Producer | `channel_write`, `SET_HUP`, `SET_ERR`, `WRITABLE`, `ACQUIRE_WRITE` |
 | Either | `channel_poll`, `FLUSH`, `CLOSE`, `RELEASE_WRITE` (its lend's holder only) |
 
 Anyone else gets `BAD_HANDLE`. In a mailbox alias chain the in-place module
@@ -425,14 +424,17 @@ place needs both, and setup refuses a group with more than one
 
 ### Stream state: HUP, ERR, WROTE, FLUSH
 
-A channel has one source of HUP: the producer's `SET_HUP` (end of
-stream), or the producer's retirement (`producer_gone`, set by the
-scheduler for every output of a module it retires, with ERR beside it
-when the module failed). `channel_poll` reports HUP for either, ERR when
-the producer failed, and WROTE once anything was written since the last
-flush. `FLUSH`, from either end, starts the stream over: it drops what
-is buffered, the owed discard and WROTE, and the stated HUP; HUP from a
-retired producer and ERR stay. A mailbox polls OUT while its record is
+A channel's HUP comes from its producer: stated by `SET_HUP` (end of
+stream) or `SET_ERR` (the stream ended short of its whole, with ERR
+beside the HUP), or by the producer's retirement (`producer_gone`, set by
+the scheduler for every output of a module it retires, with ERR beside it
+when the module failed). `channel_poll` reports HUP for any of them, ERR
+for a stream ended short or a producer that failed, and WROTE once
+anything was written since the last flush. A consumer that keeps or
+serves what it read as a whole item checks ERR with HUP, in one poll.
+`FLUSH`, from either end, starts the stream over: it drops what is
+buffered, the owed discard and WROTE, and the stated HUP and ERR; those
+of a retired producer stay. A mailbox polls OUT while its record is
 IDLE or its reader is gone.
 
 ### Signals between a pair
@@ -445,7 +447,8 @@ modules tells each other travels in the contract the pair speaks:
   — `provider_open(stream_select, kernel::BIND, [PORT][in][index])` — and
   calls `SELECT` with `[position u64]` through the bound handle; the
   producer at the other end of that port serves it, restarts its stream at
-  the position and ends the item with `SET_HUP`. The consumer flushes its
+  the position and ends the item with `SET_HUP`, or with `SET_ERR` when it
+  cannot give the item whole, which fails that item alone. The consumer flushes its
   input first. A block source is selected through `storage.block`'s
   `READ_STREAM` instead, which carries the LBA.
 - **A producer stating its stream's format** (a sample rate): an in-band

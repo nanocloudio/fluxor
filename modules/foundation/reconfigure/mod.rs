@@ -8,19 +8,20 @@
 //! transition, or timeout logic.
 //!
 //! Input:
-//!   - ctrl channel: reading any byte starts a reconfigure. The domain loop
+//!   - `trigger`: reading any byte starts a reconfigure. The domain loop
 //!     reloads STATIC_CONFIG; the trigger payload is not consumed.
 //!
-//! Params (TLV, optional):
-//!   - tag 1: drain_timeout_ms (u32 LE, default 5000)
+//! Params:
+//!   - `drain_timeout_ms`: how long a drain round may take before the modules
+//!     still draining are finished.
 
-#![no_std]
+#![cfg_attr(not(feature = "host-test"), no_std)]
 
 use core::ffi::c_void;
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
-use fluxor_rt::StepReturn;
+use fluxor_rt::{dev_millis, p_u32, StepReturn};
 
 // ============================================================================
 // Opcodes — imported from the layered ABI, not hardcoded.
@@ -107,7 +108,8 @@ const STATUS_RECORD_SIZE: usize = 12;
 #[repr(C)]
 struct State {
     syscalls: *const SyscallTable,
-    ctrl_chan: i32,
+    /// The `trigger` input.
+    trigger_chan: i32,
     /// Output channel for structured status events. `-1` when the graph
     /// does not wire an output; events are silently dropped in that case.
     status_chan: i32,
@@ -117,7 +119,8 @@ struct State {
     signaled_ready: u8,
     self_idx: u16,
     tick_count: u32,
-    drain_start_tick: u32,
+    /// When the current drain round began (`dev_millis`).
+    drain_started_ms: u64,
     drain_timeout_ms: u32,
     /// The kernel's module-slot count (`SLOT_CAPACITY`), read on the first
     /// step; 0 until then.
@@ -401,7 +404,7 @@ unsafe fn begin_round(s: &mut State, sys: &SyscallTable) {
         count
     };
     s.round_end = end as u32;
-    s.drain_start_tick = s.tick_count;
+    s.drain_started_ms = dev_millis(sys);
     let mut k = 0;
     while k < DRAIN_WINDOW {
         core::ptr::write_volatile(s.drain_state.as_mut_ptr().add(k), DS_SURVIVING);
@@ -457,8 +460,8 @@ unsafe fn check_drain(s: &mut State, sys: &SyscallTable) -> bool {
     }
     let first_word = base / 64;
 
-    let elapsed = s.tick_count.wrapping_sub(s.drain_start_tick);
-    let timed_out = elapsed >= s.drain_timeout_ms;
+    let elapsed = dev_millis(sys).saturating_sub(s.drain_started_ms);
+    let timed_out = elapsed >= u64::from(s.drain_timeout_ms);
 
     // Promote Draining → Drained when the module has returned Done and all
     // its upstream-draining peers are already Drained.
@@ -502,12 +505,8 @@ unsafe fn check_drain(s: &mut State, sys: &SyscallTable) -> bool {
 unsafe fn begin_migrating(s: &mut State, sys: &SyscallTable) {
     sys_set_phase(sys, PHASE_RUNNING);
     s.phase = PHASE_MIGRATING;
-    let elapsed = s.tick_count.wrapping_sub(s.drain_start_tick);
-    let elapsed_u16 = if elapsed > u16::MAX as u32 {
-        u16::MAX
-    } else {
-        elapsed as u16
-    };
+    let elapsed = dev_millis(sys).saturating_sub(s.drain_started_ms);
+    let elapsed_u16 = elapsed.min(u64::from(u16::MAX)) as u16;
     emit_status(s, sys, STATUS_MIGRATING_ENTERED, 0, elapsed_u16);
     // If graph_slot is wired, ask it to activate the staged slot. An
     // activated slot is what the kernel's boot-time layout scan selects at
@@ -536,19 +535,29 @@ unsafe fn begin_migrating(s: &mut State, sys: &SyscallTable) {
 
 fluxor_rt::module_facts! { state: State }
 
-// Same figure as data, so `pack` records it in the manifest and a graph's
-// state-arena demand is summable host-side.
+mod params_def {
+    use super::{p_u32, State};
+
+    fluxor_rt::define_params! {
+        State;
+
+        // At most the kernel's own ceiling on a drain (`MAX_DRAIN_MS`), past
+        // which it finishes the modules itself.
+        1, drain_timeout_ms, u32, 5000, range 100..=30000
+            => |s, d, len| { s.drain_timeout_ms = p_u32(d, len, 0, 5000); };
+    }
+}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`
 /// the config TLV blob of `params_len` bytes (may be null when it is empty).
-#[no_mangle]
+#[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_new"]
 pub unsafe extern "C" fn module_new(
-    _in_chan: i32,
+    in_chan: i32,
     out_chan: i32,
-    ctrl_chan: i32,
+    _ctrl_chan: i32,
     params: *const u8,
     params_len: usize,
     state: *mut u8,
@@ -564,47 +573,29 @@ pub unsafe extern "C" fn module_new(
         }
         let s = &mut *(state as *mut State);
         s.syscalls = syscalls as *const SyscallTable;
-        s.ctrl_chan = ctrl_chan;
+        s.trigger_chan = in_chan;
         s.status_chan = out_chan;
         s.gs_req_chan = -1; // resolved in module_step once syscalls are live
         s.phase = PHASE_RUNNING;
         s.self_idx = SELF_IDX_UNKNOWN;
         s.signaled_ready = 0;
         s.tick_count = 0;
-        s.drain_start_tick = 0;
-        s.drain_timeout_ms = 5000;
+        s.drain_started_ms = 0;
         s.slot_capacity = 0;
         s.drain_count = 0;
         s.round_base = 0;
         s.round_end = 0;
 
-        // TLV params: tag 1 (u32 LE) = drain_timeout_ms.
-        if !params.is_null() && params_len >= 2 {
-            let mut off = 0usize;
-            while off + 2 <= params_len {
-                let tag = *params.add(off);
-                let len = *params.add(off + 1) as usize;
-                off += 2;
-                if off + len > params_len {
-                    break;
-                }
-                if tag == 1 && len == 4 {
-                    let mut v = 0u32;
-                    let mut i = 0;
-                    while i < 4 {
-                        v |= (*params.add(off + i) as u32) << (i * 8);
-                        i += 1;
-                    }
-                    s.drain_timeout_ms = v;
-                }
-                off += len;
-            }
+        if params.is_null() {
+            params_def::set_defaults(s);
+        } else {
+            params_def::parse_tlv(s, params, params_len);
         }
         0
     }
 }
 
-#[no_mangle]
+#[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_step"]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
@@ -648,9 +639,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         match s.phase {
             PHASE_RUNNING => {
-                if s.ctrl_chan >= 0 {
+                if s.trigger_chan >= 0 {
                     let mut b = [0u8; 1];
-                    let rc = (sys.channel_read)(s.ctrl_chan, b.as_mut_ptr(), 1);
+                    let rc = (sys.channel_read)(s.trigger_chan, b.as_mut_ptr(), 1);
                     if rc > 0 {
                         begin_draining(s, sys);
                     }
@@ -672,7 +663,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[link_section = ".text.module_drain"]
 pub extern "C" fn module_drain(_state: *mut u8) -> i32 {
     // No self-drain work: report immediately drained.

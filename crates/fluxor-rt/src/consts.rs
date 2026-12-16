@@ -88,6 +88,10 @@ pub enum StreamStatus {
     /// The producer hung up AFTER writing. This is end-of-stream: what
     /// has been staged so far is the whole of it.
     Ended,
+    /// The producer stated that the stream ended short, or failed. What has
+    /// been staged is not the whole of it, and is not to be used as though
+    /// it were.
+    Failed,
     /// The producer hung up having never written a byte.
     ///
     /// This is NOT an empty stream that completed. A producer that was
@@ -100,7 +104,7 @@ pub enum StreamStatus {
 
 /// Classify a channel a consumer is staging as a stream.
 ///
-/// Reads `POLL_HUP` and `POLL_WROTE` in one poll so the two cannot
+/// Reads `POLL_HUP`, `POLL_ERR` and `POLL_WROTE` in one poll so they cannot
 /// disagree across calls.
 ///
 /// # Safety
@@ -108,13 +112,15 @@ pub enum StreamStatus {
 /// `sys` must be the module's syscall table and `chan` one of its
 /// channel handles.
 pub unsafe fn stream_status(sys: &SyscallTable, chan: i32) -> StreamStatus {
-    let ready = (sys.channel_poll)(chan, POLL_HUP | POLL_WROTE);
+    let ready = (sys.channel_poll)(chan, POLL_HUP | POLL_ERR | POLL_WROTE);
     if ready < 0 {
         return StreamStatus::Open;
     }
     let ready = ready as u32;
     if ready & POLL_HUP == 0 {
         StreamStatus::Open
+    } else if ready & POLL_ERR != 0 {
+        StreamStatus::Failed
     } else if ready & POLL_WROTE != 0 {
         StreamStatus::Ended
     } else {

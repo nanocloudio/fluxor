@@ -679,8 +679,8 @@ manifest = true
   gate = { handle = "channel", arg = "none", max = 0 }
 
   # Either end: drop what is buffered (a mailbox's READY record; `BUSY` while
-  # its record is lent), clear WROTE and the owed discard, and clear HUP unless
-  # the producer is gone. ERR stays.
+  # its record is lent), clear WROTE and the owed discard, and clear the HUP and
+  # ERR the producer stated. Those of a producer that is gone stay.
   [[contract.op]]
   name = "FLUSH"
   op = 0x02
@@ -690,6 +690,14 @@ manifest = true
   [[contract.op]]
   name = "SET_HUP"
   op = 0x03
+  gate = { handle = "channel", arg = "none", max = 0 }
+
+  # The producer: the stream ended short of its whole (`poll::HUP` and
+  # `poll::ERR`), seen by a tap too. The producer runs on, and a `FLUSH` starts
+  # its next stream.
+  [[contract.op]]
+  name = "SET_ERR"
+  op = 0x06
   gate = { handle = "channel", arg = "none", max = 0 }
 
   # The producer: `arg` out `u32` LE, the largest write the ring takes now (0

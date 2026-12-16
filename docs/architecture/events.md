@@ -216,12 +216,14 @@ the syscall table), from either end of the channel:
 | `IN` | a ring byte or a mailbox's READY record is buffered |
 | `OUT` | a write fits now (a mailbox: its record is IDLE), or the reader is gone, when every write is committed and kept nowhere |
 | `HUP` | the producer ended the stream (`channel::SET_HUP`), or retired (`producer_gone`) |
-| `ERR` | the producer retired with an error |
+| `ERR` | the producer ended the stream short of its whole (`channel::SET_ERR`, with HUP), or retired with an error |
 | `WROTE` | anything was written since the last `channel::FLUSH` |
 
 HUP has one source per meaning: the producer's statement, which a
 `FLUSH` clears to start a new stream, and its retirement, which no flush
-clears. ERR stays for the channel's life. HUP with WROTE is a stream that
+clears. ERR is the same: a `FLUSH` clears a stated one, and that of a
+producer that failed stays. HUP with ERR is a stream that is not whole,
+whatever was written; without it, HUP with WROTE is a stream that
 ended; HUP without WROTE one that never started. A successful write on a
 `wake: true` edge latches the consumer's wake bit, as an event signal
 does, so data cuts an idle sleep short.

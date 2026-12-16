@@ -42,6 +42,9 @@ status behave identically; only the storage backend differs.
 - `stream` (output, `OctetStream`): the selected asset's bytes.
   Entries are walked one at a time; the next opens only after the
   current one reaches end of stream or a navigation command arrives.
+  An entry ends with the stream's HUP; one whose storage fails part way
+  ends with ERR beside it, is named in the log, and the bank goes on as it
+  does after any other entry.
 - `notify` (output, `FmpMessage`): a `status` notification on each
   selection change, carrying `{ index, count, file_type, flags }` for
   UI and telemetry consumers.

@@ -290,6 +290,9 @@ unsafe fn backend_stream(s: &mut BankState) -> ReadOutcome {
     if n == abi::answer::RETRY {
         return ReadOutcome::Yield(if moved_any { 2 } else { 0 });
     }
+    if n < 0 {
+        return ReadOutcome::Failed(n);
+    }
     ReadOutcome::EndOfStream
 }
 

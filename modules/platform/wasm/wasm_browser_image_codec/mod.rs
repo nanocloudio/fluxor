@@ -189,14 +189,19 @@ pub unsafe extern "C" fn module_new(
     0
 }
 
-/// End the frame: release the page's job and close `pixels`.
+/// End the frame: release the page's job and close `pixels`, as one that
+/// failed for [`PHASE_ERROR`].
 unsafe fn finish(s: &mut State, sys: &SyscallTable, phase: u8) {
     if s.handle >= 0 {
         host_image_decode_close(s.handle);
         s.handle = -1;
     }
     s.phase = phase;
-    dev_channel_set_hup(sys, s.out_chan);
+    if phase == PHASE_ERROR {
+        dev_channel_set_err(sys, s.out_chan);
+    } else {
+        dev_channel_set_hup(sys, s.out_chan);
+    }
 }
 
 unsafe fn collect(s: &mut State, sys: &SyscallTable) {
@@ -215,14 +220,13 @@ unsafe fn collect(s: &mut State, sys: &SyscallTable) {
             s.encoded_len = (used + n as usize) as u32;
             continue;
         }
-        let poll = (sys.channel_poll)(s.in_chan, POLL_HUP);
-        if poll > 0 && (poll as u32 & POLL_HUP) != 0 {
-            if s.encoded_len == 0 {
-                // The producer ended without sending anything.
-                finish(s, sys, PHASE_DONE);
-            } else {
-                start_decode(s, sys);
-            }
+        match stream_status(sys, s.in_chan) {
+            StreamStatus::Open => {}
+            StreamStatus::Ended => start_decode(s, sys),
+            // The image is cut short, whatever arrived of it.
+            StreamStatus::Failed => finish(s, sys, PHASE_ERROR),
+            // The producer ended without sending anything.
+            StreamStatus::NeverStarted => finish(s, sys, PHASE_DONE),
         }
         return;
     }

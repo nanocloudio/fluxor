@@ -12,7 +12,9 @@
 //
 // The usual sequence on the consumer: `FLUSH` its input (what is buffered
 // belongs to the stream being abandoned), then `SELECT`. The producer drops
-// what it had pending, writes the selected item, and ends it with `SET_HUP`.
+// what it had pending, writes the selected item, and ends it with `SET_HUP`; or
+// with `SET_ERR` when it cannot give the item whole, which fails that item and
+// nothing else: the next `FLUSH` and `SELECT` start over.
 
 /// The contract id (its opcode class byte).
 pub const CLASS: u16 = super::super::registry::stream_select::ID;

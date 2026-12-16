@@ -165,7 +165,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::Continue;
         }
         if n <= 0 {
-            // The end of the body, or a failure: the stream ends either way.
+            // The end of the body, or a failure that leaves it short.
             s.eof = true;
             if s.handle >= 0 {
                 // SAFETY: a host import.
@@ -173,7 +173,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 s.handle = -1;
             }
             // SAFETY: the syscall table and this module's own output.
-            unsafe { dev_channel_set_hup(sys, s.out_chan) };
+            unsafe {
+                if n == 0 {
+                    dev_channel_set_hup(sys, s.out_chan);
+                } else {
+                    dev_channel_set_err(sys, s.out_chan);
+                }
+            }
             return StepReturn::Continue;
         }
         let total = n as usize;

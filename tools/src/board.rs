@@ -41,12 +41,12 @@ pub fn validate_config(config: &Value, target: &TargetDescriptor) -> Result<Vali
         validate_hardware_section(hardware, target, &mut result, &mut used_pins)?;
     }
 
-    // Validate reconfigure section if present
-    if let Some(reconfig) = config
-        .get("reconfigure")
-        .or_else(|| config.get("graph").and_then(|g| g.get("reconfigure")))
-    {
-        validate_reconfigure_section(reconfig, config, &mut result);
+    if config.get("reconfigure").is_some() {
+        result.add_error(
+            "reconfigure: not a key of a graph. A graph drains before it is rebuilt when it \
+             runs the `reconfigure` module, whose `drain_timeout_ms` param bounds the drain"
+                .to_string(),
+        );
     }
 
     // Validate bridges section if present
@@ -308,83 +308,6 @@ fn validate_isr_modules(
         result.add_error(format!(
             "ISR modules: too many ({isr_module_count}, max 4 timer + 4 irq)"
         ));
-    }
-}
-
-/// Validate reconfigure section parameters.
-fn validate_reconfigure_section(reconfig: &Value, config: &Value, result: &mut ValidationResult) {
-    // Validate mode
-    if let Some(mode) = reconfig.get("mode").and_then(|m| m.as_str()) {
-        match mode {
-            "live" | "atomic" => {}
-            _ => result.add_error(format!(
-                "reconfigure.mode: invalid value '{mode}' (must be 'live' or 'atomic')"
-            )),
-        }
-    }
-
-    // Validate drain_timeout_ms range
-    let global_timeout = reconfig
-        .get("drain_timeout_ms")
-        .or_else(|| reconfig.get("drain_timeout"))
-        .and_then(|t| t.as_u64());
-
-    if let Some(timeout) = global_timeout {
-        if timeout < 100 {
-            result.add_error(format!(
-                "reconfigure.drain_timeout_ms: {timeout} too low (minimum 100ms)"
-            ));
-        }
-        if timeout > 30000 {
-            result.add_error(format!(
-                "reconfigure.drain_timeout_ms: {timeout} too high (maximum 30000ms)"
-            ));
-        }
-    }
-
-    // Validate per-module drain settings
-    let is_live = reconfig.get("mode").and_then(|m| m.as_str()) == Some("live");
-
-    if let Some(modules) = config.get("modules").and_then(|m| m.as_array()) {
-        for module in modules {
-            if let Some(drain) = module.get("drain") {
-                let module_name = module
-                    .get("type")
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("unknown");
-
-                // Validate per-module drain timeout <= global
-                if let Some(per_timeout) = drain.get("timeout").and_then(|t| t.as_u64()) {
-                    if let Some(global) = global_timeout {
-                        if per_timeout > global {
-                            result.add_error(format!(
-                                "module '{module_name}' drain.timeout ({per_timeout}) exceeds global drain_timeout_ms ({global})"
-                            ));
-                        }
-                    }
-                }
-
-                // Validate policy value
-                if let Some(policy) = drain.get("policy").and_then(|p| p.as_str()) {
-                    match policy {
-                        "graceful" | "immediate" => {}
-                        _ => result.add_error(format!(
-                            "module '{module_name}' drain.policy: invalid value '{policy}' (must be 'graceful' or 'immediate')"
-                        )),
-                    }
-                }
-            }
-        }
-    }
-
-    // Warning: live mode with no drain-capable modules has no benefit
-    if is_live {
-        // This is a warning, not an error — the config is valid but pointless
-        result.add_warning(
-            "reconfigure.mode=live: ensure at least one module exports module_drain, \
-             otherwise live mode provides no benefit over atomic"
-                .to_string(),
-        );
     }
 }
 

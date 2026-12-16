@@ -20,11 +20,22 @@ runs as `Running`.
 
 ## Configuration
 
+A graph drains before it is rebuilt when it runs the `reconfigure` module:
+
 ```yaml
-reconfigure:
-  mode: live              # "live" or "atomic" (default: atomic)
-  drain_timeout_ms: 5000  # max drain wait (default: 5000)
+modules:
+  - name: reconfigure
+    drain_timeout_ms: 5000  # 100 to 30000 (default: 5000)
 ```
+
+Any byte on its `trigger` input starts the drain. Wired to
+`graph_slot.requests`, its `gs_req` output activates the staged slot before
+the rebuild.
+
+`drain_timeout_ms` is wall-clock time. At its end the modules still draining
+are finished. It is the running graph's module that drains, so the running
+graph's timeout applies. A graph without the module is rebuilt at once
+(atomic): nothing in it drains.
 
 ## Module Classification
 
@@ -33,7 +44,7 @@ Each module is classified as one of:
 | Status    | Criteria | During DRAINING | Across MIGRATING |
 |-----------|----------|-----------------|------------------|
 | Survive   | Same module + config + wiring | Normal stepping | Unchanged graph membership, re-instantiated state |
-| Drain     | Changed, exports `module_drain` | drain() called, then normal stepping until Done | Replaced by the new definition, re-instantiated state |
+| Drain     | Changed, exports `module_drain`, the old graph runs `reconfigure` | drain() called, then normal stepping until Done | Replaced by the new definition, re-instantiated state |
 | Terminate | Changed, no drain | Continues stepping, force-stopped in MIGRATING | Replaced by the new definition, re-instantiated state |
 
 `Survive` names a property of the transition plan, not of the module

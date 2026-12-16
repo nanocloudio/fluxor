@@ -317,6 +317,9 @@ unsafe fn backend_stream(s: &mut BankState) -> ReadOutcome {
     if n == abi::answer::RETRY {
         return ReadOutcome::Yield(0);
     }
+    if n < 0 {
+        return ReadOutcome::Failed(n);
+    }
     ReadOutcome::EndOfStream
 }
 
