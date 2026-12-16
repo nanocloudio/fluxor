@@ -64,16 +64,40 @@ A node run as a user service finds the same root its user's applets do. It
 needs no unit setting: a user's service manager cannot open an encrypted
 credential, so the runtime asks `systemd-creds` itself.
 
-**A system service** runs as no user of its own, so its unit hands it the root:
+Making a root writes `root.cred` and then its recovery file. Cut short between
+them it leaves a root with no code: `vault status`, `vault init` and every run
+that opens the root say so, and `vault recovery-code` gives it one.
+
+**A system service** started as root looks at no account's root, so its unit
+hands it one, made as root:
 
 ```text
-head -c32 /dev/urandom | systemd-creds encrypt --name=fluxor-root - /etc/fluxor/root.cred
+mkdir -p /etc/fluxor
+key=$(head -c32 /dev/urandom | od -An -v -tx1 | tr -d ' \n')
+printf %s "$key" | systemd-creds encrypt --name=fluxor-root - /etc/fluxor/root.cred
+echo "$key"
 ```
 
 ```ini
 [Service]
 LoadCredentialEncrypted=fluxor-root:/etc/fluxor/root.cred
 ```
+
+This root has no recovery code. Keep the key `echo` printed somewhere else: it
+is the only way back to what the service sealed if the machine's own key is
+lost, by encrypting it again on the new machine.
+
+Run as root, `fluxor vault` follows the same rule: `init`, `recover` and
+`recovery-code` refuse, and `import` and `identity` need the service's root.
+`systemd-run` gives it to them as the unit does:
+
+```text
+systemd-run --pipe --wait -p LoadCredentialEncrypted=fluxor-root:/etc/fluxor/root.cred \
+  /usr/bin/fluxor vault import --image /var/lib/fluxor/vault.img ...
+```
+
+Name the CLI and the image by absolute paths, and leave the image owned by the
+account the node reads it as.
 
 **What it protects.** A copied store, backup or home directory opens nowhere
 else. Without a TPM the machine's key is a file on its disk

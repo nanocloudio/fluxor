@@ -89,15 +89,16 @@ fn linux_seal_provenance() -> crate::kernel::sys::seal_provenance::SealProvenanc
 
 /// What [`take_seal_key`] found at start, for the first ask for the key.
 enum SealRoot {
-    /// None, and nowhere this runtime may make one.
-    None,
+    /// None, and nowhere this runtime may make one: why, and what gives it
+    /// one.
+    None(&'static str),
     /// None yet: a user's root would lie in this directory.
     Absent(std::path::PathBuf),
     /// A source, not yet opened.
     Found(fluxor_host_root::Found),
 }
 
-static SEAL_ROOT: Mutex<SealRoot> = Mutex::new(SealRoot::None);
+static SEAL_ROOT: Mutex<SealRoot> = Mutex::new(SealRoot::None("it was never looked for"));
 
 /// The sealing key, opened by the first ask for it ([`linux_seal_key`]).
 static SEAL_KEY: OnceLock<Option<[u8; 32]>> = OnceLock::new();
@@ -113,8 +114,14 @@ pub(super) fn take_seal_key(as_root: bool) -> Result<(), String> {
     let env = |name: &str| std::env::var_os(name);
     let root = match fluxor_host_root::find(&env, as_root)? {
         Some(found) => SealRoot::Found(found),
-        None if as_root => SealRoot::None,
-        None => fluxor_host_root::user_dir(&env).map_or(SealRoot::None, SealRoot::Absent),
+        None if as_root => SealRoot::None(
+            "a node started as root uses the one its unit gives it, and this unit gives none: \
+             `LoadCredentialEncrypted=fluxor-root:<file>`",
+        ),
+        None => fluxor_host_root::user_dir(&env).map_or(
+            SealRoot::None("neither XDG_DATA_HOME nor HOME names a directory to keep one in"),
+            SealRoot::Absent,
+        ),
     };
     *SEAL_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = root;
     Ok(())
@@ -159,10 +166,13 @@ fn linux_seal_key() -> Option<[u8; 32]> {
     *SEAL_KEY.get_or_init(|| {
         let root = core::mem::replace(
             &mut *SEAL_ROOT.lock().unwrap_or_else(|e| e.into_inner()),
-            SealRoot::None,
+            SealRoot::None("it was taken already"),
         );
         let opened = match root {
-            SealRoot::None => return None,
+            SealRoot::None(why) => {
+                crate::error!("[seal] this node has no root key: {why}");
+                return None;
+            }
             SealRoot::Absent(dir) => {
                 let made = make_root(&dir);
                 if made.is_none() {
@@ -174,7 +184,13 @@ fn linux_seal_key() -> Option<[u8; 32]> {
                 }
                 made?
             }
-            SealRoot::Found(found) => found.open(std::ffi::OsStr::new(fluxor_host_root::TOOL)),
+            SealRoot::Found(found) => {
+                if found.source().lacks_recovery() {
+                    crate::warn!("[seal] {}", super::entry::NO_RECOVERY);
+                    super::entry::show_no_recovery();
+                }
+                found.open(std::ffi::OsStr::new(fluxor_host_root::TOOL))
+            }
         };
         match opened {
             Ok(key) => Some(*key.bytes()),

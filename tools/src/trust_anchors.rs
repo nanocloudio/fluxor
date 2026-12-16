@@ -415,19 +415,22 @@ pub fn takes_operator_identity(name_hash: u32, params: &[u8]) -> bool {
     client && !named
 }
 
-/// Give the applet's data directory `dir` to every string param of a built
-/// config blob that names it: a basic TLV entry whose value is
-/// [`crate::packaging::APPLET_DATA_DIR`], or begins with it and a `/`, has
-/// the placeholder replaced by `dir`. The re-sealed blob and the module ids
-/// given it; none when the graph names no data directory. A value the
-/// directory makes longer than one entry holds (255 bytes) is refused.
+/// What a launch gives for a string param's value: the value that replaces
+/// it, or `None` to keep it.
+pub type GiveValue<'a> = dyn Fn(&[u8]) -> Result<Option<Vec<u8>>, String> + 'a;
+
+/// Give every string param of a built config blob the value its launch has
+/// for it: `give` sees each basic TLV entry's value and answers what replaces
+/// it, or `None` to keep it ([`crate::packaging::Launch::value`]). The
+/// re-sealed blob and the module ids given one. A value longer than one entry
+/// holds (255 bytes) is refused.
 ///
 /// `bound` answers the byte bounds the module's schema declares for a param
 /// (`(type hash, tag)`, `fluxor_abi::wire::param_schema`); a rewritten value
 /// outside them is refused, as the composer refuses one at build.
-pub fn give_applet_data_dir(
+pub fn give_launch_values(
     blob: &[u8],
-    dir: &[u8],
+    give: &GiveValue<'_>,
     bound: &dyn Fn(u32, u8) -> Option<(u32, u32)>,
 ) -> Result<(Vec<u8>, Widened), String> {
     rewrite_entries(blob, &mut |name_hash, id, params| {
@@ -438,31 +441,31 @@ pub fn give_applet_data_dir(
         let mut given = false;
         let mut walk = params_tlv::entries(params);
         for (tag, value) in &mut walk {
-            let Some(rest) = data_dir_rest(value) else {
+            let Some(new) = give(value)? else {
                 out.extend_from_slice(&[tag, value.len() as u8]);
                 out.extend_from_slice(value);
                 continue;
             };
-            let n = dir.len() + rest.len();
+            let n = new.len();
+            let told = || {
+                format!(
+                    "module id {id}: param tag {tag} would be {n} bytes at this launch, '{}'",
+                    String::from_utf8_lossy(&new)
+                )
+            };
             if n > usize::from(u8::MAX) {
-                return Err(format!(
-                    "module id {id}: param tag {tag} would be {n} bytes with the data \
-                     directory '{}', over the 255 one param holds",
-                    String::from_utf8_lossy(dir)
-                ));
+                return Err(format!("{}, over the 255 one param holds", told()));
             }
             if let Some((min, max)) = bound(name_hash, tag) {
                 if (n as u64) < u64::from(min) || (n as u64) > u64::from(max) {
                     return Err(format!(
-                        "module id {id}: param tag {tag} would be {n} bytes with the data \
-                         directory '{}', outside the {min}..={max} bytes its schema bounds it to",
-                        String::from_utf8_lossy(dir)
+                        "{}, outside the {min}..={max} bytes its schema bounds it to",
+                        told()
                     ));
                 }
             }
             out.extend_from_slice(&[tag, n as u8]);
-            out.extend_from_slice(dir);
-            out.extend_from_slice(rest);
+            out.extend_from_slice(&new);
             given = true;
         }
         if !given {
@@ -476,31 +479,6 @@ pub fn give_applet_data_dir(
         out.extend_from_slice(&params[walk.offset()..]);
         Ok(Some(out))
     })
-}
-
-/// Whether any module of a built config blob names the applet's data
-/// directory (see [`give_applet_data_dir`]).
-pub fn names_applet_data_dir(blob: &[u8]) -> Result<bool, String> {
-    let cfg = boot_config::decode(blob).map_err(|e| format!("config blob refused: {e}"))?;
-    let section = cfg.graph();
-    let named = section
-        .composed()
-        .modules()
-        .any(|m| basic_values(m.params).any(|v| data_dir_rest(v).is_some()));
-    Ok(named)
-}
-
-/// What follows the data-directory placeholder in a param value that names
-/// it: nothing, or a path from a `/`.
-fn data_dir_rest(value: &[u8]) -> Option<&[u8]> {
-    value
-        .strip_prefix(crate::packaging::APPLET_DATA_DIR.as_bytes())
-        .filter(|rest| rest.is_empty() || rest[0] == b'/')
-}
-
-/// Every basic TLV entry's value, in order.
-fn basic_values(params: &[u8]) -> impl Iterator<Item = &[u8]> {
-    basic_entries_all(params).map(|(_, v)| v)
 }
 
 /// An entry rewriter for [`extend_entries`]: module type hash, module index
@@ -1055,13 +1033,12 @@ mod tests {
         }
     }
 
-    /// `${applet:data_dir}` is replaced by the directory in every string
-    /// param that names it, alone or before a `/`, and nowhere else; the
+    /// Every string param a launch has a value for is given it, and no other; the
     /// header's advisory length follows the basic section, the extended
-    /// entries after it are kept, and an entry the directory makes too long
+    /// entries after it are kept, and an entry the value makes too long
     /// is refused.
     #[test]
-    fn an_applets_data_dir_is_given_where_the_graph_names_it() {
+    fn launch_values_are_given_where_the_graph_names_them() {
         let ext = encode_ext(TAG_TRUST, &[seq(4, 1)]);
         let store = str_entry(
             "store",
@@ -1079,9 +1056,15 @@ mod tests {
         let untouched = near_miss.params.clone();
         let before = blob(&[store, alone, near_miss]);
         let dir = b"/home/op/.local/share/tool";
-        let (after, given) = give_applet_data_dir(&before, dir, &|_, _| None).unwrap();
+        let in_dir = |dir: &'static [u8]| {
+            move |v: &[u8]| {
+                let rest = v.strip_prefix(b"${applet:data_dir}");
+                let rest = rest.filter(|r| r.is_empty() || r[0] == b'/');
+                Ok(rest.map(|r| [dir, r].concat()))
+            }
+        };
+        let (after, given) = give_launch_values(&before, &in_dir(dir), &|_, _| None).unwrap();
         assert_eq!(given.instances, vec![1, 2]);
-        assert!(names_applet_data_dir(&before).unwrap());
         let p = reseal_kept_the_rest(&after, &[1, 2, 3]);
         let want_store = b"/home/op/.local/share/tool/store".to_vec();
         assert_eq!(basic_param(&p[0].1, 1), Some(&want_store[..]));
@@ -1098,24 +1081,22 @@ mod tests {
 
         // Nothing to give: no instance is touched.
         let plain = blob(&[str_entry("store", 1, &[(1, b"/var/lib/x")], &[])]);
-        assert!(!names_applet_data_dir(&plain).unwrap());
-        assert!(give_applet_data_dir(&plain, dir, &|_, _| None)
+        assert!(give_launch_values(&plain, &in_dir(dir), &|_, _| None)
             .unwrap()
             .1
             .instances
             .is_empty());
 
         // A directory that makes a value longer than one entry holds.
-        let long = vec![b'd'; 250];
-        let e = give_applet_data_dir(&before, &long, &|_, _| None).unwrap_err();
+        let e = give_launch_values(&before, &in_dir(&[b'd'; 250]), &|_, _| None).unwrap_err();
         assert!(e.contains("over the 255 one param holds"), "{e}");
 
         // A rewrite past the param's schema bound is refused, naming it.
         let store_hash = fnv1a_hash(b"store");
         let bound = move |h: u32, tag: u8| (h == store_hash && tag == 1).then_some((0, 30));
-        let e = give_applet_data_dir(&before, dir, &bound).unwrap_err();
+        let e = give_launch_values(&before, &in_dir(dir), &bound).unwrap_err();
         assert!(e.contains("outside the 0..=30 bytes"), "{e}");
         let fits = move |h: u32, tag: u8| (h == store_hash && tag == 1).then_some((0, 96));
-        assert!(give_applet_data_dir(&before, dir, &fits).is_ok());
+        assert!(give_launch_values(&before, &in_dir(dir), &fits).is_ok());
     }
 }

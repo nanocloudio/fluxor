@@ -933,6 +933,7 @@ dependencies = [
  "clap",
  "fluxor-abi",
  "fluxor-contracts",
+ "fluxor-host-lane",
  "fluxor-host-root",
  "fluxor-rt",
  "fluxor-sdk",

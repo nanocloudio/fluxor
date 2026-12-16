@@ -47,8 +47,16 @@ pub mod root {
         Err(NONE.into())
     }
 
-    pub fn recovery_file() -> Option<std::path::PathBuf> {
-        None
+    pub fn absent() -> String {
+        NONE.into()
+    }
+
+    pub fn recovery_file() -> Result<Option<std::path::PathBuf>, String> {
+        Err(NONE.into())
+    }
+
+    pub fn is_accounts_own() -> bool {
+        false
     }
 
     pub fn recover(_code: &str) -> Result<(), String> {

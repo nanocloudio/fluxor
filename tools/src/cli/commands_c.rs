@@ -2463,6 +2463,8 @@ fn cmd_vault_root(action: VaultAction) -> Result<Option<VaultAction>> {
              machine's own key is lost."
         );
     };
+    const NO_CODE: &str = "none: this root is lost with this machine's own key; \
+                           `fluxor vault recovery-code` makes a code";
     match action {
         VaultAction::Init { from_env } => {
             let given = if from_env {
@@ -2483,17 +2485,24 @@ fn cmd_vault_root(action: VaultAction) -> Result<Option<VaultAction>> {
                         "this account has a root key already, and it is left as it is".into(),
                     ))
                 }
-                None => println!("This account has a root key already."),
+                None => {
+                    println!("This account has a root key already.");
+                    if root::recovery_file().map_err(Error::Config)?.is_none() {
+                        println!("recovery: {NO_CODE}");
+                    }
+                }
             }
         }
         VaultAction::Status => {
             match root::open().map_err(Error::Config)? {
                 Some((_, source)) => println!("root key: {source} (opens)"),
-                None => println!("root key: none (`fluxor vault init` makes one)"),
+                None => println!("root key: none ({})", root::absent()),
             }
-            match root::recovery_file() {
-                Some(p) => println!("recovery: {}", p.display()),
-                None => println!("recovery: none"),
+            if root::is_accounts_own() {
+                match root::recovery_file().map_err(Error::Config)? {
+                    Some(p) => println!("recovery: {}", p.display()),
+                    None => println!("recovery: {NO_CODE}"),
+                }
             }
         }
         VaultAction::Recover => {

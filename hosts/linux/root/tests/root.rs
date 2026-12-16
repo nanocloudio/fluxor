@@ -31,15 +31,15 @@ impl Host {
         let tool = h.tool();
         std::fs::write(
             &tool,
-            "#!/bin/sh\n\
+            "#!/bin/bash\n\
              m=$(cat \"$(dirname \"$0\")/machine\")\n\
              [ \"$1\" = --user ] && [ \"$2\" = --name=fluxor-root ] || exit 9\n\
+             [ \"$LC_ALL\" = C ] || exit 8\n\
              case $3 in\n\
              encrypt) echo \"$m\"; od -An -v -tx1 | tr -d ' \\n' ;;\n\
              decrypt) read -r was; [ \"$was\" = \"$m\" ] || { echo 'wrong machine' >&2; exit 1; }\n\
              printf \"$(cat | sed 's/../\\\\x&/g')\" ;;\n\
-             esac\n"
-                .replace("#!/bin/sh", "#!/bin/bash"),
+             esac\n",
         )
         .unwrap();
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -203,10 +203,8 @@ fn of_two_making_a_root_one_does() {
         let ts: Vec<_> = (0..8)
             .map(|_| s.spawn(|| create(&h.root(), None, h.tool().as_os_str())))
             .collect();
-        // A loser may instead find the winner between its two files, and
-        // is refused; what matters is that one root was made.
         ts.into_iter()
-            .map(|t| usize::from(matches!(t.join().unwrap(), Ok(Some(_)))))
+            .map(|t| usize::from(t.join().unwrap().unwrap().is_some()))
             .sum()
     });
     assert_eq!(made, 1);
@@ -238,13 +236,48 @@ fn a_lost_root_is_recovered_never_replaced() {
 }
 
 #[test]
+fn a_root_without_a_recovery_file_is_known_and_given_a_code() {
+    let h = Host::new();
+    h.make(Some(raw()));
+    let source = || find(&h.env(&[]), false).unwrap().unwrap().source().clone();
+    assert!(!source().lacks_recovery());
+    // What making a root leaves when it is cut short between its files.
+    std::fs::remove_file(h.root().join(RECOVERY_FILE)).unwrap();
+    assert!(source().lacks_recovery());
+    assert!(create(&h.root(), None, h.tool().as_os_str())
+        .unwrap()
+        .is_none());
+    let code = renew_code(&h.root(), h.tool().as_os_str()).unwrap();
+    assert!(!source().lacks_recovery());
+    recover(&h.root(), &code, h.tool().as_os_str()).unwrap();
+    assert_eq!(h.open().unwrap(), raw());
+    // A root that is given has none to lack.
+    assert!(!Source::Environment.lacks_recovery());
+}
+
+#[test]
+fn a_damaged_recovery_file_is_not_called_another_roots_alone() {
+    let h = Host::new();
+    let code = h.make(Some(raw()));
+    let path = h.root().join(RECOVERY_FILE);
+    let mut file = std::fs::read(&path).unwrap();
+    file[20] ^= 1;
+    std::fs::write(&path, &file).unwrap();
+    let why = refusal(recover(&h.root(), &code, h.tool().as_os_str()));
+    assert!(why.contains("damaged"), "{why}");
+    std::fs::write(&path, &file[..30]).unwrap();
+    let why = refusal(recover(&h.root(), &code, h.tool().as_os_str()));
+    assert!(why.contains("damaged"), "{why}");
+}
+
+#[test]
 fn a_wrong_mistyped_or_replaced_code_opens_nothing() {
     let h = Host::new();
     let other = Host::new().make(None);
     let code = h.make(Some(raw()));
     let before = std::fs::read(h.root().join(ROOT_FILE)).unwrap();
     let why = refusal(recover(&h.root(), &other, h.tool().as_os_str()));
-    assert!(why.contains("another root"), "{why}");
+    assert!(why.contains("another root's"), "{why}");
     assert_eq!(std::fs::read(h.root().join(ROOT_FILE)).unwrap(), before);
 
     let mut text = code.text().into_bytes();

@@ -1222,32 +1222,31 @@ fn image_schemas(table: &[u8]) -> std::collections::HashMap<u32, crate::schema::
     out
 }
 
-/// The node image `image` with applet `name`'s data directory given where
-/// its graph names `${applet:data_dir}`, re-signed with `seed`; `None` when
-/// the graph names none, and then no directory is made.
-fn data_dir_image(image: &Path, name: &str, seed: Option<&[u8; 32]>) -> Result<Option<Vec<u8>>> {
-    use std::os::unix::ffi::OsStrExt;
+/// The node image `image` with what `launch` has for its graph's placeholders
+/// (`${applet:data_dir}`, `${launch:…}`) given, re-signed with `seed`; `None`
+/// when the graph names none, and then no directory is made.
+fn launched_image(
+    image: &Path,
+    launch: &fluxor_tools::packaging::Launch<'_>,
+    seed: Option<&[u8; 32]>,
+) -> Result<Option<Vec<u8>>> {
     let img = std::fs::read(image)?;
     let what = image.display().to_string();
     let header = crate::node_image::read(&img, &what)?;
-    let config = header.config(&img);
-    let at =
-        |e: String| Error::Config(format!("{}: {e}", fluxor_tools::packaging::APPLET_DATA_DIR));
-    if !crate::trust_anchors::names_applet_data_dir(config).map_err(at)? {
-        return Ok(None);
-    }
-    let dir = fluxor_tools::packaging::ensure_applet_data_dir(name, |k| std::env::var_os(k))
-        .map_err(Error::Config)?;
     let schemas = image_schemas(header.modules(&img));
     let bound = |hash: u32, tag: u8| {
         let p = schemas.get(&hash)?.params.iter().find(|p| p.tag == tag)?;
         Some((p.min, p.max))
     };
-    let (given, _) =
-        crate::trust_anchors::give_applet_data_dir(config, dir.as_os_str().as_bytes(), &bound)
-            .map_err(at)?;
+    let give = |value: &[u8]| launch.value(value);
+    let (config, given) =
+        crate::trust_anchors::give_launch_values(header.config(&img), &give, &bound)
+            .map_err(Error::Config)?;
+    if given.instances.is_empty() {
+        return Ok(None);
+    }
     Ok(Some(crate::node_image::with_config(
-        &img, &given, seed, &what,
+        &img, &config, seed, &what,
     )?))
 }
 
@@ -1475,7 +1474,7 @@ fn launch_package(
     }
     if print_graph {
         // The graph the argv runs, rendered and expanded; per-operator
-        // values (`${applet:data_dir}`) stay as written.
+        // values (`${applet:data_dir}`, `${launch:…}`) stay as written.
         let template = std::fs::read_to_string(target_dir.join(&graph_file))?;
         let rendered = params::render_graph_text(&template, &values).map_err(Error::Config)?;
         print!("{rendered}");
@@ -1637,11 +1636,16 @@ fn launch_package(
     // A changed config is re-signed with this workspace's key, as the build
     // signed it.
     let seed = crate::signing::seed(None, &project_root)?;
-    // The applet's data directory is given to this run's copy, as the
-    // operator's identity is below: resolved for the operator running it,
-    // and made on first use.
-    if let Some(given) = data_dir_image(&image, applet.unwrap_or(&manifest.name), seed.as_ref())? {
-        let out = scratch.dir.join("graph.data_dir.img");
+    // What the graph asks of its launch is given to this run's copy, as the
+    // operator's identity is below: the package's name, and directories
+    // resolved for the person running it and made on first use.
+    let launch = fluxor_tools::packaging::Launch {
+        package: &manifest.name,
+        applet: applet.unwrap_or(&manifest.name),
+        var: &|k| std::env::var_os(k),
+    };
+    if let Some(given) = launched_image(&image, &launch, seed.as_ref())? {
+        let out = scratch.dir.join("graph.launched.img");
         std::fs::write(&out, given)?;
         image = out;
     }

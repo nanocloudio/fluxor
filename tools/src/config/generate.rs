@@ -67,6 +67,7 @@ fn generate_config_impl(
         .ok_or_else(|| Error::Config("modules section required".into()))?;
     // `${applet:data_dir}` is an applet graph's alone; `fluxor exec` gives it.
     crate::packaging::check_applet_placeholders(config).map_err(Error::Config)?;
+    crate::packaging::check_launch_placeholders(config).map_err(Error::Config)?;
     if config.get("boot").is_some() {
         return Err(Error::Config(
             "`boot:` is not a graph key: a machine's rig behaviour (summary cadence, \

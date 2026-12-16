@@ -49,7 +49,7 @@ check "kernel linux"   aarch64-unknown-linux-gnu   host-linux    24
 # is the resolution that actually builds the binary, and the two disagree.
 n=$(cd tools && cargo tree --target aarch64-unknown-linux-gnu -e normal --prefix none 2>/dev/null \
     | grep -v '^$' | sort -u | wc -l)
-ceiling=80
+ceiling=81
 if [[ "$n" -gt "$ceiling" ]]; then
     echo "deps: fluxor-tools is $n packages, ceiling $ceiling — raise the ceiling in tools/ci/deps_budget.sh, in the commit that adds the dependency" >&2
     fail=1

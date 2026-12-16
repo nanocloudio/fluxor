@@ -2969,6 +2969,50 @@ module_provided = true
   gate = { handle = "minted", arg = "in", max = 1 }
   closes = true
 
+[[contract]]
+# Named secrets an application keeps and reads back, sealed under a key
+# derived from the platform's. The provider serves the one application its
+# graph is (`contracts::secret` has the layouts and the access rule).
+name = "secret"
+id = 0x2e
+module_provided = true
+manifest = true
+
+  [[contract.op]]
+  name = "GET"
+  op = 0x00
+  gate = { handle = "global", arg = "in", max = 132, data = "out", data_max = "any" }
+
+  [[contract.op]]
+  name = "PUT"
+  op = 0x01
+  gate = { handle = "global", arg = "in", max = 132, data = "in", data_max = "any" }
+
+  [[contract.op]]
+  name = "DELETE"
+  op = 0x02
+  gate = { handle = "global", arg = "in", max = 132 }
+
+  [[contract.op]]
+  name = "LIST"
+  op = 0x03
+  gate = { handle = "global", arg = "inout", max = 104, data = "out", data_max = "any" }
+
+  [[contract.op]]
+  name = "FIELDS"
+  op = 0x04
+  gate = { handle = "global", arg = "in", max = 132, data = "out", data_max = "any" }
+
+  [[contract.op]]
+  name = "ALLOW"
+  op = 0x05
+  gate = { handle = "global", arg = "in", max = 132 }
+
+  [[contract.op]]
+  name = "DESCRIBE"
+  op = 0x06
+  gate = { handle = "global", arg = "out", max = 4 }
+
 [[msgset]]
 name = "net_tlv"
 members = ["net_proto", "stream_retx", "stream_trace", "stream_cursor", "datagram", "packet", "session_ctrl", "identity", "peer_identity", "mux"]

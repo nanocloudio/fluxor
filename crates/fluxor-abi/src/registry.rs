@@ -10,7 +10,7 @@ pub const SEMANTIC_EPOCH: u32 = 1;
 /// Contract ids are below this: the width of the first grant word.
 pub const MAX_CONTRACTS: usize = 64;
 /// Contract ids the registry assigns.
-pub const CONTRACTS_ASSIGNED: usize = 46;
+pub const CONTRACTS_ASSIGNED: usize = 47;
 
 /// Accounted pools: kernel pools `1..=KERNEL_COUNT`, module-served pools
 /// `MODULE_BASE..MODULE_BASE + MODULE_COUNT`, each dense.
@@ -932,6 +932,17 @@ pub mod key_custody {
     pub const DESTROY: u32 = 0x2605;
 }
 
+pub mod secret {
+    pub const ID: u16 = 0x002e;
+    pub const GET: u32 = 0x2e00;
+    pub const PUT: u32 = 0x2e01;
+    pub const DELETE: u32 = 0x2e02;
+    pub const LIST: u32 = 0x2e03;
+    pub const FIELDS: u32 = 0x2e04;
+    pub const ALLOW: u32 = 0x2e05;
+    pub const DESCRIBE: u32 = 0x2e06;
+}
+
 /// The contract a manifest names (`requires_contract`, `provides`).
 pub fn contract_of_name(name: &str) -> Option<u16> {
     match name {
@@ -968,6 +979,7 @@ pub fn contract_of_name(name: &str) -> Option<u16> {
         "image_decode" => Some(0x002c),
         "host_tree" => Some(0x002d),
         "key_custody" => Some(0x0026),
+        "secret" => Some(0x002e),
         _ => None,
     }
 }
@@ -1022,6 +1034,7 @@ pub fn contract_id(name: &str) -> Option<u16> {
         "host_tree" => Some(0x002d),
         "counters" => Some(0x001a),
         "key_custody" => Some(0x0026),
+        "secret" => Some(0x002e),
         _ => None,
     }
 }
@@ -1075,6 +1088,7 @@ pub fn contract_name(id: u16) -> Option<&'static str> {
         0x002b => Some("net_tx_drain"),
         0x002c => Some("image_decode"),
         0x002d => Some("host_tree"),
+        0x002e => Some("secret"),
         _ => None,
     }
 }
@@ -1110,6 +1124,7 @@ pub fn module_providable(id: u16) -> bool {
             | 0x002b
             | 0x002c
             | 0x002d
+            | 0x002e
     )
 }
 
@@ -1120,7 +1135,7 @@ pub fn workload_servable(id: u16) -> bool {
 }
 
 /// How many contracts a manifest may name.
-pub const MANIFEST_CONTRACTS: usize = 33;
+pub const MANIFEST_CONTRACTS: usize = 34;
 
 /// The `i`th contract a manifest may name, in registry order.
 pub fn manifest_contract(i: usize) -> Option<&'static str> {
@@ -1158,6 +1173,7 @@ pub fn manifest_contract(i: usize) -> Option<&'static str> {
         30 => Some("image_decode"),
         31 => Some("host_tree"),
         32 => Some("key_custody"),
+        33 => Some("secret"),
         _ => None,
     }
 }
@@ -1529,10 +1545,11 @@ pub const OP_CLASS: OpClassTable = [
     (393, 1),
     (394, 3),
     (397, 10),
+    (407, 7),
 ];
 
 /// Ops the registry lists.
-pub const OP_COUNT: usize = 407;
+pub const OP_COUNT: usize = 414;
 
 /// Every op's low byte, by class (see [`OP_CLASS`]).
 pub const OP_LOW: OpLowTable = [
@@ -1561,7 +1578,7 @@ pub const OP_LOW: OpLowTable = [
     0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xb0,
     0xb1, 0xb2, 0xb3, 0xb4, 0xc0, 0xc1, 0xc2, 0xc3, 0xd0, 0xd1, 0xd2, 0x00, 0x01, 0x02, 0x03, 0x04,
     0x00, 0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x01, 0x02, 0x00, 0x01, 0x02,
-    0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0xff,
+    0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0xff, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
 ];
 
 /// The shape of [`OP_CLASS`], for a copy of it.
@@ -1605,7 +1622,8 @@ pub const OP_WORD: [u16; OP_COUNT] = [
     0x0367, 0x0067, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367,
     0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0568, 0x0568, 0x0568, 0x0568, 0x0568,
     0x1700, 0x0091, 0x0091, 0x2300, 0x036a, 0x036a, 0x036a, 0x036a, 0x036a, 0x036b, 0x166c, 0x036c,
-    0x236c, 0x146d, 0x036d, 0x036d, 0x036d, 0x036d, 0x036d, 0x036d, 0x236d, 0x006d, 0x056d,
+    0x236c, 0x146d, 0x036d, 0x036d, 0x036d, 0x036d, 0x036d, 0x036d, 0x236d, 0x006d, 0x056d, 0x006e,
+    0x006e, 0x006e, 0x006e, 0x006e, 0x006e, 0x006e,
 ];
 
 /// What each contract's ops need unless an op says otherwise, as an
@@ -1614,7 +1632,7 @@ pub const CONTRACT_GRANT: [u16; CONTRACTS_ASSIGNED] = [
     0x0000, 0x0000, 0x0000, 0x0043, 0x0000, 0x0045, 0x0046, 0x0047, 0x0048, 0x0049, 0x004a, 0x004b,
     0x004c, 0x004d, 0x004e, 0x004f, 0x0050, 0x0000, 0x0000, 0x0053, 0x0054, 0x0055, 0x0056, 0x0057,
     0x0089, 0x0059, 0x005a, 0x005b, 0x005c, 0x005d, 0x005e, 0x005f, 0x0060, 0x0061, 0x0062, 0x0063,
-    0x0064, 0x0065, 0x0066, 0x0067, 0x0068, 0x0000, 0x006a, 0x006b, 0x006c, 0x006d,
+    0x0064, 0x0065, 0x0066, 0x0067, 0x0068, 0x0000, 0x006a, 0x006b, 0x006c, 0x006d, 0x006e,
 ];
 
 /// The fields of an [`OP_WORD`] entry.
@@ -5694,6 +5712,76 @@ pub mod gate {
             }),
             0x2dff => Some(OpRule {
                 handle: HandleUse::Scoped,
+                arg: Dir::Out,
+                arg_max: 4,
+                data: Dir::None,
+                data_max: Bound::Bytes(0),
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x2e00 => Some(OpRule {
+                handle: HandleUse::Global,
+                arg: Dir::In,
+                arg_max: 132,
+                data: Dir::Out,
+                data_max: Bound::Any,
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x2e01 => Some(OpRule {
+                handle: HandleUse::Global,
+                arg: Dir::In,
+                arg_max: 132,
+                data: Dir::In,
+                data_max: Bound::Any,
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x2e02 => Some(OpRule {
+                handle: HandleUse::Global,
+                arg: Dir::In,
+                arg_max: 132,
+                data: Dir::None,
+                data_max: Bound::Bytes(0),
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x2e03 => Some(OpRule {
+                handle: HandleUse::Global,
+                arg: Dir::InOut,
+                arg_max: 104,
+                data: Dir::Out,
+                data_max: Bound::Any,
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x2e04 => Some(OpRule {
+                handle: HandleUse::Global,
+                arg: Dir::In,
+                arg_max: 132,
+                data: Dir::Out,
+                data_max: Bound::Any,
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x2e05 => Some(OpRule {
+                handle: HandleUse::Global,
+                arg: Dir::In,
+                arg_max: 132,
+                data: Dir::None,
+                data_max: Bound::Bytes(0),
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x2e06 => Some(OpRule {
+                handle: HandleUse::Global,
                 arg: Dir::Out,
                 arg_max: 4,
                 data: Dir::None,

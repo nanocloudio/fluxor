@@ -1908,16 +1908,36 @@ unsafe fn pump_recv_server_finished(s: &mut QuicState, idx: usize) -> bool {
 // staging buffer. Returns true on a successful packet processing.
 // ---------------------------------------------------------------------
 
-/// Whether connection `idx`'s inbound buffer may take a new datagram:
-/// empty, or emptied now by reading what it holds. A packet parked for
-/// keys not yet installed keeps it.
-unsafe fn inbound_free(s: &mut QuicState, idx: usize) -> bool {
-    while s.conns[idx].inbound_len > 0 && s.conns[idx].inbound_off < s.conns[idx].inbound_len {
-        if !drain_inbound_one(s, idx) {
-            return false;
-        }
+/// Whether connection `idx`'s inbound buffer may take a new datagram, whose
+/// first byte is `first`: empty, or emptied now by reading what it holds.
+///
+/// A packet parked for keys not yet installed keeps the buffer against
+/// another that would wait as it does, and gives it up to a packet of an
+/// earlier level. Those keys come from what an earlier level carries, so a
+/// 1-RTT packet that kept out the client's Finished would wait for good.
+unsafe fn inbound_free(s: &mut QuicState, idx: usize, first: u8) -> bool {
+    while drain_inbound_one(s, idx) {}
+    let conn = &mut s.conns[idx];
+    if conn.inbound_off >= conn.inbound_len {
+        return true;
     }
-    true
+    if packet_stage(first) < packet_stage(conn.inbound[conn.inbound_off]) {
+        mark_inbound_consumed(conn);
+        return true;
+    }
+    false
+}
+
+/// Where in the handshake the packet a header's first byte begins is sent:
+/// each stage's keys come from the one before.
+fn packet_stage(first: u8) -> u8 {
+    if first & 0x80 == 0 {
+        return 2;
+    }
+    match (first >> 4) & 0x03 {
+        PKT_HANDSHAKE => 1,
+        _ => 0,
+    }
 }
 
 unsafe fn drain_inbound_one(s: &mut QuicState, idx: usize) -> bool {

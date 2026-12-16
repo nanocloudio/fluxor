@@ -2107,12 +2107,13 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                                 s.stray_dgrams = s.stray_dgrams.wrapping_add(1);
                                 emit_stateless_reset(s, &ip, port, &peek[..peek_len], dlen);
                             }
-                            if idx >= 0 && !inbound_free(s, idx as usize) {
+                            if idx >= 0 && !inbound_free(s, idx as usize, peek[0]) {
                                 // The connection still holds a packet that
                                 // cannot be read yet — parked for keys not
-                                // installed. This datagram is dropped
-                                // rather than written over it; the peer's
-                                // loss recovery sends it again.
+                                // installed — and this one would wait as
+                                // long. It is dropped rather than written
+                                // over the first; the peer's loss recovery
+                                // sends it again.
                                 s.rx_overrun = s.rx_overrun.wrapping_add(1);
                                 idx = NO_CONN;
                             }
@@ -5249,6 +5250,73 @@ pub mod test_helpers {
     /// `state` points to an initialised `QuicState`; `idx < MAX_CONNS`.
     pub unsafe fn holds_app_write(state: *const u8, idx: usize) -> bool {
         (*(state as *const QuicState)).conns[idx].app_held
+    }
+
+    /// Put server connection `idx` (after `setup_established`) back where a
+    /// handshake waits for the client's Finished: Initial and Handshake keys
+    /// installed, 1-RTT keys not.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `QuicState`; `idx < MAX_CONNS`.
+    pub unsafe fn await_client_finished(state: *mut u8, idx: usize) {
+        let conn = &mut (*(state as *mut QuicState)).conns[idx];
+        conn.phase = ConnPhase::Handshaking;
+        conn.handshake_confirmed = false;
+        conn.one_rtt.keys_set = false;
+        let dcid = conn.our_cid;
+        super::install_initial_keys(conn, &dcid[..usize::from(conn.our_cid_len)]);
+        conn.handshake.read_keys = secret_to_keys(&[0x3Cu8; 32]);
+        conn.handshake.write_keys = secret_to_keys(&[0xC3u8; 32]);
+        conn.handshake.keys_set = true;
+    }
+
+    /// The client's packet number `pn` at `level` (0 Initial, 1 Handshake)
+    /// carrying `payload`, under the keys `await_client_finished` installed.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `QuicState`; `idx < MAX_CONNS`.
+    pub unsafe fn seal_from_client(
+        state: *const u8,
+        idx: usize,
+        level: u8,
+        pn: u64,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> usize {
+        let conn = &(*(state as *const QuicState)).conns[idx];
+        let dcid = &conn.our_cid[..usize::from(conn.our_cid_len)];
+        let scid = &conn.peer_cid[..usize::from(conn.peer_cid_len)];
+        let keys = if level == 0 {
+            &conn.initial.read_keys
+        } else {
+            &conn.handshake.read_keys
+        };
+        let prot = super::PacketProtection {
+            keys,
+            hp: &keys.hp_aes,
+            pn,
+            pn_len: 1,
+        };
+        if level == 0 {
+            super::build_initial_packet(&prot, dcid, scid, &[], payload, out)
+        } else {
+            super::build_handshake_packet(&prot, dcid, scid, payload, out)
+        }
+    }
+
+    /// Whether connection `idx` has read packet `pn` of `level` (0 Initial,
+    /// 1 Handshake).
+    ///
+    /// # Safety
+    /// `state` points to an initialised `QuicState`; `idx < MAX_CONNS`.
+    pub unsafe fn has_read(state: *const u8, idx: usize, level: u8, pn: u64) -> bool {
+        let conn = &(*(state as *const QuicState)).conns[idx];
+        let space = if level == 0 {
+            &conn.initial
+        } else {
+            &conn.handshake
+        };
+        space.ack_tracker.contains(pn)
     }
 
     /// Datagrams dropped for a connection whose inbound packet could not

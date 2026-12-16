@@ -451,12 +451,27 @@ fn kind_of(path: &Path, project_root: &Path) -> Kind {
 
 /// The applet's own data directory, as a graph names it: a string param
 /// whose value is this placeholder, or begins with it and a `/`, is given
-/// the directory [`applet_data_dir`] resolves when `fluxor exec` runs the
+/// the directory [`user_data_dir`] resolves when `fluxor exec` runs the
 /// applet. Only an applet's graph names it.
 pub const APPLET_DATA_DIR: &str = "${applet:data_dir}";
 
 /// What every applet placeholder begins with.
 const APPLET_PLACEHOLDER: &str = "${applet:";
+
+/// The name of the package being launched, as a graph names it: a string
+/// param that is exactly this. Any graph may name it, so a stack can ask which
+/// application includes it.
+pub const LAUNCH_APP: &str = "${launch:app}";
+
+/// The data directory of the person a package is launched for, as a graph
+/// names it: a string param that is this, a `/`, and a path whose first
+/// component names whose directory it is (`${launch:user_data}/<project>`).
+/// Any graph may name it, so what one project keeps is one place whichever
+/// application includes it.
+pub const LAUNCH_USER_DATA: &str = "${launch:user_data}";
+
+/// What every launch placeholder begins with.
+const LAUNCH_PLACEHOLDER: &str = "${launch:";
 
 thread_local! {
     /// The applet whose graph is being built; `None` outside [`with_applet`].
@@ -522,17 +537,98 @@ pub fn check_applet_placeholders(doc: &serde_json::Value) -> Result<(), String> 
     walk(doc, applet.as_deref())
 }
 
-/// The data directory of applet `name`, from the environment `var` reads:
+/// Refuse a launch placeholder `doc` may not carry: any but [`LAUNCH_APP`]
+/// alone and [`LAUNCH_USER_DATA`] followed by a path that names a directory of
+/// its own and leaves it by no `..`.
+pub fn check_launch_placeholders(doc: &serde_json::Value) -> Result<(), String> {
+    match doc {
+        serde_json::Value::String(s) if s.contains(LAUNCH_PLACEHOLDER) => {
+            let path = s.strip_prefix(LAUNCH_USER_DATA).and_then(user_data_path);
+            let placed = s == LAUNCH_APP || path.is_some_and(|p| !p.contains(LAUNCH_PLACEHOLDER));
+            if !placed {
+                return Err(format!(
+                    "\"{s}\": a launch placeholder is `{LAUNCH_APP}` as the whole value, or \
+                     `{LAUNCH_USER_DATA}/<project>[/<path>]` with no empty, `.` or `..` component"
+                ));
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(a) => a.iter().try_for_each(check_launch_placeholders),
+        serde_json::Value::Object(o) => o.iter().try_for_each(|(k, x)| {
+            if k.contains(LAUNCH_PLACEHOLDER) {
+                return Err(format!(
+                    "`{k}`: a launch placeholder names a value, never a key"
+                ));
+            }
+            check_launch_placeholders(x)
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// The path after [`LAUNCH_USER_DATA`] in a value that names it well: its
+/// leading `/` taken off, every component a plain name.
+fn user_data_path(rest: &str) -> Option<&str> {
+    let path = rest.strip_prefix('/')?;
+    path.split('/')
+        .all(|c| !matches!(c, "" | "." | ".."))
+        .then_some(path)
+}
+
+/// Who a package is launched as and for, which its graph's launch
+/// placeholders are given.
+pub struct Launch<'a> {
+    /// The package's own name: what [`LAUNCH_APP`] is given.
+    pub package: &'a str,
+    /// The name an applet is executed under, whose directory
+    /// [`APPLET_DATA_DIR`] is.
+    pub applet: &'a str,
+    /// The environment the person's directories are found in.
+    pub var: &'a dyn Fn(&str) -> Option<std::ffi::OsString>,
+}
+
+impl Launch<'_> {
+    /// What a param value that names a placeholder is at this launch; `None`
+    /// when it names none. A directory it names is made on first use.
+    pub fn value(&self, value: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        use std::os::unix::ffi::OsStringExt;
+        if value == LAUNCH_APP.as_bytes() {
+            return Ok(Some(self.package.as_bytes().to_vec()));
+        }
+        let after = |placeholder: &str| value.strip_prefix(placeholder.as_bytes());
+        if let Some(rest) =
+            after(APPLET_DATA_DIR).filter(|r| matches!(r.first(), None | Some(b'/')))
+        {
+            let mut dir = self.dir(self.applet)?.into_os_string().into_vec();
+            dir.extend_from_slice(rest);
+            return Ok(Some(dir));
+        }
+        let path = after(LAUNCH_USER_DATA)
+            .and_then(|r| std::str::from_utf8(r).ok())
+            .and_then(user_data_path);
+        let Some(path) = path else {
+            return Ok(None);
+        };
+        let (project, rest) = path.split_at(path.find('/').unwrap_or(path.len()));
+        let mut dir = self.dir(project)?.into_os_string().into_vec();
+        dir.extend_from_slice(rest.as_bytes());
+        Ok(Some(dir))
+    }
+
+    fn dir(&self, name: &str) -> Result<PathBuf, String> {
+        ensure_user_data_dir(name, self.var)
+    }
+}
+
+/// The directory `name` keeps its data in, from the environment `var` reads:
 /// `$XDG_DATA_HOME/<name>` when that is an absolute path, else
 /// `$HOME/.local/share/<name>`. No trailing separator.
-pub fn applet_data_dir(
+pub fn user_data_dir(
     name: &str,
     var: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<PathBuf, String> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-        return Err(format!(
-            "applet name '{name}' cannot name a directory of its own"
-        ));
+        return Err(format!("'{name}' cannot name a data directory of its own"));
     }
     let absolute = |k: &str| {
         var(k)
@@ -546,21 +642,21 @@ pub fn applet_data_dir(
     match absolute("HOME") {
         Some(home) => Ok(home.join(".local/share").join(name)),
         None => Err(format!(
-            "applet '{name}' names `{APPLET_DATA_DIR}`, and neither $XDG_DATA_HOME nor $HOME \
-             is an absolute path to put it under"
+            "'{name}' keeps a data directory, and neither $XDG_DATA_HOME nor $HOME is an \
+             absolute path to put it under"
         )),
     }
 }
 
-/// [`applet_data_dir`], made on first use: its parents as the umask has
+/// [`user_data_dir`], made on first use: its parents as the umask has
 /// them, the directory itself readable by its owner alone. One that exists
 /// is kept as it is.
-pub fn ensure_applet_data_dir(
+pub fn ensure_user_data_dir(
     name: &str,
     var: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<PathBuf, String> {
     use std::os::unix::fs::DirBuilderExt;
-    let dir = applet_data_dir(name, var)?;
+    let dir = user_data_dir(name, var)?;
     if dir.is_dir() {
         return Ok(dir);
     }
@@ -803,29 +899,29 @@ mod tests {
         };
         let both = env(&[("XDG_DATA_HOME", "/x/data"), ("HOME", "/home/op")]);
         assert_eq!(
-            applet_data_dir("phasor", both).unwrap(),
+            user_data_dir("phasor", both).unwrap(),
             PathBuf::from("/x/data/phasor")
         );
         let home = env(&[("HOME", "/home/op")]);
         assert_eq!(
-            applet_data_dir("phasor", home).unwrap(),
+            user_data_dir("phasor", home).unwrap(),
             PathBuf::from("/home/op/.local/share/phasor")
         );
         let relative = env(&[("XDG_DATA_HOME", "data"), ("HOME", "/home/op")]);
         assert_eq!(
-            applet_data_dir("phasor", relative).unwrap(),
+            user_data_dir("phasor", relative).unwrap(),
             PathBuf::from("/home/op/.local/share/phasor")
         );
         let empty = env(&[("XDG_DATA_HOME", ""), ("HOME", "/home/op")]);
         assert_eq!(
-            applet_data_dir("phasor", empty).unwrap(),
+            user_data_dir("phasor", empty).unwrap(),
             PathBuf::from("/home/op/.local/share/phasor")
         );
-        let e = applet_data_dir("phasor", env(&[])).unwrap_err();
+        let e = user_data_dir("phasor", env(&[])).unwrap_err();
         assert!(e.contains("neither $XDG_DATA_HOME nor $HOME"), "{e}");
         for bad in ["", ".", "..", "a/b"] {
             assert!(
-                applet_data_dir(bad, env(&[("HOME", "/h")])).is_err(),
+                user_data_dir(bad, env(&[("HOME", "/h")])).is_err(),
                 "{bad:?}"
             );
         }
@@ -839,13 +935,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("share").into_os_string();
         let var = move |k: &str| (k == "XDG_DATA_HOME").then(|| base.clone());
-        let dir = ensure_applet_data_dir("tool", &var).unwrap();
+        let dir = ensure_user_data_dir("tool", &var).unwrap();
         assert_eq!(dir, tmp.path().join("share/tool"));
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
         std::fs::write(dir.join("kept"), b"x").unwrap();
-        assert_eq!(ensure_applet_data_dir("tool", &var).unwrap(), dir);
+        assert_eq!(ensure_user_data_dir("tool", &var).unwrap(), dir);
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o750, "an existing directory is kept as it is");
         assert!(dir.join("kept").is_file());
@@ -882,5 +978,79 @@ mod tests {
             None,
             "the context ends with the build"
         );
+    }
+
+    /// `${launch:app}` is a whole value and `${launch:user_data}` begins a
+    /// path into a named directory; any graph may carry either, and nothing
+    /// else spelled like one.
+    #[test]
+    fn launch_placeholders_are_the_two_there_are() {
+        let graph = |v: &str| serde_json::json!({"modules": [{"name": "m", "dir": v}]});
+        for ok in [
+            "${launch:app}",
+            "${launch:user_data}/kagi",
+            "${launch:user_data}/kagi/items",
+            "/plain",
+        ] {
+            assert!(check_launch_placeholders(&graph(ok)).is_ok(), "{ok}");
+        }
+        for bad in [
+            "${launch:user}",
+            "x${launch:app}",
+            "${launch:app}/x",
+            "${launch:user_data}",
+            "${launch:user_data}/",
+            "${launch:user_data}kagi",
+            "${launch:user_data}/../x",
+            "${launch:user_data}/kagi/../../x",
+            "${launch:user_data}/kagi//x",
+            "/x/${launch:user_data}/kagi",
+            "${launch:user_data}/${launch:app}",
+        ] {
+            let e = check_launch_placeholders(&graph(bad)).unwrap_err();
+            assert!(e.contains("a launch placeholder is"), "{bad}: {e}");
+        }
+        let key = serde_json::json!({"modules": [{"${launch:app}": 1}]});
+        assert!(check_launch_placeholders(&key).is_err());
+    }
+
+    /// A launch names its package and the person's directory; only the
+    /// project's own directory is made, and only by a value that names it.
+    #[test]
+    fn a_launch_gives_its_package_and_the_persons_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().as_os_str().to_os_string();
+        let var = move |k: &str| (k == "XDG_DATA_HOME").then(|| base.clone());
+        let launch = Launch {
+            package: "conclave",
+            applet: "mail",
+            var: &var,
+        };
+        let given = |v: &str| {
+            launch
+                .value(v.as_bytes())
+                .unwrap()
+                .map(|b| String::from_utf8(b).unwrap())
+        };
+        assert_eq!(given("${launch:app}").as_deref(), Some("conclave"));
+        for none in ["plain", "${launch:app}x", "${launch:user_data}/../x", ""] {
+            assert_eq!(given(none), None, "{none}");
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+        let at = |rel: &str| Some(tmp.path().join(rel).display().to_string());
+        assert_eq!(given("${launch:user_data}/kagi/items"), at("kagi/items"));
+        let mode = |rel: &str| {
+            std::fs::metadata(tmp.path().join(rel))
+                .unwrap()
+                .permissions()
+        };
+        assert_eq!(mode("kagi").mode() & 0o777, 0o700);
+        assert!(
+            !tmp.path().join("kagi/items").exists(),
+            "the module's to make"
+        );
+        assert_eq!(given("${launch:user_data}/kagi"), at("kagi"));
+        assert_eq!(given("${applet:data_dir}/store"), at("mail/store"));
     }
 }

@@ -561,6 +561,7 @@ uart  adc  pwm  fs  storage.namespace  storage.object  trust  net_policy
 net_route  workload  host_mount  usb_host  pcie_device
 platform_nic_ring  platform_dma  platform_dma_handle  metal_device
 storage.custody  storage.block  net_tx_drain  image_decode  key_custody
+secret
 ```
 
 Naming is lowercase `snake_case`, with the storage contracts in their

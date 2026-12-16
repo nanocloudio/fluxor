@@ -104,6 +104,8 @@ webpki-roots = "0.26.11"
 [target.'cfg(target_os = "linux")'.dependencies]
 # Where a Linux host's root key is kept, as the runtime looks for it.
 fluxor-host-root = { path = "../hosts/linux/root" }
+# Whether a node started here would run as the host's root, as it decides it.
+fluxor-host-lane = { path = "../hosts/linux/lane" }
 
 [build-dependencies]
 # build.rs embeds the target catalog: each board's silicon or host is read

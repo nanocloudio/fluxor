@@ -439,6 +439,26 @@ graph may name it: built from a `role = "cli"` package's `workload.toml`
 it). A graph built any other way — a service, an example, the applet's graph
 file built on its own — that names it is refused at build.
 
+### What a launch tells a graph
+
+Any graph, and so any stack, may ask two things of the launch it is run by.
+`fluxor exec` and `fluxor run` of a package give them to that run's copy of the
+image; the package is unchanged.
+
+- `${launch:app}`, as a whole string param, is the package's name. An applet
+  installed under another name keeps its package's.
+- `${launch:user_data}/<project>`, or that and a further path, is a directory
+  of the person running it: `$XDG_DATA_HOME/<project>` when that is an absolute
+  path, else `$HOME/.local/share/<project>`. `<project>` is made, readable by
+  its owner alone, the first time a run names it; what is under it is the
+  module's to make. It names the project that keeps the data, not the
+  application, so a stack several applications include finds one place.
+
+A stack uses them to need no configuration from the graph that includes it. Any
+other `${launch:` is refused at build. An image run some other way keeps the
+text as it stands, so a module that takes either refuses a value beginning
+`${`.
+
 ## Values
 
 `--param name=value` is parsed by the declared type and may be repeated;

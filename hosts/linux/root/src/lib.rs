@@ -92,6 +92,15 @@ pub enum Source {
     UserCredential(PathBuf),
 }
 
+impl Source {
+    /// Whether this is an account's root with no recovery file beside it, so
+    /// that it is lost with the machine's own key: making it was cut short,
+    /// or the file was removed. [`renew_code`] gives it one.
+    pub fn lacks_recovery(&self) -> bool {
+        matches!(self, Self::UserCredential(p) if !p.with_file_name(RECOVERY_FILE).exists())
+    }
+}
+
 impl std::fmt::Display for Source {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -212,6 +221,8 @@ fn run_tool(tool: &OsStr, verb: &str, input: &[u8]) -> Result<Wiped, String> {
         .arg("--user")
         .arg(format!("--name={CREDENTIAL}"))
         .args([verb, "-", "-"])
+        // Its words are read below.
+        .env("LC_ALL", "C")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -367,7 +378,7 @@ fn seal_recovery(key: &Key, code: &Code) -> Result<[u8; RECOVERY_LEN], String> {
 
 fn open_recovery(file: &[u8], code: &Code) -> Result<Key, String> {
     if file.len() != RECOVERY_LEN || file[..4] != RECOVERY_MAGIC[..] {
-        return Err("not a recovery file".into());
+        return Err("damaged, or not a recovery file".into());
     }
     let (mut nonce, mut key, mut tag) = ([0u8; 12], Key::new([0; KEY_LEN]), [0u8; 16]);
     nonce.copy_from_slice(&file[4..16]);
@@ -376,7 +387,12 @@ fn open_recovery(file: &[u8], code: &Code) -> Result<Key, String> {
     if chacha20_poly1305_decrypt(code.key().bytes(), &nonce, RECOVERY_MAGIC, &mut key.0, &tag) {
         Ok(key)
     } else {
-        Err("the recovery code belongs to another root".into())
+        // The seal cannot tell which.
+        Err(
+            "the recovery code does not open it: the code is another root's or was replaced, or \
+             the file is damaged"
+                .into(),
+        )
     }
 }
 
@@ -438,6 +454,11 @@ pub fn create(dir: &Path, given: Option<Key>, tool: &OsStr) -> Result<Option<Cod
     }
     let recovery = dir.join(RECOVERY_FILE);
     if read_present(&recovery)?.is_some() {
+        // The root is there before its recovery file is, so one made since
+        // the first look shows now.
+        if read_present(&path)?.is_some() {
+            return Ok(None);
+        }
         return Err(format!(
             "{} is gone and {} is not: recover that root, since a new one would not open what it \
              sealed",
@@ -471,8 +492,14 @@ pub fn create(dir: &Path, given: Option<Key>, tool: &OsStr) -> Result<Option<Cod
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     }
-    replace(&recovery, &backup)?;
-    sync_dir(dir)?;
+    replace(&recovery, &backup)
+        .and_then(|()| sync_dir(dir))
+        .map_err(|e| {
+            format!(
+                "{e}; {} was made and has no recovery code: `fluxor vault recovery-code` makes one",
+                path.display()
+            )
+        })?;
     Ok(Some(code))
 }
 

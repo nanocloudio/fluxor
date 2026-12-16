@@ -178,6 +178,9 @@ pub mod contracts {
     /// vault's hardware custody.
     pub mod key_custody;
     pub mod key_vault;
+    /// Named secrets an application keeps and reads back, sealed under the
+    /// platform's root.
+    pub mod secret;
     /// The mesh substrate's authority: capability tokens, delegation chains,
     /// local verification, and their presentation on a session.
     pub mod mesh {

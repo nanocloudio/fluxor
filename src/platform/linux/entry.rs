@@ -125,6 +125,18 @@ pub(super) fn show_recovery_code(root: &std::path::Path, code: &fluxor_host_root
     );
 }
 
+/// What a run says when the account's root key has no recovery code.
+pub(super) const NO_RECOVERY: &str = "this account's root key has no recovery code, and is lost \
+     with this machine's own key: `fluxor vault recovery-code` makes one";
+
+/// Say [`NO_RECOVERY`] to whoever is running an applet at a terminal, whose
+/// log they do not see.
+pub(super) fn show_no_recovery() {
+    if applet_at_terminal() {
+        eprintln!("warning: {NO_RECOVERY}\r");
+    }
+}
+
 /// Prepare and instantiate the installed `STATIC_CONFIG`: the splice stages
 /// it, the owner plan is applied, every module instantiates (a load that
 /// completes later is polled within the shared budget, the thread yielding

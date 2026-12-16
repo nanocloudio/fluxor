@@ -55,7 +55,12 @@ pub fn seal_key() -> Result<[u8; 32]> {
     crate::hosts::root::open()
         .map_err(err)?
         .map(|(key, _)| key)
-        .ok_or_else(|| err("this host has no root key: `fluxor vault init` makes one"))
+        .ok_or_else(|| {
+            err(format!(
+                "there is no root key: {}",
+                crate::hosts::root::absent()
+            ))
+        })
 }
 
 /// 32 bytes from 64 hex digits.
