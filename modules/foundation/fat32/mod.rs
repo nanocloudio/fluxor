@@ -4819,13 +4819,90 @@ unsafe fn fs_op_opendir(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i
     slot as i32
 }
 
+/// The long name a listing reads from the companion entries in front of a
+/// short one, case kept, and where in the directory they began.
+struct ListedName {
+    name: [u8; LFN_MAX_CHARS],
+    len: usize,
+    /// The ordinal the next companion must carry; 0 once the run is whole.
+    next: usize,
+    /// Whether what has been read is a well-formed part of one name.
+    ok: bool,
+    sum: u8,
+    /// The cursor `(cluster, sector, entry)` of the run's first companion,
+    /// where a listing that stops inside the run goes on from.
+    start: Option<(u32, u8, u32)>,
+}
+
+impl ListedName {
+    const NONE: Self = Self {
+        name: [0; LFN_MAX_CHARS],
+        len: 0,
+        next: 0,
+        ok: false,
+        sum: 0,
+        start: None,
+    };
+
+    /// Take the companion entry `ent`, met at cursor `at`.
+    fn take(&mut self, ent: &[u8; DIR_ENTRY_SIZE], at: (u32, u8, u32)) {
+        let ord = usize::from(ent[0] & 0x3F);
+        if ent[0] & LFN_LAST != 0 {
+            *self = Self::NONE;
+            self.ok = true;
+            self.next = ord;
+            self.sum = ent[13];
+        }
+        if self.start.is_none() {
+            self.start = Some(at);
+        }
+        if !self.ok || ord == 0 || ord != self.next || ent[13] != self.sum {
+            self.ok = false;
+            return;
+        }
+        self.next = ord - 1;
+        for (i, &o) in LFN_CHAR_OFFSETS.iter().enumerate() {
+            let unit = u16::from_le_bytes([ent[o], ent[o + 1]]);
+            // 0x0000 ends the name and 0xFFFF pads past its end.
+            if unit == 0x0000 || unit == 0xFFFF {
+                break;
+            }
+            let pos = (ord - 1) * LFN_CHARS_PER_ENTRY + i;
+            if pos >= LFN_MAX_CHARS || unit > 0x7F {
+                self.ok = false;
+                return;
+            }
+            self.name[pos] = unit as u8;
+            self.len = self.len.max(pos + 1);
+        }
+    }
+
+    /// The name, when the run is whole and is `short`'s: the checksum tells
+    /// it from one left in front of a reused slot.
+    fn of(&self, short: &[u8; 11]) -> Option<&[u8]> {
+        let whole = self.ok && self.next == 0 && self.sum == fs_lfn_checksum(short);
+        self.name.get(..self.len).filter(|n| whole && !n.is_empty())
+    }
+}
+
+/// Put `file`'s directory cursor back to the start of a run of companions it
+/// stopped inside, so the next call reads that name whole.
+fn fs_readdir_rewind(file: &mut OpenFile, run: &ListedName) {
+    if let Some((cluster, sector, entry)) = run.start {
+        file.current_cluster = cluster;
+        file.sector_in_cluster = sector;
+        file.offset = entry;
+    }
+}
+
 /// FS_READDIR: walk dir entries from the cursor, emit one byte
 /// stream of `[count:u16][name_len:u8][type:u8][name…]` records,
-/// stop when the output buffer can't fit another entry. `.` and
-/// `..` are skipped. LFN companion entries (attr == 0x0F), deleted
-/// entries (first byte 0xE5), volume labels (attr & 0x08), hidden +
-/// system entries (attr & 0x06) are all skipped at this layer so the
-/// caller only sees user-visible files + directories.
+/// stop when the output buffer can't fit another entry. An entry's name is
+/// its long one where it has one this provider decodes (`LFN_MAX_CHARS`
+/// ASCII characters), else its 8.3 alias: either is a name `OPEN` takes.
+/// `.` and `..`, deleted entries (first byte 0xE5), volume labels
+/// (attr & 0x08), hidden + system entries (attr & 0x06) are all skipped
+/// at this layer so the caller only sees user-visible files + directories.
 ///
 /// On end-of-directory the function returns 0 and latches `dir_eof`
 /// so subsequent calls keep returning 0 without re-walking the chain.
@@ -4861,6 +4938,7 @@ unsafe fn fs_op_readdir(s: &mut Fat32State, handle: i32, data: *mut u8, data_len
     let mut out_pos: usize = 2;
     let mut count: u16 = 0;
     let mut buf = [0u8; BLOCK_SIZE];
+    let mut long = ListedName::NONE;
 
     loop {
         let cur_cluster = s.open_files[slot_idx].current_cluster;
@@ -4880,6 +4958,7 @@ unsafe fn fs_op_readdir(s: &mut Fat32State, handle: i32, data: *mut u8, data_len
                 // entries as deleted files). Hand back what this call has
                 // gathered; the cursor resumes here.
                 Err(rc) => {
+                    fs_readdir_rewind(&mut s.open_files[slot_idx], &long);
                     if count > 0 {
                         break;
                     }
@@ -4907,7 +4986,9 @@ unsafe fn fs_op_readdir(s: &mut Fat32State, handle: i32, data: *mut u8, data_len
             Err(rrc) => {
                 // Not cached yet, or a failed read — don't advance the
                 // cursor. What this call already gathered is answered; the
-                // next call resumes at this sector.
+                // next call resumes at this sector, or at the name that
+                // runs into it.
+                fs_readdir_rewind(&mut s.open_files[slot_idx], &long);
                 if count > 0 {
                     break;
                 }
@@ -4927,33 +5008,40 @@ unsafe fn fs_op_readdir(s: &mut Fat32State, handle: i32, data: *mut u8, data_len
                 return out_pos as i32;
             }
             if first == 0xE5 {
+                long = ListedName::NONE;
                 e += 1;
                 continue;
             }
             let attr = buf[off + 11];
-            // Skip LFN companion entries (attr == 0x0F), volume label
-            // (0x08), hidden (0x02), system (0x04). Regular files +
-            // dirs have neither of those four bits set in the lower
-            // nibble combinations we filter.
+            // A companion entry holds part of the next short entry's name.
             if attr == ATTR_LONG_NAME {
+                let mut ent = [0u8; DIR_ENTRY_SIZE];
+                ent.copy_from_slice(&buf[off..off + DIR_ENTRY_SIZE]);
+                long.take(&ent, (cur_cluster, sec as u8, e as u32));
                 e += 1;
                 continue;
             }
+            // Skip volume label (0x08), hidden (0x02), system (0x04).
+            // Regular files + dirs have none of those bits set.
             if (attr & (ATTR_VOLUME_ID | 0x02 | 0x04)) != 0 {
+                long = ListedName::NONE;
                 e += 1;
                 continue;
             }
             // Decode 8.3 short name back into "NAME.EXT" form.
-            let raw = &buf[off..off + 11];
+            let mut raw = [0u8; 11];
+            raw.copy_from_slice(&buf[off..off + 11]);
             // Skip "." and ".." pseudo-entries.
             if raw[0] == b'.' {
                 let is_dot = raw[1] == b' ' && raw[2] == b' ';
                 let is_dotdot = raw[1] == b'.' && raw[2] == b' ';
                 if is_dot || is_dotdot {
+                    long = ListedName::NONE;
                     e += 1;
                     continue;
                 }
             }
+            let listed = long.of(&raw);
             // Trim trailing spaces from name (0..8) and ext (8..11).
             let mut nlen = 8usize;
             while nlen > 0 && raw[nlen - 1] == b' ' {
@@ -4963,18 +5051,23 @@ unsafe fn fs_op_readdir(s: &mut Fat32State, handle: i32, data: *mut u8, data_len
             while elen > 0 && raw[8 + elen - 1] == b' ' {
                 elen -= 1;
             }
-            let total = nlen + if elen > 0 { 1 + elen } else { 0 };
+            let total = match listed {
+                Some(name) => name.len(),
+                None => nlen + if elen > 0 { 1 + elen } else { 0 },
+            };
             // Per-entry overhead: name_len(1) + type(1) + bytes.
             let need = 2 + total;
             if out_pos + need > data_len {
                 // Buffer full: stop here, don't advance cursor past
-                // this entry. Next READDIR call will resume from `e`.
+                // this entry. Next READDIR call will resume from `e`, or
+                // from the start of its long name.
+                s.open_files[slot_idx].offset = e as u32;
+                fs_readdir_rewind(&mut s.open_files[slot_idx], &long);
                 if count == 0 {
                     // Even one entry didn't fit — caller's buffer is
                     // too small. Signal TOO_BIG without advancing.
                     return abi::answer::TOO_BIG;
                 }
-                s.open_files[slot_idx].offset = e as u32;
                 let cnt_le = count.to_le_bytes();
                 *data = cnt_le[0];
                 *data.add(1) = cnt_le[1];
@@ -4983,7 +5076,12 @@ unsafe fn fs_op_readdir(s: &mut Fat32State, handle: i32, data: *mut u8, data_len
             *data.add(out_pos) = total as u8;
             *data.add(out_pos + 1) = if (attr & ATTR_DIRECTORY) != 0 { 1 } else { 0 };
             let mut wp = out_pos + 2;
-            // Copy name (lower-cased for cleaner display).
+            if let Some(name) = listed {
+                core::ptr::copy_nonoverlapping(name.as_ptr(), data.add(wp), name.len());
+                wp += name.len();
+                (nlen, elen) = (0, 0);
+            }
+            // Copy the 8.3 name (lower-cased for cleaner display).
             let mut i = 0usize;
             while i < nlen {
                 let c = raw[i];
@@ -5007,6 +5105,7 @@ unsafe fn fs_op_readdir(s: &mut Fat32State, handle: i32, data: *mut u8, data_len
             out_pos = wp;
             count += 1;
             e += 1;
+            long = ListedName::NONE;
         }
         // Finished the sector — advance to the next one in this cluster
         // (or cluster boundary will be handled on the next loop iter).
@@ -6420,8 +6519,10 @@ enum DirScan {
     /// `want` is absent; here is a slot to mint it in.
     Free(DirentLoc),
     /// `want` is absent and the directory has no room. The caller decides
-    /// whether to grow the chain (`fs_dir_grow`) or fail.
-    Full,
+    /// whether to grow the chain (`fs_dir_grow`) or fail. Where the
+    /// directory ends in unused slots too few for the name, this is the
+    /// first of them, and the name has to start there.
+    Full(Option<DirentLoc>),
     /// The budget ran out. State is saved; call again with the same
     /// arguments to continue from where this stopped.
     Pending,
@@ -6619,6 +6720,9 @@ struct DirCursor {
     free_lba: u32,
     free_off: u16,
     free_run: u8,
+    /// 1 = the end-of-directory marker has been passed and what is left is
+    /// whether the chain goes on far enough for the run that starts there.
+    at_end: u8,
     /// Start of the run of long-name companions immediately preceding the
     /// current position, and its length.
     lfn_lba: u32,
@@ -6655,6 +6759,7 @@ impl DirCursor {
             free_lba: 0,
             free_off: 0,
             free_run: 0,
+            at_end: 0,
             lfn_lba: 0,
             lfn_off: 0,
             lfn_run: 0,
@@ -6808,11 +6913,19 @@ unsafe fn fs_dir_walk_long(
             };
             if !(2..FAT32_EOC).contains(&next) {
                 let out = fs_dir_free_result(s);
+                let tail = (s.dir_cursor.at_end != 0).then(|| fs_dir_free_loc(s));
                 s.dir_cursor.dir_cluster = 0;
                 return match out {
                     Some(loc) => DirScan::Free(loc),
-                    None => DirScan::Full,
+                    None => DirScan::Full(tail),
                 };
+            }
+            if s.dir_cursor.at_end != 0 {
+                // Every slot past the marker is free, the next cluster's
+                // among them, and a cluster holds more than any run needs.
+                let loc = fs_dir_free_loc(s);
+                s.dir_cursor.dir_cluster = 0;
+                return DirScan::Free(loc);
             }
             s.dir_cursor.cluster = next;
             s.dir_cursor.sector = 0;
@@ -6846,16 +6959,22 @@ unsafe fn fs_dir_walk_long(
 
             if b0 == 0x00 {
                 // Never-used slot: the end of the directory, and also a
-                // claimable slot. Everything past it is free too, so a run
-                // that starts here is as long as the caller needs.
+                // claimable slot. Everything past it is free too, up to the
+                // end of the chain: a run the rest of this cluster cannot
+                // hold needs another cluster behind it.
                 fs_dir_note_free(s, lba, e as u16);
-                s.dir_cursor.free_run = s.dir_cursor.free_run.max(need);
-                let out = fs_dir_free_result(s);
-                s.dir_cursor.dir_cluster = 0;
-                return match out {
-                    Some(loc) => DirScan::Free(loc),
-                    None => DirScan::Full,
-                };
+                let after = (spc - s.dir_cursor.sector) * (BLOCK_SIZE / DIR_ENTRY_SIZE) as u32
+                    - (e / DIR_ENTRY_SIZE) as u32
+                    - 1;
+                let run = u32::from(s.dir_cursor.free_run) + after;
+                s.dir_cursor.free_run = run.min(u32::from(u8::MAX)) as u8;
+                if let Some(loc) = fs_dir_free_result(s) {
+                    s.dir_cursor.dir_cluster = 0;
+                    return DirScan::Free(loc);
+                }
+                s.dir_cursor.at_end = 1;
+                s.dir_cursor.sector = spc;
+                break;
             }
 
             if b0 == 0xE5 {
@@ -6917,7 +7036,9 @@ unsafe fn fs_dir_walk_long(
             fs_lfn_acc_reset(s);
             e += DIR_ENTRY_SIZE;
         }
-        s.dir_cursor.sector += 1;
+        if s.dir_cursor.at_end == 0 {
+            s.dir_cursor.sector += 1;
+        }
     }
 }
 
@@ -7043,10 +7164,13 @@ fn fs_dir_note_free(s: &mut Fat32State, lba: u32, off: u16) {
 /// or `None` when no run long enough was seen.
 fn fs_dir_free_result(s: &Fat32State) -> Option<DirentLoc> {
     let c = &s.dir_cursor;
-    if c.free_run < c.need {
-        return None;
-    }
-    Some(DirentLoc {
+    (c.free_run >= c.need).then(|| fs_dir_free_loc(s))
+}
+
+/// Where the remembered free run starts.
+fn fs_dir_free_loc(s: &Fat32State) -> DirentLoc {
+    let c = &s.dir_cursor;
+    DirentLoc {
         lba: c.free_lba,
         off: c.free_off,
         exists: false,
@@ -7062,11 +7186,15 @@ fn fs_dir_free_result(s: &Fat32State) -> Option<DirentLoc> {
         lfn_lba: c.lfn_lba,
         lfn_off: c.lfn_off,
         lfn_run: if c.lfn_lba == 0 { 0 } else { c.lfn_run },
-    })
+    }
 }
 
-/// Append one zeroed cluster to a full directory's chain and return the
-/// first slot in it.
+/// Append one zeroed cluster to a full directory's chain and return the slot
+/// the next name starts at: `tail`, the first of the unused slots the
+/// directory ended in, or else the new cluster's first.
+///
+/// A name must not skip those slots. The first one is the end-of-directory
+/// marker, and no reader looks past it.
 ///
 /// A FAT32 directory is an ordinary cluster chain; nothing in the format
 /// caps its length. Refusing when the last cluster fills would turn a
@@ -7079,19 +7207,23 @@ fn fs_dir_free_result(s: &Fat32State) -> Option<DirentLoc> {
 /// held when it was last used — which, on a volume that has recycled space,
 /// is old directory entries naming clusters that now belong to something
 /// else.
-unsafe fn fs_dir_grow(s: &mut Fat32State, dir_cluster: u32) -> Option<DirentLoc> {
+unsafe fn fs_dir_grow(
+    s: &mut Fat32State,
+    dir_cluster: u32,
+    tail: Option<DirentLoc>,
+) -> Option<DirentLoc> {
     if dir_cluster < 2 {
         return None;
     }
     // Walk to the chain's last cluster.
-    let mut tail = dir_cluster;
+    let mut last = dir_cluster;
     let mut guard: u32 = 0;
     loop {
-        let next = fs_read_fat_entry(s, tail);
+        let next = fs_read_fat_entry(s, last);
         if !(2..FAT32_EOC).contains(&next) {
             break;
         }
-        tail = next;
+        last = next;
         guard += 1;
         if guard > MAX_DIR_CLUSTERS {
             // A cyclic or absurdly long chain. Refusing to extend it is the
@@ -7123,7 +7255,7 @@ unsafe fn fs_dir_grow(s: &mut Fat32State, dir_cluster: u32) -> Option<DirentLoc>
     if fs_write_fat_entry(s, cc, FAT32_TAIL) != 0 {
         return None;
     }
-    if fs_write_fat_entry(s, tail, cc) != 0 {
+    if fs_write_fat_entry(s, last, cc) != 0 {
         return None;
     }
     if cc >= s.next_free_hint {
@@ -7133,6 +7265,9 @@ unsafe fn fs_dir_grow(s: &mut Fat32State, dir_cluster: u32) -> Option<DirentLoc>
     // The walk that returned `Full` is stale now; the next one must see the
     // new cluster.
     s.dir_cursor.dir_cluster = 0;
+    if tail.is_some() {
+        return tail;
+    }
     Some(DirentLoc {
         lba: first,
         off: 0,
@@ -7319,7 +7454,7 @@ unsafe fn fs_op_create(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
         // rather than refusing: a root that fills up is otherwise a hard
         // wall, and FAT32 permits a directory to span as many clusters as
         // any other file.
-        DirScan::Full => match fs_dir_grow(s, parent) {
+        DirScan::Full(tail) => match fs_dir_grow(s, parent, tail) {
             Some(l) => l,
             None => return fs_alloc_answer(s),
         },
@@ -7803,7 +7938,7 @@ unsafe fn fs_op_mkdir(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32
         }
         DirScan::Free(l) => l,
         DirScan::Pending => return answer::RETRY,
-        DirScan::Full => match fs_dir_grow(s, parent) {
+        DirScan::Full(tail) => match fs_dir_grow(s, parent, tail) {
             Some(l) => l,
             None => return fs_alloc_answer(s),
         },
@@ -8830,7 +8965,7 @@ unsafe fn fs_op_rename(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
         DirScan::Found(l) => l,
         DirScan::Free(l) => l,
         DirScan::Pending => return answer::RETRY,
-        DirScan::Full => match fs_dir_grow(s, dst_parent) {
+        DirScan::Full(tail) => match fs_dir_grow(s, dst_parent, tail) {
             Some(l) => l,
             None => return fs_alloc_answer(s),
         },

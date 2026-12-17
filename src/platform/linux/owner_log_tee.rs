@@ -263,24 +263,30 @@ fn open_exec_sink(applet: &str) -> Option<std::sync::Mutex<std::fs::File>> {
     }
     use std::os::unix::fs::OpenOptionsExt as _;
     let path = dir.join(format!("{:013}-{}.log", now_unix_ms(), std::process::id()));
-    // The first line of this file is the run's argv, so it is the invoker's
-    // to read and nobody else's: 0600 on the file and 0700 on the directory
-    // above it, rather than whatever the umask happens to allow.
+    // A run's records are the invoker's to read and nobody else's: 0600 on
+    // the file and 0700 on the directory above it, rather than whatever the
+    // umask happens to allow.
     let mut file = std::fs::OpenOptions::new()
         .create_new(true)
         .append(true)
         .mode(0o600)
         .open(path)
         .ok()?;
-    let argv: Vec<String> = std::env::args().collect();
+    // The program's own arguments, past `--`, are counted and not written: one
+    // may be a secret, and this file outlives the run.
+    let mut argv: Vec<String> = std::env::args().collect();
+    let own = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+    let given = argv.len().saturating_sub(own + 1);
+    argv.truncate(own);
     use std::io::Write as _;
     let _ = writeln!(
         file,
-        "[{} INFO  fluxor_linux] [exec] applet '{}' pid {} argv {:?}",
+        "[{} INFO  fluxor_linux] [exec] applet '{}' pid {} argv {:?}, {} for the program",
         now_unix_ms(),
         applet,
         std::process::id(),
-        argv
+        argv,
+        given
     );
     Some(std::sync::Mutex::new(file))
 }
