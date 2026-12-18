@@ -307,8 +307,9 @@ pub struct Lane {
     wants: u8,
     lanes_cap: usize,
     lanes: Vec<RtLane>,
-    /// Per port, whether the provider has ended its output.
-    up_ended: Vec<bool>,
+    /// Per port, how the provider ended its output ([`control::end`]),
+    /// once it has.
+    up_ended: Vec<Option<u8>>,
     /// Per port, whether this side has ended its input.
     down_ended: Vec<bool>,
     /// The provider asked to settle.
@@ -427,7 +428,7 @@ impl Lane {
             wants: 0,
             lanes_cap: spec.lanes.min(usize::from(u16::MAX)),
             lanes: Vec::new(),
-            up_ended: vec![false; spec.ports.len()],
+            up_ended: vec![None; spec.ports.len()],
             down_ended: vec![false; spec.ports.len()],
             settle: false,
             exit: None,
@@ -653,9 +654,12 @@ impl Lane {
     fn on_packet(&mut self, p: &[u8]) -> bool {
         let ends = self.wants & wants::ENDS != 0;
         match p.first() {
-            Some(&control::END) if ends => match (p.get(1), p.get(2), p.len()) {
-                (Some(&i), Some(&dir::UP), 3) if usize::from(i) < self.ports => {
-                    self.up_ended[usize::from(i)] = true;
+            Some(&control::END) if ends => match (p.get(1), p.get(2), p.get(3), p.len()) {
+                (Some(&i), Some(&dir::UP), Some(&how), control::end::LEN)
+                    if usize::from(i) < self.ports
+                        && (how == control::end::WHOLE || how == control::end::CUT) =>
+                {
+                    self.up_ended[usize::from(i)].get_or_insert(how);
                     true
                 }
                 _ => false,
@@ -699,7 +703,13 @@ impl Lane {
     /// may still be on the ring: the output is over once this is true and
     /// [`Lane::recv`] then finds none.
     pub fn output_ended(&self, i: usize) -> bool {
-        self.up_ended.get(i).copied().unwrap_or(false)
+        self.up_ended.get(i).is_some_and(Option::is_some)
+    }
+
+    /// Whether the provider ended port `i`'s output short of its whole
+    /// ([`control::end::CUT`]).
+    pub fn output_cut(&self, i: usize) -> bool {
+        self.up_ended.get(i).copied().flatten() == Some(control::end::CUT)
     }
 
     /// Whether port `i`'s ring from the provider holds no record now.
@@ -725,10 +735,10 @@ impl Lane {
         self.exit
     }
 
-    /// End port `i`'s input: no more records follow those committed. Only
-    /// to a provider that takes ends; `INVALID` otherwise, and for no such
-    /// port.
-    pub fn end_input(&mut self, i: usize) -> Result<(), i32> {
+    /// End port `i`'s input: no more records follow those committed, and
+    /// `cut` says the stream stopped short of its whole. Only to a provider
+    /// that takes ends; `INVALID` otherwise, and for no such port.
+    pub fn end_input(&mut self, i: usize, cut: bool) -> Result<(), i32> {
         if !self.takes_ends() || i >= self.ports {
             return Err(answer::INVALID);
         }
@@ -737,7 +747,7 @@ impl Lane {
         }
         self.down_ended[i] = true;
         self.ctl
-            .send(&[control::END, i as u8, dir::DOWN], &[])
+            .send(&[control::END, i as u8, dir::DOWN, how(cut)], &[])
             .map_err(|_| answer::IO_FAILED)
     }
 
@@ -1681,6 +1691,15 @@ pub enum SendError {
     NoPort,
     /// The lane is closed.
     Closed,
+}
+
+/// `END`'s `how` byte for a stream cut short or whole.
+pub fn how(cut: bool) -> u8 {
+    if cut {
+        control::end::CUT
+    } else {
+        control::end::WHOLE
+    }
 }
 
 fn ring_io(e: crate::ring::RingError) -> OpenError {

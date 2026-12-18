@@ -180,23 +180,23 @@
 //! | Tag | Name     | Type | Default    | Description                    |
 //! |-----|----------|------|------------|--------------------------------|
 //! | 1   | upstream | u32  | 0x08080808 | Upstream DNS IP (LE)           |
-//! | 2   | host     | str  | (none)     | "hostname=ip" (repeatable)     |
+//! | 2   | host     | str  | (none)     | "hostname=ip" (a list)         |
 //! | 3   | ttl      | u32  | 300        | TTL for local responses (sec)  |
 //! | 4   | port     | u16  | 53         | Listen port                    |
 //! | 5   | trace_sample_permille | u16 | per-target | `dns.query` head-sampling rate |
 //! | 6   | upstream_port | u16 | 53    | Upstream destination port      |
 //! | 7   | dns64_prefix | str | (none) | DNS64 prefix, `"<ipv6>/<len>"` text or 16 prefix bytes + length byte; only RFC 6052 lengths (32, 40, 48, 56, 64, 96) with no bits past the length and a zero `u` octet are admitted, anything else refuses construction |
-//! | 8   | dns64_exclude | str | non-global | IPv4 range never translated, `"a.b.c.d/n"` (repeatable, `MAX_DNS64_EXCLUDES`); when absent every non-global range is excluded |
+//! | 8   | dns64_exclude | str | non-global | IPv4 range never translated, `"a.b.c.d/n"` (a list, `MAX_DNS64_EXCLUDES`); when absent every non-global range is excluded |
 //! | 9   | update_zone | str | (none)   | Zone apex served authoritatively and open to TSIG-signed UPDATE |
 //! | 10  | update_durability | u8 enum | (unset) | `volatile` or `durable`; required with `update_zone` |
-//! | 11  | update_allow | str | (none)  | `"keyname=name-suffix,TYPE,TYPE"` (repeatable, `MAX_UPDATE_KEYS`); `*` admits every type. The key is vault label `dns/tsig/<keyname>` |
+//! | 11  | update_allow | str | (none)  | `"keyname=name-suffix,TYPE,TYPE"` (a list, `MAX_UPDATE_KEYS`); `*` admits every type. The key is vault label `dns/tsig/<keyname>` |
 //! | 12  | update_path | str | dns_zone.fxz | File the durable generation is committed to through the `fs` contract |
 //! | 13  | upstream_transport | u8 | udp | `udp` \| `tls` (RFC 7858) \| `https` (RFC 8484) |
 //! | 14  | upstream_authority | str | (none) | Encrypted upstream, `host[:port]` (853 for tls, 443 for https); required for both |
 //! | 15  | upstream_path | str | /dns-query | DoH endpoint path (RFC 8484 makes it server-specific) |
 //! | 16  | dnssec | u8 enum | off | `off` \| `validate`; under `validate` an answer whose signature fails is refused with SERVFAIL. A signed answer is held while its signature verifies, a step's share of the deadline at a time (`DNSSEC_HELD` answers: 1 on the RP2040, 2 on the RP2350, 8 elsewhere; with all taken the answer is refused SERVFAIL). Takes the held table from the heap (`[capacities]`). The RP2040 does not verify ECDSAP384SHA384: an anchor of that algorithm leaves its zone unsigned, relayed without AD |
-//! | 17  | dnssec_anchor | str | (none) | Trust anchor, `"<zone> <flags> <protocol> <algorithm> <base64 key>"` (repeatable, `MAX_ANCHORS`); the key must be the DNSKEY that signs the zone's answers |
-//! | 18  | allow | str | non-global | Source prefix entitled to recursion, `"a.b.c.d/n"` (repeatable, `MAX_ALLOW_PREFIXES`); when absent the non-global IPv4 ranges, where the node's workloads are addressed |
+//! | 17  | dnssec_anchor | str | (none) | Trust anchor, `"<zone> <flags> <protocol> <algorithm> <base64 key>"` (a list, `MAX_ANCHORS`); the key must be the DNSKEY that signs the zone's answers |
+//! | 18  | allow | str | non-global | Source prefix entitled to recursion, `"a.b.c.d/n"` (a list, `MAX_ALLOW_PREFIXES`); when absent the non-global IPv4 ranges, where the node's workloads are addressed |
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
@@ -551,7 +551,11 @@ mod params_def {
             => |s, d, len| { s.upstream_ip = p_u32(d, len, 0, 0x08080808); };
 
         2, host, str, 0
-            => |s, d, len| { super::parse_host_entry(s, d, len); };
+            => |s, d, len| {
+                for e in super::list_elements(d, len) {
+                    super::parse_host_entry(s, e.as_ptr(), e.len());
+                }
+            };
 
         3, ttl, u32, 300
             => |s, d, len| { s.ttl = p_u32(d, len, 0, 300); };
@@ -576,9 +580,13 @@ mod params_def {
         7, dns64_prefix, str, 0
             => |s, d, len| { super::parse_dns64_prefix(s, d, len); };
 
-        // IPv4 ranges never translated (repeatable).
+        // IPv4 ranges never translated (a list).
         8, dns64_exclude, str, 0
-            => |s, d, len| { super::parse_dns64_exclude(s, d, len); };
+            => |s, d, len| {
+                for e in super::list_elements(d, len) {
+                    super::parse_dns64_exclude(s, e.as_ptr(), e.len());
+                }
+            };
 
         // The one zone served authoritatively and open to UPDATE.
         9, update_zone, str, 0
@@ -590,9 +598,13 @@ mod params_def {
         10, update_durability, u8, 0, enum { volatile=1, durable=2 }
             => |s, d, len| { s.update_durability = p_u8(d, len, 0, 0); };
 
-        // TSIG key admission: "keyname=name-suffix,TYPE,..." (repeatable).
+        // TSIG key admission: "keyname=name-suffix,TYPE,..." (a list).
         11, update_allow, str, 0
-            => |s, d, len| { super::parse_update_allow(s, d, len); };
+            => |s, d, len| {
+                for e in super::list_elements(d, len) {
+                    super::parse_update_allow(s, e.as_ptr(), e.len());
+                }
+            };
 
         // Committed-generation file for durable mode.
         12, update_path, str, 0
@@ -655,7 +667,7 @@ mod params_def {
             enum { off=0, validate=1 }
             => |s, d, len| { s.dnssec = p_u8(d, len, 0, 0); };
 
-        // A zone's key, as an anchor. Repeatable; presentation format, the
+        // A zone's key, as an anchor. A list; presentation format, the
         // same text `dig DNSKEY` prints:
         //
         //     "example.com. 257 3 13 <base64 key>"
@@ -675,9 +687,13 @@ mod params_def {
         // One anchor per zone is consulted: the first that matches the
         // signer. Two entries for one zone do not make a rollover work.
         17, dnssec_anchor, str, 0
-            => |s, d, len| { super::parse_dnssec_anchor(s, d, len); };
+            => |s, d, len| {
+                for e in super::list_elements(d, len) {
+                    super::parse_dnssec_anchor(s, e.as_ptr(), e.len());
+                }
+            };
 
-        // Who may recurse: a source prefix, `"a.b.c.d/n"` (repeatable,
+        // Who may recurse: a source prefix, `"a.b.c.d/n"` (a list,
         // `MAX_ALLOW_PREFIXES`). A query from any other source is answered
         // locally when a configured host or the update zone answers it, and
         // REFUSED when it would have to be forwarded. With no entry the
@@ -687,7 +703,11 @@ mod params_def {
         // where a node's workloads are addressed from. `0.0.0.0/0` makes
         // the resolver open on purpose.
         18, allow, str, 0
-            => |s, d, len| { super::parse_allow(s, d, len); };
+            => |s, d, len| {
+                for e in super::list_elements(d, len) {
+                    super::parse_allow(s, e.as_ptr(), e.len());
+                }
+            };
     }
 }
 
@@ -1334,6 +1354,15 @@ unsafe fn fnv1a_lower(data: *const u8, len: usize) -> u32 {
 #[inline(always)]
 unsafe fn log_info(s: &DnsState, msg: &[u8]) {
     dev_log(s.sys(), 3, msg.as_ptr(), msg.len());
+}
+
+/// The elements of a list param's value: a graph's list arrives as one
+/// string, its elements parted by `LIST_SEPARATOR`, split here in place.
+unsafe fn list_elements<'a>(d: *const u8, len: usize) -> ListItems<'a> {
+    if d.is_null() || len == 0 {
+        return list_items(&[]);
+    }
+    list_items(core::slice::from_raw_parts(d, len))
 }
 
 /// Parse a "hostname=ip" string and add to host table.

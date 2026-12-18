@@ -14,7 +14,7 @@ use std::time::Duration;
 
 pub use fluxor_contracts::host_lane::link::OwnerFact;
 pub use fluxor_contracts::host_lane::{
-    dir, gate, handles, lane, metrics, owner_event, parse_slot_gen, refuse, slot_gen, wants,
+    dir, end, gate, handles, lane, metrics, owner_event, parse_slot_gen, refuse, slot_gen, wants,
     Accept, Gate, Hello, LaneEntry, LaneMsg, OwnerEvent, ACCEPT, END, EXIT, GATE, HELLO,
     HELLO_MAGIC, LANE, LANE_RING, METRICS, OWNER_EVENT, OWNER_RELEASED, PACKET_MAX, READY, REFUSE,
     RELEASED, RING, SETTLE, STOP, UNABLE,

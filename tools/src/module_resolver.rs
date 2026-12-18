@@ -1153,6 +1153,459 @@ pub fn image_entries(config: &serde_json::Value) -> Result<Vec<serde_json::Value
     Ok(out)
 }
 
+// ============================================================================
+// Variants chosen from what outputs require
+// ============================================================================
+//
+// A blob param's value may say what its bytes need of the module that runs
+// them: `{hex: "…", requires: ["<engine>.<feature>", …]}`. For each module
+// type such a value is placed on, the composer picks the one build of the
+// type the image carries: the variant whose capabilities cover what the
+// outputs require and what wired peers claim of it (a port's
+// `requires_capability`), that omits no port the graph wires, and that no
+// other such variant is smaller than. The choice is written as `variant:`,
+// so every later pass sees it as if the graph had named it. A type no
+// output places requirements on keeps the variant the graph names, or its
+// default. Capability names are opaque: only the engine's own manifest and
+// the outputs built for it say them.
+
+/// The key under which a blob value lists the capabilities its bytes need.
+pub const REQUIRES_KEY: &str = "requires";
+
+/// The module-entry key under which a build records, by param, what the
+/// bytes of the assets it placed on the param require.
+pub const ASSET_REQUIRES_KEY: &str = "asset_requires";
+
+/// One capability a module must provide, and what asks it: an output
+/// (`<instance>.<param>`) or a peer's port (`<peer>.<port>`).
+#[derive(Clone, Debug)]
+struct Need {
+    capability: String,
+    by: String,
+}
+
+/// The variant chosen for one module instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChosenVariant {
+    /// The workload whose `modules:` hold the instance; `None` for the
+    /// graph's own.
+    pub workload: Option<usize>,
+    /// The instance's name in that scope.
+    pub instance: String,
+    /// The variant to name; `None` for the type's default build.
+    pub variant: Option<String>,
+}
+
+/// The blob values of a module entry that carry `requires`, and the assets
+/// the build placed on it that require anything, each as
+/// `(param, capabilities)`, in the entry's order. A param is read under
+/// its own name or inside a `params:` wrapper; a blob value is a `{hex}` or
+/// `{bytes}` mapping, or a list of them. `requires` is a list of non-empty
+/// strings; anything else is refused.
+fn output_requires(entry: &serde_json::Value) -> std::result::Result<Vec<Need>, String> {
+    use serde_json::Value;
+    let Some(obj) = entry.as_object() else {
+        return Ok(Vec::new());
+    };
+    let wrapped = obj.get("params").and_then(Value::as_object);
+    let pairs = obj
+        .iter()
+        .filter(|(k, _)| k.as_str() != "params")
+        .chain(wrapped.into_iter().flatten());
+    let mut out = Vec::new();
+    // What the assets the build placed on a param require, as the build
+    // recorded it.
+    let placed = obj.get(ASSET_REQUIRES_KEY).and_then(Value::as_object);
+    for (param, caps) in placed.into_iter().flatten() {
+        out.extend(
+            caps.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|c| Need {
+                    capability: c.to_string(),
+                    by: param.clone(),
+                }),
+        );
+    }
+    for (param, value) in pairs {
+        let blobs: Vec<&Value> = match value {
+            Value::Array(items) => items.iter().collect(),
+            v => vec![v],
+        };
+        for blob in blobs {
+            let Some(b) = blob.as_object() else {
+                continue;
+            };
+            if !(b.contains_key("hex") || b.contains_key("bytes")) {
+                continue;
+            }
+            let Some(req) = b.get(REQUIRES_KEY) else {
+                continue;
+            };
+            let names = req
+                .as_array()
+                .filter(|a| a.iter().all(|n| n.as_str().is_some_and(|n| !n.is_empty())));
+            let Some(names) = names else {
+                return Err(format!(
+                    "param '{param}': `{REQUIRES_KEY}` lists the capabilities the bytes need, \
+                     each a non-empty string, got {req}"
+                ));
+            };
+            out.extend(names.iter().filter_map(Value::as_str).map(|c| Need {
+                capability: c.to_string(),
+                by: param.clone(),
+            }));
+        }
+    }
+    Ok(out)
+}
+
+/// One build of a module type, as the choice compares them.
+struct Candidate {
+    /// The variant's name; `None` for a type that declares no variants.
+    name: Option<String>,
+    default: bool,
+    capabilities: std::collections::BTreeSet<String>,
+    ports: std::collections::BTreeSet<String>,
+}
+
+impl Candidate {
+    fn label(&self) -> String {
+        self.name
+            .as_deref()
+            .map_or_else(|| "its one build".to_string(), |n| format!("variant '{n}'"))
+    }
+
+    /// The need this build does not provide, if any: a declared capability
+    /// provides itself and every parent of it.
+    fn lacks<'a>(&self, needs: &'a [Need]) -> Option<&'a Need> {
+        needs.iter().find(|n| {
+            !self.capabilities.iter().any(|d| {
+                fluxor_contracts::vocabulary::capability_and_parents(d).any(|p| p == n.capability)
+            })
+        })
+    }
+
+    /// A wired port this build omits, if any.
+    fn omits<'a>(&self, wired: &'a std::collections::BTreeSet<String>) -> Option<&'a String> {
+        wired.iter().find(|p| !self.ports.contains(*p))
+    }
+
+    /// Every capability and port of `self` is `other`'s, and `other` has
+    /// more.
+    fn smaller_than(&self, other: &Candidate) -> bool {
+        self.capabilities.is_subset(&other.capabilities)
+            && self.ports.is_subset(&other.ports)
+            && (self.capabilities != other.capabilities || self.ports != other.ports)
+    }
+}
+
+/// The builds of a module type its manifest describes: each variant's
+/// capabilities and ports are the module's less what that variant omits.
+/// `m` is one build's manifest, its own omissions already removed, so the
+/// module's are that build's plus what it omits.
+fn candidates(m: &Manifest) -> Vec<Candidate> {
+    use std::collections::BTreeSet;
+    let built = m.selected_variant.as_deref();
+    let own = m
+        .variants
+        .iter()
+        .find(|v| built.map_or(v.default, |b| v.name == b));
+    let capabilities: BTreeSet<String> = m
+        .capabilities
+        .iter()
+        .chain(own.into_iter().flat_map(|d| d.omit_capabilities.iter()))
+        .cloned()
+        .collect();
+    let ports: BTreeSet<String> = m
+        .ports
+        .iter()
+        .filter_map(|p| p.name.clone())
+        .chain(own.into_iter().flat_map(|d| d.omit_ports.iter().cloned()))
+        .collect();
+    if m.variants.is_empty() {
+        return vec![Candidate {
+            name: None,
+            default: true,
+            capabilities,
+            ports,
+        }];
+    }
+    m.variants
+        .iter()
+        .map(|v| Candidate {
+            name: Some(v.name.clone()),
+            default: v.default,
+            capabilities: capabilities
+                .iter()
+                .filter(|c| !v.omit_capabilities.contains(*c))
+                .cloned()
+                .collect(),
+            ports: ports
+                .iter()
+                .filter(|p| !v.omit_ports.contains(*p))
+                .cloned()
+                .collect(),
+        })
+        .collect()
+}
+
+/// The build of module type `ty` that covers `needs` and omits none of
+/// `wired`, and that no other such build is smaller than: `None` for the
+/// default build. With `named`, that variant is checked instead of chosen.
+fn choose(
+    ty: &str,
+    m: &Manifest,
+    needs: &[Need],
+    wired: &std::collections::BTreeSet<String>,
+    named: Option<&str>,
+) -> std::result::Result<Option<String>, String> {
+    let all = candidates(m);
+    let fits = |c: &Candidate| -> std::result::Result<(), String> {
+        if let Some(n) = c.lacks(needs) {
+            return Err(format!(
+                "{} of module type '{ty}' does not provide `{}`, which {} requires",
+                c.label(),
+                n.capability,
+                n.by
+            ));
+        }
+        if let Some(p) = c.omits(wired) {
+            return Err(format!(
+                "{} of module type '{ty}' omits port '{p}', which the graph wires",
+                c.label()
+            ));
+        }
+        Ok(())
+    };
+    if let Some(v) = named {
+        // An undeclared name is the resolver's to refuse.
+        if let Some(c) = all.iter().find(|c| c.name.as_deref() == Some(v)) {
+            fits(c)?;
+        }
+        return Ok(Some(v.to_string()));
+    }
+    let covering: Vec<&Candidate> = all.iter().filter(|c| fits(c).is_ok()).collect();
+    if covering.is_empty() {
+        let unprovided = needs.iter().find(|n| {
+            all.iter()
+                .all(|c| c.lacks(std::slice::from_ref(*n)).is_some())
+        });
+        return Err(match unprovided {
+            Some(n) => format!(
+                "`{}`, which {} requires, is provided by no build of module type '{ty}'",
+                n.capability, n.by
+            ),
+            None => format!(
+                "no one build of module type '{ty}' covers what its outputs and peers require \
+                 with the ports the graph wires: {}",
+                all.iter()
+                    .filter_map(|c| fits(c).err())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        });
+    }
+    let minimal: Vec<&&Candidate> = covering
+        .iter()
+        .filter(|c| !covering.iter().any(|o| o.smaller_than(c)))
+        .collect();
+    match minimal.as_slice() {
+        [one] if one.default => Ok(None),
+        [one] => Ok(one.name.clone()),
+        several => Err(format!(
+            "{} of module type '{ty}' each cover what its outputs and peers require, and none \
+             is smaller than the others; name one with `variant:`",
+            several
+                .iter()
+                .map(|c| c.label())
+                .collect::<Vec<_>>()
+                .join(" and ")
+        )),
+    }
+}
+
+/// The variant each module instance takes because of what its type's
+/// outputs require, for every type some blob value places requirements on:
+/// one entry per instance of such a type that names no variant itself. An
+/// instance that names one is checked against the requirements instead.
+/// The resolve pass writes these as `variant:` into the graph it emits;
+/// [`write_chosen_variants`] writes them into a graph being built.
+pub fn chosen_variants(
+    config: &serde_json::Value,
+    r: &ModuleResolver,
+) -> Result<Vec<ChosenVariant>> {
+    chosen_variants_by(config, &|ty, variant| r.resolve(ty, variant))
+}
+
+/// Write [`chosen_variants`] into `config`: each instance a requirement
+/// chose a non-default variant for names it, as if the graph had.
+pub fn write_chosen_variants(config: &mut serde_json::Value, r: &ModuleResolver) -> Result<()> {
+    let chosen = chosen_variants(config, r)?;
+    apply_chosen(config, &chosen);
+    Ok(())
+}
+
+fn apply_chosen(config: &mut serde_json::Value, chosen: &[ChosenVariant]) {
+    use serde_json::Value;
+    for c in chosen {
+        let Some(v) = &c.variant else {
+            continue;
+        };
+        let scope = match c.workload {
+            None => Some(&mut *config),
+            Some(i) => config.get_mut("workloads").and_then(|w| w.get_mut(i)),
+        };
+        let Some(Value::Array(modules)) = scope.and_then(|s| s.get_mut("modules")) else {
+            continue;
+        };
+        for entry in modules.iter_mut() {
+            if entry_identity(entry).map(|(n, _, _)| n) != Some(c.instance.as_str()) {
+                continue;
+            }
+            if let Value::String(name) = entry {
+                *entry = serde_json::json!({ "name": name.clone() });
+            }
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("variant".into(), Value::String(v.clone()));
+            }
+        }
+    }
+}
+
+/// A way of resolving a module type's build, by type and variant.
+type ResolveBuild<'a> = dyn Fn(&str, Option<&str>) -> Result<Option<Rc<ModuleArtifact>>> + 'a;
+
+/// [`chosen_variants`] over any way of resolving a type's build.
+fn chosen_variants_by(
+    config: &serde_json::Value,
+    resolve: &ResolveBuild<'_>,
+) -> Result<Vec<ChosenVariant>> {
+    use serde_json::Value;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    struct Use<'a> {
+        workload: Option<usize>,
+        name: &'a str,
+        variant: Option<&'a str>,
+    }
+    #[derive(Default)]
+    struct TypeUse<'a> {
+        uses: Vec<Use<'a>>,
+        outputs: Vec<Need>,
+    }
+
+    let mut scopes: Vec<(Option<usize>, &Value)> = vec![(None, config)];
+    if let Some(w) = config.get("workloads").and_then(Value::as_array) {
+        scopes.extend(w.iter().enumerate().map(|(i, w)| (Some(i), w)));
+    }
+    let mut types: BTreeMap<&str, TypeUse<'_>> = BTreeMap::new();
+    for &(workload, scope) in &scopes {
+        let at = |name: &str| match workload {
+            None => format!("module '{name}'"),
+            Some(i) => format!("workload {i}: module '{name}'"),
+        };
+        for entry in scope
+            .get("modules")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some((name, ty, variant)) = entry_identity(entry) else {
+                continue;
+            };
+            let needs =
+                output_requires(entry).map_err(|e| Error::Config(format!("{}: {e}", at(name))))?;
+            let t = types.entry(ty).or_default();
+            t.uses.push(Use {
+                workload,
+                name,
+                variant,
+            });
+            t.outputs.extend(needs.into_iter().map(|n| Need {
+                by: format!("output {name}.{}", n.by),
+                ..n
+            }));
+        }
+    }
+
+    let mut chosen = Vec::new();
+    for (ty, t) in types.iter().filter(|(_, t)| !t.outputs.is_empty()) {
+        let named = t.uses.iter().find_map(|u| u.variant);
+        let Some(artifact) = resolve(ty, named)? else {
+            continue;
+        };
+        let mut needs = t.outputs.clone();
+        let mut wired: BTreeSet<String> = BTreeSet::new();
+        for u in &t.uses {
+            let Some(&(_, scope)) = scopes.iter().find(|(w, _)| *w == u.workload) else {
+                continue;
+            };
+            let modules = scope.get("modules").and_then(Value::as_array);
+            for edge in scope
+                .get("wiring")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let end = |k: &str| {
+                    edge.get(k)
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.split_once('.'))
+                };
+                let (Some(from), Some(to)) = (end("from"), end("to")) else {
+                    continue;
+                };
+                for (own, peer) in [(from, to), (to, from)] {
+                    if own.0 != u.name {
+                        continue;
+                    }
+                    wired.insert(own.1.to_string());
+                    // What the peer's port claims of this module. A peer
+                    // that does not resolve is the resolver's to report.
+                    let peer_entry = modules
+                        .into_iter()
+                        .flatten()
+                        .find(|e| entry_identity(e).map(|(n, _, _)| n) == Some(peer.0));
+                    let Some((_, peer_type, pvar)) = peer_entry.and_then(entry_identity) else {
+                        continue;
+                    };
+                    let Ok(Some(pa)) = resolve(peer_type, pvar) else {
+                        continue;
+                    };
+                    let claim = pa
+                        .manifest
+                        .ports
+                        .iter()
+                        .find(|p| p.name.as_deref() == Some(peer.1))
+                        .and_then(|p| p.requires_capability.clone())
+                        .filter(|c| {
+                            !fluxor_contracts::vocabulary::PROVIDER_SURFACES.contains(&c.as_str())
+                        });
+                    if let Some(capability) = claim {
+                        needs.push(Need {
+                            capability,
+                            by: format!("{}.{}", peer.0, peer.1),
+                        });
+                    }
+                }
+            }
+        }
+        let variant =
+            choose(ty, &artifact.manifest, &needs, &wired, named).map_err(Error::Config)?;
+        if named.is_some() {
+            continue;
+        }
+        chosen.extend(t.uses.iter().map(|u| ChosenVariant {
+            workload: u.workload,
+            instance: u.name.to_string(),
+            variant: variant.clone(),
+        }));
+    }
+    Ok(chosen)
+}
+
 /// The variant a manifest's plain `<type>.fmod` carries.
 fn default_variant(m: &Manifest) -> Option<&str> {
     m.variants
@@ -1212,5 +1665,194 @@ mod tests {
         assert_eq!(tags(None), [34, 35, 36]);
         assert_eq!(tags(Some("full")), [34, 35, 36]);
         assert!(tags(Some("panel")).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod variant_choice_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// An engine with two capabilities and a debug port: `full` has them
+    /// all, `lean` none, `regex` and `big` one capability each.
+    const ENGINE: &str = "version = \"0.1.0\"\n\
+        capabilities = [\"eng.regex\", \"eng.big_int\"]\n\n\
+        [[ports]]\nname = \"result\"\ndirection = \"output\"\ncontent_type = \"OctetStream\"\n\n\
+        [[ports]]\nname = \"debug\"\ndirection = \"output\"\ncontent_type = \"OctetStream\"\n\n\
+        [[variant]]\nname = \"full\"\nfeatures = []\ndefault = true\n\n\
+        [[variant]]\nname = \"lean\"\nfeatures = [\"lean\"]\n\
+        omit_capabilities = [\"eng.regex\", \"eng.big_int\"]\nomit_ports = [\"debug\"]\n\n\
+        [[variant]]\nname = \"regex\"\nfeatures = [\"regex\"]\n\
+        omit_capabilities = [\"eng.big_int\"]\nomit_ports = [\"debug\"]\n\n\
+        [[variant]]\nname = \"big\"\nfeatures = [\"big\"]\n\
+        omit_capabilities = [\"eng.regex\"]\nomit_ports = [\"debug\"]\n";
+
+    /// A consumer whose input claims `eng.big_int` of what feeds it.
+    const CONSUMER: &str = "version = \"0.1.0\"\n\n\
+        [[ports]]\nname = \"feed\"\ndirection = \"input\"\ncontent_type = \"OctetStream\"\n\
+        requires_capability = \"eng.big_int\"\n";
+
+    fn artifact(ty: &str, text: &str) -> Rc<ModuleArtifact> {
+        Rc::new(ModuleArtifact {
+            type_name: ty.into(),
+            variant: None,
+            artifact: ty.into(),
+            origin: Origin::Tree {
+                dir: PathBuf::new(),
+            },
+            manifest: accept(text, None, None).expect("manifest"),
+            fmod: None,
+            info: OnceCell::new(),
+        })
+    }
+
+    fn chosen_for(config: &serde_json::Value, engine: &str) -> Result<Vec<ChosenVariant>> {
+        let eng = artifact("eng", engine);
+        let cli = artifact("cli", CONSUMER);
+        chosen_variants_by(config, &|ty, _| {
+            Ok(match ty {
+                "eng" => Some(eng.clone()),
+                "cli" => Some(cli.clone()),
+                _ => None,
+            })
+        })
+    }
+
+    /// One engine instance `e` whose `prog` output requires `requires`.
+    fn graph(requires: serde_json::Value, wiring: serde_json::Value) -> serde_json::Value {
+        json!({
+            "modules": [
+                {"name": "e", "type": "eng", "prog": {"hex": "00", "requires": requires}},
+                {"name": "c", "type": "cli"},
+            ],
+            "wiring": wiring,
+        })
+    }
+
+    fn variant_of(chosen: &[ChosenVariant], instance: &str) -> Option<String> {
+        chosen
+            .iter()
+            .find(|c| c.instance == instance)
+            .unwrap_or_else(|| panic!("no choice for {instance}: {chosen:?}"))
+            .variant
+            .clone()
+    }
+
+    #[test]
+    fn an_output_takes_the_smallest_variant_that_covers_it() {
+        let out = json!([{"from": "e.result", "to": "sink.in"}]);
+        let chosen = chosen_for(&graph(json!(["eng.regex"]), out.clone()), ENGINE).unwrap();
+        assert_eq!(variant_of(&chosen, "e"), Some("regex".into()));
+        let chosen = chosen_for(&graph(json!(["eng.regex", "eng.big_int"]), out), ENGINE).unwrap();
+        assert_eq!(
+            variant_of(&chosen, "e"),
+            None,
+            "only the default build covers both, and it is named by naming none"
+        );
+    }
+
+    #[test]
+    fn a_wired_port_and_a_peer_s_claim_count_as_requirements() {
+        let debug = json!([{"from": "e.debug", "to": "sink.in"}]);
+        let chosen = chosen_for(&graph(json!(["eng.regex"]), debug), ENGINE).unwrap();
+        assert_eq!(variant_of(&chosen, "e"), None, "only `full` keeps `debug`");
+        let claimed = json!([{"from": "e.result", "to": "c.feed"}]);
+        let chosen = chosen_for(&graph(json!(["eng.regex"]), claimed), ENGINE).unwrap();
+        assert_eq!(
+            variant_of(&chosen, "e"),
+            None,
+            "`c.feed` claims `eng.big_int`, which with `eng.regex` only `full` has"
+        );
+    }
+
+    #[test]
+    fn a_capability_no_build_provides_fails_naming_it_and_the_output() {
+        let e = chosen_for(&graph(json!(["eng.jit"]), json!([])), ENGINE)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("`eng.jit`, which output e.prog requires, is provided by no build"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn two_minimal_variants_are_refused_naming_both() {
+        let twin = format!(
+            "{ENGINE}\n[[variant]]\nname = \"regex_b\"\nfeatures = [\"regex_b\"]\n\
+             omit_capabilities = [\"eng.big_int\"]\nomit_ports = [\"debug\"]\n"
+        );
+        let e = chosen_for(&graph(json!(["eng.regex"]), json!([])), &twin)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("variant 'regex' and variant 'regex_b'") && e.contains("`variant:`"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_named_variant_is_checked_not_chosen() {
+        let mut g = graph(json!(["eng.regex"]), json!([]));
+        g["modules"][0]["variant"] = json!("lean");
+        let e = chosen_for(&g, ENGINE).unwrap_err().to_string();
+        assert!(
+            e.contains("variant 'lean' of module type 'eng' does not provide `eng.regex`"),
+            "{e}"
+        );
+        g["modules"][0]["variant"] = json!("full");
+        assert!(chosen_for(&g, ENGINE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_type_without_requirements_keeps_its_default() {
+        let g = json!({"modules": [{"name": "e", "type": "eng", "prog": {"hex": "00"}}]});
+        assert!(chosen_for(&g, ENGINE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn requires_must_list_capability_names() {
+        for bad in [json!("eng.regex"), json!([""]), json!([1])] {
+            let e = chosen_for(&graph(bad, json!([])), ENGINE)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("module 'e': param 'prog'") && e.contains("non-empty string"),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_type_with_no_variants_is_its_one_build() {
+        let single = "version = \"0.1.0\"\ncapabilities = [\"eng.regex\"]\n";
+        let chosen = chosen_for(&graph(json!(["eng.regex"]), json!([])), single).unwrap();
+        assert_eq!(variant_of(&chosen, "e"), None);
+        let e = chosen_for(&graph(json!(["eng.big_int"]), json!([])), single)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`eng.big_int`"), "{e}");
+    }
+
+    #[test]
+    fn the_choice_is_written_into_the_instance_s_own_scope() {
+        let mut g = json!({
+            "modules": [],
+            "workloads": [{"modules": [
+                {"name": "e", "type": "eng",
+                 "prog": [{"hex": "00", "requires": ["eng.big_int"]}]},
+            ]}],
+        });
+        let chosen = chosen_for(&g, ENGINE).unwrap();
+        assert_eq!(
+            chosen,
+            [ChosenVariant {
+                workload: Some(0),
+                instance: "e".into(),
+                variant: Some("big".into()),
+            }]
+        );
+        apply_chosen(&mut g, &chosen);
+        assert_eq!(g["workloads"][0]["modules"][0]["variant"], "big");
     }
 }

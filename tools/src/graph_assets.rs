@@ -44,6 +44,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde_json::{json, Value};
 
 use crate::build_step::{self, absolute};
+use crate::data;
 use crate::error::{Error, Result};
 use crate::module_resolver::ModuleResolver;
 
@@ -62,15 +63,17 @@ pub enum Source {
     /// A file, absolute.
     File(PathBuf),
     /// Built at build time by the stack bound to `binding`, from `from`
-    /// (absolute; a file or a directory), given `params` beside `input`,
-    /// within `timeout_s` seconds of wall clock (`None`: the stack's own
-    /// bound, else [`DEFAULT_STEP_TIMEOUT_S`]). The bound is not part of
-    /// the step's cache key: it changes when the step may run, never what
-    /// it builds.
+    /// (absolute; a file or a directory, or `${asset:<name>}`, an earlier
+    /// asset's file), given `params` beside `input`, its bytes the stack's
+    /// export `output`, within `timeout_s` seconds of wall clock (`None`:
+    /// the stack's own bound, else [`DEFAULT_STEP_TIMEOUT_S`]). The bound is
+    /// not part of the step's cache key: it changes when the step may run,
+    /// never what it builds.
     Build {
         binding: String,
         from: PathBuf,
         params: BTreeMap<String, Value>,
+        output: String,
         timeout_s: Option<u32>,
     },
 }
@@ -95,6 +98,8 @@ pub struct Declared {
     pub assets: Vec<Asset>,
     /// Every list entry's name, an empty list's included.
     pub lists: BTreeSet<String>,
+    /// What each published output an entry names requires, by asset.
+    pub pinned_requires: BTreeMap<String, Vec<String>>,
 }
 
 /// Why a name finds no asset.
@@ -374,27 +379,7 @@ pub mod cache {
         Ok(())
     }
 
-    /// A step's key from its parts, each length-prefixed after a domain
-    /// tag: the composed image, the runtime, the source, then the keys of
-    /// the assets its params name, in the order they name them.
-    pub fn step_key(
-        image: &[u8; 32],
-        runtime: &[u8; 32],
-        source: &[u8; 32],
-        named: &[[u8; 32]],
-    ) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(b"fluxor.asset.step\0");
-        for part in [image, runtime, source] {
-            h.update(32u64.to_le_bytes());
-            h.update(part);
-        }
-        h.update((named.len() as u64).to_le_bytes());
-        for k in named {
-            h.update(k);
-        }
-        h.finalize().into()
-    }
+    pub use crate::build_step::step_key;
 
     /// The entry for `key` in `dir`.
     pub fn entry(dir: &Path, key: &[u8; 32]) -> PathBuf {
@@ -521,6 +506,25 @@ pub mod cache {
     }
 }
 
+/// A step's `from`: the file of the earlier asset it names
+/// (`${asset:<name>}`) through `file`, the pinned bytes of a published
+/// output it names (`@<project>/<name>:<version>`), else the path as
+/// written.
+fn step_from(
+    from: &Path,
+    file: &dyn Fn(&str) -> std::result::Result<String, String>,
+    project_root: &Path,
+) -> std::result::Result<PathBuf, String> {
+    let text = from.to_str().unwrap_or_default();
+    if let Some(name) = build_step::from_asset(text) {
+        return Ok(PathBuf::from(file(name)?));
+    }
+    match data::reference(text) {
+        Some(r) => Ok(data::pinned(project_root, &r?)?.file),
+        None => Ok(from.to_path_buf()),
+    }
+}
+
 /// A build step's params with each `${asset:<name>}` resolved through
 /// `file`.
 fn step_params(
@@ -544,6 +548,7 @@ fn file_value(
     let earlier = Declared {
         assets: declared.assets[..files.len()].to_vec(),
         lists: declared.lists.clone(),
+        pinned_requires: BTreeMap::new(),
     };
     match earlier.lookup(name) {
         Ok(at) if declared.is_list(name) => join_list(
@@ -582,9 +587,11 @@ pub fn asset_files(declared: &Declared, project_root: &Path) -> Result<Vec<PathB
                 let params = step_params(params, &earlier).map_err(|e| {
                     Error::Config(format!("asset '{}': `params:`: {e}", asset.name))
                 })?;
+                let from = step_from(from, &earlier, project_root)
+                    .map_err(|e| Error::Config(format!("asset '{}': `from:`: {e}", asset.name)))?;
                 output_path(
                     project_root,
-                    &inputs_key(binding, from, &params),
+                    &inputs_key(binding, &from, &params),
                     &asset.name,
                 )
             }
@@ -646,22 +653,43 @@ pub fn declared(config: &Value, graph: &Path) -> Result<Declared> {
         ))
     })?;
     let base = absolute(crate::stack::graph_dir(graph));
+    let project_root = crate::project::root_for_config(graph);
     let mut out = Declared::default();
     // Each entry's name, for the refusals that span entries.
     let mut names: Vec<(usize, String, bool)> = Vec::with_capacity(entries.len());
     for (i, entry) in entries.iter().enumerate() {
         let at =
             |why: String| Error::Config(format!("graph `{}`: assets[{i}]: {why}", graph.display()));
-        let (name, list, assets) = parse_entry(entry, &base).map_err(at)?;
+        let (name, list, assets) = parse_entry(entry, &base, &project_root).map_err(at)?;
         check_name(&name).map_err(at)?;
         if names.iter().any(|(_, n, _)| *n == name) {
             return Err(at(format!("asset '{name}' is declared twice")));
         }
         for asset in &assets {
             check_name(&asset.name).map_err(at)?;
-            let Source::Build { params, .. } = &asset.source else {
+            let Source::Build { params, from, .. } = &asset.source else {
                 continue;
             };
+            if let Some(named) = from.to_str().and_then(build_step::from_asset) {
+                if out.is_list(named) {
+                    return Err(at(format!(
+                        "`from:` names list '{named}'; a step builds from one asset's file"
+                    )));
+                }
+                match out.lookup(named) {
+                    Ok(_) => {}
+                    Err(Missing::Element(list)) => {
+                        return Err(at(format!("`from:`: {}", element_refusal(named, &list))))
+                    }
+                    Err(Missing::Undeclared) => {
+                        return Err(at(format!(
+                            "`from:` names `{PLACEHOLDER}{named}}}`, which is not an asset \
+                             declared before '{name}' — a step builds from assets declared \
+                             earlier in `assets:`, which build first"
+                        )))
+                    }
+                }
+            }
             for (key, value) in params {
                 if let Some(list) = list_in_text(value, &|n| out.is_list(n)) {
                     return Err(at(list_in_text_refusal(&format!("`params: {key}`"), &list)));
@@ -688,6 +716,22 @@ pub fn declared(config: &Value, graph: &Path) -> Result<Declared> {
         }
         if list {
             out.lists.insert(name.clone());
+        }
+        let pinned = entry
+            .get("build")
+            .is_none()
+            .then(|| {
+                entry
+                    .get("from")
+                    .and_then(Value::as_str)
+                    .and_then(data::reference)
+            })
+            .flatten();
+        if let Some(Ok(r)) = pinned {
+            let requires = data::pinned(&project_root, &r).map_err(at)?.requires;
+            if !requires.is_empty() {
+                out.pinned_requires.insert(name.clone(), requires);
+            }
         }
         names.push((i, name, list));
         out.assets.extend(assets);
@@ -717,10 +761,13 @@ fn basename(path: &str) -> String {
 }
 
 /// One `assets:` entry, its paths made absolute against `base`: its name,
-/// whether it is a list, and its assets (a list's elements, or the one).
+/// whether it is a list, and its assets (a list's elements, or the one). An
+/// entry with no `build:` whose `from:` names a published output is the
+/// output's pinned bytes, as `project_root` pins them.
 fn parse_entry(
     entry: &Value,
     base: &Path,
+    project_root: &Path,
 ) -> std::result::Result<(String, bool, Vec<Asset>), String> {
     let one = |asset: Asset| Ok((asset.name.clone(), false, vec![asset]));
     let m = match entry {
@@ -737,12 +784,12 @@ fn parse_entry(
     if let Some(k) = m.keys().find(|k| {
         !matches!(
             k.as_str(),
-            "name" | "path" | "build" | "from" | "params" | "timeout_s"
+            "name" | "path" | "build" | "from" | "params" | "output" | "timeout_s"
         )
     }) {
         return Err(format!(
             "unknown key `{k}` (an entry takes name, and path or build + from + params + \
-             timeout_s)"
+             output + timeout_s)"
         ));
     }
     let text = |key: &str| match m.get(key) {
@@ -753,15 +800,35 @@ fn parse_entry(
     let name = text("name")?;
     let path = text("path")?;
     if m.get("build").is_none() {
-        if let Some(key) = ["timeout_s", "params"].iter().find(|k| m.contains_key(**k)) {
+        if let Some(key) = ["timeout_s", "params", "output"]
+            .iter()
+            .find(|k| m.contains_key(**k))
+        {
             return Err(format!(
                 "`{key}:` belongs to a build step (`build: \"@<name>\"`)"
             ));
         }
+        let pinned = match m.get("from") {
+            Some(Value::String(from)) => data::reference(from),
+            _ => None,
+        };
+        if let Some(r) = pinned {
+            let r = r?;
+            if path.is_some() {
+                return Err("takes `path:` or a published output's `from:`, not both".into());
+            }
+            let file = data::pinned(project_root, &r)?.file;
+            return one(Asset {
+                name: name.map_or_else(|| r.name.clone(), str::to_string),
+                source: Source::File(file),
+                list: None,
+            });
+        }
         return match path {
             Some(_) if m.contains_key("from") => Err(
-                "`from:` belongs to a build step (`build: \"@<name>\"`); a path entry names its \
-                 file with `path:`"
+                "`from:` belongs to a build step (`build: \"@<name>\"`) or names a published \
+                 output (`@<project>/<name>:<version>`); a path entry names its file with \
+                 `path:`"
                     .into(),
             ),
             Some(path) => one(Asset {
@@ -769,7 +836,11 @@ fn parse_entry(
                 source: Source::File(absolute(&base.join(path))),
                 list: None,
             }),
-            None => Err("names no file: give `path:`, or `build: \"@<name>\"` with `from:`".into()),
+            None => Err(
+                "names no file: give `path:`, a published output's `from:`, or \
+                 `build: \"@<name>\"` with `from:`"
+                    .into(),
+            ),
         };
     }
     if path.is_some() {
@@ -788,8 +859,13 @@ fn parse_entry(
         name,
         source: Source::Build {
             binding: step.binding.clone(),
-            from: absolute(&base.join(from)),
+            from: if build_step::from_asset(from).is_some() || data::is_reference(from) {
+                PathBuf::from(from)
+            } else {
+                absolute(&base.join(from))
+            },
             params: step.params.clone(),
+            output: step.output.clone(),
             timeout_s: step.timeout_s,
         },
         list,
@@ -900,6 +976,17 @@ pub const ASSET_PARAMS_KEY: &str = "asset_params";
 /// "list"`). Never written by hand and never a wire param.
 pub const ASSET_LIST_PARAMS_KEY: &str = "asset_list_params";
 
+/// The module-entry key the resolver records, beside [`ASSET_PARAMS_KEY`],
+/// the assets each of those params named, as written (an asset, or a list),
+/// by param. Never written by hand and never a wire param.
+pub const ASSET_NAMES_KEY: &str = "asset_names";
+
+/// The module-entry key a build records, from [`ASSET_NAMES_KEY`] once the
+/// assets have built, the capabilities the bytes of each param's assets
+/// require, by param: what the module's variant is chosen against. Never
+/// written by hand and never a wire param.
+pub const ASSET_REQUIRES_KEY: &str = crate::module_resolver::ASSET_REQUIRES_KEY;
+
 /// The graph key the resolver records a process host's asset table under:
 /// each declared asset's name and the absolute path of its file, which the
 /// composer writes into the node image (`ASST`) for the host's `fs` to open
@@ -962,9 +1049,14 @@ pub fn refuse_written_asset_params(config: &Value, graph: &Path) -> Result<()> {
         )));
     }
     for entry in module_entries(config) {
-        if let Some(key) = [ASSET_PARAMS_KEY, ASSET_LIST_PARAMS_KEY]
-            .into_iter()
-            .find(|k| entry.get(k).is_some())
+        if let Some(key) = [
+            ASSET_PARAMS_KEY,
+            ASSET_LIST_PARAMS_KEY,
+            ASSET_NAMES_KEY,
+            ASSET_REQUIRES_KEY,
+        ]
+        .into_iter()
+        .find(|k| entry.get(k).is_some())
         {
             let name = entry.get("name").and_then(Value::as_str).unwrap_or("?");
             return Err(Error::Config(format!(
@@ -1327,6 +1419,8 @@ fn resolve_module(
     let mut appended: Vec<Value> = Vec::new();
     // The params whose value is a list asset.
     let mut lists: BTreeSet<String> = BTreeSet::new();
+    // The assets each param names, as written.
+    let mut names: serde_json::Map<String, Value> = serde_json::Map::new();
     for (param, wrapped) in &params {
         let value = if *wrapped {
             map.get_mut("params").and_then(|p| p.get_mut(param))
@@ -1336,6 +1430,11 @@ fn resolve_module(
         let Some(value) = value else {
             continue;
         };
+        let named = placeholders(value).map_err(|e| format!("{}: {e}", at(param)))?;
+        names.insert(
+            param.clone(),
+            Value::Array(named.into_iter().map(Value::String).collect()),
+        );
         if let Some(list) = list_in_text(value, is_list) {
             return Err(list_in_text_refusal(&at(param), &list));
         }
@@ -1436,6 +1535,7 @@ fn resolve_module(
             Value::Array(lists.into_iter().map(Value::String).collect()),
         );
     }
+    map.insert(ASSET_NAMES_KEY.to_string(), Value::Object(names));
     Ok(())
 }
 
@@ -1492,25 +1592,61 @@ pub fn anchor(config: &mut Value, base: &Path) {
 // Build steps
 // ============================================================================
 
-/// The graph that builds one asset, for the build host (`host`, the process
-/// host the tools run on): the stack bound to `binding`,
-/// given `input`, writing its `output` to stdout and, where the stack
-/// exports them, its `diagnostics` to stderr and its `exit` code to the
-/// process's.
+/// The file ports of `cli_out` a step's outputs go to: `(export, port,
+/// file)` for each of the stack's byte exports other than `diagnostics` and
+/// `exit` (`requires` included), in name order, the file named under the
+/// step's `files_dir`. A stack with more than `cli_out` has file ports is
+/// refused.
+pub fn step_files(
+    exports: &BTreeSet<String>,
+) -> std::result::Result<Vec<(String, String, String)>, String> {
+    let outs: Vec<&String> = exports
+        .iter()
+        .filter(|e| *e == "requires" || !build_step::RESERVED_EXPORTS.contains(&e.as_str()))
+        .collect();
+    const FILES: usize = 8;
+    if outs.len() > FILES {
+        return Err(format!(
+            "the stack exports {} outputs ({}); a build step gives at most {FILES}",
+            outs.len(),
+            outs.iter()
+                .map(|o| o.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(outs
+        .into_iter()
+        .enumerate()
+        .map(|(k, e)| (e.clone(), format!("file{k}_in"), format!("file{k}")))
+        .collect())
+}
+
+/// The graph a build step runs: the bound stack included as `build`, its
+/// `input` the step's `from` and its params beside it, on the build host's
+/// `cli` platform. Each output (and `requires`) goes to a file of `cli_out`
+/// under `files_dir` ([`step_files`]); `diagnostics` to standard error and
+/// `exit` to the run's status.
 pub fn build_step_graph(
     host: &str,
     binding: &str,
     input: &Path,
     params: &BTreeMap<String, Value>,
+    files: &[(String, String, String)],
     exports: &BTreeSet<String>,
+    files_dir: &Path,
 ) -> Value {
     let mut p = serde_json::Map::new();
     p.insert("input".into(), Value::String(input.display().to_string()));
     for (k, v) in params {
         p.insert(k.clone(), v.clone());
     }
-    let mut wiring =
-        vec![json!({ "from": format!("{STEP_ALIAS}.output"), "to": "cli_out.bytes_in" })];
+    let mut wiring: Vec<Value> = files
+        .iter()
+        .map(|(export, port, _)| {
+            json!({ "from": format!("{STEP_ALIAS}.{export}"), "to": format!("cli_out.{port}") })
+        })
+        .collect();
     if exports.contains("diagnostics") {
         wiring.push(json!({ "from": format!("{STEP_ALIAS}.diagnostics"), "to": "cli_out.err_in" }));
     }
@@ -1519,7 +1655,7 @@ pub fn build_step_graph(
     }
     json!({
         "target": host,
-        "platform": { "cli": {} },
+        "platform": { "cli": { "files_dir": files_dir.display().to_string() } },
         "include": [{
             "stack": format!("@{binding}"),
             "as": STEP_ALIAS,
@@ -1592,9 +1728,14 @@ fn check_assets(config: &Value, graph: &Path) -> Result<()> {
                     path.display()
                 ))
             })?,
-            Source::Build { binding, from, .. } => {
-                check_bound(binding, &project_root, &mut Vec::new())
-                    .and_then(|_| check_from(from))
+            Source::Build {
+                binding,
+                from,
+                output,
+                ..
+            } => {
+                check_bound(binding, output, &project_root, &mut Vec::new())
+                    .and_then(|_| check_from(from, &project_root))
                     .map_err(|e| {
                         Error::Config(format!("{}: {e}", step_label(graph, &asset.name, binding)))
                     })?;
@@ -1613,9 +1754,15 @@ fn openable(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Refuse a step whose `from` is not there.
-fn check_from(from: &Path) -> std::result::Result<(), String> {
-    if from.exists() {
+/// Refuse a step whose `from` is not there. One that builds from an
+/// earlier asset's output is there once that asset has built; one that
+/// builds from a published output, once the project pins it.
+fn check_from(from: &Path, project_root: &Path) -> std::result::Result<(), String> {
+    let text = from.to_str().unwrap_or_default();
+    if let Some(r) = data::reference(text) {
+        return data::pinned(project_root, &r?).map(drop);
+    }
+    if from.exists() || build_step::from_asset(text).is_some() {
         Ok(())
     } else {
         Err(format!("`from:` {} does not exist", from.display()))
@@ -1623,11 +1770,13 @@ fn check_from(from: &Path) -> std::result::Result<(), String> {
 }
 
 /// The stack a build step's `binding` names, held to a build step's
-/// interface; and, since a stack's own params may take build steps, each of
-/// those held to the same rules. `through` is the bindings that lead to this
-/// one: a step that builds through itself would never end.
+/// interface (it gives `output`, and no more outputs than a step carries);
+/// and, since a stack's own params may take build steps, each of those held
+/// to the same rules. `through` is the bindings that lead to this one: a
+/// step that builds through itself would never end.
 fn check_bound(
     binding: &str,
+    output: &str,
     project_root: &Path,
     through: &mut Vec<String>,
 ) -> std::result::Result<(), String> {
@@ -1644,7 +1793,8 @@ fn check_bound(
             params: &BTreeMap::new(),
         },
     )?;
-    check_output(&stack)?;
+    check_output(&stack, output)?;
+    step_files(&stack.exports.keys().cloned().collect())?;
     let Some(modules) = stack.with_inline_steps() else {
         return Ok(());
     };
@@ -1653,9 +1803,9 @@ fn check_bound(
         let at = |e: String| format!("stack '{}': {}: {e}", stack.name, site.label(&modules));
         let (spec, from) = build_step::parse_marked(site.step(&modules)).map_err(at)?;
         if let Some(from) = from {
-            check_from(&from).map_err(at)?;
+            check_from(&from, project_root).map_err(at)?;
         }
-        check_bound(&spec.binding, project_root, through).map_err(at)?;
+        check_bound(&spec.binding, &spec.output, project_root, through).map_err(at)?;
         check_blob_anywhere(&site, &modules, project_root).map_err(at)?;
     }
     through.pop();
@@ -1685,22 +1835,23 @@ impl CacheUse {
 
 /// The steps a process has run, by what they build from ([`Ran::key`]). One
 /// command reads a graph several times over, and several params may take one
-/// step's bytes: identical steps run once, in every cache mode.
+/// step's outputs: identical steps run once, in every cache mode.
 #[derive(Default)]
 struct Ran(Mutex<BTreeMap<[u8; 32], Built>>);
 
 impl Ran {
     /// What makes two steps of one process the same: the project that binds
     /// them, the binding, `from` and its content, the params, and the keys
-    /// of the assets they name.
+    /// of the assets they name. Which output a step's value is does not
+    /// enter: one run gives all of them.
     fn key(project_root: &Path, step: &BuildStep<'_>, source: &[u8; 32]) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
-        h.update(inputs_key(step.binding, step.from, step.params));
+        h.update(inputs_key(&step.binding, &step.from, &step.params));
         h.update(project_root.as_os_str().as_encoded_bytes());
         h.update([0]);
         h.update(source);
-        for k in step.named {
+        for k in &step.named {
             h.update(k);
         }
         h.finalize().into()
@@ -1717,116 +1868,482 @@ impl Ran {
     }
 }
 
-/// What a step built: its content key and its bytes.
+/// What a step built: its content key, its outputs and where they came
+/// from.
 #[derive(Clone)]
 struct Built {
     key: [u8; 32],
-    bytes: Arc<Vec<u8>>,
+    outputs: Arc<Outputs>,
+    origin: Arc<Origin>,
+}
+
+/// Where a step's outputs come from: the parts of its key, what its
+/// composed image holds, and the media type its stack declares for each
+/// export. One output's [`data::Provenance`] is drawn from it.
+#[derive(Debug)]
+struct Origin {
+    binding: String,
+    image: [u8; 32],
+    modules: Vec<[u8; 32]>,
+    config: Option<[u8; 32]>,
+    runtime: [u8; 32],
+    source: [u8; 32],
+    inputs: Vec<[u8; 32]>,
+    key: [u8; 32],
+    media_types: BTreeMap<String, String>,
+}
+
+impl Origin {
+    /// The composed image's modules and config, by digest, where the image
+    /// is a node image.
+    fn image_parts(image: &[u8]) -> (Vec<[u8; 32]>, Option<[u8; 32]>) {
+        use crate::oci_store::{explode_image, MT_FLUXOR_CONFIG_BIN, MT_FLUXOR_MODULE};
+        use sha2::{Digest, Sha256};
+        let Ok(layers) = explode_image(image) else {
+            return (Vec::new(), None);
+        };
+        let digest = |b: &[u8]| -> [u8; 32] { Sha256::digest(b).into() };
+        let modules = layers
+            .iter()
+            .filter(|l| l.media_type == MT_FLUXOR_MODULE)
+            .map(|l| digest(l.bytes))
+            .collect();
+        let config = layers
+            .iter()
+            .find(|l| l.media_type == MT_FLUXOR_CONFIG_BIN)
+            .map(|l| digest(l.bytes));
+        (modules, config)
+    }
+
+    /// The provenance of the bytes the step gave on `output`.
+    fn provenance(&self, output: &str, bytes: &[u8]) -> crate::data::Provenance {
+        use crate::data::hex;
+        use sha2::{Digest, Sha256};
+        crate::data::Provenance {
+            stack: self.binding.clone(),
+            output: output.to_string(),
+            image: hex(&self.image),
+            modules: self.modules.iter().map(|d| hex(d)).collect(),
+            config: self.config.as_ref().map(|d| hex(d)),
+            runtime: hex(&self.runtime),
+            source: hex(&self.source),
+            inputs: self.inputs.iter().map(|d| hex(d)).collect(),
+            key: hex(&self.key),
+            digest: hex(&Sha256::digest(bytes)),
+        }
+    }
+}
+
+/// A step's outputs: each one's bytes by the export of its stack that gave
+/// it, and the capabilities each requires of the engine that runs it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Outputs {
+    pub bytes: BTreeMap<String, Vec<u8>>,
+    pub requires: BTreeMap<String, Vec<String>>,
+}
+
+/// What separates the output from the capability in a line of `requires`.
+pub const REQUIRES_SEPARATOR: char = '\u{1f}';
+
+impl Outputs {
+    /// The outputs from the files a step wrote, by export. `requires`, when
+    /// the stack exports it, is one requirement a line: the output's name,
+    /// [`REQUIRES_SEPARATOR`], then one capability. A capability is any text
+    /// without white space or the separator; an engine names its own.
+    pub fn read(mut files: BTreeMap<String, Vec<u8>>) -> std::result::Result<Outputs, String> {
+        let raw = files.remove("requires").unwrap_or_default();
+        let text = String::from_utf8(raw)
+            .map_err(|_| "what it wrote to `requires` is not text".to_string())?;
+        let mut requires: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for line in text.lines().filter(|l| !l.is_empty()) {
+            let (output, capability) = line.split_once(REQUIRES_SEPARATOR).ok_or_else(|| {
+                format!("`requires` line {line:?} is not an output's name, 0x1F, then a capability")
+            })?;
+            if !files.contains_key(output) {
+                return Err(format!(
+                    "`requires` names output '{output}', which the step does not give"
+                ));
+            }
+            if capability.is_empty()
+                || capability.contains(|c: char| c == REQUIRES_SEPARATOR || c.is_whitespace())
+            {
+                return Err(format!(
+                    "`requires` line {line:?}: a capability is one word with no 0x1F"
+                ));
+            }
+            let caps = requires.entry(output.to_string()).or_default();
+            if !caps.iter().any(|c| c == capability) {
+                caps.push(capability.to_string());
+            }
+        }
+        for caps in requires.values_mut() {
+            caps.sort();
+        }
+        Ok(Outputs {
+            bytes: files,
+            requires,
+        })
+    }
+
+    /// Output `name`'s bytes, refused naming the outputs there are.
+    fn output(&self, name: &str) -> std::result::Result<&[u8], String> {
+        self.bytes.get(name).map(Vec::as_slice).ok_or_else(|| {
+            format!(
+                "the step gives no output '{name}'; it gives {}",
+                self.bytes.keys().cloned().collect::<Vec<_>>().join(", ")
+            )
+        })
+    }
+
+    /// One line of a report: each output and its size.
+    fn summary(&self) -> String {
+        self.bytes
+            .iter()
+            .map(|(n, b)| format!("{n} {} bytes", b.len()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// A step's outputs as one cache entry: a framing mark, then per file its
+/// name and its bytes, each length-prefixed.
+mod bundle {
+    use std::collections::BTreeMap;
+
+    const MARK: &[u8; 4] = b"FXSO";
+
+    pub fn encode(files: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+        let mut out = MARK.to_vec();
+        for (name, bytes) in files {
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        out
+    }
+
+    /// `None` for bytes no [`encode`] wrote.
+    pub fn decode(b: &[u8]) -> Option<BTreeMap<String, Vec<u8>>> {
+        let mut rest = b.strip_prefix(MARK.as_slice())?;
+        let mut files = BTreeMap::new();
+        while !rest.is_empty() {
+            let (n, r) = rest.split_at_checked(4)?;
+            let n = u32::from_le_bytes(n.try_into().ok()?) as usize;
+            let (name, r) = r.split_at_checked(n)?;
+            let (len, r) = r.split_at_checked(8)?;
+            let len = usize::try_from(u64::from_le_bytes(len.try_into().ok()?)).ok()?;
+            let (bytes, r) = r.split_at_checked(len)?;
+            files.insert(String::from_utf8(name.to_vec()).ok()?, bytes.to_vec());
+            rest = r;
+        }
+        Some(files)
+    }
 }
 
 /// A build step composed: the image that runs it, the runtime that runs
-/// the image, the bound stack's name, and the wall-clock bound it runs
-/// under.
+/// the image, the bound stack's name, the wall-clock bound it runs under,
+/// the file each of its outputs lands in, by export, and the media type the
+/// stack declares for each export that has one.
 struct Composed {
     image: PathBuf,
     runtime: PathBuf,
     stack: String,
     timeout: std::time::Duration,
+    outputs: Vec<(String, PathBuf)>,
+    media_types: BTreeMap<String, String>,
 }
 
 /// How a build composes one step's image: `(step, label, graph, project
 /// root, verbose)`. A build composes through [`compose_step`].
 type Compose = dyn Fn(&BuildStep<'_>, &str, &Path, &Path, bool) -> Result<Composed> + Sync;
 
+use fluxor_tools::params::BUILD_PLACEHOLDER;
+
+/// What a step's params may name of the build that runs it:
+/// `${build:target}`, the target the graph builds for, and
+/// `${build:runtime}`, that target's runtime. A stack forwards them to a
+/// toolchain that checks or lowers for the target, and its own param may
+/// default to them: the step fills such a default in here, so the
+/// step's value, and with it its key, is this build's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BuildContext {
+    target: String,
+    runtime: String,
+}
+
+impl BuildContext {
+    fn of(config: &Value, graph: &Path) -> Result<BuildContext> {
+        let root = crate::project::root_for_config(graph);
+        let target =
+            crate::project::graph_target(config.get("target").and_then(Value::as_str), &root)?;
+        let runtime = crate::target::load_target(&target, &root)?
+            .runtime()
+            .to_string();
+        Ok(BuildContext { target, runtime })
+    }
+
+    fn render_text(&self, s: &str) -> std::result::Result<String, String> {
+        fluxor_tools::params::render_build(s, |name| match name {
+            "target" => self.target.clone(),
+            _ => self.runtime.clone(),
+        })
+    }
+}
+
+/// The build context `config` (read from `graph`) gives its steps, read
+/// once, and only when a step names it.
+struct Context<'a> {
+    config: &'a Value,
+    graph: &'a Path,
+    read: Option<BuildContext>,
+}
+
+impl<'a> Context<'a> {
+    fn new(config: &'a Value, graph: &'a Path) -> Self {
+        Context {
+            config,
+            graph,
+            read: None,
+        }
+    }
+
+    fn build(&mut self) -> Result<&BuildContext> {
+        if self.read.is_none() {
+            self.read = Some(BuildContext::of(self.config, self.graph)?);
+        }
+        Ok(self.read.get_or_insert_with(BuildContext::default))
+    }
+
+    /// `params` for a step through `binding`, with each param the step
+    /// leaves out whose default names the build added, and each
+    /// `${build:<name>}` rendered.
+    fn render(
+        &mut self,
+        binding: &str,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<BTreeMap<String, Value>> {
+        let mut params = params.clone();
+        let root = crate::project::root_for_config(self.graph);
+        // A binding that does not load adds nothing here: composing the
+        // step loads it again, and that refusal names it.
+        let declared = crate::stack::load_bound(
+            binding,
+            &crate::stack::IncludeContext {
+                graph_dir: self.graph.parent().unwrap_or(Path::new(".")),
+                project_root: &root,
+                store_root: None,
+                params: &BTreeMap::new(),
+            },
+        )
+        .map(|stack| stack.params)
+        .unwrap_or_default();
+        for (name, spec) in &declared {
+            if let Some(fluxor_tools::params::ParamValue::String(d)) = spec
+                .default
+                .as_ref()
+                .filter(|d| fluxor_tools::params::names_build(d))
+            {
+                params
+                    .entry(name.clone())
+                    .or_insert_with(|| Value::String(d.clone()));
+            }
+        }
+        let mut out = BTreeMap::new();
+        for (k, v) in params {
+            let v = match v {
+                Value::String(s) if s.contains(BUILD_PLACEHOLDER) => Value::String(
+                    self.build()?
+                        .render_text(&s)
+                        .map_err(|e| Error::Config(format!("`params: {k}`: {e}")))?,
+                ),
+                v => v,
+            };
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+}
+
+/// What a graph's assets are: their declarations, each one's file, each
+/// built one's content key, which a step that names it takes into its own,
+/// and the capabilities each built one's bytes require.
+struct AssetsBuilt {
+    declared: Declared,
+    files: Vec<PathBuf>,
+    keys: BTreeMap<String, [u8; 32]>,
+    requires: BTreeMap<String, Vec<String>>,
+    /// Each built one's origin and the export of its step it is.
+    origins: BTreeMap<String, (Arc<Origin>, String)>,
+}
+
+impl AssetsBuilt {
+    /// The assets of `config` as declared, none built: what a check, or a
+    /// command whose steps name no asset, resolves against.
+    fn unbuilt(config: &Value, graph: &Path) -> Result<AssetsBuilt> {
+        let declared = declared(config, graph)?;
+        let files = asset_files(&declared, &crate::project::root_for_config(graph))?;
+        Ok(AssetsBuilt {
+            requires: declared.pinned_requires.clone(),
+            declared,
+            files,
+            keys: BTreeMap::new(),
+            origins: BTreeMap::new(),
+        })
+    }
+
+    /// The file `${asset:<name>}` names.
+    fn file(&self, name: &str) -> std::result::Result<String, String> {
+        file_value(&self.declared, &self.files, name)
+    }
+
+    /// The content keys of the assets `values` name, in the order they name
+    /// them: a built one's key, a declared file's content.
+    fn named<'v>(
+        &self,
+        values: impl IntoIterator<Item = &'v Value>,
+    ) -> std::result::Result<Vec<[u8; 32]>, String> {
+        let mut named = Vec::new();
+        for v in values {
+            for name in placeholders(v)? {
+                let at = self.declared.lookup(&name).map_err(|m| match m {
+                    Missing::Element(list) => element_refusal(&name, &list),
+                    Missing::Undeclared => {
+                        format!("`{PLACEHOLDER}{name}}}` names no asset the graph declares")
+                    }
+                })?;
+                for i in at {
+                    let member = &self.declared.assets[i];
+                    named.push(match self.keys.get(&member.name) {
+                        Some(k) => *k,
+                        None => cache::source_digest(&self.files[i])?,
+                    });
+                }
+            }
+        }
+        Ok(named)
+    }
+}
+
 /// Build every asset `config` (the graph read from `graph`) declares with
-/// `build:`, writing each to [`output_path`]. A failed step fails the build,
-/// naming the asset, the binding and the stack, with the step's
-/// diagnostics.
+/// `build:`, writing each to [`output_path`]. Assets build in waves: each
+/// wave every asset whose named assets have built, its steps run side by
+/// side. A failed step fails the build, naming the asset, the binding and
+/// the stack, with the step's diagnostics.
 fn build_steps(
     config: &Value,
     graph: &Path,
     verbose: bool,
     cache: &CacheUse,
     compose: &Compose,
-) -> Result<()> {
-    let listed = declared(config, graph)?;
-    let assets = &listed.assets;
-    if !assets
-        .iter()
-        .any(|a| matches!(a.source, Source::Build { .. }))
-    {
-        return Ok(());
-    }
+) -> Result<AssetsBuilt> {
+    let mut built = AssetsBuilt::unbuilt(config, graph)?;
+    let n = built.declared.assets.len();
     let project_root = crate::project::root_for_config(graph);
-    let files = asset_files(&listed, &project_root)?;
-    // Each built asset's content key, for the steps whose params name it.
-    let mut keys: BTreeMap<String, [u8; 32]> = BTreeMap::new();
-    for (index, asset) in assets.iter().enumerate() {
-        let Source::Build {
-            binding,
-            from,
-            params,
-            timeout_s,
-        } = &asset.source
-        else {
+    let mut context = Context::new(config, graph);
+    // Each asset's step's inputs: the assets its `from` and params name.
+    let mut deps: Vec<Vec<usize>> = Vec::with_capacity(n);
+    let mut done = vec![false; n];
+    for (i, asset) in built.declared.assets.iter().enumerate() {
+        let Source::Build { from, params, .. } = &asset.source else {
+            deps.push(Vec::new());
+            done[i] = true;
             continue;
         };
-        // The assets this step names, in the order its params name them: a
-        // built one by its key, a declared file by its content.
-        let label = || step_label(graph, &asset.name, binding);
-        let mut named: Vec<[u8; 32]> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
         for v in params.values() {
-            for name in placeholders(v).map_err(Error::Config)? {
-                let members = listed
-                    .lookup(&name)
-                    .ok()
-                    .filter(|at| at.iter().all(|&i| i < index))
-                    .ok_or_else(|| {
-                        Error::Config(format!(
-                            "{}: names asset '{name}', which is not declared before it",
-                            label()
-                        ))
-                    })?;
-                for i in members {
-                    let member = &assets[i];
-                    let key = match keys.get(&member.name) {
-                        Some(k) => *k,
-                        None => cache::source_digest(&files[i])
-                            .map_err(|e| Error::Config(format!("{}: {e}", label())))?,
-                    };
-                    named.push(key);
-                }
-            }
+            names.extend(placeholders(v).map_err(Error::Config)?);
         }
-        // `declared` held every placeholder to an asset declared earlier,
-        // which has built by now; it resolves to that asset's file, a list
-        // to its elements' files joined.
-        let file = |name: &str| file_value(&listed, &files[..index], name);
-        let params =
-            step_params(params, &file).map_err(|e| Error::Config(format!("{}: {e}", label())))?;
-        let key = inputs_key(binding, from, &params);
-        let built = run_one_step(
-            &BuildStep {
-                kind: "asset",
-                name: &asset.name,
-                label: &label(),
+        if let Some(name) = from.to_str().and_then(build_step::from_asset) {
+            names.push(name.to_string());
+        }
+        let mut on: Vec<usize> = Vec::new();
+        for name in names {
+            on.extend(built.declared.lookup(&name).unwrap_or_default());
+        }
+        deps.push(on);
+    }
+    loop {
+        let wave: Vec<usize> = (0..n)
+            .filter(|&i| !done[i] && deps[i].iter().all(|&d| done[d]))
+            .collect();
+        if wave.is_empty() {
+            break;
+        }
+        let mut steps = Vec::with_capacity(wave.len());
+        for &i in &wave {
+            let asset = &built.declared.assets[i];
+            let Source::Build {
                 binding,
                 from,
-                params: &params,
-                output: Some(&output_path(&project_root, &key, &asset.name)),
-                work_dir: &work_dir(&project_root, &key, &asset.name),
-                named: &named,
+                params,
+                output,
+                timeout_s,
+            } = &asset.source
+            else {
+                continue;
+            };
+            let label = step_label(graph, &asset.name, binding);
+            let at = |e: String| Error::Config(format!("{label}: {e}"));
+            let named = built.named(params.values()).map_err(at)?;
+            let file = |name: &str| built.file(name);
+            let params = step_params(params, &file).map_err(at)?;
+            let params = context.render(binding, &params).map_err(|e| at(bare(e)))?;
+            let from = step_from(from, &file, &project_root).map_err(at)?;
+            let key = inputs_key(binding, &from, &params);
+            steps.push(BuildStep {
+                kind: "asset",
+                name: asset.name.clone(),
+                label: label.clone(),
+                binding: binding.clone(),
+                from,
+                params,
+                output: output.clone(),
+                target: Some(output_path(&project_root, &key, &asset.name)),
+                work_dir: work_dir(&project_root, &key, &asset.name),
+                named,
                 cache,
                 timeout_s: *timeout_s,
-            },
-            graph,
-            &project_root,
-            verbose,
-            compose,
-        )?;
-        keys.insert(asset.name.clone(), built.key);
+            });
+        }
+        let results = match run_steps(&steps, graph, &project_root, verbose, compose) {
+            Ok(r) => r,
+            Err(e) => {
+                // A stale asset from an earlier build must not stand in for
+                // one this build could not make.
+                for step in &steps {
+                    if let Some(t) = &step.target {
+                        let _ = std::fs::remove_file(t);
+                    }
+                }
+                return Err(e);
+            }
+        };
+        for (step, b) in steps.iter().zip(&results) {
+            let bytes = b
+                .outputs
+                .output(&step.output)
+                .map_err(|e| Error::Config(format!("{}: {e}", step.label)))?;
+            if let Some(t) = &step.target {
+                if !std::fs::read(t).is_ok_and(|was| was == bytes) {
+                    crate::store_sync::write_file_atomic(t, bytes, false)
+                        .map_err(|e| Error::Config(format!("{}: {e}", step.label)))?;
+                }
+            }
+            built.keys.insert(step.name.clone(), b.key);
+            built.origins.insert(
+                step.name.clone(),
+                (Arc::clone(&b.origin), step.output.clone()),
+            );
+            if let Some(caps) = b.outputs.requires.get(&step.output) {
+                built.requires.insert(step.name.clone(), caps.clone());
+            }
+        }
+        for i in wave {
+            done[i] = true;
+        }
     }
-    Ok(())
+    Ok(built)
 }
 
 // ============================================================================
@@ -1861,32 +2378,191 @@ struct Inline {
     nominal: usize,
 }
 
+impl Inline {
+    /// Whether the step builds from an asset, or its params name one.
+    fn names_an_asset(&self) -> bool {
+        self.from
+            .to_str()
+            .and_then(build_step::from_asset)
+            .is_some()
+            || self
+                .spec
+                .params
+                .values()
+                .any(|v| v.as_str().is_some_and(|s| s.contains(PLACEHOLDER)))
+    }
+}
+
 /// Build all `config` (the graph read from `graph`, its modules resolved by
 /// `r`) builds: its `assets:` entries ([`build_steps`]) and its inline steps,
 /// each inline step replaced by its bytes ([`build_params`]). Every
 /// asset and step is checked before any step runs. What every command that
 /// encodes a graph calls, before platform stacks expand.
 pub fn build_graph(config: &mut Value, graph: &Path, r: &ModuleResolver, how: Steps) -> Result<()> {
+    give_pinned(config, graph)?;
     check_assets(config, graph)?;
     let steps = inline_steps(config, graph, r, how)?;
-    if let Steps::Run { verbose } = how {
-        build_steps(config, graph, verbose, &CacheUse::own()?, &compose_step)?;
+    let cache = CacheUse::own()?;
+    let assets = match how {
+        Steps::Run { verbose } => build_steps(config, graph, verbose, &cache, &compose_step)?,
+        Steps::StandIn => AssetsBuilt::unbuilt(config, graph)?,
+    };
+    record_asset_requires(config, &assets);
+    give_bytes(config, graph, steps, how, &cache, &compose_step, &assets)
+}
+
+/// Record on each module entry the capabilities its params' built assets
+/// require ([`ASSET_REQUIRES_KEY`]), from the assets each param named
+/// ([`ASSET_NAMES_KEY`]): a list's elements each count.
+fn record_asset_requires(config: &mut Value, assets: &AssetsBuilt) {
+    if assets.requires.is_empty() {
+        return;
     }
-    give_bytes(config, graph, steps, how, &CacheUse::own()?, &compose_step)
+    let mut scopes: Vec<String> = vec!["/modules".into()];
+    let workloads = config
+        .get(crate::stack::WORKLOADS_KEY)
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    scopes.extend((0..workloads).map(|i| format!("/{}/{i}/modules", crate::stack::WORKLOADS_KEY)));
+    for scope in scopes {
+        let Some(Value::Array(entries)) = config.pointer_mut(&scope) else {
+            continue;
+        };
+        for entry in entries.iter_mut().filter_map(Value::as_object_mut) {
+            let Some(Value::Object(names)) = entry.get(ASSET_NAMES_KEY) else {
+                continue;
+            };
+            let mut by_param = serde_json::Map::new();
+            for (param, named) in names {
+                let mut caps: BTreeSet<String> = BTreeSet::new();
+                for name in named
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    for i in assets.declared.lookup(name).unwrap_or_default() {
+                        let member = &assets.declared.assets[i].name;
+                        caps.extend(assets.requires.get(member).into_iter().flatten().cloned());
+                    }
+                }
+                if !caps.is_empty() {
+                    by_param.insert(
+                        param.clone(),
+                        Value::Array(caps.into_iter().map(Value::String).collect()),
+                    );
+                }
+            }
+            if !by_param.is_empty() {
+                entry.insert(ASSET_REQUIRES_KEY.into(), Value::Object(by_param));
+            }
+        }
+    }
 }
 
 /// Replace every inline step of `config` by what it builds, as
-/// `{hex: "…"}`, so that everything after reads a value written out. The
-/// graph's `assets:` are left alone: a command that compares graphs, or
-/// carries one in a package, opens none of their files.
+/// `{hex: "…"}` (with `requires:`, the capabilities the step says its
+/// output needs, when it says any), so that everything after reads a value
+/// written out. The graph's `assets:` build only when an inline step builds
+/// from one: a command that compares graphs, or carries one in a package,
+/// opens no other asset's file.
 pub fn build_params(
     config: &mut Value,
     graph: &Path,
     r: &ModuleResolver,
     how: Steps,
 ) -> Result<()> {
+    give_pinned(config, graph)?;
     let steps = inline_steps(config, graph, r, how)?;
-    give_bytes(config, graph, steps, how, &CacheUse::own()?, &compose_step)
+    let cache = CacheUse::own()?;
+    let assets = match how {
+        Steps::Run { verbose } if steps.iter().any(Inline::names_an_asset) => {
+            build_steps(config, graph, verbose, &cache, &compose_step)?
+        }
+        _ => AssetsBuilt::unbuilt(config, graph)?,
+    };
+    give_bytes(config, graph, steps, how, &cache, &compose_step, &assets)
+}
+
+/// Put in `config` the pinned bytes of each blob param whose whole value
+/// names a published output, `{ from: "@<project>/<name>:<version>" }`, as
+/// `{hex: "…"}` with the capabilities they require. No step runs for them.
+fn give_pinned(config: &mut Value, graph: &Path) -> Result<()> {
+    let project_root = crate::project::root_for_config(graph);
+    for (at, text) in data::blob_values(config) {
+        let refused = |e: String| {
+            Error::Config(format!(
+                "graph `{}`: {at}: `from: {text}`: {e}",
+                graph.display()
+            ))
+        };
+        let r = data::reference(&text)
+            .unwrap_or_else(|| Err(format!("`{text}` names no published output")))
+            .map_err(refused)?;
+        let pinned = data::pinned(&project_root, &r).map_err(refused)?;
+        let bytes = std::fs::read(&pinned.file)
+            .map_err(|e| refused(format!("{}: {e}", pinned.file.display())))?;
+        if bytes.len() > MAX_BLOB_BYTES {
+            return Err(refused(format!(
+                "the output is {} bytes, over the {MAX_BLOB_BYTES} a blob carries",
+                bytes.len()
+            )));
+        }
+        if let Some(v) = config.pointer_mut(&at) {
+            *v = blob_value(&bytes, pinned.requires);
+        }
+    }
+    Ok(())
+}
+
+/// A blob param's value, its bytes written out, with the capabilities they
+/// require when they require any.
+fn blob_value(bytes: &[u8], requires: Vec<String>) -> Value {
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    if requires.is_empty() {
+        json!({ "hex": hex })
+    } else {
+        json!({ "hex": hex, "requires": requires })
+    }
+}
+
+/// What a published output builds: its bytes, the capabilities they
+/// require, and the step's content key.
+pub struct BuiltOutput {
+    pub bytes: Vec<u8>,
+    pub requires: Vec<String>,
+    /// The media type the step's stack declares for the output, if any.
+    pub media_type: Option<String>,
+    pub provenance: crate::data::Provenance,
+}
+
+/// Run the step a published-output document (`path`) holds, as an
+/// `assets:` entry of a graph of its own, and return the output it names.
+pub fn build_output(doc: &data::Document, path: &Path, verbose: bool) -> Result<BuiltOutput> {
+    let mut entry = doc.step.clone();
+    entry.insert("name".into(), Value::String(doc.name.clone()));
+    let config = json!({ ASSETS_KEY: [Value::Object(entry)] });
+    check_assets(&config, path)?;
+    let cache = CacheUse::own()?;
+    let built = build_steps(&config, path, verbose, &cache, &compose_step)?;
+    let file = built
+        .files
+        .first()
+        .ok_or_else(|| Error::Config(format!("{}: the document builds nothing", path.display())))?;
+    let bytes = std::fs::read(file)
+        .map_err(|e| Error::Config(format!("{}: {}: {e}", path.display(), file.display())))?;
+    let (origin, output) = built.origins.get(&doc.name).ok_or_else(|| {
+        Error::Config(format!(
+            "{}: the document's step did not run",
+            path.display()
+        ))
+    })?;
+    Ok(BuiltOutput {
+        requires: built.requires.get(&doc.name).cloned().unwrap_or_default(),
+        media_type: origin.media_types.get(output).cloned(),
+        provenance: origin.provenance(output, &bytes),
+        bytes,
+    })
 }
 
 /// The inline steps of `config`, each held to its rules: its binding names a
@@ -1906,8 +2582,8 @@ fn inline_steps(
             let step = site.step(config).as_object().cloned().unwrap_or_default();
             let spec = build_step::parse_inline(&step).map_err(at)?;
             let from = PathBuf::from(&spec.from[0]);
-            check_from(&from).map_err(at)?;
-            check_bound(&spec.binding, &project_root, &mut Vec::new()).map_err(at)?;
+            check_from(&from, &project_root).map_err(at)?;
+            check_bound(&spec.binding, &spec.output, &project_root, &mut Vec::new()).map_err(at)?;
             let nominal = check_blob(&site, config, r, how).map_err(at)?;
             Ok(Inline {
                 site,
@@ -1935,8 +2611,8 @@ pub fn check_stack_steps(modules: &Value, stack: &Path) -> Result<()> {
         };
         let step = site.step(modules).as_object().cloned().unwrap_or_default();
         let spec = build_step::parse_inline(&step).map_err(at)?;
-        check_from(Path::new(&spec.from[0])).map_err(at)?;
-        check_bound(&spec.binding, &project_root, &mut Vec::new()).map_err(at)?;
+        check_from(Path::new(&spec.from[0]), &project_root).map_err(at)?;
+        check_bound(&spec.binding, &spec.output, &project_root, &mut Vec::new()).map_err(at)?;
         check_blob_anywhere(&site, modules, &project_root).map_err(at)?;
     }
     Ok(())
@@ -2057,7 +2733,9 @@ fn check_blob(
     Ok(CHECK_NOMINAL_BLOB.max(param.min).min(param.max) as usize)
 }
 
-/// Put in `config` the bytes of each of `steps`, or their stand-ins.
+/// Put in `config` the bytes of each of `steps`, or their stand-ins, the
+/// assets they name resolved against `assets`. The steps run side by side
+/// ([`run_steps`]).
 fn give_bytes(
     config: &mut Value,
     graph: &Path,
@@ -2065,44 +2743,77 @@ fn give_bytes(
     how: Steps,
     cache: &CacheUse,
     compose: &Compose,
+    assets: &AssetsBuilt,
 ) -> Result<()> {
     let project_root = crate::project::root_for_config(graph);
-    for step in steps {
-        let name = step.site.name();
-        let bytes = match how {
-            Steps::StandIn => {
+    let mut context = Context::new(config, graph);
+    let mut resolved = Vec::with_capacity(steps.len());
+    for step in &steps {
+        let at = |e: String| Error::Config(format!("{}: {e}", step.label));
+        let file = |name: &str| assets.file(name);
+        let params = step_params(&step.spec.params, &file).map_err(at)?;
+        let from = step_from(&step.from, &file, &project_root).map_err(at)?;
+        let named = match how {
+            Steps::StandIn => Vec::new(),
+            Steps::Run { .. } => assets.named(step.spec.params.values()).map_err(at)?,
+        };
+        resolved.push((params, from, named));
+    }
+    let values: Vec<(Vec<u8>, Vec<String>)> = match how {
+        Steps::StandIn => steps
+            .iter()
+            .map(|step| {
                 crate::report::err(format_args!(
-                    "  {name}: built by @{} from {}; checked at a nominal {} bytes",
+                    "  {}: built by @{} from {}; checked at a nominal {} bytes",
+                    step.site.name(),
                     step.spec.binding,
                     step.from.display(),
                     step.nominal
                 ));
-                Arc::new(vec![0; step.nominal])
+                (vec![0; step.nominal], Vec::new())
+            })
+            .collect(),
+        Steps::Run { verbose } => {
+            let mut runs = Vec::with_capacity(steps.len());
+            for (step, (params, from, named)) in steps.iter().zip(resolved) {
+                let params = context
+                    .render(&step.spec.binding, &params)
+                    .map_err(|e| Error::Config(format!("{}: {}", step.label, bare(e))))?;
+                let key = inputs_key(&step.spec.binding, &from, &params);
+                runs.push(BuildStep {
+                    kind: "param",
+                    name: step.site.name(),
+                    label: step.label.clone(),
+                    binding: step.spec.binding.clone(),
+                    from,
+                    params,
+                    output: step.spec.output.clone(),
+                    target: None,
+                    work_dir: work_dir(&project_root, &key, INLINE_DIR),
+                    named,
+                    cache,
+                    timeout_s: step.spec.timeout_s,
+                });
             }
-            Steps::Run { verbose } => {
-                let key = inputs_key(&step.spec.binding, &step.from, &step.spec.params);
-                run_one_step(
-                    &BuildStep {
-                        kind: "param",
-                        name: &name,
-                        label: &step.label,
-                        binding: &step.spec.binding,
-                        from: &step.from,
-                        params: &step.spec.params,
-                        output: None,
-                        work_dir: &work_dir(&project_root, &key, INLINE_DIR),
-                        named: &[],
-                        cache,
-                        timeout_s: step.spec.timeout_s,
-                    },
-                    graph,
-                    &project_root,
-                    verbose,
-                    compose,
-                )?
-                .bytes
+            let built = run_steps(&runs, graph, &project_root, verbose, compose)?;
+            let mut values = Vec::with_capacity(runs.len());
+            for (step, b) in runs.iter().zip(built) {
+                let bytes = b
+                    .outputs
+                    .output(&step.output)
+                    .map_err(|e| Error::Config(format!("{}: {e}", step.label)))?;
+                let requires = b
+                    .outputs
+                    .requires
+                    .get(&step.output)
+                    .cloned()
+                    .unwrap_or_default();
+                values.push((bytes.to_vec(), requires));
             }
-        };
+            values
+        }
+    };
+    for (step, (bytes, requires)) in steps.into_iter().zip(values) {
         if bytes.len() > MAX_BLOB_BYTES {
             return Err(Error::Config(format!(
                 "{}: the step wrote {} bytes, over the {MAX_BLOB_BYTES} a blob carries",
@@ -2110,8 +2821,7 @@ fn give_bytes(
                 bytes.len()
             )));
         }
-        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        step.site.set(config, json!({ "hex": hex }));
+        step.site.set(config, blob_value(&bytes, requires));
     }
     Ok(())
 }
@@ -2222,37 +2932,45 @@ fn step_label(graph: &Path, name: &str, binding: &str) -> String {
 struct BuildStep<'a> {
     /// What it builds, for a report: `asset` or `param`.
     kind: &'static str,
-    name: &'a str,
+    name: String,
     /// How a refusal names it: its graph, what it builds and its binding.
-    label: &'a str,
-    binding: &'a str,
-    from: &'a Path,
-    params: &'a BTreeMap<String, Value>,
-    /// Where its bytes land ([`output_path`]), when it builds a file.
-    output: Option<&'a Path>,
-    /// Where its build-step graph and image are written ([`work_dir`]).
-    work_dir: &'a Path,
+    label: String,
+    binding: String,
+    from: PathBuf,
+    params: BTreeMap<String, Value>,
+    /// The export of its stack its value is.
+    output: String,
+    /// Where its value lands ([`output_path`]), when it builds a file.
+    target: Option<PathBuf>,
+    /// Where its build-step graph, its image and its outputs are written
+    /// ([`work_dir`]).
+    work_dir: PathBuf,
     /// The content keys of the assets its params name, in order.
-    named: &'a [[u8; 32]],
+    named: Vec<[u8; 32]>,
     cache: &'a CacheUse,
     /// The step's own wall-clock bound, seconds.
     timeout_s: Option<u32>,
 }
 
-/// Refuse a stack that does not fit a build step.
-fn check_output(stack: &crate::stack::Stack) -> std::result::Result<(), String> {
-    if stack.exports.contains_key("output") {
+/// Refuse a stack that does not give the output a step takes.
+fn check_output(stack: &crate::stack::Stack, output: &str) -> std::result::Result<(), String> {
+    if stack.exports.contains_key(output) {
         return Ok(());
     }
     Err(format!(
-        "the stack exports no `output` — a build step exports `output` (OctetStream, the bytes \
-         it builds); it exports: {}",
+        "the stack exports no `{output}` — a build step's value is one of its stack's byte \
+         exports (`output` unless the step names another with `output:`); it exports: {}",
         stack.exports.keys().cloned().collect::<Vec<_>>().join(", ")
     ))
 }
 
+/// The directory, under a step's work directory, its outputs are written
+/// in: the runtime runs in the work directory, and its graph names this.
+const STEP_OUT_DIR: &str = "out";
+
 /// Compose a build step's image around the stack its binding names,
-/// against the runtime of the build host, under the step's work directory.
+/// against the runtime of the build host, under the step's work directory;
+/// its outputs are written under `<work dir>/out`.
 fn compose_step(
     step: &BuildStep<'_>,
     what: &str,
@@ -2260,18 +2978,9 @@ fn compose_step(
     project_root: &Path,
     verbose: bool,
 ) -> Result<Composed> {
-    let BuildStep {
-        kind,
-        name,
-        binding,
-        from,
-        params,
-        work_dir: dir,
-        timeout_s,
-        ..
-    } = *step;
+    let dir = &step.work_dir;
     let stack = crate::stack::load_bound(
-        binding,
+        &step.binding,
         &crate::stack::IncludeContext {
             graph_dir: dir,
             project_root,
@@ -2281,31 +2990,39 @@ fn compose_step(
     )
     .map_err(|e| Error::Config(format!("{what}: {e}")))?;
     let what = format!("{what}, stack '{}'", stack.name);
-    let timeout = step_timeout(timeout_s, stack.timeout_s);
-    check_output(&stack).map_err(|e| Error::Config(format!("{what}: {e}")))?;
+    let timeout = step_timeout(step.timeout_s, stack.timeout_s);
+    check_output(&stack, &step.output).map_err(|e| Error::Config(format!("{what}: {e}")))?;
     let exports: BTreeSet<String> = stack.exports.keys().cloned().collect();
+    let files = step_files(&exports).map_err(|e| Error::Config(format!("{what}: {e}")))?;
+    // Relative, so the composed image, and with it the step's key, names
+    // nothing of where this build keeps its work: the step runs in `dir`.
+    let files_dir = Path::new(STEP_OUT_DIR);
 
-    let step = build_step_graph(
+    let graph_value = build_step_graph(
         crate::target::build_host()?.name,
-        binding,
-        from,
-        params,
+        &step.binding,
+        &step.from,
+        &step.params,
+        &files,
         &exports,
+        files_dir,
     );
-    let yaml = serde_yaml::to_string(&step)
+    let yaml = serde_yaml::to_string(&graph_value)
         .map_err(|e| Error::Config(format!("{what}: serialise build-step graph: {e}")))?;
     let step_path = dir.join("build.yaml");
     std::fs::write(
         &step_path,
         format!(
-            "# Auto-generated by `fluxor build {}` for {kind} '{name}'.\n\
+            "# Auto-generated by `fluxor build {}` for {} '{}'.\n\
              # DO NOT EDIT — overwritten on every build.\n{yaml}",
-            graph.display()
+            graph.display(),
+            step.kind,
+            step.name
         ),
     )?;
     // The step's image runs here, so it pins this node's providers even
-    // inside a check. Its report is held: the asset's own line says what
-    // it built.
+    // inside a check. Its report is held: the step's own line says what it
+    // built.
     let built = crate::report::held(verbose, || {
         crate::config::compose_to_run(|| {
             crate::build_one_from(&step_path, Some(&dir.join("node.img")), None, verbose)
@@ -2327,123 +3044,183 @@ fn compose_step(
     Ok(Composed {
         image: built.output_path,
         runtime,
+        media_types: stack.media_types,
         stack: stack.name,
         timeout,
+        outputs: files
+            .into_iter()
+            .map(|(export, _, file)| (export, dir.join(STEP_OUT_DIR).join(file)))
+            .collect(),
     })
 }
 
-/// Run one build step, or take its bytes from this process's earlier run of
-/// the same step or from the cache, and write them to its output.
-fn run_one_step(
+/// A step ready to run, or already done: by this process, or in the cache.
+enum Prepared {
+    Done(Built),
+    Run(Box<Job>),
+}
+
+/// A composed step's run: everything [`execute`] needs, owned.
+struct Job {
+    what: String,
+    kind: &'static str,
+    name: String,
+    binding: String,
+    stack: String,
+    from: PathBuf,
+    key: [u8; 32],
+    /// The step's identity in this process ([`Ran::key`]).
+    same: [u8; 32],
+    /// `verify`: what the cache holds for the key, to compare.
+    cached: Option<Vec<u8>>,
+    image: PathBuf,
+    runtime: PathBuf,
+    /// Where the step runs: its outputs land under it ([`STEP_OUT_DIR`]).
+    work_dir: PathBuf,
+    depfile: PathBuf,
+    timeout: std::time::Duration,
+    outputs: Vec<(String, PathBuf)>,
+    cache_dir: Option<PathBuf>,
+    ran: Arc<Ran>,
+    origin: Arc<Origin>,
+}
+
+/// Compose `step` and take its key, or find it done: by this process, or
+/// in the cache.
+fn prepare(
     step: &BuildStep<'_>,
     graph: &Path,
     project_root: &Path,
     verbose: bool,
     compose: &Compose,
-) -> Result<Built> {
-    let BuildStep {
-        kind,
-        name,
-        label,
-        binding,
-        from,
-        output: target,
-        work_dir: dir,
-        named,
-        cache,
-        ..
-    } = *step;
-    let (cache_dir, mode) = (cache.dir.as_deref(), cache.mode);
-    let what = label.to_string();
-    let write = |what: &str, bytes: &[u8]| match target {
-        Some(t) => crate::store_sync::write_file_atomic(t, bytes, false)
-            .map_err(|e| Error::Config(format!("{what}: {e}"))),
-        None => Ok(()),
-    };
-    // A stale asset from an earlier build must not stand in for this one.
-    let discard = || {
-        if let Some(t) = target {
-            let _ = std::fs::remove_file(t);
-        }
-    };
-    let to = target.map_or_else(String::new, |t| format!(" → {}", t.display()));
-    if !from.exists() {
+) -> Result<Prepared> {
+    let what = step.label.clone();
+    if !step.from.exists() {
         return Err(Error::Config(format!(
             "{what}: `from:` {} does not exist",
-            from.display()
+            step.from.display()
         )));
     }
-    let source = cache::source_digest(from).map_err(|e| Error::Config(format!("{what}: {e}")))?;
+    let source =
+        cache::source_digest(&step.from).map_err(|e| Error::Config(format!("{what}: {e}")))?;
     let same = Ran::key(project_root, step, &source);
-    if let Some(built) = cache.ran.get(&same) {
-        if let Some(t) = target {
-            if !std::fs::read(t).is_ok_and(|b| b == *built.bytes) {
-                write(&what, &built.bytes)?;
-            }
-        }
-        return Ok(built);
+    if let Some(built) = step.cache.ran.get(&same) {
+        return Ok(Prepared::Done(built));
     }
-    std::fs::create_dir_all(dir)?;
+    std::fs::create_dir_all(&step.work_dir)?;
     let Composed {
-        image: image_path,
+        image,
         runtime,
         stack,
         timeout,
+        outputs,
+        media_types,
     } = compose(step, &what, graph, project_root, verbose)?;
     let what = format!("{what}, stack '{stack}'");
     // The step's content key: what runs (the composed image), what runs it,
     // and what it reads.
-    let image = cache::file_digest(&image_path)
-        .map_err(|e| Error::Config(format!("{what}: {}: {e}", image_path.display())))?;
+    let image_digest = cache::file_digest(&image)
+        .map_err(|e| Error::Config(format!("{what}: {}: {e}", image.display())))?;
     let runtime_digest = cache::runtime_digest(&runtime)
         .map_err(|e| Error::Config(format!("{what}: {}: {e}", runtime.display())))?;
-    let key = cache::step_key(&image, &runtime_digest, &source, named);
-    let short: String = key[..6].iter().map(|b| format!("{b:02x}")).collect();
-    let cached = match (mode, cache_dir) {
+    let key = cache::step_key(&image_digest, &runtime_digest, &source, &step.named);
+    let image_bytes = std::fs::read(&image)
+        .map_err(|e| Error::Config(format!("{what}: {}: {e}", image.display())))?;
+    let (modules, config) = Origin::image_parts(&image_bytes);
+    let origin = Arc::new(Origin {
+        binding: step.binding.clone(),
+        image: image_digest,
+        modules,
+        config,
+        runtime: runtime_digest,
+        source,
+        inputs: step.named.clone(),
+        key,
+        media_types,
+    });
+    let (cache_dir, mode) = (step.cache.dir.clone(), step.cache.mode);
+    let cached = match (mode, &cache_dir) {
         (cache::Mode::Refresh, _) | (_, None) => None,
         (_, Some(d)) => cache::get(d, &key),
     };
-    let finish = |bytes: Vec<u8>| {
+    let decoded = cached.as_deref().and_then(bundle::decode);
+    if let (cache::Mode::Use, Some(files)) = (mode, decoded) {
+        let outputs = Outputs::read(files)
+            .map_err(|e| Error::Config(format!("{what}: the cached outputs: {e}")))?;
+        eprintln!(
+            "  {} '{}': from cache (@{}, stack '{stack}', key {}): {}",
+            step.kind,
+            step.name,
+            step.binding,
+            short(&key),
+            outputs.summary()
+        );
         let built = Built {
             key,
-            bytes: Arc::new(bytes),
+            outputs: Arc::new(outputs),
+            origin,
         };
-        cache.ran.put(same, &built);
-        built
-    };
-    if let (cache::Mode::Use, Some(bytes)) = (mode, &cached) {
-        write(&what, bytes)?;
-        eprintln!(
-            "  {kind} '{name}': {} bytes from cache (@{binding}, stack '{stack}', key {short}){to}",
-            bytes.len()
-        );
-        return Ok(finish(bytes.clone()));
+        step.cache.ran.put(same, &built);
+        return Ok(Prepared::Done(built));
     }
-    // What the step reads, as the runtime opens it.
-    let depfile = dir.join("read.deps");
-    let _ = std::fs::remove_file(&depfile);
-    let mut cmd = std::process::Command::new(&runtime);
+    Ok(Prepared::Run(Box::new(Job {
+        what,
+        kind: step.kind,
+        name: step.name.clone(),
+        binding: step.binding.clone(),
+        stack,
+        from: step.from.clone(),
+        key,
+        same,
+        // Only `verify` compares a run with the entry; `use` reached here
+        // with no entry it could read, and the run replaces it.
+        cached: cached.filter(|_| mode == cache::Mode::Verify),
+        image,
+        runtime,
+        depfile: step.work_dir.join("read.deps"),
+        work_dir: step.work_dir.clone(),
+        timeout,
+        outputs,
+        cache_dir,
+        ran: Arc::clone(&step.cache.ran),
+        origin,
+    })))
+}
+
+/// A key's first six bytes, as a report shows it.
+fn short(key: &[u8; 32]) -> String {
+    key[..6].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Run a composed step: its runtime on its image, then its outputs read
+/// from the files the run wrote, held to the cache in `verify`, and put in
+/// the cache.
+fn execute(job: &Job, verbose: bool) -> Result<Built> {
+    let what = &job.what;
+    let _ = std::fs::remove_file(&job.depfile);
+    let mut cmd = std::process::Command::new(&job.runtime);
     cmd.arg("--image")
-        .arg(&image_path)
+        .arg(&job.image)
         .arg("--depfile")
-        .arg(&depfile);
-    let output = match run_step(cmd, timeout) {
+        .arg(&job.depfile);
+    cmd.current_dir(&job.work_dir);
+    let output = match run_step(cmd, job.timeout) {
         Ok(o) => o,
         Err(StepFailure::Spawn(e)) => {
             return Err(Error::Config(format!(
                 "{what}: running {}: {e}",
-                runtime.display()
+                job.runtime.display()
             )))
         }
         Err(StepFailure::TimedOut(stderr)) => {
-            discard();
             if verbose {
                 eprint!("{stderr}");
             }
             return Err(Error::Config(format!(
-                "build step {name} exceeded {} s ({what}, building from {})",
-                timeout.as_secs(),
-                from.display()
+                "build step {} exceeded {} s ({what}, building from {})",
+                job.name,
+                job.timeout.as_secs(),
+                job.from.display()
             )));
         }
     };
@@ -2451,18 +3228,31 @@ fn run_one_step(
     if verbose {
         eprint!("{stderr}");
     }
-    let failure = if !output.status.success() {
-        Some(match output.status.code() {
-            Some(code) => format!("exited with status {code}"),
-            None => format!("was stopped ({})", output.status),
-        })
-    } else if output.stdout.is_empty() {
-        Some("produced no output".to_string())
-    } else {
-        None
-    };
+    // Each output's file is in place only once its stream ended whole
+    // (`cli_out`); an export that is no output (`requires`) may be empty.
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut failure = (!output.status.success()).then(|| match output.status.code() {
+        Some(code) => format!("exited with status {code}"),
+        None => format!("was stopped ({})", output.status),
+    });
+    if failure.is_none() {
+        for (export, file) in &job.outputs {
+            match std::fs::read(file) {
+                Ok(b) if b.is_empty() && export != "requires" => {
+                    failure = Some(format!("produced no `{export}`"));
+                    break;
+                }
+                Ok(b) => {
+                    files.insert(export.clone(), b);
+                }
+                Err(_) => {
+                    failure = Some(format!("did not write `{export}` whole"));
+                    break;
+                }
+            }
+        }
+    }
     if let Some(failure) = failure {
-        discard();
         let lines = diagnostics(&stderr);
         let detail = if lines.is_empty() {
             "\n  (the build step wrote no diagnostics; `fluxor build -v` shows the runtime's log)"
@@ -2472,42 +3262,130 @@ fn run_one_step(
         };
         return Err(Error::Config(format!(
             "{what}: building from {} {failure}:{detail}",
-            from.display()
+            job.from.display()
         )));
     }
-    if let Some(was) = &cached {
-        // `verify`: the same inputs must make the same bytes, or the cache
-        // could stand in for a different asset.
-        if *was != output.stdout {
-            discard();
+    let short = short(&job.key);
+    let entry = bundle::encode(&files);
+    if let Some(was) = &job.cached {
+        // `verify`: the same inputs must make the same entry, or the cache
+        // could stand in for a different output.
+        if *was != entry {
             return Err(Error::Config(format!(
                 "{what}: the step is not deterministic — the same inputs (key {short}) built \
-                 {} bytes before and {} different bytes now, though every file it read was \
-                 unchanged; a build step writes the same bytes for the same inputs",
-                was.len(),
-                output.stdout.len()
+                 different outputs before and now, though every file it read was unchanged; a \
+                 build step writes the same bytes for the same inputs"
             )));
         }
     }
-    write(&what, &output.stdout)?;
-    if let Some(d) = cache_dir {
-        let deps = cache::read_deps(&depfile)
+    let outputs =
+        Outputs::read(files.clone()).map_err(|e| Error::Config(format!("{what}: {e}")))?;
+    if let Some(d) = &job.cache_dir {
+        let deps = cache::read_deps(&job.depfile)
             .map_err(|e| Error::Config(format!("{what}: what the step read: {e}")))?;
-        cache::put(d, &key, &output.stdout, &deps, cache::LIMIT_BYTES)
+        cache::put(d, &job.key, &entry, &deps, cache::LIMIT_BYTES)
             .map_err(|e| Error::Config(format!("{what}: the asset cache: {e}")))?;
     }
     eprintln!(
-        "  {kind} '{name}': {} bytes built by @{binding} (stack '{stack}', key {short}){to}",
-        output.stdout.len()
+        "  {} '{}': built by @{} (stack '{}', key {short}): {}",
+        job.kind,
+        job.name,
+        job.binding,
+        job.stack,
+        outputs.summary()
     );
     // A step that succeeds may still have something to say (a glyph a font
     // bake left out); its diagnostics are shown, as a failure's are.
     if !verbose {
         for line in diagnostics(&stderr) {
-            eprintln!("    {line}");
+            eprintln!("    {}: {line}", job.name);
         }
     }
-    Ok(finish(output.stdout))
+    let built = Built {
+        key: job.key,
+        outputs: Arc::new(outputs),
+        origin: Arc::clone(&job.origin),
+    };
+    job.ran.put(job.same, &built);
+    Ok(built)
+}
+
+/// Run `steps`, giving each its outputs in order. Composing reads and
+/// writes the composer's process-wide state, so steps are composed one
+/// after another; their runs, each a process of its own, go side by side,
+/// as many at once as the build host has cores. Steps alike run once.
+fn run_steps(
+    steps: &[BuildStep<'_>],
+    graph: &Path,
+    project_root: &Path,
+    verbose: bool,
+    compose: &Compose,
+) -> Result<Vec<Built>> {
+    let mut prepared = Vec::with_capacity(steps.len());
+    for step in steps {
+        prepared.push(prepare(step, graph, project_root, verbose, compose)?);
+    }
+    // The first of each identity runs; a later alike takes its outputs.
+    let mut first: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+    let mut runs: Vec<usize> = Vec::new();
+    for (k, p) in prepared.iter().enumerate() {
+        if let Prepared::Run(job) = p {
+            if let std::collections::btree_map::Entry::Vacant(e) = first.entry(job.same) {
+                e.insert(k);
+                runs.push(k);
+            }
+        }
+    }
+    let ran = in_parallel(runs.len(), |r| match &prepared[runs[r]] {
+        Prepared::Run(job) => execute(job, verbose),
+        Prepared::Done(b) => Ok(b.clone()),
+    });
+    let mut by_index: BTreeMap<usize, Built> = BTreeMap::new();
+    for (r, result) in runs.iter().zip(ran) {
+        let built = result.ok_or_else(|| Error::Config("a build step's run was lost".into()))??;
+        by_index.insert(*r, built);
+    }
+    prepared
+        .into_iter()
+        .map(|p| match p {
+            Prepared::Done(b) => Ok(b),
+            Prepared::Run(job) => first
+                .get(&job.same)
+                .and_then(|k| by_index.get(k))
+                .cloned()
+                .ok_or_else(|| Error::Config(format!("{}: its run was lost", job.what))),
+        })
+        .collect()
+}
+
+/// `f(0) .. f(n - 1)`, as many at once as the host has cores; each result
+/// in its place, `None` only for a run whose thread died.
+fn in_parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<Option<T>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let width = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(n)
+        .max(1);
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..width {
+            s.spawn(|| loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                if k >= n {
+                    break;
+                }
+                let r = f(k);
+                if let Ok(mut slot) = slots[k].lock() {
+                    *slot = Some(r);
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|m| m.into_inner().ok().flatten())
+        .collect()
 }
 
 #[cfg(test)]
@@ -2523,7 +3401,7 @@ mod tests {
     fn files_under(assets: &[Asset], root: &Path) -> Vec<PathBuf> {
         let declared = Declared {
             assets: assets.to_vec(),
-            lists: BTreeSet::new(),
+            ..Declared::default()
         };
         asset_files(&declared, root).unwrap()
     }
@@ -2552,6 +3430,7 @@ mod tests {
                         binding: "compiler".into(),
                         from: "/p/examples/docs/page.html".into(),
                         params: BTreeMap::new(),
+                        output: "output".into(),
                         timeout_s: None,
                     },
                     list: None,
@@ -2577,7 +3456,7 @@ mod tests {
             asset_files(
                 &Declared {
                     assets: assets.clone(),
-                    lists: BTreeSet::new()
+                    ..Declared::default()
                 },
                 Path::new("/p")
             )
@@ -3281,29 +4160,54 @@ mod tests {
 
     #[test]
     fn the_build_step_graph_wires_what_the_stack_exports() {
-        let all: BTreeSet<String> = ["output", "diagnostics", "exit"]
+        let all: BTreeSet<String> = ["output", "glyphs", "requires", "diagnostics", "exit"]
             .into_iter()
             .map(String::from)
             .collect();
+        let files = step_files(&all).unwrap();
+        assert_eq!(
+            files,
+            vec![
+                (
+                    "glyphs".to_string(),
+                    "file0_in".to_string(),
+                    "file0".to_string()
+                ),
+                (
+                    "output".to_string(),
+                    "file1_in".to_string(),
+                    "file1".to_string()
+                ),
+                (
+                    "requires".to_string(),
+                    "file2_in".to_string(),
+                    "file2".to_string()
+                ),
+            ]
+        );
         let g = build_step_graph(
             crate::test_host::host(),
             "compiler",
             Path::new("/p/docs/page.html"),
             &BTreeMap::new(),
+            &files,
             &all,
+            Path::new("out"),
         );
         assert_eq!(
             g,
             json!({
                 "target": crate::test_host::host(),
-                "platform": { "cli": {} },
+                "platform": { "cli": { "files_dir": "out" } },
                 "include": [{
                     "stack": "@compiler",
                     "as": "build",
                     "params": { "input": "/p/docs/page.html" },
                 }],
                 "wiring": [
-                    { "from": "build.output", "to": "cli_out.bytes_in" },
+                    { "from": "build.glyphs", "to": "cli_out.file0_in" },
+                    { "from": "build.output", "to": "cli_out.file1_in" },
+                    { "from": "build.requires", "to": "cli_out.file2_in" },
                     { "from": "build.diagnostics", "to": "cli_out.err_in" },
                     { "from": "build.exit", "to": "cli_out.exit_in" },
                 ],
@@ -3315,12 +4219,15 @@ mod tests {
             ("sizes".to_string(), json!(16)),
         ]
         .into();
+        let files = step_files(&only).unwrap();
         let g = build_step_graph(
             crate::test_host::host(),
             "compiler",
             Path::new("/in"),
             &params,
+            &files,
             &only,
+            Path::new("out"),
         );
         assert_eq!(
             g["include"][0]["params"],
@@ -3328,8 +4235,83 @@ mod tests {
         );
         assert_eq!(
             g["wiring"],
-            json!([{ "from": "build.output", "to": "cli_out.bytes_in" }])
+            json!([{ "from": "build.output", "to": "cli_out.file0_in" }])
         );
+        // More outputs than `cli_out` has file ports: refused, naming them.
+        let many: BTreeSet<String> = (0..9).map(|i| format!("o{i}")).collect();
+        let e = step_files(&many).unwrap_err();
+        assert!(e.contains("9 outputs") && e.contains("at most 8"), "{e}");
+    }
+
+    /// `requires` is one requirement a line; each output's capabilities
+    /// are kept once each, in order, and a line naming no output the step
+    /// gives, or no capability, is refused.
+    #[test]
+    fn requires_reads_one_capability_a_line_per_output() {
+        let files = |req: &str| -> BTreeMap<String, Vec<u8>> {
+            [
+                ("output".to_string(), b"code".to_vec()),
+                ("table".to_string(), b"tab".to_vec()),
+                ("requires".to_string(), req.as_bytes().to_vec()),
+            ]
+            .into()
+        };
+        let o = Outputs::read(files(
+            "output\u{1f}vm.regex\ntable\u{1f}vm.bigint\noutput\u{1f}vm.bigint\n\
+             output\u{1f}vm.regex\n",
+        ))
+        .unwrap();
+        assert_eq!(o.bytes.len(), 2, "`requires` is no output");
+        assert_eq!(o.requires["output"], ["vm.bigint", "vm.regex"]);
+        assert_eq!(o.requires["table"], ["vm.bigint"]);
+        assert_eq!(o.output("table").unwrap(), b"tab");
+        assert!(o
+            .output("other")
+            .unwrap_err()
+            .contains("gives output, table"));
+        assert!(Outputs::read(files("")).unwrap().requires.is_empty());
+        for bad in [
+            "nope\u{1f}x\n",
+            "output\u{1f}\n",
+            "output x\n",
+            "output\u{1f}a b\n",
+        ] {
+            assert!(Outputs::read(files(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A cache entry carries every output whole, and bytes it did not
+    /// write read as none.
+    #[test]
+    fn a_cache_entry_bundles_every_output() {
+        let files: BTreeMap<String, Vec<u8>> = [
+            ("output".to_string(), vec![1, 2, 3]),
+            ("requires".to_string(), Vec::new()),
+            ("table".to_string(), vec![0; 300]),
+        ]
+        .into();
+        let b = bundle::encode(&files);
+        assert_eq!(bundle::decode(&b), Some(files));
+        assert_eq!(bundle::decode(&b[..b.len() - 1]), None);
+        assert_eq!(bundle::decode(b"pack"), None);
+    }
+
+    /// `${build:target}` and `${build:runtime}` render to the build's own;
+    /// a name the build does not know is refused.
+    #[test]
+    fn build_placeholders_render_the_builds_target_and_runtime() {
+        let ctx = BuildContext {
+            target: "board".into(),
+            runtime: "metal".into(),
+        };
+        assert_eq!(
+            ctx.render_text("--target=${build:target}/${build:runtime}")
+                .unwrap(),
+            "--target=board/metal"
+        );
+        assert_eq!(ctx.render_text("plain").unwrap(), "plain");
+        assert!(ctx.render_text("${build:host}").is_err());
+        assert!(ctx.render_text("${build:target").is_err());
     }
 
     #[test]
@@ -3896,8 +4878,11 @@ mod tests {
             let script = root.join("runtime.sh");
             // Written by another process, so no descriptor of this one ever
             // holds the script open for writing when it is run.
+            // A step's output is the file `$OUT` names, as `cli_out` writes
+            // a step's `output`.
             let text = format!(
-                "#!/bin/sh\n. \"$2\"\necho run >> '{}'\n{body}\n",
+                "#!/bin/sh\n. \"$2\"\necho run >> '{}'\nmkdir -p \"$(dirname \"$OUT\")\"\n\
+                 ( {body}\n) > \"$OUT\"\n",
                 runs.display()
             );
             let mut w = std::process::Command::new("sh")
@@ -3952,8 +4937,10 @@ mod tests {
                                 _: &Path,
                                 _: bool|
                   -> Result<Composed> {
-                let mut image = format!("INPUT='{}'\n", step.from.display());
-                for (k, v) in step.params {
+                let out = step.work_dir.join("out/file0");
+                let mut image =
+                    format!("INPUT='{}'\nOUT='{}'\n", step.from.display(), out.display());
+                for (k, v) in &step.params {
                     image.push_str(&format!("P_{k}='{}'\n", v.as_str().unwrap_or_default()));
                 }
                 let path = step.work_dir.join("node.img");
@@ -3963,6 +4950,8 @@ mod tests {
                     runtime: script.clone(),
                     stack: "copy".into(),
                     timeout: step_timeout(step.timeout_s, None),
+                    outputs: vec![("output".into(), out)],
+                    media_types: BTreeMap::new(),
                 })
             };
             build_steps(
@@ -3976,6 +4965,7 @@ mod tests {
                 },
                 &compose,
             )
+            .map(drop)
         }
 
         /// The bytes asset `name` of `yaml` holds.
@@ -3994,6 +4984,34 @@ mod tests {
     const COPY: &str = "cat \"$INPUT\"\nif [ -n \"$P_with\" ]; then cat \"$P_with\"; fi";
 
     const ONE: &str = "assets:\n  - { name: a, build: \"@copy\", from: ../x.txt }\n";
+
+    /// A step builds from an earlier asset's output: the chain runs in
+    /// order, the second step reading the first's file, and a change at
+    /// the start runs both again.
+    #[test]
+    fn a_step_builds_from_an_earlier_assets_output() {
+        const CHAIN: &str = "assets:\n  - { name: a, build: \"@copy\", from: ../x.txt }\n  - \
+                             { name: b, build: \"@copy\", from: \"${asset:a}\", params: { \
+                             with: ../y.txt } }\n";
+        let b = Bench::new(COPY);
+        b.write("x.txt", "one\n");
+        b.write("y.txt", "two\n");
+        let chain = CHAIN.replace("../y.txt", &b.root.join("y.txt").display().to_string());
+        b.build(&chain, cache::Mode::Use).unwrap();
+        assert_eq!(b.runs(), 2);
+        assert_eq!(b.asset(&chain, "b"), b"one\ntwo\n");
+        b.write("x.txt", "three\n");
+        b.build(&chain, cache::Mode::Use).unwrap();
+        assert_eq!(b.runs(), 4, "the change at the start runs the chain again");
+        assert_eq!(b.asset(&chain, "b"), b"three\ntwo\n");
+        // A step may not build from an asset declared after it.
+        let late = graph(
+            "assets:\n  - { name: b, build: \"@copy\", from: \"${asset:a}\" }\n  - { name: a, \
+             path: y }\n",
+        );
+        let e = parse(&late, &b.graph).unwrap_err().to_string();
+        assert!(e.contains("`from:` names `${asset:a}`"), "{e}");
+    }
 
     /// A second build of unchanged inputs takes the asset from the cache
     /// and starts no step process; rewriting `from` with the same bytes

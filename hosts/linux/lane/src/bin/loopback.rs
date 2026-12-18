@@ -189,8 +189,9 @@ struct Loopback {
     lanes: Vec<(u8, bool)>,
     lane_held: VecDeque<(u8, Vec<u8>)>,
     incarnation: [u8; 16],
-    /// Ports whose input has ended, their output's end owed.
-    ends_owed: Vec<usize>,
+    /// Ports whose input has ended, with whether it was cut short: their
+    /// output's end is owed once their records are out.
+    ends_owed: Vec<(usize, bool)>,
     /// Port records echoed.
     echoed: u64,
 }
@@ -400,8 +401,8 @@ impl Handler for Loopback {
         }
     }
 
-    fn ended(&mut self, i: usize, out: &mut Outbox<'_>) {
-        self.ends_owed.push(i);
+    fn ended(&mut self, i: usize, cut: bool, out: &mut Outbox<'_>) {
+        self.ends_owed.push((i, cut));
         let _ = self.poll(out);
     }
 
@@ -413,11 +414,11 @@ impl Handler for Loopback {
             self.held.pop_front();
         }
         let held = &self.held;
-        self.ends_owed.retain(|&i| {
+        self.ends_owed.retain(|&(i, cut)| {
             if held.iter().any(|(k, _)| *k == i) {
                 return true;
             }
-            let _ = out.end(i);
+            let _ = if cut { out.cut(i) } else { out.end(i) };
             false
         });
         while let Some((k, rec)) = self.lane_held.front() {

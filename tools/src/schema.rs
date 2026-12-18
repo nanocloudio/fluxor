@@ -13,29 +13,74 @@ use serde_json::Value;
 /// checkable rather than merely intended to agree.
 use fluxor_abi::config::route_handler as handler_id;
 
-use fluxor_contracts::params_tlv::{TLV_END, TLV_MAGIC, TLV_VERSION};
+use fluxor_contracts::params_tlv::{LIST_SEPARATOR, TLV_END, TLV_MAGIC, TLV_VERSION};
 
 // ============================================================================
 // Provisioned params
 // ============================================================================
 //
-// A module param written `${provision:<key>}` takes its value on the board,
-// at boot, from the board's provisioning record. It is packed as a reference
+// A module param written `${provision:<key>}` (required) or
+// `{provision: <key>, default: <value>}` takes its value on the node, at
+// boot, from the node's provisioning record. It is packed as a reference
 // (`provision::Ref`) under the reserved tag [`provision::REF_TAG`] — the
-// param's tag, its kind, its bounds, the key, and `<instance>.<param>` for
-// the kernel's log — and the kernel writes it out as the param's entries
-// while it merges the module's params (`provision::resolve`). Only a node's
-// own graph carries one: a workload is created with no provisioning record,
-// and the kernel refuses an add whose params name the node's.
+// param's tag, its kind, whether it has a default, its bounds, the key, and
+// `<instance>.<param>` for the kernel's log — followed, with a default, by
+// the default packed as any value of the param is; the kernel writes the
+// record's value out as the param's entries while it merges the module's
+// params (`provision::resolve`), or keeps the default. Only a node's own
+// graph carries one: a workload is created with no provisioning record, and
+// the kernel refuses an add whose params name the node's.
 
 /// The provisioning record and its references.
 pub use fluxor_contracts::provision;
 
+/// A provisioned param as a graph writes it: `${provision:<key>}`, or
+/// `{provision: <key>, default: <value>}`.
+struct ProvisionBinding {
+    key: String,
+    default: Option<Value>,
+}
+
+/// Read a provisioned param. `Ok(None)` for any other value.
+fn provision_binding(
+    value: &Value,
+    module_name: &str,
+    param: &str,
+) -> Result<Option<ProvisionBinding>, String> {
+    if let Some(key) = value.as_str().and_then(provision::placeholder_key) {
+        return Ok(Some(ProvisionBinding {
+            key: key.into(),
+            default: None,
+        }));
+    }
+    let Some(obj) = value.as_object().filter(|o| o.contains_key("provision")) else {
+        return Ok(None);
+    };
+    let at = || format!("module '{module_name}': parameter '{param}'");
+    if let Some(k) = obj
+        .keys()
+        .find(|k| !matches!(k.as_str(), "provision" | "default"))
+    {
+        return Err(format!(
+            "{}: a provisioned param takes `provision` and `default`, not `{k}`",
+            at()
+        ));
+    }
+    let key = obj["provision"]
+        .as_str()
+        .ok_or_else(|| format!("{}: `provision` names a key", at()))?;
+    Ok(Some(ProvisionBinding {
+        key: key.into(),
+        default: obj.get("default").cloned(),
+    }))
+}
+
 /// Pack `param`'s provisioning reference to `key` at `pos`; the position
-/// after it.
+/// after it. `has_default`: the param's default follows it.
 fn pack_provision_ref(
     param: &SchemaParam,
     key: &str,
+    has_default: bool,
     label: &str,
     entry: &mut [u8],
     pos: usize,
@@ -69,17 +114,13 @@ fn pack_provision_ref(
         ParamType::U32 => env_bind::KIND_U32,
         ParamType::Str => env_bind::KIND_STR,
         ParamType::StrChunked => env_bind::KIND_STR_CHUNKED,
-        ParamType::U16Array | ParamType::Blob => {
-            return Err(format!(
-                "{}: a {:?} parameter cannot be provisioned",
-                at(),
-                param.ptype
-            ))
-        }
+        ParamType::U16Array => provision::KIND_U16_ARRAY,
+        ParamType::Blob => provision::KIND_BLOB,
     };
     let rec = provision::Ref {
         target: param.tag,
         kind,
+        has_default,
         min: param.min,
         max: param.max,
         key: key.as_bytes(),
@@ -759,7 +800,13 @@ pub fn build_instance_params(
                     .get(name)
                     .is_some_and(|&i| schema.params[i].ptype == ParamType::Blob)
             };
-            if value.is_object() && (is_blob(key) || is_env_binding(value)) {
+            if value.is_object()
+                && (is_blob(key)
+                    || is_env_binding(value)
+                    || value
+                        .as_object()
+                        .is_some_and(|o| o.contains_key("provision")))
+            {
                 kv.insert(key.clone(), value.clone());
                 continue;
             }
@@ -817,6 +864,39 @@ pub fn build_instance_params(
 
     // Pack params in schema order to respect dependency constraints.
     for param in &schema.params {
+        // A provisioned param: its reference, then its default, when it has
+        // one, packed below as any value of the param is.
+        if let Some(p) = kv
+            .get(&param.name)
+            .map(|v| provision_binding(v, module_name, &param.name))
+            .transpose()?
+            .flatten()
+        {
+            let label = format!("{instance}.{}", param.name);
+            pos = pack_provision_ref(
+                param,
+                &p.key,
+                p.default.is_some(),
+                &label,
+                entry,
+                pos,
+                module_name,
+            )?;
+            match p.default {
+                Some(default) => {
+                    if param.ptype == ParamType::U16Array {
+                        return Err(format!(
+                            "module '{module_name}': parameter '{}': a u16_array takes its \
+                             values from presets, so its provisioned value has no default",
+                            param.name
+                        ));
+                    }
+                    kv.insert(param.name.clone(), default);
+                }
+                None => continue,
+            }
+        }
+
         if param.ptype == ParamType::U16Array {
             if let Some(arr) = presets.as_ref() {
                 for preset_ref in arr {
@@ -850,16 +930,6 @@ pub fn build_instance_params(
             .flatten()
         {
             pos = pack_env_bind(param, &b, entry, pos, data_section, module_name)?;
-            continue;
-        }
-
-        if let Some(key) = kv
-            .get(&param.name)
-            .and_then(Value::as_str)
-            .and_then(provision::placeholder_key)
-        {
-            let label = format!("{instance}.{}", param.name);
-            pos = pack_provision_ref(param, key, &label, entry, pos, module_name)?;
             continue;
         }
 
@@ -929,6 +999,8 @@ pub fn build_instance_params(
         }
 
         if let Some(value) = kv.get(&param.name) {
+            let joined = joined_list(param, value, module_name)?;
+            let value = joined.as_ref().unwrap_or(value);
             check_param_value_len(param, &param.name, value, data_section, module_name)?;
             check_param_value_width(module_name, &param.name, value, param)?;
             check_param_value_dotted(module_name, &param.name, value, param)?;
@@ -1311,21 +1383,14 @@ fn pack_param(
                     offset += chunk_len;
                 }
             } else if let Some(arr) = value.as_array() {
-                // Two array shapes are supported here:
-                //   - String array: one item per list entry, each
-                //     emits its own TLV entry with the same tag.
-                //     Used by params with multiple textual values.
-                //   - Byte array: every item is a `Value::Number`
-                //     in `0..=255`. Concatenate into a single byte
-                //     buffer and emit as TLV-chunked binary, same as
-                //     the UTF-8 string path above. Used for binary
-                //     `body_file` payloads (`.wasm`, images, ...) so
-                //     the bytes never round-trip through a Rust
-                //     `String` (which would require valid UTF-8).
-                let all_bytes = arr
-                    .iter()
-                    .all(|v| v.as_u64().map(|n| n <= 255).unwrap_or(false));
-                if all_bytes && !arr.is_empty() {
+                // A byte array: every item a `Value::Number` in
+                // `0..=255`, concatenated and emitted as TLV-chunked
+                // binary, same as the UTF-8 string path above. Used for
+                // binary `body_file` payloads (`.wasm`, images, ...) so
+                // the bytes never round-trip through a Rust `String`
+                // (which would require valid UTF-8). A list of strings
+                // arrives here already joined (`joined_list`).
+                if is_byte_array(arr) {
                     let bytes: Vec<u8> = arr.iter().map(|v| v.as_u64().unwrap() as u8).collect();
                     let mut offset = 0;
                     loop {
@@ -1345,21 +1410,6 @@ fn pack_param(
                             .copy_from_slice(&bytes[offset..offset + chunk_len]);
                         pos += chunk_len;
                         offset += chunk_len;
-                    }
-                } else {
-                    for item in arr {
-                        if let Some(s) = item.as_str() {
-                            let bytes = s.as_bytes();
-                            let len = bytes.len().min(255);
-                            if pos + 2 + len < entry.len() {
-                                entry[pos] = param.tag;
-                                pos += 1;
-                                entry[pos] = len as u8;
-                                pos += 1;
-                                entry[pos..pos + len].copy_from_slice(&bytes[..len]);
-                                pos += len;
-                            }
-                        }
                     }
                 }
             }
@@ -1497,6 +1547,63 @@ fn parse_ipv4(s: &str) -> Option<u32> {
     let c = parts[2].parse::<u8>().ok()?;
     let d = parts[3].parse::<u8>().ok()?;
     Some(u32::from_be_bytes([a, b, c, d]))
+}
+
+/// Whether a list is a byte array — every item an integer in `0..=255` —
+/// which a string param takes as its raw bytes, rather than a list of
+/// strings.
+fn is_byte_array(items: &[Value]) -> bool {
+    !items.is_empty() && items.iter().all(|v| v.as_u64().is_some_and(|n| n <= 255))
+}
+
+/// A list a graph writes where a string param is expected, as the one
+/// string the module receives: its elements joined with
+/// [`LIST_SEPARATOR`], which the module splits in place
+/// (`params_tlv::list_items`). `None` for any other value, a byte array
+/// included. An element that is not a string or that carries the separator
+/// is refused, and so is a joined string longer than the param's declared
+/// maximum. An empty list is the empty string.
+fn joined_list(
+    param: &SchemaParam,
+    value: &Value,
+    module_name: &str,
+) -> Result<Option<Value>, String> {
+    if !matches!(param.ptype, ParamType::Str | ParamType::StrChunked) {
+        return Ok(None);
+    }
+    let Some(items) = value.as_array().filter(|a| !is_byte_array(a)) else {
+        return Ok(None);
+    };
+    let at = || format!("module '{module_name}': parameter '{}'", param.name);
+    let mut joined = String::new();
+    for (i, item) in items.iter().enumerate() {
+        let Some(s) = item.as_str() else {
+            return Err(format!(
+                "{}: element {i} is {item}, and a list a string param takes holds strings",
+                at()
+            ));
+        };
+        if s.as_bytes().contains(&LIST_SEPARATOR) {
+            return Err(format!(
+                "{}: element {i} contains the list separator {LIST_SEPARATOR:#04x}, which \
+                 parts the elements the module reads",
+                at()
+            ));
+        }
+        if i > 0 {
+            joined.push(char::from(LIST_SEPARATOR));
+        }
+        joined.push_str(s);
+    }
+    if joined.len() as u64 > u64::from(param.max) {
+        return Err(format!(
+            "{}: the list joins to {} bytes, outside its bound ({})",
+            at(),
+            joined.len(),
+            param.bounds_text()
+        ));
+    }
+    Ok(Some(Value::String(joined)))
 }
 
 /// Resolve a str param value through the data section.
@@ -1747,6 +1854,8 @@ fn pack_voice_inner(
             continue; // voices don't contain presets or blobs
         }
         if let Some(value) = kv.get(&param.name) {
+            let joined = joined_list(param, value, module_name)?;
+            let value = joined.as_ref().unwrap_or(value);
             check_param_value_dotted(module_name, &param.name, value, param)?;
             check_param_value_enum(module_name, &param.name, value, param)?;
             pos = pack_param(schema, &param.name, value, buf, pos, None);
@@ -2277,6 +2386,50 @@ mod tests {
         assert!(r.unwrap_err().contains("workload image"));
     }
 
+    /// `{provision: <key>, default: <value>}` packs a reference that has a
+    /// default, and the default as the param's own entry: a record without
+    /// the key keeps it, a record with the key replaces it.
+    #[test]
+    fn a_provisioned_param_with_a_default_packs_both() {
+        let module = serde_json::json!({
+            "port": {"provision": "mqtt.port", "default": 1883},
+            "label": "${provision:device.name}",
+        });
+        let p = packed(&module, "mqtt");
+        let refs: Vec<_> = provision::refs(&p).map(|r| r.expect("decodes")).collect();
+        assert_eq!(refs.len(), 2);
+        assert!(refs[0].has_default, "the port has a default");
+        assert!(!refs[1].has_default, "the label is required");
+        assert!(tlv_entries(&p).contains(&(10, 1883u16.to_le_bytes().to_vec())));
+        let resolve = |rec: &[u8]| {
+            let rec = provision::Record::decode(rec).unwrap();
+            let mut out = vec![0u8; provision::resolved_bound(&p, Some(&rec))];
+            let n = provision::resolve(&p, Some(&rec), &mut out).expect("resolves");
+            out.truncate(n);
+            tlv_entries(&out)
+        };
+        let without = provision::encode(&[(&b"device.name"[..], &b"s1"[..])]).unwrap();
+        assert_eq!(
+            resolve(&without),
+            vec![(10, 1883u16.to_le_bytes().to_vec()), (11, b"s1".to_vec())]
+        );
+        let with = provision::encode(&[
+            (&b"device.name"[..], &b"s1"[..]),
+            (&b"mqtt.port"[..], &b"8883"[..]),
+        ])
+        .unwrap();
+        assert_eq!(
+            resolve(&with),
+            vec![(10, 8883u16.to_le_bytes().to_vec()), (11, b"s1".to_vec())]
+        );
+        // Only `provision` and `default`.
+        let bad = serde_json::json!({"port": {"provision": "mqtt.port", "required": true}});
+        let mut entry = vec![0u8; 256];
+        let e =
+            build_params_from_schema(&bad, &env_schema(), &mut entry, 0, None, "svc").unwrap_err();
+        assert!(e.contains("not `required`"), "{e}");
+    }
+
     /// One record serves two graphs that place the same modules in different
     /// orders: the references name keys, and each module's params resolve
     /// the same wherever it sits.
@@ -2667,6 +2820,102 @@ mod tests {
         assert_eq!(
             handler_of(serde_json::json!({"path": "/", "body": "hi"})),
             Some(0)
+        );
+    }
+
+    /// A list where a string param is expected packs as one string, its
+    /// elements joined with the list separator, and splits back in place
+    /// as a module splits it. A chunked string's list is reassembled from
+    /// its chunks first, as its handler appends them.
+    #[test]
+    fn a_list_on_a_string_param_joins_and_splits_back() {
+        let peers = ["10.0.0.1:4433", "10.0.0.2:4433", "peer-c.example:4433"];
+        let entry = packed(&serde_json::json!({ "label": peers, "body": peers }), "svc");
+        let entries = tlv_entries(&entry);
+        let label: Vec<u8> = entries
+            .iter()
+            .filter(|(t, _)| *t == 11)
+            .flat_map(|(_, v)| v.clone())
+            .collect();
+        let body: Vec<u8> = entries
+            .iter()
+            .filter(|(t, _)| *t == 12)
+            .flat_map(|(_, v)| v.clone())
+            .collect();
+        for joined in [&label, &body] {
+            let items: Vec<&[u8]> = fluxor_contracts::params_tlv::list_items(joined).collect();
+            let want: Vec<&[u8]> = peers.iter().map(|p| p.as_bytes()).collect();
+            assert_eq!(items, want);
+        }
+        assert_eq!(
+            entries.iter().filter(|(t, _)| *t == 11).count(),
+            1,
+            "one entry, not one per element"
+        );
+        let empty = packed(&serde_json::json!({ "label": [] }), "svc");
+        assert!(
+            tlv_entries(&empty).iter().all(|(t, _)| *t != 11),
+            "an empty list is the empty string, which packs nothing"
+        );
+    }
+
+    #[test]
+    fn a_list_element_carrying_the_separator_or_past_the_bound_is_refused() {
+        let pack = |module: Value| {
+            let mut entry = vec![0u8; 1024];
+            build_instance_params(&module, &env_schema(), &mut entry, 0, None, "svc", "svc")
+        };
+        let e = pack(serde_json::json!({ "label": ["a", "b\u{1f}c"] })).unwrap_err();
+        assert!(
+            e.contains("'label'") && e.contains("element 1") && e.contains("0x1f"),
+            "{e}"
+        );
+        let e = pack(serde_json::json!({ "label": ["a", 7] })).unwrap_err();
+        assert!(e.contains("holds strings"), "{e}");
+        let bounded = ParamSchema::from_params(vec![SchemaParam {
+            tag: 1,
+            ptype: ParamType::StrChunked,
+            name: "peers".into(),
+            default: 0,
+            min: 0,
+            max: 8,
+            enums: HashMap::new(),
+        }]);
+        let mut entry = vec![0u8; 256];
+        build_params_from_schema(
+            &serde_json::json!({ "peers": ["abc", "defg"] }),
+            &bounded,
+            &mut entry,
+            0,
+            None,
+            "m",
+        )
+        .expect("8 bytes joined, at the bound");
+        let e = build_params_from_schema(
+            &serde_json::json!({ "peers": ["abc", "defgh"] }),
+            &bounded,
+            &mut entry,
+            0,
+            None,
+            "m",
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("joins to 9 bytes") && e.contains("at most 8"),
+            "{e}"
+        );
+    }
+
+    /// A byte array stays the param's raw bytes, never a list.
+    #[test]
+    fn a_byte_array_on_a_string_param_is_its_bytes() {
+        let entry = packed(&serde_json::json!({ "body": [0, 1, 31, 255] }), "svc");
+        assert_eq!(
+            tlv_entries(&entry)
+                .into_iter()
+                .find(|(t, _)| *t == 12)
+                .map(|(_, v)| v),
+            Some(vec![0, 1, 31, 255])
         );
     }
 }

@@ -8,12 +8,17 @@
 //!   input as a byte stream on `stdin_out`; each output ends once its last
 //!   record is sent (the arguments sent, end of input).
 //! - `cli_out`: `bytes_in` to standard output, `err_in` to standard error,
-//!   and `exit_in` (`[code:i32 LE]`) the run's exit status. The run is over
-//!   when every byte taken is on its descriptor and either an exit record
-//!   arrived (the provider then asks the runtime to end its inputs as soon
-//!   as they are empty) or every wired input has ended; standard output's
-//!   reader gone ends it at once with 141, as a shell reports a writer
-//!   whose pipe closed. A sink nothing is wired to never ends the run.
+//!   `exit_in` (`[code:i32 LE]`) the run's exit status, and `file0_in` ..
+//!   `file7_in` each to a file of its port's name under `files_dir`, put in
+//!   place only once its stream ended whole. The run is over when every
+//!   byte taken is on its descriptor and either an exit record arrived (the
+//!   provider then asks the runtime to end its inputs as soon as they are
+//!   empty) or every wired input has ended; standard output's reader gone
+//!   ends it at once with 141, as a shell reports a writer whose pipe
+//!   closed. An input cut short (its producer set `SET_ERR`, or failed), or
+//!   a file that could not be written, ends it with [`EXIT_CUT`] unless
+//!   the exit record stated a failure of its own. A sink nothing is wired
+//!   to never ends the run.
 //!
 //! The library holds what the harness pins: the port tables, the
 //! argument, the end-of-run rule ([`Completion`]) and the descriptor
@@ -29,6 +34,11 @@ pub mod stream;
 
 /// The status a shell reports for a writer its reader left (128 + SIGPIPE).
 pub const EXIT_READER_GONE: i32 = 128 + 13;
+
+/// The status of a run an output of which was cut short: an input whose
+/// stream ended short of its whole, or a file not written whole
+/// (`EX_IOERR`).
+pub const EXIT_CUT: i32 = 74;
 
 /// One piece of standard input, or of output taken at once.
 pub const CHUNK: usize = 1024;
@@ -57,10 +67,33 @@ pub mod output {
     pub const ERR: usize = 1;
     /// `exit_in`: the run's exit status.
     pub const EXIT: usize = 2;
+    /// `file0_in`, the first of [`FILES`] file ports, each written to the
+    /// file of its name less `_in` under `files_dir`.
+    pub const FIRST_FILE: usize = 3;
+    /// File ports.
+    pub const FILES: usize = 8;
+    /// Channels.
+    pub const COUNT: usize = FIRST_FILE + FILES;
     /// The port table, as the manifest's `[host_provider] channels` states it.
-    pub const PORTS: &str = "OctetStream:bytes:4096;OctetStream:bytes:4096;OctetStream:bytes:8";
+    pub const PORTS: &str = "OctetStream:bytes:4096;OctetStream:bytes:4096;OctetStream:bytes:8;\
+                             OctetStream:bytes:4096;OctetStream:bytes:4096;\
+                             OctetStream:bytes:4096;OctetStream:bytes:4096;\
+                             OctetStream:bytes:4096;OctetStream:bytes:4096;\
+                             OctetStream:bytes:4096;OctetStream:bytes:4096";
     /// Port names, by channel.
-    pub const NAMES: [&str; 3] = ["bytes_in", "err_in", "exit_in"];
+    pub const NAMES: [&str; COUNT] = [
+        "bytes_in", "err_in", "exit_in", "file0_in", "file1_in", "file2_in", "file3_in",
+        "file4_in", "file5_in", "file6_in", "file7_in",
+    ];
+
+    /// The file channel `i` writes, under `files_dir`: its port's name less
+    /// `_in`. `None` for a channel that writes no file.
+    pub fn file_name(i: usize) -> Option<&'static str> {
+        if i < FIRST_FILE {
+            return None;
+        }
+        NAMES.get(i).and_then(|n| n.strip_suffix("_in"))
+    }
 }
 
 /// Which of the two modules this start serves.
@@ -95,20 +128,27 @@ impl Role {
     }
 }
 
-/// The provider's argument: which ports the graph wired, per channel.
+/// The provider's argument: which ports the graph wired, per channel, and
+/// for `cli_out` the directory its file ports write under.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Args {
     pub wired: Vec<bool>,
+    pub files_dir: Option<String>,
 }
 
 impl Args {
-    /// Parse the argument's words for `role`. Neither module has params:
-    /// the one word is the composer's `wired`.
+    /// Parse the argument's words for `role`: the composer's `wired`, and
+    /// `cli_out`'s one param, `files_dir`. A file port wired with no
+    /// `files_dir` is refused.
     pub fn parse(role: Role, text: &str) -> Result<Args, String> {
         let names = role.names();
         let mut wired = vec![false; names.len()];
+        let mut files_dir = None;
         for (k, v) in fluxor_contracts::provider_args::parse(text)? {
             match k.as_str() {
+                "files_dir" if role == Role::Out => {
+                    files_dir = Some(v).filter(|d| !d.is_empty());
+                }
                 "wired" => {
                     for p in v.split(',').filter(|p| !p.is_empty()) {
                         let i = names.iter().position(|n| *n == p).ok_or_else(|| {
@@ -120,7 +160,15 @@ impl Args {
                 _ => return Err(format!("unknown argument `{k}`")),
             }
         }
-        Ok(Args { wired })
+        if role == Role::Out && files_dir.is_none() {
+            if let Some(i) = (output::FIRST_FILE..output::COUNT).find(|&i| wired[i]) {
+                return Err(format!(
+                    "`{}` is wired and no `files_dir` says where its file goes",
+                    output::NAMES[i]
+                ));
+            }
+        }
+        Ok(Args { wired, files_dir })
     }
 }
 
@@ -168,8 +216,10 @@ pub enum Act {
 /// `cli_out`'s end-of-run rule, as a function of what has happened.
 #[derive(Clone, Debug)]
 pub struct Completion {
-    wired: [bool; 3],
-    ended: [bool; 3],
+    wired: [bool; output::COUNT],
+    ended: [bool; output::COUNT],
+    /// An input ended short of its whole, or a file was not written whole.
+    cut: bool,
     code: Option<i32>,
     exit_bytes: Vec<u8>,
     settled: bool,
@@ -180,13 +230,14 @@ pub struct Completion {
 impl Completion {
     /// For a sink whose inputs `wired` says are wired (by channel).
     pub fn new(wired: &[bool]) -> Completion {
-        let mut w = [false; 3];
+        let mut w = [false; output::COUNT];
         for (d, s) in w.iter_mut().zip(wired) {
             *d = *s;
         }
         Completion {
             wired: w,
-            ended: [false; 3],
+            ended: [false; output::COUNT],
+            cut: false,
             code: None,
             exit_bytes: Vec::new(),
             settled: false,
@@ -209,11 +260,17 @@ impl Completion {
         }
     }
 
-    /// Input channel `i` has ended.
-    pub fn ended(&mut self, i: usize) {
+    /// Input channel `i` has ended, `cut` short of its whole or not.
+    pub fn ended(&mut self, i: usize, cut: bool) {
         if let Some(e) = self.ended.get_mut(i) {
             *e = true;
+            self.cut |= cut;
         }
+    }
+
+    /// An output did not reach its destination whole (a file write failed).
+    pub fn lost(&mut self) {
+        self.cut = true;
     }
 
     /// Standard output's reader has gone.
@@ -244,7 +301,11 @@ impl Completion {
         let over = self.wired.iter().zip(&self.ended).all(|(&w, &e)| !w || e);
         if any && over && delivered {
             self.done = true;
-            return Act::Exit(self.code.unwrap_or(0));
+            return Act::Exit(match self.code {
+                Some(c) if c != 0 => c,
+                _ if self.cut => EXIT_CUT,
+                c => c.unwrap_or(0),
+            });
         }
         Act::Wait
     }
@@ -257,7 +318,7 @@ mod tests {
     #[test]
     fn the_tables_parse() {
         for role in [Role::In, Role::Out] {
-            let mut e = [fluxor_contracts::channel_table::Entry::EMPTY; 4];
+            let mut e = [fluxor_contracts::channel_table::Entry::EMPTY; output::COUNT];
             let n = fluxor_contracts::channel_table::parse_into(
                 role.ports().as_bytes(),
                 u32::MAX,

@@ -208,17 +208,44 @@ fn canonical_capability(name: &str, field: &str) -> Result<String> {
         .find(|n| n.eq_ignore_ascii_case(name))
     {
         Some(canonical) => Ok((*canonical).to_string()),
+        None if is_engine_capability(name) => Ok(name.to_string()),
         None => {
             let candidates: Vec<String> = CAPABILITY_NAMES.iter().map(|s| s.to_string()).collect();
             let did_you_mean = crate::text_distance::closest_match(name, &candidates, 3)
                 .map(|s| format!(" Did you mean `{s}`?"))
                 .unwrap_or_default();
             Err(Error::Module(format!(
-                "unknown {field} `{name}`.{did_you_mean} Expected one of: {}.",
+                "unknown {field} `{name}`.{did_you_mean} Expected one of: {}; or an \
+                 engine's own `<engine>.<feature>`, lowercase, under a first segment no \
+                 registered capability uses.",
                 CAPABILITY_NAMES.join(", "),
             )))
         }
     }
+}
+
+/// Is `name` an engine's own capability: `<engine>.<feature>[.…]`, each
+/// segment lowercase `[a-z0-9_]` and the first opening with a letter, under
+/// a first segment no registered capability uses. An engine names what its
+/// builds can run — a language feature, a codec profile — without a
+/// registry entry: the name is opaque, and only that engine's variants and
+/// the outputs built for it say it. A name under a registered family is
+/// that family's, so a typo there is still refused.
+fn is_engine_capability(name: &str) -> bool {
+    let segment = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    let Some((engine, feature)) = name.split_once('.') else {
+        return false;
+    };
+    engine.starts_with(|c: char| c.is_ascii_lowercase())
+        && segment(engine)
+        && feature.split('.').all(segment)
+        && !CAPABILITY_NAMES
+            .iter()
+            .any(|c| c.split('.').next() == Some(engine))
 }
 
 /// Canonicalise a port's `requires_capability`: a capability, or a provided
@@ -9231,6 +9258,35 @@ store_subscriptions = 1
              [capability_facts.\"sensor.sample\"]\nquantity = \"temperature\"\n{fact}\n\
              max_payload = 24\n"
         )
+    }
+
+    /// An engine declares its own capabilities, `<engine>.<feature>`, under
+    /// a first segment no registered capability uses, and a variant omits
+    /// them as it omits any other. A name under a registered family is that
+    /// family's, so a typo there is refused.
+    #[test]
+    fn an_engine_declares_its_own_capabilities_outside_the_registry() {
+        let m = Manifest::from_toml_str_for_target(
+            "version = \"0.1.0\"\ncapabilities = [\"engine_x.regex\", \"engine_x.big_int\"]\n\n\
+             [[variant]]\nname = \"full\"\nfeatures = []\ndefault = true\n\n\
+             [[variant]]\nname = \"small\"\nfeatures = [\"small\"]\n\
+             omit_capabilities = [\"engine_x.regex\"]\n",
+            None,
+        )
+        .expect("an engine's own capabilities");
+        assert_eq!(m.capabilities, ["engine_x.regex", "engine_x.big_int"]);
+        for name in [
+            "display.scanot",
+            "Engine_x.regex",
+            "engine_x",
+            "engine_x..regex",
+        ] {
+            let text = format!("version = \"0.1.0\"\ncapabilities = [\"{name}\"]\n");
+            let e = Manifest::from_toml_str_for_target(&text, None)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("unknown capability"), "{name}: {e}");
+        }
     }
 
     /// The params of a module like temp_sensor: `interval_ms` and `sensor_id`

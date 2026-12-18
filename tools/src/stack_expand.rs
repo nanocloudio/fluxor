@@ -397,6 +397,7 @@ pub fn expand_platform_stacks(
             // `trust = "system"` is answered by a `trust_store`, added where
             // the graph needs one and declares none.
             crate::config::resolve_system_trust(config, target)?;
+            crate::module_resolver::write_chosen_variants(config, r)?;
             crate::config::order_for_construction(config, r)?;
             return Ok(auto_added);
         }
@@ -498,6 +499,11 @@ pub fn expand_platform_stacks(
     // `trust = "system"` is answered by a `trust_store`, added where the
     // graph needs one and declares none — stack-injected modules included.
     crate::config::resolve_system_trust(config, target)?;
+
+    // A module type whose outputs require capabilities takes the variant
+    // that covers them, written as if the graph had named it, before
+    // anything resolves the graph's modules.
+    crate::module_resolver::write_chosen_variants(config, r)?;
 
     // ── Digest injection: a graph that carries the `otel` export engine
     // gets the build-time id-table digest injected as its `table_digest`

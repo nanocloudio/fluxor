@@ -26,6 +26,7 @@ pub(crate) use fluxor_tools::asset_bank;
 pub(crate) use fluxor_tools::b64;
 mod board;
 pub(crate) use fluxor_tools::build_step;
+pub(crate) use fluxor_tools::data;
 mod capability;
 pub(crate) use fluxor_tools::capacity;
 pub(crate) use fluxor_tools::ci;
@@ -709,10 +710,11 @@ fn cmd_publish(
                     "runtime" => "runtime",
                     "stack" => "stack",
                     "package" => "package",
+                    "data" => "data",
                     other => {
                         return Err(Error::Config(format!(
                             "unknown --only kind '{other}' (expected \
-                             source|fmod|runtime|stack|package)"
+                             source|fmod|runtime|stack|package|data)"
                         )))
                     }
                 });
@@ -730,9 +732,10 @@ fn cmd_publish(
 
 /// The publish sweep over `kinds` (empty = everything): sources, fmods and
 /// runtimes, each stack under `packaging/stack/` (its own-module references
-/// taken from the modules the same sweep stages) and each package under
+/// taken from the modules the same sweep stages), each package under
 /// `packaging/service/` and `packaging/applet/` (its graph built, its module
-/// artefacts resolved), all staged into one plan before anything is written
+/// artefacts resolved) and each output under `packaging/data/` (its step
+/// run), all staged into one plan before anything is written
 /// and committed together. What it publishes is
 /// [`fluxor_tools::packaging::discover`]'s, the list `fluxor ci` checks. A
 /// dry run stages the same plan and stops before the commit, so every check
@@ -783,10 +786,25 @@ fn publish_sweep(
                 }
             }
         }
+        if want("data") {
+            for path in &shippables.data {
+                match store_cli::stage_data(path, store, verbose) {
+                    Ok(s) => {
+                        staged_refs.borrow_mut().push(format!(
+                            "output {} ({})",
+                            s.reference,
+                            rel(path)
+                        ));
+                        prepared.push(s.prepared);
+                    }
+                    Err(e) => errors.push(format!("output {}: {}", rel(path), bare(e))),
+                }
+            }
+        }
         if !errors.is_empty() {
             return Err(fluxor_tools::error::Error::Config(format!(
-                "publish refused: {} stack(s) or package(s) cannot be published, and nothing \
-                 was written:\n  {}",
+                "publish refused: {} stack(s), package(s) or output(s) cannot be published, \
+                 and nothing was written:\n  {}",
                 errors.len(),
                 errors.join("\n  ")
             )));

@@ -176,6 +176,12 @@ pub struct FlashLayout {
     /// Bytes of the config, as the image header states it: the parser's
     /// only bound.
     pub config_size: u32,
+    /// Where the image header says the node's provisioning record lies: 0
+    /// for the trailer after the payload, otherwise its address.
+    pub record_addr: u64,
+    /// The most bytes the node's provisioning record may take, as the
+    /// image header states it; 0 when the graph takes none.
+    pub record_bound: u32,
 }
 
 impl FlashLayout {
@@ -186,8 +192,68 @@ impl FlashLayout {
             modules_size: header.modules_size,
             config_addr: base + header.config_offset,
             config_size: header.config_size,
+            record_addr: header.record_addr,
+            record_bound: header.record_bound,
         }
     }
+}
+
+/// The bytes the node's provisioning record may lie in, as the booted
+/// image's header locates them: on RP the board's provisioning sector, which
+/// the header names, on a RAM-loaded aarch64 image the trailer after the
+/// payload, below `.bss`. At most the header's record bound; empty when the
+/// graph takes no record, no image is admitted, the header puts the record
+/// anywhere else, or the bound does not fit where the record is kept (each
+/// said once).
+#[cfg(any(feature = "rp", feature = "aarch64-metal"))]
+pub fn record_window() -> &'static [u8] {
+    let Some(layout) = read_layout() else {
+        return &[];
+    };
+    let bound = layout.record_bound as usize;
+    if bound == 0 {
+        return &[];
+    }
+    #[cfg(feature = "rp")]
+    let (at, room) = {
+        use crate::abi::platform::rp::flash_layout::{PROVISION_SIZE, XIP_BASE};
+        let sector = XIP_BASE + crate::platform::chip::GRAPH_FLASH.provision;
+        if layout.record_addr != u64::from(sector) {
+            crate::error!(
+                "[provision] the image keeps its record at {:#x}, not in this board's                  provisioning sector at {:#x}; no record is read",
+                layout.record_addr,
+                sector
+            );
+            return &[];
+        }
+        (sector, PROVISION_SIZE as usize)
+    };
+    #[cfg(not(feature = "rp"))]
+    let (at, room) = {
+        if layout.record_addr != 0 {
+            crate::error!(
+                "[provision] the image keeps its record at {:#x}; a RAM-loaded image takes it                  after its payload, so no record is read",
+                layout.record_addr
+            );
+            return &[];
+        }
+        let at = layout.config_addr.saturating_add(layout.config_size);
+        // SAFETY: a linker symbol; only its address is taken.
+        let end = unsafe { &__bss_start as *const u8 as usize };
+        (at, end.saturating_sub(at as usize))
+    };
+    if bound > room {
+        crate::error!(
+            "[provision] the image's record bound {bound} B exceeds the {room} B the record is \
+             kept in; no record is read"
+        );
+        return &[];
+    }
+    // SAFETY: `[at, at + bound)` lies in memory mapped for the life of the
+    // kernel: the provisioning sector of the board's XIP flash on RP, the
+    // part of a RAM-loaded image's load window before `.bss` on aarch64
+    // (`room` above).
+    unsafe { core::slice::from_raw_parts(at as usize as *const u8, bound) }
 }
 
 /// Where the node image a firmware image carries lies: the first 256-byte
@@ -633,11 +699,16 @@ impl Config {
 }
 
 /// Read the config the flash layout points at directly into `dest`, bounded
-/// by the window the layout says is mapped there.
+/// by the window the layout says is mapped there, and install the node's
+/// provisioning record beside it.
 ///
 /// Returns true if config was read successfully, false otherwise.
 /// This avoids allocating a large Config struct on the stack.
 pub fn read_config_into(dest: &mut Config) -> bool {
+    // The node's provisioning record is the booted image's, read with its
+    // config at boot, so nothing later re-admits the image to find it.
+    #[cfg(any(feature = "rp", feature = "aarch64-metal"))]
+    super::provision::install(record_window());
     match layout_config_window() {
         Some(blob) => read_config_from_slice(blob, dest),
         None => {

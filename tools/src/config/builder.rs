@@ -1497,6 +1497,11 @@ const NON_PARAM_KEYS: &[&str] = &[
     // Those of them given a list asset
     // (`graph_assets::ASSET_LIST_PARAMS_KEY`), likewise.
     "asset_list_params",
+    // The assets each of them named (`graph_assets::ASSET_NAMES_KEY`), and
+    // what those assets' bytes require (`graph_assets::ASSET_REQUIRES_KEY`),
+    // read by the variant choice; never wire params.
+    "asset_names",
+    "asset_requires",
     "wiring",
     "preset",
     "presets",
@@ -2358,6 +2363,7 @@ fn provision_credential_refs(name: &str, sources: &CredentialSources) -> Vec<(Ve
         if let Some(rec) = (schema::provision::Ref {
             target: tag,
             kind: schema::provision::KIND_PEM_CERTS,
+            has_default: false,
             min: 1,
             max: PROVISIONED_CREDENTIAL_MAX,
             key: key.as_bytes(),

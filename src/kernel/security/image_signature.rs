@@ -2,8 +2,8 @@
 //! (`abi::wire::node_image`) makes against the kernel image's signing root.
 //!
 //! A header is signed over its first `SIGNED_LEN` bytes: magic, version,
-//! epoch, both regions' offsets and sizes, the payload's SHA-256 and the
-//! ABI-surface pin. The payload is bound through its digest, so one signature
+//! epoch, both regions' offsets and sizes, the payload's SHA-256, the
+//! ABI-surface pin and where the provisioning record lies and its bound. The payload is bound through its digest, so one signature
 //! vouches for every module, the program section and the config together; a
 //! reader that admits a signature also checks the payload against that
 //! digest. The epoch is signed, so a signed image cannot be replayed under a

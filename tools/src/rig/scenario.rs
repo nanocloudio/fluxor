@@ -5,6 +5,7 @@
 //! inside a scenario are anchored to the scenario file's directory,
 //! so scenarios are portable across projects that share the rig harness.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -27,6 +28,16 @@ pub struct Scenario {
     /// may stay silent. A missed expectation fails the run and names
     /// itself, so a timeout says where the boot stopped.
     pub expect: Vec<ExpectRule>,
+    /// Seconds a pass must stand once its rules have all matched: a fail
+    /// rule that matches within them fails the run. What a scenario that
+    /// passes on something happening early (an image fetched) needs, to say
+    /// that something else did not follow it.
+    pub settle_s: Option<u32>,
+    /// The node's provisioning record (`[provision]`), written into the
+    /// built image with `fluxor provision --image` before it is deployed:
+    /// what each node of a role brings to the one image the role builds.
+    /// `None` deploys the image with no record.
+    pub provision: Option<Provision>,
     /// Directory the scenario was loaded from. Exposed so callers resolving
     /// additional relative paths use the same anchor.
     pub scenario_dir: PathBuf,
@@ -61,6 +72,16 @@ pub struct ExpectRule {
     pub max_silence_s: Option<u32>,
 }
 
+/// A scenario's `[provision]`: values by key, as `fluxor provision --set`
+/// takes them (`set`), and files whose contents are a key's value, as
+/// `--set-file` takes them (`set_file`, paths anchored to the scenario's
+/// directory).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Provision {
+    pub set: BTreeMap<String, String>,
+    pub set_file: BTreeMap<String, PathBuf>,
+}
+
 // ── TOML deserialization ────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -79,6 +100,17 @@ struct ScenarioFile {
     fail: Vec<RuleToml>,
     #[serde(default)]
     expect: Vec<ExpectToml>,
+    settle_s: Option<u32>,
+    provision: Option<ProvisionToml>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProvisionToml {
+    #[serde(default)]
+    set: BTreeMap<String, String>,
+    #[serde(default)]
+    set_file: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -124,6 +156,32 @@ pub fn parse_scenario_str(raw: &str, scenario_dir: &Path, ctx: &str) -> Result<S
     let pass = parse_rules(&s.pass, ctx, "pass")?;
     let fail = parse_rules(&s.fail, ctx, "fail")?;
     let expect = parse_expects(&s.expect, ctx)?;
+    if s.settle_s == Some(0) {
+        return Err(Error::Config(format!(
+            "{ctx}: `settle_s = 0` holds a pass for no time; leave it out"
+        )));
+    }
+    if s.settle_s.is_some() && pass.is_empty() {
+        return Err(Error::Config(format!(
+            "{ctx}: `settle_s` holds a pass, and the scenario has no [[pass]] rule"
+        )));
+    }
+    let anchor = |p: &str| {
+        let p = PathBuf::from(p);
+        if p.is_absolute() {
+            p
+        } else {
+            scenario_dir.join(p)
+        }
+    };
+    let provision = s.provision.map(|p| Provision {
+        set: p.set,
+        set_file: p
+            .set_file
+            .iter()
+            .map(|(k, v)| (k.clone(), anchor(v)))
+            .collect(),
+    });
 
     Ok(Scenario {
         name: s.name,
@@ -135,6 +193,8 @@ pub fn parse_scenario_str(raw: &str, scenario_dir: &Path, ctx: &str) -> Result<S
         pass,
         fail,
         expect,
+        settle_s: s.settle_s,
+        provision,
         scenario_dir: scenario_dir.to_path_buf(),
         source_path: None,
     })
@@ -303,6 +363,37 @@ mod tests {
         "#;
         let s = parse_scenario_str(src, Path::new("/repo"), "x.toml").unwrap();
         assert!(s.requires_tags.is_empty());
+    }
+
+    #[test]
+    fn parses_settle_and_provision() {
+        let src = r#"
+            name = "x"
+            target = "pi5"
+            config = "x.yaml"
+            settle_s = 20
+            [[pass]]
+            source = "observe.netboot_fetch"
+            [provision]
+            set = { "probe.name" = "node-7" }
+            set_file = { "probe.ca" = "pki/ca.pem" }
+        "#;
+        let s = parse_scenario_str(src, Path::new("/repo/tests/hardware"), "x.toml").unwrap();
+        assert_eq!(s.settle_s, Some(20));
+        let p = s.provision.expect("a record");
+        assert_eq!(p.set["probe.name"], "node-7");
+        assert_eq!(
+            p.set_file["probe.ca"],
+            PathBuf::from("/repo/tests/hardware/pki/ca.pem")
+        );
+
+        let bare = "name = \"x\"\ntarget = \"pi5\"\nconfig = \"x.yaml\"\n";
+        let s = parse_scenario_str(bare, Path::new("/repo"), "x.toml").unwrap();
+        assert!(s.provision.is_none() && s.settle_s.is_none());
+        let unheld = format!("{bare}settle_s = 5\n");
+        assert!(parse_scenario_str(&unheld, Path::new("/repo"), "x.toml").is_err());
+        let typo = format!("{bare}[provision]\nsets = {{ a = \"b\" }}\n");
+        assert!(parse_scenario_str(&typo, Path::new("/repo"), "x.toml").is_err());
     }
 
     #[test]

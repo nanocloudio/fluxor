@@ -41,8 +41,10 @@ little-endian:
 | 24..32 | config offset and size |
 | 32..64 | SHA-256 over the modules region, then the config region |
 | 64..96 | ABI-surface digest of the kernel the graph was built against |
-| 96..168 | signature record, or erased (0xFF) when the image is unsigned |
-| 168..256 | unused (0xFF) |
+| 96..100 | record bound (`u32`): the most bytes the provisioning record the graph's references take may hold, 0 for none (see [provisioning.md](provisioning.md)) |
+| 100..108 | record address (`u64`): 0 when the provisioning record is the trailer after the payload, otherwise the address it lies at (an RP board's provisioning sector) |
+| 108..180 | signature record, or erased (0xFF) when the image is unsigned |
+| 180..256 | unused (0xFF) |
 
 The same header opens every graph a kernel runs: an RP flash slot, an
 OTA image staged in RAM, the node image a firmware image carries
@@ -57,8 +59,9 @@ firmware; it is the only sanctioned module-delivery path for OTA
 devices. An image is emitted as long as its payload, on a
 whole 256-byte page: the header says where the payload ends, which is
 where `ota_ingest` stops reading, so nothing is padded across the wire.
-Its ceiling is the board's graph slot on an RP target (below) and 8 MiB
-of RAM staging elsewhere.
+Its ceiling is the board's graph slot on an RP target (below), and
+elsewhere the loader's bound on a module table (`MAX_MODULES_BLOB_SIZE`),
+which sizes each image the code region stages.
 
 ### Node-image signatures
 
@@ -66,8 +69,12 @@ Source: `src/kernel/security/image_signature.rs`.
 
 The signature record is `[magic "SIG1" (u32 LE 0x3147_4953)][key id: the
 first four bytes of SHA-256 of the public key][Ed25519 signature R ‖ S:
-64 bytes]`, and the signature is over header bytes 0..96: magic, version,
-epoch, both regions, the payload digest and the ABI pin. The payload is
+64 bytes]`, and the signature is over header bytes 0..108: magic, version,
+epoch, both regions, the payload digest, the ABI pin, the record bound and
+the record address.
+A provisioning record carried as the image's trailer, after the payload,
+is outside both the signature and the digest: it is the node's, not the
+image's. The payload is
 bound through its digest, so one signature vouches for every module, the
 program section and the config together, and the epoch cannot be raised
 without breaking it.
@@ -114,11 +121,14 @@ Node images and firmware images are OCI artefacts in the local store:
 - `fluxor publish node --target <id> <file>` publishes a built node image (media
   type `application/vnd.nanocloud.fluxor.image.v1`). By default the
   image is exploded into layers — a skeleton (header + module-table
-  header), one layer per `.fmod`, the program section
-  (`application/vnd.nanocloud.fluxor.programs.v1`) when there is one, and
-  a config layer, each annotated with its `io.fluxor.image.offset` — so
-  registries deduplicate module content and devices fetch only what
-  changed. The skeleton carries the header, so a signed image stays
+  header), one layer per `.fmod`, the program section's index
+  (`application/vnd.nanocloud.fluxor.programs.v1`) and one layer per
+  program (`application/vnd.nanocloud.fluxor.program.v1`, its bytes alone)
+  when there is one, and a config layer, each annotated with its
+  `io.fluxor.image.offset` — so registries deduplicate modules and compiled
+  outputs across images, and a device updating with `ota_registry` copies
+  every module and program its running image already holds
+  (`OTA_CTRL_COPY`) and fetches only what changed. The skeleton carries the header, so a signed image stays
   signed. `--packed` keeps the
   single-blob form used by the RP flash-slot path. Epoch and ABI pin
   are mirrored from the header into the `io.fluxor.image.epoch` and
@@ -228,16 +238,37 @@ The pull cycle:
    OCI manifest media type accepted. One TCP connection per request
    (`Connection: close`), Content-Length framing only; failures back
    off exponentially from 2 s to 60 s.
-2. Read `io.fluxor.image.epoch` from the manifest and compare against
-   the live epoch (queried through the staging surface). An image that
-   is not newer is logged as up to date and the module parks or polls.
-3. Fetch each layer (or the single packed blob) with
+2. The manifest is read as it streams and never held, so neither its
+   length nor its number of layers is bounded: the module hashes it
+   (its digest), counts its layers and reads `io.fluxor.image.epoch`,
+   which it compares against the live epoch (queried through the staging
+   surface). An image that is not newer is logged as up to date and the
+   module parks or polls.
+3. The image is the manifest's layers, each placed at its
+   `io.fluxor.image.offset` annotation (0 when it has none, so a
+   manifest of one layer carries the image whole). The module reads the
+   manifest again, by its digest
+   (`GET /v2/<repo>/manifests/sha256:<hex>`, with a `Range` from where
+   the last read stopped), and offers each layer it completes to the
+   kernel (`OTA_STAGE_CTRL` `COPY`): a layer the running image already
+   holds is staged from it, and the read goes on.
+4. The first layer the running image does not hold is fetched with
    `GET /v2/<repo>/blobs/sha256:<hex>`, optionally in `chunk_bytes`
    Range slices, streaming the bytes into the kernel staging surface
-   at the layer's annotated offset while computing an incremental
-   SHA-256. A digest mismatch aborts the cycle.
-4. Commit. The kernel validates and activates the staged image (next
+   at the layer's offset while computing an incremental SHA-256, then
+   checked against its digest. Back to 3 until every layer is staged.
+   An update that changes one module fetches that module's layer, the
+   image's first layer (its header and module table) and its config.
+5. Commit. The kernel validates and activates the staged image (next
    section).
+
+The manifest is untrusted while it streams: each layer is trusted only
+once its bytes match its digest, and the image only once the kernel has
+checked its signature and payload digest, so a manifest that lies costs
+bandwidth and nothing more. A failed attempt keeps what is staged; when
+the manifest by tag still has the same digest, the next attempt resumes
+at the layer and byte it stopped. A layer whose digest does not match
+discards the stage, and the next attempt starts over.
 
 The optional `directive` input port accepts signed retarget records:
 `[0x44][counter: u64 LE][tag_len: u8][tag][Ed25519 signature: 64]`,
@@ -249,7 +280,7 @@ zero.
 
 ## Kernel Staging Surface
 
-Source: `src/kernel/module/ota_stage.rs`,
+Source: `src/kernel/module/code_region.rs`,
 `crates/fluxor-abi/src/internal/reconfigure.rs` (opcodes).
 
 Staging is a kernel surface reached through two `reconfigure` opcodes,
@@ -259,11 +290,19 @@ available to modules holding the `reconfigure.ota` grant:
   bytes to stage there. Offset 0 begins a fresh stage; a forward gap is
   zero-filled; an offset below the bytes already staged is `-INVALID`,
   and a write past the stage's capacity `-NO_SPACE`.
-- `OTA_STAGE_CTRL` (`0x2021`) — `arg` is one command byte: `COMMIT` (0),
-  `ABORT` (1), `EPOCH` (2, returns the live epoch).
+- `OTA_STAGE_CTRL` (`0x2021`) — `arg` is a command byte and its
+  arguments: `COMMIT` (0), `ABORT` (1), `EPOCH` (2, returns the live
+  epoch), `COPY` (3, `[offset: u32 LE][size: u32 LE][SHA-256: 32]`:
+  stage at `offset` the region of the running image — one of its
+  modules, or its program section — of exactly `size` bytes whose
+  SHA-256 is the digest given, as a write of those bytes would; `0` when
+  copied, `-NOT_FOUND` when the running image holds none). The running
+  image is the one the node booted or the last one committed; only
+  regions of the requested size are hashed.
 
-The stage is RAM: two 8 MiB, 64 KiB-aligned static buffers used
-alternately A/B. `COMMIT` admits the staged image as boot admits one —
+The stage is a region of the kernel's code arena, sized by the streamed
+header; it holds the live image and the one being streamed (the target's
+`[kernel] update_images`). `COMMIT` admits the staged image as boot admits one —
 FXSL magic and version, region bounds and SHA-256 over modules ‖ config
 against the header (`-INVALID`), strict ABI-surface-pin equality against
 the running kernel and, on a kernel image with a signing root, the

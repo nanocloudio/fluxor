@@ -145,7 +145,8 @@ wiring:
 ```
 
 A stack carries exactly these keys: `stack`, `version`,
-`description`, `params`, `exports`, `modules`, `wiring`. A `target`,
+`description`, `params`, `exports`, `media_types`, `modules`, `wiring`,
+`timeout_s`. A `target`,
 `platform`, `scheduler`, `services`, `execution` or any other graph-wide
 setting is refused, because it belongs to the graph that includes the
 stack.
@@ -251,8 +252,8 @@ wiring:
     to: log.data
 ```
 
-An include entry carries `stack`, `as`, and optionally `params` and
-`node`; any other key is refused.
+An include entry carries `stack`, `as`, and optionally `params`, `node`
+and `when`; any other key is refused.
 
 - **`stack`** is a bound name when it begins with `@`
   ([Bound names](#bound-names)). Otherwise it is a file path when it
@@ -275,6 +276,22 @@ An include entry carries `stack`, `as`, and optionally `params` and
   other text is a string. The forward is checked when the graph is read and
   when a workload package carrying it is emitted.
 - **`node`** places the whole include (see [Placement](#placement)).
+- **`when`** makes the include optional: `when: ${param:<name>}` names a
+  boolean param of the including graph (a literal `true` or `false` is
+  accepted too). Anything else is refused. When the value is false, the
+  include contributes no modules and no edges, and an edge the graph draws
+  to one of its exports is dropped. Every other check still applies: an
+  edge naming an undeclared include or an export the stack does not declare
+  is refused, and the include's prefixed names stay taken, so whether a
+  graph composes never depends on which includes are on. A port a dropped
+  edge leaves unwired is held to the rules for any unwired port.
+
+  `when` is on an include and nowhere else, so every condition in a graph
+  sits in one place. An optional part is a stack, and an optional single
+  module is a stack of one. A workload's include takes `when` the same
+  way, from the graph's params. Each combination of values is its own
+  graph and its own image; images share module layers by digest, so an
+  extra combination costs only what differs.
 
 ### Bound names
 
@@ -492,32 +509,70 @@ graph's own project, under `target/assets/.build/<inputs>/<name>/`:
 
 ```yaml
 target: <the build host's target>
-platform: { cli: {} }
+platform: { cli: { files_dir: out } }   # under the work directory the step runs in
 include:
   - stack: "@document_compiler"
     as: build
     params: { input: /abs/path/of/from }
 wiring:
-  - { from: build.output, to: cli_out.bytes_in }
+  - { from: build.output, to: cli_out.file0_in }      # each output, in name order
+  - { from: build.requires, to: cli_out.file1_in }    # if the stack exports it
   - { from: build.diagnostics, to: cli_out.err_in }   # if the stack exports it
   - { from: build.exit, to: cli_out.exit_in }         # if the stack exports it
 ```
 
 It builds that graph and runs it on the project's host runtime (the
 host's runtime binary `fluxor sync` installs under
-`target/<host triple>/release/`), keeping stdout as the asset's file,
-`target/assets/<inputs>/<name>`. `<inputs>` is a digest of what builds
-the asset — the bound name, `from:`, and its params with each
+`target/<host triple>/release/`). Each of the stack's byte exports other
+than `diagnostics` and `exit` is an output, at most eight with
+`requires`: `cli_out` writes each to its file under the work directory and
+puts the file in place only once its stream ended whole. The step's value
+is the output its `output:` names (`output` when unwritten), kept as the
+asset's file, `target/assets/<inputs>/<name>`. `<inputs>` is a digest of
+what builds the asset — the bound name, `from:`, and its params with each
 `${asset:}` resolved — so two graphs of one project that build one name
 from different params each keep their own file, and a run on a process
 host reads the bytes its own graph built. From there a built asset is a
 file like any other: a wasm bundle bakes it, a module on a process host
-reads it by path. The build
-fails, naming the graph, the asset, the bound name and the stack, when the
-runtime exits non-zero or writes nothing; it prints the step's diagnostics,
-its stderr without the runtime's own log records (`fluxor build -v` shows
-the whole of it), and removes any earlier output so a stale file cannot
-stand in.
+reads it by path, and a later step builds from it (`from:
+"${asset:<name>}"`). The build fails, naming the graph, the asset, the
+bound name and the stack, when the runtime exits non-zero, when an output
+is empty or did not end whole (its producer ended it with `SET_ERR`, or
+failed: `cli_out` exits 74 and leaves the file out), so a cut output is
+never kept or cached; it prints the step's diagnostics, its stderr without
+the runtime's own log records (`fluxor build -v` shows the whole of it),
+and removes any earlier output so a stale file cannot stand in.
+
+Assets build in waves: each wave every asset whose `from:` and params name
+only assets already built. A wave's steps are composed one after another
+and run side by side, as many at once as the build host has cores; the
+steps of blob params run the same way once the assets have built. Steps
+alike in binding, source and params run once in a command, whichever of
+their outputs each takes.
+
+**Build context.** A step's params may name the build that runs it:
+`${build:target}` is the target the graph builds for and
+`${build:runtime}` that target's runtime. A stack forwards them to a
+toolchain that checks or lowers for the graph's target, so a step never
+assumes the build host's. They enter the step's key as any param does.
+
+A stack's own string param may default to them, so a graph need not
+name its target to each step:
+
+```yaml
+params:
+  target:
+    type: string
+    default: "${build:runtime}"
+    values: [linux, bcm2712, rp2350, rp2040]
+    example: linux
+```
+
+A step that leaves such a param out takes the default rendered for the
+graph that runs it, and the value is then held to the declaration like
+any other. Such a default declares an `example`, which a check renders.
+It can only be filled in by a build step: a graph that includes the
+stack directly must give the param a value.
 
 A step whose inputs have not changed is not run again. Its **content
 key** is SHA-256 over the build-step image it composes (the bound stack as
@@ -534,8 +589,9 @@ step read: the runtime runs the step with `--depfile`, appending each file
 its `fs` opens for reading, and the cache keeps that list with each file's
 digest beside the entry (`<key>.deps`). A hit needs every one of them
 unchanged, so a file a param names by path, which the key holds only as a
-name, misses when its bytes change. A step is held to one rule: it writes
-the same bytes for the same inputs. `FLUXOR_ASSET_CACHE` chooses the cache's use:
+name, misses when its bytes change. A hit holds every output the step gave, and
+`requires`. A step is held to one rule: it writes the same bytes for the
+same inputs. `FLUXOR_ASSET_CACHE` chooses the cache's use:
 `use` (the default), `refresh` (run every step and replace its entry) or
 `verify` (run every step and refuse one whose bytes differ from its
 entry). `fluxor ci` runs with `verify`, so a step that is not
@@ -557,11 +613,18 @@ this interface:
 
 | Item | Kind | Meaning |
 |---|---|---|
-| `input` | param, `string` | absolute path of the entry's `from`, a file or a directory |
-| the entry's `params` | params | each as given, `${asset:}` resolved to an earlier asset's file |
-| `output` | export, `OctetStream`, required | the asset's bytes, to end of stream |
+| `input` | param, `string` | absolute path of the entry's `from`, a file or a directory, or an earlier asset's file |
+| the entry's `params` | params | each as given, `${asset:}` resolved to an earlier asset's file, `${build:}` to the build's target or runtime |
+| `output` | export, `OctetStream` | the step's bytes, to end of stream; required unless the step names another output with `output:` |
+| any other byte export | export, `OctetStream`, optional | another output, which a step takes with `output: <export>` |
+| `requires` | export, `OctetStream`, optional | what each output needs of the engine that runs it: one line per capability, the output's name, `0x1F`, then the capability (an opaque word the engine defines) |
 | `diagnostics` | export, `OctetStream`, optional | the step's errors, one line each (`file:line:col: error: …` reads best) |
 | `exit` | export, `OctetStream`, optional | one `i32` little-endian exit code; non-zero fails the build |
+
+A blob param a step gives carries the capabilities its output requires
+beside its bytes, `{ hex: "…", requires: [<capability>, …] }`: the
+composer chooses the engine's module variant from them
+([capability_surface.md](capability_surface.md)).
 
 As for any bound name, a provider may declare more params, each with a
 default, and more exports. Fluxor provides `font_bake`, the usual provider of
@@ -605,8 +668,9 @@ modules:
       params: { port: 80 }
 ```
 
-The step takes `build`, `from`, `params` and `timeout_s`, as an `assets:`
-entry does, and no other key; `from` is one path. It runs as an asset's
+The step takes `build`, `from`, `params`, `output` and `timeout_s`, as an
+`assets:` entry does, and no other key; `from` is one path or one earlier
+asset (`"${asset:<name>}"`). It runs as an asset's
 step does: the same interface, cache and `FLUXOR_ASSET_CACHE` modes. The
 image built is the one the same bytes written as `hex` give.
 
@@ -618,10 +682,13 @@ image built is the one the same bytes written as `hex` give.
 - **What `from` is relative to.** The file the step is written in: the
   graph, or the project's stack document an include brings in.
 - **Placeholders.** `${param:}` in `from` and `params` is rendered as
-  anywhere in a graph or stack. `${asset:}` is refused: a step that builds
-  from another step's output is an `assets:` entry.
+  anywhere in a graph or stack. `${asset:}` names an asset of the graph,
+  which builds first: a step builds from another step's output by naming
+  it. `${build:target}` and `${build:runtime}` render to the build's own.
+  Any other placeholder is refused.
 - **Once per command.** Steps alike in binding, source and params run once
-  in a command, however many params they give.
+  in a command, however many params they give and whichever output each
+  takes; steps not alike run side by side.
 - **Checks.** Before any step runs, each one's binding, its `from` and its
   param's type are checked. `fluxor build --check` stops there: it runs no
   step, reads no earlier output, and checks the config with a stand-in of
@@ -642,6 +709,117 @@ held to the same rules before anything runs, for an `assets:` step's stack
 too, and one that builds through itself is refused, naming the chain. Each
 refusal names the graph, the module instance, the param, the binding and
 `from`.
+
+### What an output requires
+
+A blob value may say which capabilities its bytes need of the module that
+runs them:
+
+```yaml
+modules:
+  - name: rules
+    type: pkt_filter
+    rule_0: { hex: "…", requires: [pkt_filter.ipv6] }
+```
+
+An `assets:` entry's step reports requirements the same way, and they count
+for each module whose param names the asset (`${asset:<name>}`), a list's
+elements each. A published output carries its requirements wherever it is
+placed.
+
+`requires` is a list of capability names, each a non-empty string. The
+names are the engine's own (`<engine>.<feature>`, declared in its
+manifest's `capabilities`); the composer keeps no list of them.
+
+For each module type whose values require anything, the composer chooses
+the build the image carries. A build is a `[[variant]]`: its capabilities
+are the module's `capabilities` less its `omit_capabilities`, and its ports
+the module's less its `omit_ports`. A build is a candidate when it provides
+every capability the type's outputs require and every capability a wired
+peer's port claims of it (`requires_capability`), and omits no port the
+graph wires. A declared capability provides itself and each of its
+parents.
+
+- **The choice.** Of the candidates, the one no other is smaller than,
+  where smaller means a subset of its capabilities and of its ports. No
+  size or weight is consulted. The choice is written as the instance's
+  `variant:`, and every later check sees it as written; the default build
+  is written as none.
+- **Ties.** Two or more such candidates, equal or not comparable, are
+  refused, naming them: the graph writes `variant:`. A variant that
+  differs from another only in its `features` cannot be told apart until it
+  declares what it omits.
+- **No candidate.** The build fails, naming the capability and the output
+  (`<instance>.<param>`) or the port that asks for it.
+- **A named variant.** A module entry that names `variant:` is checked
+  against the same requirements instead.
+- **One build per type.** An image carries one build of a module type, so
+  the requirements of every instance of the type, in the graph and its
+  workloads, are taken together and every instance gets the one choice.
+- **Scope.** A type no value places requirements on keeps the variant its
+  graph names, or its default.
+- **Provisioned values.** A value written on the board at boot carries no
+  requirements, so the choice does not see it; the module's own admission
+  refuses what its build cannot run.
+
+### Published outputs
+
+A project publishes an output from `packaging/data/<name>.yaml`. The
+document holds one build step, with the keys an inline step takes:
+
+```yaml
+build: "@baker"
+from: ../../fonts/latin.ttf
+params: { size: 16 }
+```
+
+What the bytes are is the stack's to say, once for every output it makes:
+`media_types:` maps a byte export to a media type.
+
+```yaml
+stack: baker
+exports:
+  output: bake.atlas
+media_types:
+  output: application/x-font-atlas
+```
+
+`fluxor publish` runs the step and publishes the output it names as
+`<project>/data/<name>:<version>`, at the project's version. The artefact
+has two layers:
+
+- **The bytes**, of the media type the stack declares for the export
+  (`application/vnd.nanocloud.fluxor.data.v1` where it declares none).
+  The manifest's annotations carry the capabilities the step said the bytes
+  require, and its input digest is the step's content key.
+- **Their provenance** (JSON): the stack the step was bound to and the
+  export; the composed step image, each module it carries and its config
+  (the params); the runtime that ran it; the step's source; the keys of the
+  steps its params named; the key those parts make; and the bytes' digest.
+
+Every build that reads the output checks its provenance: it must name the
+bytes, its parts must make its key, and its key must be the manifest's
+input digest. Provenance never reaches a device, which runs what its
+image's signature covers. `fluxor ci` runs every such step through the
+publish's dry run.
+
+Another project names the output as a source,
+`from: "@<project>/<name>:<version>"`:
+
+- **As a blob param's whole value**, `{ from: "@fonts/latin:1.2.0" }`. The
+  build writes the pinned bytes out as `{hex, requires}`, as it does for a
+  step's bytes.
+- **As an `assets:` entry with no `build:`**:
+  `{ name: atlas, from: "@fonts/latin:1.2.0" }`. The asset's file is the
+  pinned blob. A workload package carries no such file, so a package's
+  graph is refused one.
+- **As where a step builds from**, in an `assets:` entry or an inline step.
+
+`fluxor update` pins every output a file of the project names, from the
+tag. A build reads the bytes from the store, checked against their digest,
+and runs no step for them. A project never names its own outputs: it builds
+them from their steps. A published stack carries no such reference, since
+its consumer would hold no pin for it.
 
 ### Module packs and pins
 
@@ -696,6 +874,11 @@ graph:
    An endpoint naming a stack-internal module directly
    (`data_disk.blocks`) is refused, naming the include whose export to use.
 5. The `include:` key is removed.
+6. An include whose `when` is `false` adds nothing in steps 2 and 3, and
+   an edge to its export is dropped in step 4. One whose `when` names a
+   param marks each module and edge it brings, and each graph edge to its
+   exports; once the graph's values are rendered, every marked entry whose
+   param is false is removed, in the graph and in each workload.
 
 The graph's own modules come first, then each include's modules in
 declaration order. The graph's own edges, rewritten in place, come first,
@@ -923,9 +1106,10 @@ layers are present and intact; there is nothing to materialise.
 
 ## Limits
 
-- Params substitute values only. A variable set of keys, an optional
-  module or a conditional edge is a different shape: publish it as a
-  separate stack.
+- Params substitute values only. An optional part is an include with
+  `when:` ([Including a stack](#including-a-stack)); a single module is a
+  stack of one. A variable set of keys is a different shape: publish it as
+  a separate stack.
 - A stack does not include other stacks, and carries no `services:`,
   `execution:` domains or other graph-wide sections. The includer sets
   those for the expanded modules by their prefixed names.

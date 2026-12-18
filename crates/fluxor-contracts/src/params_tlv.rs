@@ -80,6 +80,45 @@ impl<'a> Iterator for Entries<'a> {
     }
 }
 
+/// The byte that separates the elements of a list a graph writes where a
+/// string param is expected: the ASCII unit separator. The composer joins
+/// the list with it, so a module receives one ordinary string; no element
+/// carries it.
+pub const LIST_SEPARATOR: u8 = 0x1F;
+
+/// The elements of a string param's value, split in place on
+/// [`LIST_SEPARATOR`]: no copy, no allocation. An empty value has none; a
+/// value without a separator is one element.
+pub fn list_items(value: &[u8]) -> ListItems<'_> {
+    ListItems {
+        rest: if value.is_empty() { None } else { Some(value) },
+    }
+}
+
+/// The walk [`list_items`] answers.
+#[derive(Clone, Debug)]
+pub struct ListItems<'a> {
+    rest: Option<&'a [u8]>,
+}
+
+impl<'a> Iterator for ListItems<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let rest = self.rest?;
+        match rest.iter().position(|&b| b == LIST_SEPARATOR) {
+            Some(i) => {
+                self.rest = rest.get(i + 1..);
+                rest.get(..i)
+            }
+            None => {
+                self.rest = None;
+                Some(rest)
+            }
+        }
+    }
+}
+
 /// Call `f(tag, value)` for each declared param (tag below
 /// [`FIRST_RESERVED_TAG`]) of a v1 params blob, in order, up to the
 /// terminator. No-op on a blob that is not one.

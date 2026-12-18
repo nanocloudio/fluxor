@@ -502,6 +502,14 @@ Validation runs at config-build time, in `fluxor build` and
   default alike — and fails the build naming the param; `fluxor exec`
   checks the values it rewrites, and an env bind record carries the
   bounds its binder enforces.
+- **Lists**: a graph may write a YAML list where a `str` or `str_chunked`
+  param is expected (`peers: [a, b, c]`). The composer joins the elements
+  with the ASCII unit separator (`0x1F`, `params_tlv::LIST_SEPARATOR`)
+  into one string, refuses an element that contains it, and holds the
+  joined length to the param's bound; an empty list is the empty string.
+  The module receives an ordinary string and splits it in place with
+  `fluxor_rt::list_items`, which allocates nothing. A list of integers in
+  `0..=255` is a byte array, the param's raw bytes, never a list.
 - **Required**: `required = true` makes YAML omission a hard error —
   use this for params with no safe default (e.g.
   `host_asset_source.path`). Mutually exclusive with `default`.

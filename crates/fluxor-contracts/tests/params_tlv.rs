@@ -1,7 +1,8 @@
 //! The params TLV merge, as the kernel and a module amend a compiled blob.
 
 use fluxor_contracts::params_tlv::{
-    merge_overrides, merge_room, terminator_at, walk_declared, TLV_END, TLV_MAGIC, TLV_VERSION,
+    list_items, merge_overrides, merge_room, terminator_at, walk_declared, LIST_SEPARATOR, TLV_END,
+    TLV_MAGIC, TLV_VERSION,
 };
 
 fn declared(blob: &[u8]) -> Vec<(u8, Vec<u8>)> {
@@ -106,4 +107,18 @@ fn a_truncated_blob_walks_no_further_than_its_bytes() {
     let blob = [TLV_MAGIC, TLV_VERSION, 0, 0, 1, 5, 1, 2];
     assert!(declared(&blob).is_empty());
     assert!(declared(&[TLV_MAGIC]).is_empty());
+}
+
+#[test]
+fn a_joined_list_splits_back_into_its_elements() {
+    let items: [&[u8]; 3] = [b"10.0.0.1", b"", b"peer-b:4433"];
+    let joined = items.join(&LIST_SEPARATOR);
+    assert_eq!(list_items(&joined).collect::<Vec<_>>(), items);
+    assert_eq!(list_items(b"one").collect::<Vec<_>>(), [&b"one"[..]]);
+    assert_eq!(list_items(b"").count(), 0, "an empty value has no elements");
+    assert_eq!(
+        list_items(&[LIST_SEPARATOR]).collect::<Vec<_>>(),
+        [&b""[..], &b""[..]],
+        "a lone separator parts two empty elements"
+    );
 }

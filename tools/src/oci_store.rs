@@ -60,6 +60,12 @@ pub const MT_FLUXOR_STACK: &str = "application/vnd.nanocloud.fluxor.stack.v1+yam
 /// A stack's module references: the module artifacts, per target, its
 /// modules resolve to, as `fluxor.lock` entries.
 pub const MT_FLUXOR_STACK_MODULES: &str = "application/vnd.nanocloud.fluxor.stack.modules.v1+json";
+/// A published output (`packaging/data/<name>.yaml`): the artifact type,
+/// and its bytes' media type unless the stack that made them declares one.
+pub const MT_FLUXOR_DATA: &str = "application/vnd.nanocloud.fluxor.data.v1";
+/// A published output's provenance (`data::Provenance`), its second layer.
+pub const MT_FLUXOR_DATA_PROVENANCE: &str =
+    "application/vnd.nanocloud.fluxor.data.provenance.v1+json";
 /// Module manifest.toml metadata carried alongside the `.fmod` layer.
 pub const MT_FLUXOR_MODULE_META: &str = "application/vnd.nanocloud.fluxor.module.manifest.v1+toml";
 /// A NODE IMAGE (`fluxor build --emit=node`): FXSL header + modules
@@ -100,9 +106,12 @@ pub const MT_FLUXOR_FIRMWARE: &str = "application/vnd.nanocloud.fluxor.firmware.
 pub const MT_FLUXOR_IMAGE_SKELETON: &str = "application/vnd.nanocloud.fluxor.image.skeleton.v1";
 /// Compiled binary graph config.
 pub const MT_FLUXOR_CONFIG_BIN: &str = "application/vnd.nanocloud.fluxor.config.v1+bin";
-/// The program section of a node image: per-module program blobs after
-/// the module table (`kernel_abi::program`).
+/// The program section's index: its header and entries, which say where
+/// each program lies (`kernel_abi::program`).
 pub const MT_FLUXOR_PROGRAMS: &str = "application/vnd.nanocloud.fluxor.programs.v1";
+/// One program of a node image's program section: a compiled output's
+/// bytes, as published, so every image carrying it shares one blob.
+pub const MT_FLUXOR_PROGRAM: &str = "application/vnd.nanocloud.fluxor.program.v1";
 /// Byte offset of a layer within its reassembled node image (decimal).
 pub const ANN_IMAGE_OFFSET: &str = "io.fluxor.image.offset";
 /// Staged source tree (canonical uncompressed tar) — the SDK /
@@ -131,6 +140,9 @@ pub const ANN_ABI_SURFACE: &str = "io.fluxor.abi-surface";
 pub const ANN_INPUT_DIGEST: &str = "io.fluxor.input-digest";
 /// Host triple of a runtime artifact's binary layer.
 pub const ANN_RUNTIME_TRIPLE: &str = "io.fluxor.runtime.triple";
+/// A published output's requirements: the capabilities its bytes need of
+/// the engine that runs them, joined by `,`.
+pub const ANN_DATA_REQUIRES: &str = "io.fluxor.data.requires";
 /// Where a runtime lands under a project's `target/`: `release` or `board`
 /// ([`RuntimePlacement`]).
 pub const ANN_RUNTIME_PLACEMENT: &str = "io.fluxor.runtime.placement";
@@ -1027,7 +1039,10 @@ pub struct ImageLayer<'a> {
 
 /// Explode a packed node image into its layered form: skeleton (all
 /// bytes before the first fmod or the program section), one layer per
-/// fmod, the program section when there is one, and one config layer.
+/// fmod, the program section's index and one layer per program when there
+/// is one, and one config layer. A program's layer is its bytes alone, so
+/// an output carried by many images, or by an image and its update, is one
+/// blob, which an update copies from the running image rather than fetch.
 /// Pure function over the FXSL/FXMT formats — returns borrowed slices
 /// into `image`. The layers, placed at their offsets with zero-filled
 /// gaps, reproduce the hashed regions of `image` byte-for-byte (the
@@ -1122,12 +1137,22 @@ pub fn explode_image(image: &[u8]) -> Result<Vec<ImageLayer<'_>>> {
         });
     }
     if let Some((at, size)) = programs {
+        let section = &table[at..at + size];
+        let (index, spans) = program_spans(section)?;
         layers.push(ImageLayer {
             media_type: MT_FLUXOR_PROGRAMS,
-            bytes: &table[at..at + size],
+            bytes: &section[..index],
             offset: modules_offset + at,
             title: "programs",
         });
+        for (off, len) in spans {
+            layers.push(ImageLayer {
+                media_type: MT_FLUXOR_PROGRAM,
+                bytes: &section[off..off + len],
+                offset: modules_offset + at + off,
+                title: "program",
+            });
+        }
     }
     layers.push(ImageLayer {
         media_type: MT_FLUXOR_CONFIG_BIN,
@@ -1138,6 +1163,42 @@ pub fn explode_image(image: &[u8]) -> Result<Vec<ImageLayer<'_>>> {
     // Payload order for deterministic manifests and sequential fetch.
     layers.sort_by_key(|l| l.offset);
     Ok(layers)
+}
+
+/// A program section's index length (header and entries) and each
+/// program's `(offset, length)` in it, empty programs left out. Refused
+/// unless the index and the programs, placed on zeros, are the section
+/// byte for byte, so the layers reassemble the image exactly.
+fn program_spans(section: &[u8]) -> Result<(usize, Vec<(usize, usize)>)> {
+    use crate::modules::sdk_layout::kernel_abi::program as pg;
+    let bad = || Error::Config("program section entries out of bounds".into());
+    let count = *section.get(5).ok_or_else(bad)? as usize;
+    let index = pg::HEADER_LEN + count * pg::ENTRY_LEN;
+    if index > section.len() {
+        return Err(bad());
+    }
+    let mut rebuilt = vec![0u8; section.len()];
+    rebuilt[..index].copy_from_slice(&section[..index]);
+    let mut spans = Vec::with_capacity(count);
+    for i in 0..count {
+        let e = &section[pg::HEADER_LEN + i * pg::ENTRY_LEN..][..pg::ENTRY_LEN];
+        let r = |o: usize| u32::from_le_bytes([e[o], e[o + 1], e[o + 2], e[o + 3]]) as usize;
+        let (off, len) = (r(12), r(16));
+        let end = off.checked_add(len).filter(|&end| end <= section.len());
+        if off < index || end.is_none() {
+            return Err(bad());
+        }
+        if len != 0 {
+            rebuilt[off..off + len].copy_from_slice(&section[off..off + len]);
+            spans.push((off, len));
+        }
+    }
+    if rebuilt != section {
+        return Err(Error::Config(
+            "the program section holds bytes outside its index and programs".into(),
+        ));
+    }
+    Ok((index, spans))
 }
 
 /// Publish a LAYERED node image: skeleton + per-fmod + program section +
@@ -1567,6 +1628,22 @@ pub struct PackageArtifact<'a> {
     /// `(module name, .fmod bytes)` for every module an implementation pins.
     pub modules: &'a [(String, Vec<u8>)],
     /// Canonical tag, `<name>:<version>` unless overridden.
+    pub ref_name: &'a str,
+}
+
+/// Everything a published output's publish stages.
+pub struct DataArtifact<'a> {
+    /// The output's name.
+    pub name: &'a str,
+    /// Its bytes.
+    pub bytes: &'a [u8],
+    /// The media type of its bytes.
+    pub media_type: &'a str,
+    /// The capabilities they require of their engine, sorted.
+    pub requires: &'a [String],
+    /// Its provenance (`data::Provenance`), serialised.
+    pub provenance: &'a [u8],
+    /// Canonical tag, `<project>/data/<name>:<version>`.
     pub ref_name: &'a str,
 }
 
@@ -2055,6 +2132,61 @@ impl OciStore {
             manifest,
             staged,
             ref_name: stack.ref_name.to_string(),
+            latest_ref: format!("{body}:latest"),
+            provenance: base_provenance(meta),
+        })
+    }
+
+    /// Stage a published output: a layer of its bytes, annotated with the
+    /// capabilities they require, and a layer of its provenance. Its name
+    /// is its project's, so the tag carries the project.
+    pub fn prepare_data(
+        &self,
+        data: &DataArtifact<'_>,
+        meta: &ArtifactMeta<'_>,
+    ) -> Result<Prepared> {
+        let body = data
+            .ref_name
+            .rsplit_once(':')
+            .map_or(data.ref_name, |(body, _)| body);
+        let mut staged = Vec::new();
+        let (config_digest, config_size) = stage(&mut staged, EMPTY_CONFIG, false);
+        let (digest, size) = stage(&mut staged, data.bytes, false);
+        let (prov_digest, prov_size) = stage(&mut staged, data.provenance, false);
+        let mut annotations = base_annotations("data", meta);
+        if !data.requires.is_empty() {
+            annotations.insert(ANN_DATA_REQUIRES.into(), data.requires.join(","));
+        }
+        let manifest = ImageManifest {
+            schema_version: 2,
+            media_type: MT_OCI_MANIFEST.into(),
+            artifact_type: Some(MT_FLUXOR_DATA.into()),
+            config: Descriptor {
+                media_type: MT_OCI_EMPTY.into(),
+                digest: config_digest,
+                size: config_size,
+                annotations: Annotations::new(),
+            },
+            layers: vec![
+                Descriptor {
+                    media_type: data.media_type.into(),
+                    digest,
+                    size,
+                    annotations: one_annotation(ANN_TITLE, data.name),
+                },
+                Descriptor {
+                    media_type: MT_FLUXOR_DATA_PROVENANCE.into(),
+                    digest: prov_digest,
+                    size: prov_size,
+                    annotations: Annotations::new(),
+                },
+            ],
+            annotations,
+        };
+        Ok(Prepared {
+            manifest,
+            staged,
+            ref_name: data.ref_name.to_string(),
             latest_ref: format!("{body}:latest"),
             provenance: base_provenance(meta),
         })
@@ -3038,19 +3170,29 @@ mod tests {
         assert_eq!(layers[2].bytes, &fmod_b[..]);
     }
 
-    /// An image whose table names a program section explodes with a
-    /// layer for it, and reassembly reproduces the section.
+    /// An image whose table names a program section explodes into the
+    /// section's index and one layer per program, each its bytes alone, and
+    /// reassembly reproduces the section.
     #[test]
-    fn explode_image_keeps_the_program_section() {
-        let modules_offset = 4096usize;
-        let section = {
-            let mut sec = vec![0u8; 4096];
-            sec[0..4].copy_from_slice(b"FXPG");
-            sec[4] = 1;
-            sec[8..12].copy_from_slice(&4096u32.to_le_bytes());
-            sec[100..110].copy_from_slice(b"programmed");
-            sec
+    fn explode_image_lays_each_program_out_as_a_layer() {
+        use crate::modules::{build_program_section, ProgramBlob};
+        let program = |type_hash: u32, slot: u8, bytes: &[u8]| ProgramBlob {
+            type_hash,
+            ordinal: 0,
+            slot,
+            kind: 0,
+            format: [0; 32],
+            bytes: bytes.to_vec(),
+            owner: "m".into(),
+            label: "p".into(),
         };
+        let section = build_program_section(&[
+            program(0xA, 0, b"compiled output"),
+            program(0xA, 1, &[7u8; 5000]),
+            program(0xB, 0, b"compiled output"),
+        ])
+        .unwrap();
+        let modules_offset = 4096usize;
         let mut table = vec![0u8; 4096];
         table[0..4].copy_from_slice(&0x544D_5846u32.to_le_bytes());
         use fluxor_abi::wire::fmod::table as t;
@@ -3070,11 +3212,26 @@ mod tests {
         image[modules_offset..modules_offset + table.len()].copy_from_slice(&table);
         image[config_offset..config_offset + config.len()].copy_from_slice(&config);
         let layers = explode_image(&image).unwrap();
-        let p = layers
+        let index = layers
             .iter()
             .find(|l| l.media_type == MT_FLUXOR_PROGRAMS)
-            .expect("a programs layer");
-        assert_eq!(p.offset, modules_offset + 4096);
+            .expect("the section's index");
+        assert_eq!(index.offset, modules_offset + 4096);
+        assert_eq!(index.bytes.len(), 16 + 3 * 64);
+        let programs: Vec<&[u8]> = layers
+            .iter()
+            .filter(|l| l.media_type == MT_FLUXOR_PROGRAM)
+            .map(|l| l.bytes)
+            .collect();
+        assert_eq!(programs.len(), 3);
+        assert_eq!(
+            programs
+                .iter()
+                .filter(|b| **b == b"compiled output")
+                .count(),
+            2,
+            "a program's layer is its bytes alone, so equal outputs are one blob"
+        );
         let mut out = vec![0u8; image.len()];
         for l in &layers {
             out[l.offset..l.offset + l.bytes.len()].copy_from_slice(l.bytes);
@@ -3083,6 +3240,11 @@ mod tests {
             out[modules_offset..modules_offset + table.len()],
             image[modules_offset..modules_offset + table.len()]
         );
+
+        // A section with bytes no layer carries would not reassemble.
+        let mut stray = image.clone();
+        stray[modules_offset + 4096 + section.len() - 1] = 1;
+        assert!(explode_image(&stray).is_err());
     }
 
     fn temp_store() -> (tempfile::TempDir, OciStore) {

@@ -275,18 +275,25 @@ fn cmd_info(file: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-/// The provisioning keys an image's config requires, each with the params
-/// that name it.
+/// The provisioning keys an image's config declares, each with the params
+/// that name it and whether it is required or has a default, and the bound
+/// of the record they make.
 fn print_required_keys(config: &[u8]) -> Result<()> {
-    let keys = provision::required_keys(config)?;
+    let keys = provision::keys(config)?;
     if keys.is_empty() {
         println!("\nProvisioned params: none");
         return Ok(());
     }
-    println!("\nProvisioned params: {} required key(s)", keys.len());
-    for (key, labels) in &keys {
-        let at: Vec<&str> = labels.iter().map(String::as_str).collect();
-        println!("  {key}  ({})", at.join(", "));
+    let required = keys.values().filter(|u| u.required).count();
+    println!(
+        "\nProvisioned params: {} key(s), {required} required; a record of at most {} bytes",
+        keys.len(),
+        provision::record_bound(config)?
+    );
+    for (key, u) in &keys {
+        let at: Vec<&str> = u.labels.iter().map(String::as_str).collect();
+        let default = if u.required { "" } else { "  default" };
+        println!("  {key}  ({}){default}", at.join(", "));
     }
     Ok(())
 }
@@ -1148,7 +1155,8 @@ fn program_section_placements(
     bases
         .into_iter()
         .map(|(place, base)| {
-            let header = crate::node_image::header(base, modules_data, config_data, 0)?;
+            let header =
+                crate::node_image::header(base, modules_data, config_data, 0, provision::record_addr(&layout))?;
             Ok((
                 place,
                 base + u64::from(header.modules_offset) + u64::from(section_at),
@@ -1572,7 +1580,19 @@ fn cmd_combine(
     // it, and the module table and config where `node_image::place` puts
     // them from there.
     let image_addr = firmware_max_addr.div_ceil(256) * 256;
-    let header = crate::node_image::header(u64::from(image_addr), &modules_data, &config_data, 0)?;
+    // An RP board keeps the record in its provisioning sector, which the
+    // header names; any other image takes it as the payload's trailer.
+    let record_addr = target_desc
+        .graph_flash()
+        .as_ref()
+        .map_or(0, provision::record_addr);
+    let header = crate::node_image::header(
+        u64::from(image_addr),
+        &modules_data,
+        &config_data,
+        0,
+        record_addr,
+    )?;
     let modules_addr = image_addr + header.modules_offset;
     let config_addr = image_addr + header.config_offset;
     let image_end = u64::from(image_addr) + header.end();
@@ -1592,6 +1612,21 @@ fn cmd_combine(
     // that boundary `_start` zeroes it before the kernel reads it.
     if is_aarch64 {
         check_aarch64_payload_window(config_addr, &config_data, firmware_max_addr)?;
+        // The node's provisioning record follows the payload as its
+        // trailer, in the same window.
+        provision::check_record_room(
+            header.record_bound,
+            aarch64_payload_window_end(firmware_max_addr).saturating_sub(image_end),
+            "the payload window below the kernel's .bss",
+        )?;
+    }
+    // An RP board keeps the record in its provisioning sector.
+    if target_desc.graph_flash().is_some() {
+        provision::check_record_room(
+            header.record_bound,
+            u64::from(crate::modules::sdk_layout::flash_layout::PROVISION_SIZE),
+            "the board's provisioning sector",
+        )?;
     }
 
     // Ensure the firmware image ends below the regions the board's flash is
@@ -2054,8 +2089,22 @@ fn cmd_node_image(
     // image is unsigned, which only a device with a rootless kernel image
     // accepts.
     let seed = sign_key.map(read_signing_seed).transpose()?;
-    let mut out = crate::node_image::compose(&modules_data, &config_data, epoch, seed.as_ref())?;
+    let record_addr = flash_slot.as_ref().map_or(0, provision::record_addr);
+    let mut out = crate::node_image::compose(
+        &modules_data,
+        &config_data,
+        epoch,
+        record_addr,
+        seed.as_ref(),
+    )?;
     let header = crate::node_image::read(&out, "the node image")?;
+    if flash_slot.is_some() {
+        provision::check_record_room(
+            header.record_bound,
+            u64::from(crate::modules::sdk_layout::flash_layout::PROVISION_SIZE),
+            "the board's provisioning sector",
+        )?;
+    }
     let (modules_offset, config_offset) = (header.modules_offset, header.config_offset);
     let programs = crate::modules::collect_programs(&config)?;
     if out.len() > image_size {

@@ -371,6 +371,17 @@ pub fn main() {
         header.modules_size,
         header.config_size
     );
+    // The node's provisioning record is the image file's trailer, at most
+    // the header's bound. An image that puts it anywhere else was built for
+    // a board, and runs here with no record.
+    if !header.record_is_trailer() {
+        crate::error!(
+            "[provision] {} keeps its record at {:#x}, not after its payload; no record is read",
+            args.image,
+            header.record_addr
+        );
+    }
+    crate::kernel::boot::provision::install(header.record_window(image));
     loader::reset_state_arena();
     let modules = header.modules(image);
     super::assets::install(header.config(image));

@@ -1222,6 +1222,20 @@ impl ModuleLoader {
         None
     }
 
+    /// Each program of the checked section: its bytes, in entry order.
+    pub fn for_each_program(&self, mut f: impl FnMut(&[u8])) {
+        use crate::abi::kernel_abi::program as pg;
+        let Some((_, sec, count)) = self.program_entries() else {
+            return;
+        };
+        for i in 0..count {
+            let e = &sec[pg::HEADER_LEN + i * pg::ENTRY_LEN..][..pg::ENTRY_LEN];
+            let r = |o: usize| u32::from_le_bytes([e[o], e[o + 1], e[o + 2], e[o + 3]]) as usize;
+            // Bounded by `program_section`.
+            f(&sec[r(12)..r(12) + r(16)]);
+        }
+    }
+
     /// The region holding every program of the module instance
     /// `(type_hash, ordinal)`, as (base, length): what an isolated instance
     /// is granted. `None` when it has no program.

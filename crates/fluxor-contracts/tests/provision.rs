@@ -3,9 +3,9 @@
 use fluxor_contracts::graph::env_bind::{KIND_STR, KIND_STR_CHUNKED, KIND_U16, KIND_U8};
 use fluxor_contracts::params_tlv::{self, TLV_END, TLV_MAGIC, TLV_VERSION};
 use fluxor_contracts::provision::{
-    encode, encode_into, has_refs, pem_certs_to_der, placeholder_key, resolve, resolved_bound,
-    valid_key, Record, RecordError, Ref, Unresolved, CRC_LEN, HEAD_LEN, KIND_PEM_CERTS, MAX_KEY,
-    MAX_RECORD, REF_TAG,
+    check, encode, encode_into, has_refs, pem_certs_to_der, placeholder_key, record_bound, resolve,
+    resolved_bound, valid_key, Record, RecordError, Ref, Unresolved, CRC_LEN, FLAG_DEFAULT,
+    HEAD_LEN, KIND_BLOB, KIND_PEM_CERTS, KIND_U16_ARRAY, MAX_ARRAY, MAX_KEY, MAX_VALUE, REF_TAG,
 };
 
 fn record(entries: &[(&str, &str)]) -> Vec<u8> {
@@ -101,21 +101,21 @@ fn the_encoder_refuses_what_the_decoder_would() {
         Err(RecordError::BadKey),
         "a key named twice"
     );
+    let big = vec![b'x'; MAX_VALUE + 1];
     assert_eq!(
-        encode(&[(&b"a"[..], &[0xFF, 0xFE][..])]),
+        encode(&[(&b"a"[..], &big[..])]),
         Err(RecordError::BadValue),
-        "a value that is not UTF-8"
+        "past what an entry's length states"
     );
-    let big = "x".repeat(MAX_RECORD);
-    assert_eq!(
-        encode(&[(&b"a"[..], big.as_bytes())]),
-        Err(RecordError::TooBig),
-        "past the sector"
-    );
-    let fits = "x".repeat(MAX_RECORD - HEAD_LEN - CRC_LEN - 1 - 1 - 2);
-    let bytes = encode(&[(&b"a"[..], fits.as_bytes())]).expect("exactly a sector");
-    assert_eq!(bytes.len(), MAX_RECORD);
+    // A record is as long as its values: no fixed ceiling.
+    let long = vec![b'x'; 9000];
+    let bytes = encode(&[(&b"a"[..], &long[..])]).expect("past a 4 KiB sector");
+    assert_eq!(bytes.len(), HEAD_LEN + 1 + 1 + 2 + 9000 + CRC_LEN);
     assert!(Record::decode(&bytes).is_some());
+    assert!(
+        Record::decode(&bytes[..4096]).is_none(),
+        "a reader's window bounds it"
+    );
     let mut small = [0u8; 16];
     assert_eq!(
         encode_into(&[(&b"a"[..], &b"0123456789"[..])], &mut small),
@@ -137,6 +137,7 @@ fn reference(target: u8, kind: u8, min: u32, max: u32, key: &str, label: &str) -
     Ref {
         target,
         kind,
+        has_default: false,
         min,
         max,
         key: key.as_bytes(),
@@ -485,4 +486,223 @@ fn a_reference_that_breaks_its_layout_is_refused() {
         resolve(&ok, Record::decode(&rec).as_ref(), &mut out),
         Err(Unresolved::TooBig)
     );
+}
+
+// ── Bytes, defaults, lists and blobs ────────────────────────────────────
+
+#[test]
+fn a_value_is_bytes() {
+    let e: [(&[u8], &[u8]); 1] = [(b"cal", &[0xFF, 0x00, 0xFE])];
+    let bytes = encode(&e).expect("a value need not be text");
+    assert_eq!(
+        Record::decode(&bytes).unwrap().get(b"cal"),
+        Some(&[0xFF, 0x00, 0xFE][..])
+    );
+}
+
+fn with_default(target: u8, kind: u8, max: u32, key: &str) -> Vec<u8> {
+    Ref {
+        target,
+        kind,
+        has_default: true,
+        min: 0,
+        max,
+        key: key.as_bytes(),
+        label: b"m.p",
+    }
+    .encode()
+    .expect("a reference")
+}
+
+#[test]
+fn a_default_stands_until_the_record_names_its_key() {
+    let p = params(
+        &[
+            (REF_TAG, with_default(4, KIND_U16, 65535, "mqtt.port")),
+            (4, 1883u16.to_le_bytes().to_vec()),
+            (5, vec![7]),
+        ],
+        &[],
+    );
+    let r = Ref::decode(&p[6..6 + p[5] as usize]).expect("decodes");
+    assert!(r.has_default);
+    assert_eq!(r.kind, KIND_U16, "the flag is not part of the kind");
+    assert_eq!(p[7] & FLAG_DEFAULT, FLAG_DEFAULT, "packed in the kind byte");
+    let none = resolved(&p, None).expect("no record: the default");
+    assert_eq!(
+        basic(&none),
+        vec![(4, 1883u16.to_le_bytes().to_vec()), (5, vec![7])]
+    );
+    let rec = record(&[("mqtt.port", "8883")]);
+    let out = resolved(&p, Record::decode(&rec).as_ref()).expect("the record's value");
+    assert_eq!(
+        basic(&out),
+        vec![(4, 8883u16.to_le_bytes().to_vec()), (5, vec![7])],
+        "the default is replaced, not doubled"
+    );
+}
+
+#[test]
+fn certificates_have_no_default() {
+    let r = Ref {
+        target: 12,
+        kind: KIND_PEM_CERTS,
+        has_default: true,
+        min: 1,
+        max: 4096,
+        key: b"mqtt.ca",
+        label: b"t.trust",
+    };
+    assert!(r.encode().is_none());
+    let mut v = reference(12, KIND_PEM_CERTS, 1, 4096, "mqtt.ca", "t.trust");
+    v[1] |= FLAG_DEFAULT;
+    assert!(Ref::decode(&v).is_none());
+}
+
+#[test]
+fn a_list_is_one_entry_of_u16() {
+    let p = params(
+        &[(
+            REF_TAG,
+            reference(3, KIND_U16_ARRAY, 0, 1000, "cal.points", "m.p"),
+        )],
+        &[],
+    );
+    let rec = record(&[("cal.points", "1, 2 0x10,999")]);
+    let out = resolved(&p, Record::decode(&rec).as_ref()).expect("resolves");
+    let want: Vec<u8> = [1u16, 2, 16, 999]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    assert_eq!(basic(&out), vec![(3, want)]);
+    for bad in ["1,1001", "1,x", "70000"] {
+        let rec = record(&[("cal.points", bad)]);
+        assert!(
+            matches!(
+                resolved(&p, Record::decode(&rec).as_ref()),
+                Err(Unresolved::Malformed { .. })
+            ),
+            "{bad}"
+        );
+    }
+    let many = vec!["1"; MAX_ARRAY + 1].join(",");
+    let rec = record(&[("cal.points", &many)]);
+    assert!(matches!(
+        resolved(&p, Record::decode(&rec).as_ref()),
+        Err(Unresolved::Malformed { .. })
+    ));
+}
+
+#[test]
+fn a_blob_is_packed_as_the_builder_packs_one() {
+    let p = params(
+        &[(
+            REF_TAG,
+            reference(6, KIND_BLOB, 0, 2000, "cal.table", "m.p"),
+        )],
+        &[],
+    );
+    let value: Vec<u8> = (0..600u32).map(|i| (i % 251) as u8).collect();
+    let e: [(&[u8], &[u8]); 1] = [(b"cal.table", &value)];
+    let rec = encode(&e).unwrap();
+    let out = resolved(&p, Record::decode(&rec).as_ref()).expect("resolves");
+    let entries = basic(&out);
+    assert_eq!(entries.len(), 3, "253 + 255 + 92");
+    assert!(entries.iter().all(|(t, _)| *t == 6));
+    assert_eq!(
+        &entries[0].1[..2],
+        &600u16.to_le_bytes(),
+        "its length first"
+    );
+    let mut joined = entries[0].1[2..].to_vec();
+    joined.extend_from_slice(&entries[1].1);
+    joined.extend_from_slice(&entries[2].1);
+    assert_eq!(joined, value);
+    let small = params(
+        &[(REF_TAG, reference(6, KIND_BLOB, 0, 100, "cal.table", "m.p"))],
+        &[],
+    );
+    assert!(matches!(
+        resolved(&small, Record::decode(&rec).as_ref()),
+        Err(Unresolved::Malformed { .. })
+    ));
+}
+
+#[test]
+fn check_reaches_resolves_verdict_without_writing() {
+    let rec = record(&[("n", "300"), ("s", "ok")]);
+    let rec = Record::decode(&rec).unwrap();
+    let r = |kind, max, key: &'static str, has_default| Ref {
+        target: 2,
+        kind,
+        has_default,
+        min: 0,
+        max,
+        key: key.as_bytes(),
+        label: b"m.p",
+    };
+    assert_eq!(check(&r(KIND_STR, 8, "s", false), Some(&rec)), Ok(()));
+    assert!(matches!(
+        check(&r(KIND_U8, 255, "n", false), Some(&rec)),
+        Err(Unresolved::Malformed { .. })
+    ));
+    assert!(matches!(
+        check(&r(KIND_STR, 8, "absent", false), Some(&rec)),
+        Err(Unresolved::Missing { .. })
+    ));
+    assert!(matches!(
+        check(&r(KIND_STR, 8, "absent", false), None),
+        Err(Unresolved::Missing { .. })
+    ));
+    assert_eq!(
+        check(&r(KIND_STR, 8, "absent", true), Some(&rec)),
+        Ok(()),
+        "a default answers an absent key"
+    );
+    let pem = "-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n";
+    let ca = record(&[("ca", pem)]);
+    let ca = Record::decode(&ca).unwrap();
+    assert_eq!(
+        check(&r(KIND_PEM_CERTS, 64, "ca", false), Some(&ca)),
+        Ok(())
+    );
+    assert!(matches!(
+        check(&r(KIND_PEM_CERTS, 2, "ca", false), Some(&ca)),
+        Err(Unresolved::Malformed { .. })
+    ));
+}
+
+#[test]
+fn the_record_bound_is_derived_from_the_keys_and_their_types() {
+    assert_eq!(record_bound(&[]), 0, "no reference, no record");
+    let r = |kind, max, key: &'static str| Ref {
+        target: 1,
+        kind,
+        has_default: false,
+        min: 0,
+        max,
+        key: key.as_bytes(),
+        label: b"m.p",
+    };
+    let refs = [
+        r(KIND_U16, 65535, "port"),
+        r(KIND_STR, 32, "ssid"),
+        r(KIND_STR, 63, "ssid"),
+        r(KIND_BLOB, 300, "cal"),
+    ];
+    // One entry per key at its longest value: an integer's text, the
+    // longer of the two strings, the blob's max.
+    let want = HEAD_LEN + CRC_LEN + (1 + 4 + 2 + 10) + (1 + 4 + 2 + 63) + (1 + 3 + 2 + 300);
+    assert_eq!(record_bound(&refs), want);
+    // A record of the longest values fits it.
+    let ssid = "s".repeat(63);
+    let cal = vec![0u8; 300];
+    let e: [(&[u8], &[u8]); 3] = [
+        (b"port", b"0x0000ffff"),
+        (b"ssid", ssid.as_bytes()),
+        (b"cal", &cal),
+    ];
+    assert_eq!(encode(&e).unwrap().len(), want);
+    // A plain string is one entry, whatever its max says.
+    assert_eq!(r(KIND_STR, 5000, "s").value_bound(), 255);
 }

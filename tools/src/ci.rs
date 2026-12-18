@@ -684,7 +684,7 @@ pub fn run(project_root: &Path, skip: &SkipSet, verbose: bool) -> Result<Vec<Pha
     // graph does — after the module build, for the same reason as the
     // examples phase. Omitted when the project ships nothing.
     let shippables = crate::packaging::discover(project_root);
-    if !shippables.stacks.is_empty() || !shippables.packages.is_empty() {
+    if !shippables.is_empty() {
         results.push(if skip.lint {
             skipped("packaging")
         } else {
@@ -2270,16 +2270,17 @@ fn build_check_detail(o: &std::process::Output) -> String {
 }
 
 /// Hold every shippable to what its publish requires: `fluxor publish --only
-/// fmod --only stack --only package --dry-run`, which stages the project's
-/// modules, every stack (its module references resolved against the staged
-/// modules) and every package (its graph built, its module artefacts
-/// resolved) exactly as the publish would, and writes nothing to the store.
-/// One check for ci, a dry run and the publish.
+/// fmod --only stack --only package --only data --dry-run`, which stages the
+/// project's modules, every stack (its module references resolved against
+/// the staged modules), every package (its graph built, its module
+/// artefacts resolved) and every published output (its step run) exactly as
+/// the publish would, and writes nothing to the store. One check for ci, a
+/// dry run and the publish.
 fn run_packaging(
     project_root: &Path,
     shippables: &crate::packaging::Shippables,
 ) -> std::result::Result<(), String> {
-    if shippables.stacks.is_empty() && shippables.packages.is_empty() {
+    if shippables.is_empty() {
         return Ok(());
     }
     let out = self_invoke()
@@ -2291,6 +2292,8 @@ fn run_packaging(
             "stack",
             "--only",
             "package",
+            "--only",
+            "data",
             "--dry-run",
         ])
         .current_dir(project_root)

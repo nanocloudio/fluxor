@@ -194,6 +194,37 @@ regex = "\\[boot\\] ready modules="
 within_s = 10
 ```
 
+Some passes are the absence of something: a board that must refuse its
+graph says nothing once it has booted. `settle_s` makes a pass stand
+only once it has held that long with no fail rule matching; a pass still
+settling when the timeout runs out is a timeout, not a pass.
+
+```toml
+settle_s = 60
+
+[[pass]]
+source = "observe.netboot_fetch"
+regex = "kernel_2712\\.img$"
+
+[[fail]]
+source = "telemetry.monitor_udp"
+regex = "."
+```
+
+A scenario whose graph reads per-node values (`${provision:…}`) names
+them in a `[provision]` table. After the build, the rig writes them into
+the built image as that node's record, as `fluxor provision --image`
+would, and the image keeps the permissions the build gave it so the
+deploy backend serves it as before. `set` takes values, `set_file` takes
+files read relative to the scenario. Plan output and run logs name the
+keys, never the values.
+
+```toml
+[provision]
+set = { "probe.payload" = "node-a" }
+set_file = { "tls.key" = "keys/node-a.pem" }
+```
+
 Only output after the run's own power step counts. What the board was
 printing before — the previous image, still running while the new one
 is staged — is captured but never matched, so a stale pass line cannot

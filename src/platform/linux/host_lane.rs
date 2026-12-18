@@ -285,6 +285,9 @@ pub struct HostLane {
     staged: [Option<Vec<u8>>; host_provider::MAX_CHANNELS],
     /// A record taken off the provider's ring that `chN_rx` has not taken.
     held: [Option<Vec<u8>>; host_provider::MAX_CHANNELS],
+    /// Per port, the provider's output was cut short and its channel has
+    /// been ended with `SET_ERR`.
+    cut_said: [bool; host_provider::MAX_CHANNELS],
     dropped: [u64; host_provider::MAX_CHANNELS],
     malformed: [u64; host_provider::MAX_CHANNELS],
     /// Per port, the most bytes one step moves each way: twice what its
@@ -439,6 +442,7 @@ fn build(slot: usize, name_hash: u32, params: &[u8]) -> Result<Box<HostLane>, i3
         overload,
         staged: Default::default(),
         held: Default::default(),
+        cut_said: [false; host_provider::MAX_CHANNELS],
         dropped: [0; host_provider::MAX_CHANNELS],
         malformed: [0; host_provider::MAX_CHANNELS],
         step_bytes,
@@ -801,10 +805,24 @@ impl HostLane {
             }
             match self.lane.recv(i, &mut self.rx) {
                 Ok(Some(n)) => self.held[i] = Some(self.rx[..n].to_vec()),
-                _ => return moved,
+                _ => {
+                    self.say_cut(i);
+                    return moved;
+                }
             }
         }
         moved
+    }
+
+    /// End port `i`'s channel with `SET_ERR` once the provider has cut its
+    /// output short and every record it sent is on the channel: the reader
+    /// learns the stream is not whole after taking all of it.
+    fn say_cut(&mut self, i: usize) {
+        if self.cut_said[i] || self.held[i].is_some() || !self.lane.output_cut(i) {
+            return;
+        }
+        self.cut_said[i] = true;
+        let _ = channel::set_err_as(self.outs[i], self.slot as ModuleId);
     }
 
     /// The owners the provider reports realised or failed: the kernel
@@ -1099,11 +1117,14 @@ impl HostLane {
             if ch < 0 || self.lane.input_ended(i) || self.staged[i].is_some() {
                 continue;
             }
-            let r = channel::channel_poll(ch, channel::POLL_IN);
+            let r = channel::channel_poll(ch, channel::POLL_IN | channel::POLL_ERR);
             if r >= 0 && (r as u32 & channel::POLL_IN) != 0 {
                 continue;
             }
-            let _ = self.lane.end_input(i);
+            // `POLL_ERR`: the producer ended the stream short of its whole,
+            // or failed.
+            let cut = r >= 0 && (r as u32 & channel::POLL_ERR) != 0;
+            let _ = self.lane.end_input(i, cut);
         }
     }
 

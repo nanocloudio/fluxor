@@ -52,6 +52,10 @@ enum Commands {
     ///             pins kernel and graph to each other by the
     ///             ABI-surface digest.
     ///   table     module table blob from the modules the config names
+    ///   workload  the graph's workload as the artefacts a node runs
+    ///   graph     the graph resolved: includes expanded and every build
+    ///             step's bytes written out, needing no source, stack or
+    ///             toolchain of its steps
     Build {
         /// Config file (YAML) or directory containing YAML files.
         /// Omit for the lifecycle build.
@@ -60,7 +64,7 @@ enum Commands {
         /// for --emit=firmware|node|table).
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Emit a device encoding: uf2|bin|firmware|node|table.
+        /// Emit a form: uf2|bin|firmware|node|table|workload|graph.
         #[arg(long)]
         emit: Option<String>,
         /// Validate the config against target constraints and exit
@@ -88,7 +92,8 @@ enum Commands {
         /// --emit=node: sign the image with this key -- a 32-byte Ed25519
         /// seed file, as `fluxor modules keygen --key <file>` makes and
         /// whose public key it prints. The signature covers the header's
-        /// first 96 bytes (epoch, regions, payload digest, ABI pin); a
+        /// signed bytes (epoch, regions, payload digest, ABI pin, where the
+        /// provisioning record lies and its bound); a
         /// device whose kernel image carries that public key as its signing
         /// root (`--root`) accepts only images it verifies.
         #[arg(long)]
@@ -206,9 +211,10 @@ enum Commands {
         #[arg(long, value_name = "PEM")]
         ca: Option<PathBuf>,
         /// The provisioning record the graph's `${provision:<key>}` params
-        /// resolve from: a record or a UF2 writing one, as `fluxor
-        /// provision` writes them. A process host's graph only: the run is
-        /// a virtual board with that record.
+        /// resolve from: a record, a UF2 writing one or a node image
+        /// carrying one, as `fluxor provision` writes them. A process host's
+        /// graph only: the run's image carries it as its trailer, so the
+        /// run is a node with that record.
         #[arg(long, value_name = "FILE")]
         provision: Option<PathBuf>,
         /// Directory holding the `.fmod` modules to use (graph, scenario or
@@ -324,8 +330,8 @@ enum Commands {
         #[arg(long, value_name = "DIR")]
         module_root: Option<PathBuf>,
     },
-    /// Write a board's provisioning record: the values an image's
-    /// `${provision:<key>}` params take on the board.
+    /// Write a node's provisioning record: the values an image's
+    /// `${provision:<key>}` params take on the node.
     ///
     /// `--values` takes a JSON document's `provision` object (key to
     /// string); `--set k=v` and `--set-file k=path` add or override one key,
@@ -334,11 +340,15 @@ enum Commands {
     /// Wi-Fi password): nothing printed names more of any value than its
     /// key.
     ///
-    /// With `--image`, every key the image requires must be given, or the
-    /// command fails naming each missing one; the output is ONE UF2 holding
-    /// the image and the record, so a first flash is a single copy. Its
-    /// board is the silicon the UF2 is for, at that silicon's flash size;
-    /// `--target` names a board with another. With `--target` alone the
+    /// With `--image`, the record is checked against the image: every key
+    /// it requires must be given, every value one its param takes, and the
+    /// record within the bound the image declares, or the command fails
+    /// naming each key. An RP application UF2 gives ONE UF2 holding the
+    /// image and the record, so a first flash is a single copy; its board
+    /// is the silicon the UF2 is for, at that silicon's flash size, and
+    /// `--target` names a board with another. Any other node image (a
+    /// process host's graph file, a bcm2712 or uefi firmware image) gives
+    /// the image with the record as its trailer. With `--target` alone the
     /// output is the record alone: a UF2 of the provisioning sector when
     /// `-o` ends in `.uf2`, else the record's bytes (what `fluxor run
     /// --provision` takes on a process host).
@@ -346,8 +356,10 @@ enum Commands {
         /// The board the record is for.
         #[arg(long)]
         target: Option<String>,
-        /// The application UF2 (`fluxor build`) the record goes with.
-        #[arg(long, value_name = "APP.UF2")]
+        /// The image (`fluxor build`) the record is checked against and
+        /// goes with: an RP application UF2, a process host's graph file or
+        /// a firmware image.
+        #[arg(long, value_name = "IMAGE")]
         image: Option<PathBuf>,
         /// A JSON document whose `provision` object holds values.
         /// Repeatable, later files overriding earlier ones.
@@ -359,7 +371,8 @@ enum Commands {
         /// One value read from a file, `KEY=PATH`: a secret. Repeatable.
         #[arg(long = "set-file", value_name = "KEY=PATH")]
         set_file: Vec<String>,
-        /// Where to write the UF2 (or the raw record).
+        /// Where to write the UF2, the image with its trailer, or the raw
+        /// record.
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Write it to a board attached in BOOTSEL, through picotool.
@@ -621,7 +634,7 @@ enum Commands {
         action: Option<PublishAction>,
         /// Restrict the publish sweep to artifact kinds:
         /// `source` (aliases: abi, sdk, common), `fmod`, `runtime`,
-        /// `stack`, `package`. Repeat or comma-separate. Empty = everything
+        /// `stack`, `package`, `data`. Repeat or comma-separate. Empty = everything
         /// publishable. Rejected alongside a subcommand (which already
         /// names the kinds).
         #[arg(long, value_delimiter = ',')]

@@ -189,6 +189,9 @@ pub fn execute_plan(plan: &Plan, profile: &RigProfile, options: &RunOptions) -> 
         Ok(b) => b,
         Err(e) => return finish_aborted(record, &run_dir, lock_guard, e),
     };
+    if let Err(e) = provision_artifact(plan, built.as_ref()) {
+        return finish_aborted(record, &run_dir, lock_guard, e);
+    }
     record.artifact_git = project_root_of(plan).and_then(GitIdentity::probe);
     record.artifact_sha256 = match &built {
         Some(ArtifactOutput::File(path)) => hash_artifact_file(path).ok(),
@@ -921,7 +924,11 @@ impl<'a> Session<'a> {
             &self.plan.expect_rules,
             now,
         ) {
-            Ok(m) => m,
+            Ok(m) => m.with_settle(
+                self.plan
+                    .settle_s
+                    .map(|s| Duration::from_secs(u64::from(s))),
+            ),
             Err(e) => return aborted(format!("compiling rules: {e}")),
         };
         let deadline = now + Duration::from_secs(self.plan.effective_timeout_s as u64);
@@ -1549,6 +1556,65 @@ fn run_build(
         )));
     }
     Ok(Some(out))
+}
+
+/// Write the scenario's provisioning record into the built image, in
+/// place, through `fluxor provision --image`: the record the node brings to
+/// its role's image, held to the keys the image declares. Only the keys are
+/// said; the values stay out of the run's output.
+fn provision_artifact(plan: &Plan, built: Option<&ArtifactOutput>) -> Result<()> {
+    let Some(p) = &plan.provision else {
+        return Ok(());
+    };
+    let Some(ArtifactOutput::File(image)) = built else {
+        return Err(Error::Config(
+            "rig run: the scenario provisions a record, and its build gives no image file to \
+             write it into"
+                .into(),
+        ));
+    };
+    // `fluxor provision` writes a file only this user can read. The rig
+    // built this image to hand to a deploy backend, which serves it as it
+    // served the unprovisioned build, so it keeps the build's permissions.
+    let permissions = std::fs::metadata(image)
+        .map_err(|e| Error::Config(format!("rig run: {}: {e}", image.display())))?
+        .permissions();
+    let exe = std::env::current_exe()
+        .map_err(|e| Error::Config(format!("rig run: locating this fluxor: {e}")))?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("provision").arg("--image").arg(image);
+    for (k, v) in &p.set {
+        cmd.arg("--set").arg(format!("{k}={v}"));
+    }
+    for (k, path) in &p.set_file {
+        cmd.arg("--set-file").arg(format!("{k}={}", path.display()));
+    }
+    cmd.arg("-o").arg(image);
+    if let Some(root) = project_root_of(plan) {
+        cmd.current_dir(root);
+    }
+    let keys: Vec<&str> = p
+        .set
+        .keys()
+        .chain(p.set_file.keys())
+        .map(String::as_str)
+        .collect();
+    eprintln!(
+        "[rig] provision {} with {} key(s): {}",
+        image.display(),
+        keys.len(),
+        keys.join(", ")
+    );
+    let status = cmd
+        .status()
+        .map_err(|e| Error::Config(format!("rig run: spawning `fluxor provision`: {e}")))?;
+    if !status.success() {
+        return Err(Error::Config(format!(
+            "rig run: `fluxor provision` exited with status {status}"
+        )));
+    }
+    std::fs::set_permissions(image, permissions)
+        .map_err(|e| Error::Config(format!("rig run: {}: {e}", image.display())))
 }
 
 /// `run_dir/host.toml`: the operator's host config with the profile's

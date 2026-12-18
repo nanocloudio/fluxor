@@ -293,7 +293,7 @@ CTRL_PAYLOAD_MAX + FMP_HDR_SIZE <= CTRL_RING_BYTES | modules/foundation/link/mod
 | DNS zone-file calls per step | `MAX_ZIO_CALLS_PER_STEP` | modules/foundation/dns/mod.rs | 64 | Sanity: `fs` calls one step issues for the zone commit or recovery step machine; a run of short counts resumes on the next step rather than monopolising this one |
 | DNS durable-update response echo | `PEND_Q_MAX` | modules/foundation/dns/mod.rs | — | Derived: header + the longest wire name + type and class — the zone section an UPDATE's held response repeats while its commit is undecided; a longer one (unreachable after parsing) is answered SERVFAIL at once |
 | mount open handles | `MAX_OPEN` | modules/foundation/mount/mod.rs | 64 | Policy: an open past the router table is refused TOO_MANY_OPEN |
-| OTA image layers | `MAX_LAYERS` | modules/foundation/ota_registry/mod.rs | 48 | Policy: sized to the 48-module fleet profile; a larger manifest is refused whole |
+| OTA manifest nesting | `MAX_DEPTH` | modules/foundation/ota_registry/manifest_scan.rs | 16 | Policy: the deepest JSON nesting the streaming manifest reader tracks; the fields it reads sit at depth 4, and a manifest nested deeper is refused. The reader holds no part of the manifest, so neither its length nor its number of layers has a ceiling |
 | QUIC continuity shadow slots | `MAX_SHADOW_SLOTS` | modules/foundation/quic/continuity.rs | 2 | Policy: connections under CT_QUIC takeover at once, one per slot. Continuity is a control-plane event, not steady state, and each shadow stages a whole connection's worth of state; a PAIR_PREPARE past the free slots is refused `STATUS_NO_CAPACITY` |
 | QUIC continuity tombstones | `CONT_TOMBSTONES` | modules/foundation/quic/continuity.rs | 8 | Policy: retired flows remembered with their epoch, so a PAIR_PREPARE or ACTIVATE at or below a retired epoch is refused as stale; the oldest is forgotten past eight, four times the shadow slots |
 | QUIC strict receive horizon | `CONT_RECV_HOLD` | modules/foundation/quic/connection.rs | 16 | Policy: inbound 1-RTT packet numbers a strict-continuity connection holds unacknowledged until the standby confirms the mirror, so the acknowledgement the peer sees never runs ahead of what a takeover could honour. A burst past it is not a loss: the mirror is abandoned, which the coordinator learns of, rather than the horizon silently dropping a number |
@@ -792,7 +792,7 @@ TXN_RETAIN_MS | modules/foundation/dns/mod.rs | 600_000 | *
 MAX_ZIO_CALLS_PER_STEP | modules/foundation/dns/mod.rs | 64 | *
 PEND_Q_MAX | modules/foundation/dns/mod.rs | DNS_HEADER_LEN + MAX_NAME_LEN + 1 + 4 | *
 MAX_OPEN | modules/foundation/mount/mod.rs | 64 | *
-MAX_LAYERS | modules/foundation/ota_registry/mod.rs | 48 | *
+MAX_DEPTH | modules/foundation/ota_registry/manifest_scan.rs | 16 | *
 MAX_SHADOW_SLOTS | modules/foundation/quic/continuity.rs | 2 | *
 CONT_TOMBSTONES | modules/foundation/quic/continuity.rs | 8 | *
 CONT_RECV_HOLD | modules/foundation/quic/connection.rs | 16 | *
@@ -1148,9 +1148,8 @@ SCRATCH_MAX | modules/foundation/mount/mod.rs | derived from PATH_MAX: two lengt
 CTL_MSG_MAX | modules/foundation/mount/mod.rs | derived from the control-message field widths
 NET_BUF_SIZE | modules/foundation/ota_registry/mod.rs | scratch: one MSG_DATA fragment plus its framing
 HDR_BUF_SIZE | modules/foundation/ota_registry/mod.rs | HTTP response header accumulator scratch
-MANIFEST_BUF_SIZE | modules/foundation/ota_registry/mod.rs | manifest accumulator scratch, sized to a 30-module graph
+KEY_MAX | modules/foundation/ota_registry/manifest_scan.rs | key-compare scratch: the longest manifest key the reader matches; a longer key matches no field
 TX_BUF_SIZE | modules/foundation/ota_registry/mod.rs | request builder scratch
-MAX_HOST_LEN | modules/foundation/ota_registry/mod.rs | parameter string width
 MAX_REPO_LEN | modules/foundation/ota_registry/mod.rs | parameter string width
 MAX_TAG_LEN | modules/foundation/ota_registry/mod.rs | parameter string width
 MAX_TICKET_LEN | modules/foundation/quic/connection.rs | scratch sized to the vault-sealed ticket the client echoes

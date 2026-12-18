@@ -121,10 +121,21 @@ impl Outbox<'_> {
     /// End port `i`'s output: no more records follow those already sent
     /// ([`wants::ENDS`]).
     pub fn end(&mut self, i: usize) -> Result<(), Push> {
+        self.end_as(i, control::end::WHOLE)
+    }
+
+    /// End port `i`'s output short of its whole: the runtime ends the
+    /// channel with `SET_ERR`, so its reader knows what it took is not the
+    /// stream ([`wants::ENDS`]).
+    pub fn cut(&mut self, i: usize) -> Result<(), Push> {
+        self.end_as(i, control::end::CUT)
+    }
+
+    fn end_as(&mut self, i: usize, how: u8) -> Result<(), Push> {
         if i >= self.ports || !matches!(self.up.get(i), Some(Some(_))) {
             return Err(Push::TooBig);
         }
-        let _ = self.ctl.send(&[control::END, i as u8, dir::UP], &[]);
+        let _ = self.ctl.send(&[control::END, i as u8, dir::UP, how], &[]);
         Ok(())
     }
 
@@ -258,8 +269,10 @@ pub trait Handler {
     fn record(&mut self, _i: usize, _rec: &[u8], _out: &mut Outbox<'_>) {}
 
     /// Port `i`'s input has ended ([`wants::ENDS`]): every record it will
-    /// carry has reached [`Handler::record`].
-    fn ended(&mut self, _i: usize, _out: &mut Outbox<'_>) {}
+    /// carry has reached [`Handler::record`]. `cut` says the stream stopped
+    /// short of its whole ([`control::end::CUT`]): what arrived is not all
+    /// its producer meant to send.
+    fn ended(&mut self, _i: usize, _cut: bool, _out: &mut Outbox<'_>) {}
 
     /// The caller `(slot, generation)` is gone: free what it holds.
     fn released(&mut self, _slot: u16, _generation: u32) {}
@@ -351,9 +364,9 @@ pub struct Provider {
     lanes_cap: usize,
     lanes: Vec<DynLane>,
     incarnation: [u8; 16],
-    /// Per port, an `END` the runtime sent whose ring has not yet been
-    /// read to its end.
-    ending: Vec<bool>,
+    /// Per port, the `how` of an `END` the runtime sent whose ring has not
+    /// yet been read to its end ([`control::end`]).
+    ending: Vec<Option<u8>>,
     /// `READY` has been said.
     ready: bool,
     /// The provider-to-provider link this provider receives owner facts
@@ -695,7 +708,7 @@ impl Provider {
             lanes_cap,
             lanes: Vec::new(),
             incarnation,
-            ending: vec![false; n],
+            ending: vec![None; n],
             ready: false,
             link: None,
             link_owners: Vec::new(),
@@ -732,14 +745,19 @@ impl Provider {
             }
             Some(&control::RING | &control::LANE_RING) => {}
             Some(&control::END) if self.wants & wants::ENDS != 0 => {
-                let (Some(&i), Some(&d), 3) = (pkt.get(1), pkt.get(2), pkt.len()) else {
+                let (Some(&i), Some(&d), Some(&how), control::end::LEN) =
+                    (pkt.get(1), pkt.get(2), pkt.get(3), pkt.len())
+                else {
                     return Err(ServeError::Protocol("a malformed END"));
                 };
+                if how != control::end::WHOLE && how != control::end::CUT {
+                    return Err(ServeError::Protocol("a malformed END"));
+                }
                 let i = usize::from(i);
                 if d != dir::DOWN || i >= self.ports {
                     return Err(ServeError::Protocol("an END for no input"));
                 }
-                self.ending[i] = true;
+                self.ending[i] = Some(how);
             }
             Some(&control::GATE) => {
                 let g = Gate::parse(pkt).ok_or(ServeError::Protocol("a malformed GATE"))?;
@@ -880,7 +898,7 @@ impl Provider {
                         };
                         h.record(i, &rec[..n], &mut ob);
                     }
-                    if self.ending[i] {
+                    if let Some(how) = self.ending[i] {
                         let Some(Some(c)) = self.down.get_mut(i) else {
                             continue;
                         };
@@ -890,7 +908,7 @@ impl Provider {
                             .ready()
                             .map_err(|_| ServeError::Protocol("a hostile ring"))?
                         {
-                            self.ending[i] = false;
+                            self.ending[i] = None;
                             progressed = true;
                             let mut ob = Outbox {
                                 up: &mut self.up,
@@ -898,7 +916,7 @@ impl Provider {
                                 lanes: &mut self.lanes,
                                 ctl: &self.ctl,
                             };
-                            h.ended(i, &mut ob);
+                            h.ended(i, how == control::end::CUT, &mut ob);
                         }
                     }
                     continue;

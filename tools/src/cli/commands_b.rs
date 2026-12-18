@@ -1704,7 +1704,7 @@ fn build_one_from(
             let config_data = generate_config_bytes(yaml_path, Some(modules_dir.as_path()), verbose)?;
             let (table, _) = module_table_bytes(yaml_path, Some(&modules_dir), &config_data)?;
             let seed = crate::signing::seed(None, &project_root)?;
-            let image = crate::node_image::compose(&table, &config_data, 0, seed.as_ref())?;
+            let image = crate::node_image::compose(&table, &config_data, 0, 0, seed.as_ref())?;
             // Renamed into place: a runtime still reading the image this
             // replaces keeps the bytes it opened.
             crate::store_sync::write_file_atomic(&output_path, &image, false)
@@ -1754,6 +1754,13 @@ fn build_one_from(
             let config_bin_path = work_dir.join(format!("{name}.config.bin"));
 
             let config_bin = generate_config_bytes(yaml_path, Some(modules_dir.as_path()), verbose)?;
+            // A wasm kernel embeds its graph and takes no provisioning
+            // record.
+            provision::check_record_room(
+                provision::record_bound(&config_bin)?,
+                0,
+                "a wasm runtime",
+            )?;
             std::fs::write(&config_bin_path, &config_bin)?;
             let (modules_bin, _) = module_table_bytes(yaml_path, Some(&modules_dir), &config_bin)?;
             std::fs::write(&modules_bin_path, &modules_bin)?;
@@ -1853,13 +1860,18 @@ fn cmd_inspect_dispatch(subject: Option<&str>, flags: InspectFlags) -> Result<()
         if ext == "uf2" || ext == "fmod" {
             return cmd_info(&pb);
         }
-        // A node image a process host runs (`node.img`): the keys its
-        // provisioned params require.
+        // A node image a process host runs (`node.img`) or a RAM-loaded
+        // firmware image: the keys its provisioned params declare, and the
+        // keys of the record it carries as its trailer.
         if ext == "img" {
             let image = std::fs::read(&pb)?;
-            if let Ok(config) = provision::node_image_config(&image, subject) {
+            if let Ok((at, header)) = provision::find_raw_image(&image, subject) {
                 println!("Node image: {subject}");
-                return print_required_keys(&config);
+                print_required_keys(header.config(&image[at..]))?;
+                if let Some(rec) = provision::trailer_record(&image) {
+                    print_record_keys(&rec);
+                }
+                return Ok(());
             }
         }
         if let Some(old) = flags.against.as_ref() {

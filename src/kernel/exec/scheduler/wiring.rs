@@ -165,8 +165,8 @@ pub enum InstantiateResult {
     Pending(crate::kernel::module::loader::DynamicModulePending),
     /// Fatal error
     Error(i32),
-    /// A provisioned param has no value on this board: the module is left
-    /// unconstructed (`hal::RuntimeParams::Unprovisioned`).
+    /// A provisioned param has no value this node takes: the module is
+    /// refused (`hal::RuntimeParams::Unprovisioned`).
     Unprovisioned,
 }
 

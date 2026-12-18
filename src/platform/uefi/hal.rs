@@ -7,7 +7,7 @@
 // closed.
 
 use crate::arch::aarch64::{gic, timer};
-use crate::kernel::sys::hal::{self, Boot, Console, Guard, HalOps, Irq, Mem, Seal, Time};
+use crate::kernel::sys::hal::{Boot, Console, Guard, HalOps, Irq, Mem, Seal, Time};
 
 fn disable_interrupts() -> u32 {
     let daif: u32;
@@ -182,7 +182,9 @@ pub static HAL_OPS: HalOps = HalOps {
     boot: Boot {
         init_providers,
         release_module_handles: |_| {},
-        runtime_params: |_, _| hal::RuntimeParams::Compiled,
+        // No runtime parameter store: compiled params in place, provisioned
+        // params written out from the node's record.
+        runtime_params: |_, compiled| crate::kernel::boot::provision::runtime_params(compiled),
     },
     guard: Some(&GUARD),
     smp: Some(&super::entry::SMP),

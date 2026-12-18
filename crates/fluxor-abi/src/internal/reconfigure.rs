@@ -151,16 +151,34 @@ pub const OWNER_RELEASED_ARG_LEN: usize = 24;
 // They need the `reconfigure.ota` grant; UNKNOWN_OP on targets
 // without a RAM staging surface.
 
-/// Control the staged image. handle=-1, arg = `[cmd: u8]`:
-/// 0 COMMIT (validate + activate; 0 / -INVALID bad header, sha, or
-/// populate failure / -DENIED ABI-pin mismatch / -BUSY epoch not
-/// newer than live / -FAILED protect failure), 1 ABORT (discard staged
-/// bytes), 2 EPOCH (returns the live epoch, saturated to i32).
+/// Control the staged image. handle=-1, arg = `[cmd: u8][cmd args]`:
+/// - [`OTA_CTRL_COMMIT`] (validate + activate; 0 / -INVALID bad header,
+///   sha, or populate failure / -DENIED ABI-pin mismatch or signature /
+///   -BUSY epoch not newer than live / -FAILED protect failure);
+/// - [`OTA_CTRL_ABORT`] (discard staged bytes);
+/// - [`OTA_CTRL_EPOCH`] (returns the live epoch, saturated to i32);
+/// - [`OTA_CTRL_COPY`] `[dst_offset: u32 LE][size: u32 LE][sha256: 32]`:
+///   stage, at `dst_offset`, a region of the running image (one of its
+///   modules or its program section) of exactly `size` bytes whose SHA-256
+///   is the digest given, as an `OTA_STAGE_WRITE` of those bytes would.
+///   0 when copied, -NOT_FOUND when the running image holds no such
+///   region, else the stage write's answer. An update then fetches only
+///   the layers the running image does not already hold.
 pub use super::super::registry::reconfigure::OTA_STAGE_CTRL;
+/// `OTA_STAGE_CTRL` command: validate and activate the staged image.
+pub const OTA_CTRL_COMMIT: u8 = 0;
+/// `OTA_STAGE_CTRL` command: discard the staged bytes.
+pub const OTA_CTRL_ABORT: u8 = 1;
+/// `OTA_STAGE_CTRL` command: the live epoch.
+pub const OTA_CTRL_EPOCH: u8 = 2;
+/// `OTA_STAGE_CTRL` command: stage a region of the running image by digest.
+pub const OTA_CTRL_COPY: u8 = 3;
+/// Bytes of an [`OTA_CTRL_COPY`] argument: command, offset, size, digest.
+pub const OTA_CTRL_COPY_LEN: usize = 1 + 4 + 4 + 32;
 /// Stream node-image bytes into the staging buffer.
 /// handle=-1, arg = `[offset: u32 LE][payload bytes]`. `offset == 0`
 /// begins a fresh stage; writes advance monotonically — an offset
 /// below the staged length is -INVALID, a forward gap is zero-filled
-/// (layered-pull alignment padding). Returns 0 / -INVALID / -NO_SPACE
+/// (the alignment padding between layers). Returns 0 / -INVALID / -NO_SPACE
 /// (over capacity) / -UNKNOWN_OP (no staging surface).
 pub use super::super::registry::reconfigure::OTA_STAGE_WRITE;

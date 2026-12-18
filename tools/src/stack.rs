@@ -121,6 +121,7 @@ const DOC_KEYS: &[&str] = &[
     "description",
     "params",
     "exports",
+    "media_types",
     "modules",
     "wiring",
     "timeout_s",
@@ -136,7 +137,14 @@ pub const WORKLOADS_KEY: &str = "workloads";
 pub const WORKLOAD_NET_END: &str = crate::target::NODE_NET;
 
 /// Every key one `include:` entry may carry.
-const INCLUDE_ENTRY_KEYS: &[&str] = &["stack", "as", "params", "node"];
+const INCLUDE_ENTRY_KEYS: &[&str] = &["stack", "as", "params", "node", "when"];
+
+/// Set on each module and edge an include brought in under `when:
+/// ${param:<name>}`: the placeholders that must all render `true` for it to
+/// stay, a list because an edge between two such includes carries both.
+/// Never authored; [`drop_disabled`] removes it once the graph's params are
+/// rendered, with every entry whose list holds a `false`.
+pub const WHEN_KEY: &str = "_when";
 
 /// Keys of a stack module entry that are its identity, owned by the
 /// stack and never parameterised.
@@ -180,6 +188,10 @@ pub struct Stack {
     /// endpoint fans the export out: every edge the includer draws to it
     /// becomes one edge per endpoint.
     pub exports: BTreeMap<String, Vec<String>>,
+    /// Export name → the media type of the bytes a build step of this stack
+    /// gives on it (`media_types:`): what a published output made by the
+    /// stack is labelled with.
+    pub media_types: BTreeMap<String, String>,
     /// The wall-clock bound a build step of this stack runs under, seconds
     /// (`timeout_s:`); an asset's own `timeout_s` overrides it, and without
     /// either a step gets `graph_assets::DEFAULT_STEP_TIMEOUT_S`.
@@ -188,6 +200,14 @@ pub struct Stack {
     modules: Vec<serde_yaml::Value>,
     /// Edge entries, placeholders unrendered.
     wiring: Vec<serde_yaml::Value>,
+}
+
+/// Whether `text` is written as a media type, `<type>/<subtype>`: one `/`
+/// between two non-empty parts, no space.
+fn is_media_type(text: &str) -> bool {
+    text.split_once('/').is_some_and(|(t, s)| {
+        !t.is_empty() && !s.is_empty() && !s.contains('/') && !text.contains(char::is_whitespace)
+    })
 }
 
 /// Is `name` a stack name: `[a-z][a-z0-9_-]*`, at most
@@ -538,6 +558,35 @@ impl Stack {
             )),
         }
 
+        // Media types: what the bytes on a byte export are.
+        let mut media_types = BTreeMap::new();
+        match get("media_types") {
+            None | Some(serde_yaml::Value::Null) => {}
+            Some(serde_yaml::Value::Mapping(m)) => {
+                for (k, v) in m {
+                    let export = k.as_str().unwrap_or_default();
+                    if !exports.contains_key(export) {
+                        errors.push(format!(
+                            "`media_types:` names `{export}`, which is no export of the stack"
+                        ));
+                        continue;
+                    }
+                    match v.as_str() {
+                        Some(mt) if is_media_type(mt) => {
+                            media_types.insert(export.to_string(), mt.to_string());
+                        }
+                        _ => errors.push(format!(
+                            "`media_types: {export}:` is a media type, `<type>/<subtype>`"
+                        )),
+                    }
+                }
+            }
+            Some(other) => errors.push(format!(
+                "`media_types:` must be a mapping of export name to media type, got {}",
+                yaml_kind(other)
+            )),
+        }
+
         // Every placeholder declared, every declared param used.
         let mut used = BTreeSet::new();
         for v in modules.iter().chain(wiring.iter()) {
@@ -554,6 +603,7 @@ impl Stack {
                 version,
                 params,
                 exports,
+                media_types,
                 timeout_s,
                 modules,
                 wiring,
@@ -839,6 +889,7 @@ pub fn resolve_values(
             continue;
         }
         match &spec.default {
+            Some(d) if params::names_build(d) => errors.push(params::build_default_unfilled(name)),
             Some(d) => {
                 values.insert(name.clone(), d.clone());
             }
@@ -994,12 +1045,137 @@ pub fn unbound(name: &str, project_root: &Path) -> String {
     )
 }
 
+/// Whether an include contributes its modules and edges: always, never,
+/// or as the graph's boolean param renders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum When {
+    Always,
+    Never,
+    /// The `${param:<name>}` placeholder that decides, unrendered.
+    Param(String),
+}
+
+/// An include's `when:`. A boolean decides now; `${param:<name>}` names a
+/// boolean param of the including graph and decides when the graph's values
+/// render. Anything else is refused.
+fn include_when(
+    entry: &Map<String, Value>,
+    at: &str,
+    params: &BTreeMap<String, ParamSpec>,
+) -> std::result::Result<When, String> {
+    let v = match entry.get("when") {
+        None => return Ok(When::Always),
+        Some(Value::Bool(true)) => return Ok(When::Always),
+        Some(Value::Bool(false)) => return Ok(When::Never),
+        Some(v) => v,
+    };
+    let Some(name) = forwarded(v) else {
+        return Err(format!(
+            "{at}: `when` takes a boolean param, `{PLACEHOLDER}<name>}}`, got {}",
+            json_kind(v)
+        ));
+    };
+    match params.get(name) {
+        Some(spec) if spec.ty == ParamType::Boolean && !spec.list => {
+            Ok(When::Param(format!("{PLACEHOLDER}{name}}}")))
+        }
+        Some(spec) => Err(format!(
+            "{at}: `when: {PLACEHOLDER}{name}}}` names a param declared {}; `when` takes a \
+             boolean param",
+            spec.ty.label()
+        )),
+        None => Err(format!(
+            "{at}: `when: {PLACEHOLDER}{name}}}` names a param the graph's `params:` does not \
+             declare"
+        )),
+    }
+}
+
 /// One expanded include.
 struct Instance {
     alias: String,
     node: Option<String>,
+    when: When,
     /// Export → internal endpoints, already prefixed.
     exports: BTreeMap<String, Vec<String>>,
+}
+
+/// Mark `entry` as present only while each of `placeholders` renders
+/// `true`.
+fn mark_when(entry: &mut Map<String, Value>, placeholders: &[String]) {
+    if placeholders.is_empty() {
+        return;
+    }
+    let list = placeholders
+        .iter()
+        .map(|p| Value::String(p.clone()))
+        .collect();
+    entry.insert(WHEN_KEY.into(), Value::Array(list));
+}
+
+/// Remove what a disabled include brought in, once the graph's params are
+/// rendered: every module and edge, in the graph and in each workload, whose
+/// [`WHEN_KEY`] list holds a `false`. The key is removed from the rest.
+/// Each combination of `when` values is therefore its own graph, and its own
+/// image. A value that rendered to anything but a boolean is refused.
+pub fn drop_disabled(doc: &mut serde_yaml::Value) -> std::result::Result<(), String> {
+    fn enabled(entry: &mut serde_yaml::Value) -> std::result::Result<bool, String> {
+        let Some(map) = entry.as_mapping_mut() else {
+            return Ok(true);
+        };
+        let Some(conds) = map.remove(WHEN_KEY) else {
+            return Ok(true);
+        };
+        let conds = match conds {
+            serde_yaml::Value::Sequence(c) => c,
+            other => {
+                return Err(format!(
+                    "an include's `when` rendered {}, and takes a boolean param",
+                    yaml_kind(&other)
+                ))
+            }
+        };
+        let mut on = true;
+        for c in &conds {
+            match c {
+                serde_yaml::Value::Bool(b) => on &= *b,
+                other => {
+                    return Err(format!(
+                        "an include's `when` rendered {}, and takes a boolean param",
+                        yaml_kind(other)
+                    ))
+                }
+            }
+        }
+        Ok(on)
+    }
+    fn scope(map: &mut serde_yaml::Mapping) -> std::result::Result<(), String> {
+        for key in ["modules", "wiring"] {
+            let Some(serde_yaml::Value::Sequence(seq)) = map.get_mut(key) else {
+                continue;
+            };
+            let mut kept = Vec::with_capacity(seq.len());
+            for mut e in std::mem::take(seq) {
+                if enabled(&mut e)? {
+                    kept.push(e);
+                }
+            }
+            *seq = kept;
+        }
+        Ok(())
+    }
+    let Some(map) = doc.as_mapping_mut() else {
+        return Ok(());
+    };
+    scope(map)?;
+    if let Some(serde_yaml::Value::Sequence(workloads)) = map.get_mut(WORKLOADS_KEY) {
+        for (pi, w) in workloads.iter_mut().enumerate() {
+            if let Some(m) = w.as_mapping_mut() {
+                scope(m).map_err(|e| format!("workload {pi}: {e}"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn module_entry_name(entry: &Value) -> Option<&str> {
@@ -1162,6 +1338,7 @@ fn expand_scope(
                 ))
             }
         };
+        let when = include_when(entry, &at, ctx.params)?;
         let supplied = match entry.get("params") {
             None | Some(Value::Null) => Map::new(),
             Some(Value::Object(m)) => m.clone(),
@@ -1240,13 +1417,20 @@ fn expand_scope(
                 entry.retain(|k, _| PLACED_KEYS.contains(&k.as_str()));
                 entry.insert("node".into(), Value::String(n.clone()));
             }
+            if let When::Param(p) = &when {
+                mark_when(entry, std::slice::from_ref(p));
+            }
             internal.insert(prefixed, alias.to_string());
-            added_modules.push(m);
+            // A disabled include still holds its names, so whether a graph
+            // composes never depends on which includes are on.
+            if when != When::Never {
+                added_modules.push(m);
+            }
         }
 
         // A placed include's members are instantiated by the graph on that
         // node, edges included; here they are declared only.
-        if node.is_none() {
+        if node.is_none() && when != When::Never {
             let wiring =
                 renumber_groups(wiring, &mut groups_held).map_err(|e| format!("{at}: {e}"))?;
             for mut w in wiring {
@@ -1255,6 +1439,9 @@ fn expand_scope(
                         if let Some(Value::String(s)) = edge.get_mut(end) {
                             *s = prefix_endpoint(s);
                         }
+                    }
+                    if let When::Param(p) = &when {
+                        mark_when(edge, std::slice::from_ref(p));
                     }
                 }
                 added_wiring.push(w);
@@ -1269,20 +1456,24 @@ fn expand_scope(
         instances.push(Instance {
             alias: alias.to_string(),
             node,
+            when,
             exports,
         });
     }
 
     // The graph's own edges: an endpoint naming an include resolves through
-    // its exports; one naming a stack's internal module is refused.
+    // its exports; one naming a stack's internal module is refused. An
+    // endpoint resolves to its internal endpoints and the `when` they stand
+    // under, or to `None` when its include is disabled, which drops the edge.
     let own_wiring = match obj.get("wiring") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(a)) => a.clone(),
         Some(_) => return Err("wiring must be a list".into()),
     };
-    let resolve_end = |spec: &str, i: usize| -> std::result::Result<Vec<String>, String> {
+    type End = Option<(Vec<String>, Option<String>)>;
+    let resolve_end = |spec: &str, i: usize| -> std::result::Result<End, String> {
         let Some((m, port)) = split_endpoint(spec) else {
-            return Ok(vec![spec.to_string()]);
+            return Ok(Some((vec![spec.to_string()], None)));
         };
         if let Some(inst) = instances.iter().find(|x| x.alias == m) {
             if let Some(n) = &inst.node {
@@ -1292,7 +1483,7 @@ fn expand_scope(
                      cannot be wired in this graph"
                 ));
             }
-            return inst.exports.get(port).cloned().ok_or_else(|| {
+            let ends = inst.exports.get(port).cloned().ok_or_else(|| {
                 format!(
                     "wiring[{i}] '{spec}': '{port}' is not an export of include '{m}' \
                      (exports: {})",
@@ -1302,6 +1493,11 @@ fn expand_scope(
                         inst.exports.keys().cloned().collect::<Vec<_>>().join(", ")
                     }
                 )
+            })?;
+            return Ok(match &inst.when {
+                When::Always => Some((ends, None)),
+                When::Never => None,
+                When::Param(p) => Some((ends, Some(p.clone()))),
             });
         }
         if let Some(owner) = internal.get(m) {
@@ -1310,7 +1506,7 @@ fn expand_scope(
                  through one of that include's exports (`{owner}.<export>`)"
             ));
         }
-        Ok(vec![spec.to_string()])
+        Ok(Some((vec![spec.to_string()], None)))
     };
     let mut wiring_out: Vec<Value> = Vec::with_capacity(own_wiring.len() + added_wiring.len());
     for (i, w) in own_wiring.iter().enumerate() {
@@ -1321,13 +1517,23 @@ fn expand_scope(
             wiring_out.push(w.clone());
             continue;
         };
-        let froms = resolve_end(from, i)?;
-        let tos = resolve_end(to, i)?;
+        let (Some((froms, from_when)), Some((tos, to_when))) =
+            (resolve_end(from, i)?, resolve_end(to, i)?)
+        else {
+            continue;
+        };
+        let mut when: Vec<String> = from_when.into_iter().collect();
+        if let Some(t) = to_when.filter(|t| !when.contains(t)) {
+            when.push(t);
+        }
         for f in &froms {
             for t in &tos {
                 let mut edge = w.clone();
                 edge["from"] = Value::String(f.clone());
                 edge["to"] = Value::String(t.clone());
+                if let Some(e) = edge.as_object_mut() {
+                    mark_when(e, &when);
+                }
                 wiring_out.push(edge);
             }
         }
@@ -1585,15 +1791,17 @@ pub fn read_expanded(
 
 /// A graph file read for a build or a run: [`read_expanded`], then
 /// rendered with the values this process renders graphs with
-/// ([`params::values_for`]), then its inline build steps settled
+/// ([`params::values_for`]) and stripped of what its disabled includes
+/// brought in ([`drop_disabled`]), then its inline build steps settled
 /// ([`build_step::settle`]). No step runs here.
 pub fn load_graph(path: &Path, project_root: &Path) -> std::result::Result<Value, String> {
     let (mut doc, declared) = read_expanded(path, project_root, None)?;
     if !declared.is_empty() {
         let values = params::values_for(&declared, graph_dir(path))?;
         let yaml = serde_yaml::to_value(&doc).map_err(|e| format!("render graph: {e}"))?;
-        doc = serde_json::to_value(params::render(&yaml, &values)?)
-            .map_err(|e| format!("render graph: {e}"))?;
+        let mut rendered = params::render(&yaml, &values)?;
+        drop_disabled(&mut rendered)?;
+        doc = serde_json::to_value(rendered).map_err(|e| format!("render graph: {e}"))?;
     }
     build_step::settle(&mut doc, graph_dir(path))?;
     Ok(doc)
@@ -1946,6 +2154,15 @@ pub fn read_for_publish(path: &Path) -> Result<(Stack, Vec<u8>)> {
             path.display()
         )));
     }
+    let modules = serde_json::json!({ "modules": serde_json::to_value(&stack.modules)? });
+    if let Some((at, named)) = crate::data::blob_values(&modules).into_iter().next() {
+        return Err(Error::Config(format!(
+            "{}: {at}: `from: {named}`: a published stack carries its document and not the \
+             pins of the project that publishes it. Write the bytes out, as `{{hex: …}}`, or \
+             leave the value to the including graph as a param",
+            path.display()
+        )));
+    }
     let dir = path
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
@@ -2134,6 +2351,29 @@ wiring:
             .unwrap();
         assert_eq!(module(&g, "data_disk")["block_size"], 4096);
         assert_eq!(module(&g, "data_seal")["trace"], true);
+    }
+
+    #[test]
+    fn a_default_naming_the_build_is_refused_where_no_build_step_fills_it() {
+        let sb = Sandbox::new();
+        std::fs::write(
+            sb.path().join("volume.yaml"),
+            VOLUME
+                .replace(
+                    "    example: v.img\n",
+                    "    example: v.img\n  label:\n    type: string\n    \
+                     default: \"${build:runtime}\"\n    example: linux\n",
+                )
+                .replace("\"vol-${param:block_size}\"", "${param:label}"),
+        )
+        .unwrap();
+        let e = sb
+            .expand(one_volume(json!({"image": "d.img"})))
+            .unwrap_err();
+        assert!(e.contains("param 'label' defaults to the build"), "{e}");
+        assert!(sb
+            .expand(one_volume(json!({"image": "d.img", "label": "linux"})))
+            .is_ok());
     }
 
     #[test]
@@ -3478,5 +3718,215 @@ wiring:
         );
         assert!(entries.iter().any(|e| e.digest == "sha256:mine"));
         assert!(entries.iter().any(|e| e.kind == KIND));
+    }
+
+    // ── when ───────────────────────────────────────────────────────────
+
+    /// The graph's boolean param `extra`, as `when:` forwards it.
+    fn flag_param() -> BTreeMap<String, ParamSpec> {
+        params::parse_params(
+            &serde_yaml::from_str("extra: {type: boolean, default: false}").unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// A graph with one volume include under `when`, a module of its own
+    /// and an edge from the include's export to it.
+    fn gated_volume(when: Value) -> Value {
+        json!({
+            "target": crate::test_host::host(),
+            "include": [{"stack": "volume.yaml", "as": "data", "when": when,
+                         "params": {"image": "d.img"}}],
+            "modules": [{"name": "fs", "type": "fat32"}],
+            "wiring": [{"from": "data.blocks", "to": "fs.blocks"}],
+        })
+    }
+
+    #[test]
+    fn a_disabled_include_contributes_no_modules_and_its_edges_drop() {
+        let sb = Sandbox::new();
+        let g = sb.expand(gated_volume(json!(false))).unwrap();
+        let names: Vec<&str> = g["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["fs"], "no member of the disabled include");
+        assert!(edges(&g).is_empty(), "the edge to its export is dropped");
+        let on = sb.expand(gated_volume(json!(true))).unwrap();
+        assert_eq!(on["modules"].as_array().unwrap().len(), 3);
+        assert!(
+            !on.to_string().contains(WHEN_KEY),
+            "a literal leaves no mark"
+        );
+    }
+
+    #[test]
+    fn a_disabled_include_still_refuses_an_unknown_export_and_holds_its_names() {
+        let sb = Sandbox::new();
+        let mut g = gated_volume(json!(false));
+        g["wiring"] = json!([{"from": "data.nope", "to": "fs.blocks"}]);
+        let e = sb.expand(g).unwrap_err();
+        assert!(
+            e.contains("'nope' is not an export of include 'data'"),
+            "{e}"
+        );
+        let mut g = gated_volume(json!(false));
+        g["wiring"] = json!([{"from": "data_disk.blocks", "to": "fs.blocks"}]);
+        let e = sb.expand(g).unwrap_err();
+        assert!(e.contains("internal to include 'data'"), "{e}");
+        let mut g = gated_volume(json!(false));
+        g["modules"] = json!([{"name": "data_seal", "type": "fat32"}]);
+        let e = sb.expand(g).unwrap_err();
+        assert!(e.contains("already names"), "{e}");
+    }
+
+    #[test]
+    fn a_when_that_is_not_a_boolean_param_is_refused() {
+        let sb = Sandbox::new();
+        let mut declared = flag_param();
+        declared.extend(
+            params::parse_params(
+                &serde_yaml::from_str("size: {type: integer, default: 1, min: 0, max: 9}").unwrap(),
+            )
+            .unwrap(),
+        );
+        for (when, wanted) in [
+            (json!("yes"), "`when` takes a boolean param"),
+            (json!(1), "`when` takes a boolean param"),
+            (json!("${param:size}"), "names a param declared an integer"),
+            (json!("${param:gone}"), "does not declare"),
+        ] {
+            let e = sb
+                .expand_forwarding(&mut gated_volume(when), None, &declared)
+                .unwrap_err();
+            assert!(e.contains(wanted), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_param_when_marks_what_it_brings_and_rendering_decides() {
+        let sb = Sandbox::new();
+        let mut g = gated_volume(json!("${param:extra}"));
+        sb.expand_forwarding(&mut g, None, &flag_param()).unwrap();
+        assert_eq!(module(&g, "data_disk")[WHEN_KEY], json!(["${param:extra}"]));
+        assert!(module(&g, "fs").get(WHEN_KEY).is_none());
+        assert!(g["wiring"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w[WHEN_KEY] == json!(["${param:extra}"])));
+        let yaml = serde_yaml::to_value(&g).unwrap();
+        for (on, modules, wired) in [(false, 1, 0), (true, 3, 2)] {
+            let values = BTreeMap::from([("extra".to_string(), ParamValue::Boolean(on))]);
+            let mut rendered = params::render(&yaml, &values).unwrap();
+            drop_disabled(&mut rendered).unwrap();
+            let out: Value = serde_json::to_value(rendered).unwrap();
+            assert_eq!(out["modules"].as_array().unwrap().len(), modules, "on={on}");
+            assert_eq!(edges(&out).len(), wired, "on={on}");
+            assert!(!out.to_string().contains(WHEN_KEY), "the mark is removed");
+        }
+    }
+
+    #[test]
+    fn an_edge_between_two_gated_includes_stands_under_both() {
+        let sb = Sandbox::new();
+        let declared = params::parse_params(
+            &serde_yaml::from_str(
+                "a: {type: boolean, default: true}\nb: {type: boolean, default: true}",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut g = json!({
+            "include": [
+                {"stack": "volume.yaml", "as": "x", "when": "${param:a}", "params": {"image": "x"}},
+                {"stack": "volume.yaml", "as": "y", "when": "${param:b}", "params": {"image": "y"}},
+            ],
+            "wiring": [{"from": "x.status", "to": "y.lower"}],
+        });
+        sb.expand_forwarding(&mut g, None, &declared).unwrap();
+        let own: Vec<&Value> = g["wiring"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["from"] == "x_seal.status")
+            .collect();
+        assert_eq!(own.len(), 2, "the export fans out");
+        assert!(own
+            .iter()
+            .all(|w| w[WHEN_KEY] == json!(["${param:a}", "${param:b}"])));
+        let yaml = serde_yaml::to_value(&g).unwrap();
+        let values = BTreeMap::from([
+            ("a".to_string(), ParamValue::Boolean(true)),
+            ("b".to_string(), ParamValue::Boolean(false)),
+        ]);
+        let mut rendered = params::render(&yaml, &values).unwrap();
+        drop_disabled(&mut rendered).unwrap();
+        let out: Value = serde_json::to_value(rendered).unwrap();
+        assert_eq!(
+            edges(&out),
+            [("x_disk.blocks".to_string(), "x_seal.lower".to_string())],
+            "only x's own edge stays"
+        );
+    }
+
+    #[test]
+    fn a_when_that_renders_no_boolean_is_refused() {
+        let mut doc: serde_yaml::Value =
+            serde_yaml::from_str("modules:\n  - name: m\n    _when: [\"maybe\"]\n").unwrap();
+        let e = drop_disabled(&mut doc).unwrap_err();
+        assert!(e.contains("rendered a string"), "{e}");
+    }
+
+    #[test]
+    fn a_workload_include_takes_when_too() {
+        let sb = Sandbox::new();
+        let g = sb
+            .expand(workload_volume(
+                json!({"stack": "volume.yaml", "as": "data",
+                                           "when": false, "params": {"image": "d.img"}}),
+            ))
+            .unwrap();
+        let w = &g["workloads"][0];
+        assert_eq!(
+            w["modules"].as_array().unwrap().len(),
+            1,
+            "only the workload's fs"
+        );
+        assert!(edges(w).is_empty());
+    }
+
+    #[test]
+    fn a_graph_file_builds_one_image_per_when_value() {
+        let sb = Sandbox::new();
+        let graph = sb.path().join("g.yaml");
+        std::fs::write(
+            &graph,
+            crate::test_host::sub(
+                "target: $HOST\nparams:\n  extra: {type: boolean, default: false}\ninclude:\n  - \
+                 stack: volume.yaml\n    as: data\n    when: ${param:extra}\n    params:\n      \
+                 image: d.img\nmodules:\n  - name: fs\n    type: fat32\nwiring:\n  - from: \
+                 data.blocks\n    to: fs.blocks\n",
+            ),
+        )
+        .unwrap();
+        let g = load_graph(&graph, sb.path()).unwrap();
+        assert_eq!(g["modules"].as_array().unwrap().len(), 1);
+        assert!(edges(&g).is_empty());
+        // The package path renders the expanded text the same way.
+        let (doc, declared) = read_expanded(&graph, sb.path(), None).unwrap();
+        let mut text_doc = serde_json::to_value(&doc).unwrap();
+        text_doc["params"] = serde_json::to_value(&declared).unwrap();
+        let text = serde_yaml::to_string(&text_doc).unwrap();
+        let on = params::render_graph_text(
+            &text,
+            &BTreeMap::from([("extra".to_string(), ParamValue::Boolean(true))]),
+        )
+        .unwrap();
+        let on: Value = serde_yaml::from_str(&on).unwrap();
+        assert_eq!(on["modules"].as_array().unwrap().len(), 3);
+        assert_eq!(edges(&on).len(), 2);
     }
 }

@@ -9,11 +9,12 @@ pub mod store {
     //! `MERGE_BUFFER` before its `module_new()`. A module with no stored
     //! override is handed its compiled params in place, with no copy.
     //!
-    //! The provisioning record (`flash_layout::PROVISION_SIZE` bytes below the
-    //! data store) is read on the same boot path: a module whose params carry
-    //! `${provision:<key>}` references has them resolved from it
-    //! (`fluxor_contracts::provision::resolve`) into `MERGE_BUFFER` before its
-    //! overrides are merged. The kernel never writes the record.
+    //! A module whose params carry `${provision:<key>}` references has them
+    //! resolved from the node's provisioning record
+    //! (`kernel::boot::provision`, read from the flash sector
+    //! `flash_layout::PROVISION_SIZE` bytes below the data store) into
+    //! `MERGE_BUFFER` before its overrides are merged. The kernel never
+    //! writes the record.
     //!
     //! Domain logic (store, delete, clear, compact) lives in the flash PIC module.
     //! The kernel provides raw flash erase/program bridge syscalls and a dispatch
@@ -66,34 +67,6 @@ pub mod store {
     const MERGE_BUFFER_SIZE: usize = crate::kernel::config::MAX_MODULE_CONFIG_SIZE;
     static mut MERGE_BUFFER: [u8; MERGE_BUFFER_SIZE] = [0u8; MERGE_BUFFER_SIZE];
 
-    /// The provisioning record's sector, XIP-mapped.
-    const PROVISION_XIP: *const u8 = (flash_layout::XIP_BASE + LAYOUT.provision) as *const u8;
-
-    /// The provisioning record, as `boot_scan` found it: `None` when the
-    /// sector holds none that decodes. It points into XIP flash, which the
-    /// kernel never writes.
-    static mut PROVISION_RECORD: Option<fluxor_contracts::provision::Record<'static>> = None;
-
-    /// Read the provisioning record once, at boot.
-    fn provision_scan() {
-        // SAFETY: the sector is XIP-mapped flash for the life of the
-        // program and nothing on the board writes it; called once at boot,
-        // before any module reads PROVISION_RECORD.
-        unsafe {
-            let sector =
-                core::slice::from_raw_parts(PROVISION_XIP, flash_layout::PROVISION_SIZE as usize);
-            let record = fluxor_contracts::provision::Record::decode(sector);
-            match &record {
-                Some(r) => crate::info!("[provision] record holds {} key(s)", r.len()),
-                None if sector[..4] == [0xFF; 4] => {}
-                None => crate::warn!(
-                    "[provision] the provisioning record does not decode; none is used"
-                ),
-            }
-            PROVISION_RECORD = record;
-        }
-    }
-
     /// Bytes the stored overrides for `module_id` add to its params: each
     /// entry's `[tag][len][value]`, plus a TLV header and the end marker.
     /// 0 when it has none.
@@ -140,9 +113,11 @@ pub mod store {
         if extra == 0 && !provisioned {
             return RuntimeParams::Compiled;
         }
-        // SAFETY: written once by boot_scan, before any module is
-        // instantiated; a read on the instantiating core.
-        let record = unsafe { *core::ptr::addr_of!(PROVISION_RECORD) };
+        let record = if provisioned {
+            crate::kernel::boot::provision::record()
+        } else {
+            None
+        };
         let resolved = if provisioned {
             provision::resolved_bound(compiled, record.as_ref())
         } else {
@@ -217,7 +192,6 @@ pub mod store {
     /// Reads via XIP (no flash write needed). Copies active override values
     /// into OVERRIDE_ARENA so they remain valid if flash is later modified.
     pub fn boot_scan() {
-        provision_scan();
         // SAFETY: called once at boot before any module reads the override
         // table; OVERRIDE_ARENA / BOOT_OVERRIDES / FREE_OFFSET are owned by
         // this thread until boot_scan returns. STORE_XIP reads from the

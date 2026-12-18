@@ -1,13 +1,14 @@
-//! Provisioned params: the per-board values a graph names by key, the record
-//! a board holds them in, and the reference a module's params carry in place
+//! Provisioned params: the per-node values a graph names by key, the record
+//! a node holds them in, and the reference a module's params carry in place
 //! of each value.
 //!
-//! A module param written `${provision:<key>}` is not given a value when the
-//! graph is built. The builder packs a **reference** in its place, and the
-//! board's kernel resolves it from the **provisioning record** while it
-//! merges the module's params, immediately before the module is constructed.
-//! Keys are names, never module indexes, so one record serves every graph
-//! whose references it answers, whatever their module order.
+//! A module param written `${provision:<key>}` (or `{provision: <key>,
+//! default: <value>}`) is not given its value when the graph is built. The
+//! builder packs a **reference** in its place, and the node's kernel
+//! resolves it from the **provisioning record** while it merges the
+//! module's params, immediately before the module is constructed. Keys are
+//! names, never module indexes, so one record serves every graph whose
+//! references it answers, whatever their module order.
 //!
 //! ## The record
 //!
@@ -17,11 +18,14 @@
 //! [crc32 of everything before it, u32 LE]
 //! ```
 //!
-//! A key is `[a-z0-9._-]{1,48}` and appears once; a value is UTF-8. The
-//! whole record is at most [`MAX_RECORD`] bytes, the flash sector an RP board
-//! keeps it in, and may be followed by anything (the sector's erased tail).
-//! A record that fails any check, its CRC-32 ([`crate::checksum`]) included,
-//! is absent: [`Record::decode`] answers `None`.
+//! A key is `[a-z0-9._-]{1,48}` and appears once. A value is bytes: text for
+//! a number, a string, a list of numbers or certificates, the bytes
+//! themselves for a blob. A record is as long as its image allows: the
+//! image declares the most bytes its keys can take ([`record_bound`]), and
+//! a reader hands [`Record::decode`] no more than that. The record may be
+//! followed by anything (an erased flash tail). A record that fails any
+//! check, its CRC-32 ([`crate::checksum`]) included, is absent:
+//! [`Record::decode`] answers `None`.
 //!
 //! ## The reference
 //!
@@ -31,7 +35,7 @@
 //! ```text
 //! off  size  field
 //!   0    1   target     the param's own TLV tag (below REF_TAG)
-//!   1    1   kind       KIND_U8 | KIND_U16 | KIND_U32 | KIND_STR | KIND_STR_CHUNKED | KIND_PEM_CERTS
+//!   1    1   kind       a KIND_*, with FLAG_DEFAULT when the param has a default
 //!   2    1   key_len    1..=MAX_KEY
 //!   3    1   label_len  the label's bytes
 //!   4    4   min        u32 LE, inclusive
@@ -40,19 +44,29 @@
 //! 12+k   l   label      `<module>.<param>`, named in the kernel's log
 //! ```
 //!
+//! A reference without [`FLAG_DEFAULT`] is **required**: a record without
+//! its key refuses the graph. With it, the params also carry the param's
+//! default as its own entries, packed as any value of the param is; a record
+//! holding the key replaces them, a record without it leaves them.
+//!
 //! [`resolve`] writes each reference out as its param's entries, the way an
-//! env bind is written ([`crate::graph::env_bind`], whose kinds these are):
-//! an integer kind's value (decimal, `0x` hex, `true`/`false`) LE in its
-//! width; a string as one entry (`KIND_STR`, at most 255 bytes) or 255-byte
-//! chunks under the one tag (`KIND_STR_CHUNKED`); an empty string as no
-//! entry. `KIND_PEM_CERTS` takes one or more PEM `CERTIFICATE` blocks and
-//! writes their DER, concatenated, as one extended entry
-//! (`[target][0x00][len u16 BE][der]`) after the basic section's
-//! terminator: where the builder puts a certificate bundle it embeds from a
-//! file. `min`/`max` bound an integer's value, a string's bytes and the
-//! DER's bytes. A value outside them, or one its kind cannot hold, is
-//! [`Unresolved::Malformed`]; a key the record lacks, or no record, is
-//! [`Unresolved::Missing`]. Either way the module is not constructed.
+//! env bind is written ([`crate::graph::env_bind`], whose kinds the scalar
+//! ones are): an integer kind's value (decimal, `0x` hex, `true`/`false`)
+//! LE in its width; a string as one entry (`KIND_STR`, at most 255 bytes) or
+//! 255-byte chunks under the one tag (`KIND_STR_CHUNKED`); an empty string
+//! as no entry; a list of integers (`KIND_U16_ARRAY`, separated by commas
+//! or spaces, at most [`MAX_ARRAY`]) as one entry of u16 LE; a blob
+//! (`KIND_BLOB`) as a blob param is packed, its first chunk opened by its
+//! u16 LE length. `KIND_PEM_CERTS` takes one or more PEM `CERTIFICATE`
+//! blocks and writes their DER, concatenated, as one extended entry
+//! (`[target][0x00][len u16 BE][der]`) after the basic section's terminator:
+//! where the builder puts a certificate bundle it embeds from a file.
+//! `min`/`max` bound an integer's value, a string's, blob's or the DER's
+//! bytes, a list's elements. A value outside them, or one its kind cannot
+//! hold, is [`Unresolved::Malformed`]; a required key the record lacks, or
+//! no record, is [`Unresolved::Missing`]. [`check`] reaches the same verdict
+//! without writing, so a node refuses a graph before it constructs any of
+//! it.
 
 use crate::checksum::crc32;
 use crate::graph::env_bind::{self, KIND_STR, KIND_STR_CHUNKED, KIND_U16, KIND_U32, KIND_U8};
@@ -66,8 +80,6 @@ pub const VERSION: u8 = 1;
 pub const HEAD_LEN: usize = 12;
 /// Bytes of the trailing CRC.
 pub const CRC_LEN: usize = 4;
-/// The longest record: the 4 KiB flash sector an RP board keeps it in.
-pub const MAX_RECORD: usize = 4096;
 /// The longest key.
 pub const MAX_KEY: usize = 48;
 /// The longest value an entry's length can state.
@@ -78,11 +90,28 @@ pub const MAX_VALUE: usize = u16::MAX as usize;
 pub const REF_TAG: u8 = 0xEC;
 /// Bytes of a reference before its key.
 pub const REF_HEAD: usize = 12;
+/// A reference's value is a list of integers, written as one entry of u16
+/// LE.
+pub const KIND_U16_ARRAY: u8 = 4;
+/// A reference's value is a blob's bytes, written as a blob param is.
+pub const KIND_BLOB: u8 = 5;
 /// A reference's value is PEM certificates, written as their DER in one
 /// extended entry.
 pub const KIND_PEM_CERTS: u8 = 7;
+/// Set in a reference's kind byte: the params carry the param's default.
+pub const FLAG_DEFAULT: u8 = 0x80;
+/// The most elements a provisioned list holds: one entry's worth of u16.
+pub const MAX_ARRAY: usize = u8::MAX as usize / 2;
 
-/// The placeholder a graph writes for a provisioned value:
+/// The longest text of an integer a record need hold: a `u32` in decimal or
+/// `0x` hex.
+const INT_TEXT: usize = 10;
+/// The longest text of one list element and its separator: `0xffff,`.
+const ARRAY_ITEM_TEXT: usize = 7;
+/// Bytes of a blob's first chunk taken by its length.
+const BLOB_HEAD: usize = 2;
+
+/// The placeholder a graph writes for a required provisioned value:
 /// `${provision:<key>}`.
 pub const PLACEHOLDER_OPEN: &str = "${provision:";
 
@@ -112,9 +141,9 @@ pub enum RecordError {
     /// A key outside `[a-z0-9._-]{1,48}`, named twice, or more than a `u16`
     /// of entries.
     BadKey,
-    /// A value that is not UTF-8 or is longer than [`MAX_VALUE`].
+    /// A value longer than [`MAX_VALUE`].
     BadValue,
-    /// The record would exceed [`MAX_RECORD`] or the output buffer.
+    /// The record would exceed the output buffer.
     TooBig,
 }
 
@@ -126,11 +155,11 @@ pub struct Record<'a> {
 }
 
 impl<'a> Record<'a> {
-    /// Read the record at the start of `bytes`. `None` when there is none
-    /// there: a wrong magic or version, a length past `bytes` or
-    /// [`MAX_RECORD`], a CRC that does not match, or an entry that breaks
-    /// the format (a bad or repeated key, a value that is not UTF-8, a count
-    /// that disagrees with the body).
+    /// Read the record at the start of `bytes`, which holds no more than
+    /// the record may take. `None` when there is none there: a wrong magic
+    /// or version, a length past `bytes`, a CRC that does not match, or an
+    /// entry that breaks the format (a bad or repeated key, a count that
+    /// disagrees with the body).
     #[must_use]
     pub fn decode(bytes: &'a [u8]) -> Option<Record<'a>> {
         let head = bytes.get(..HEAD_LEN)?;
@@ -138,26 +167,25 @@ impl<'a> Record<'a> {
             return None;
         }
         let count = u16::from_le_bytes([head[6], head[7]]);
-        let body_len = u32::from_le_bytes([head[8], head[9], head[10], head[11]]) as usize;
-        let total = HEAD_LEN.checked_add(body_len)?.checked_add(CRC_LEN)?;
-        if total > MAX_RECORD {
-            return None;
-        }
-        let signed = bytes.get(..HEAD_LEN + body_len)?;
-        let crc = bytes.get(HEAD_LEN + body_len..total)?;
+        let body_len =
+            usize::try_from(u32::from_le_bytes([head[8], head[9], head[10], head[11]])).ok()?;
+        let signed_len = HEAD_LEN.checked_add(body_len)?;
+        let total = signed_len.checked_add(CRC_LEN)?;
+        let signed = bytes.get(..signed_len)?;
+        let crc = bytes.get(signed_len..total)?;
         if crc32(signed) != u32::from_le_bytes([crc[0], crc[1], crc[2], crc[3]]) {
             return None;
         }
         let r = Record {
             count,
-            body: &signed[HEAD_LEN..],
+            body: signed.get(HEAD_LEN..)?,
         };
         // Every entry well formed, the count exact, no key twice.
         let mut walk = r.walk();
         let mut n = 0u16;
         while let Some(e) = walk.next_entry() {
-            let (k, v) = e?;
-            if !valid_key(k) || core::str::from_utf8(v).is_err() {
+            let (k, _) = e?;
+            if !valid_key(k) {
                 return None;
             }
             if r.entries()
@@ -184,6 +212,12 @@ impl<'a> Record<'a> {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    /// The bytes the record takes, header and CRC included.
+    #[must_use]
+    pub const fn encoded_len(&self) -> usize {
+        HEAD_LEN + self.body.len() + CRC_LEN
     }
 
     /// The value of `key`.
@@ -263,23 +297,23 @@ pub fn encoded_len<'e>(entries: impl IntoIterator<Item = (&'e [u8], &'e [u8])>) 
 /// written.
 ///
 /// # Errors
-/// [`RecordError`]: a bad or repeated key, a value that is not UTF-8 or too
-/// long, or a record past [`MAX_RECORD`] or `out`.
+/// [`RecordError`]: a bad or repeated key, a value too long for an entry, or
+/// a record past `out`.
 pub fn encode_into(entries: &[(&[u8], &[u8])], out: &mut [u8]) -> Result<usize, RecordError> {
     let count = u16::try_from(entries.len()).map_err(|_| RecordError::BadKey)?;
     for (i, (k, v)) in entries.iter().enumerate() {
         if !valid_key(k) || entries[..i].iter().any(|(earlier, _)| earlier == k) {
             return Err(RecordError::BadKey);
         }
-        if v.len() > MAX_VALUE || core::str::from_utf8(v).is_err() {
+        if v.len() > MAX_VALUE {
             return Err(RecordError::BadValue);
         }
     }
     let total = encoded_len(entries.iter().copied());
-    if total > MAX_RECORD || total > out.len() {
+    let body_len = u32::try_from(total - HEAD_LEN - CRC_LEN).map_err(|_| RecordError::TooBig)?;
+    if total > out.len() {
         return Err(RecordError::TooBig);
     }
-    let body_len = (total - HEAD_LEN - CRC_LEN) as u32;
     out[..4].copy_from_slice(&MAGIC.to_le_bytes());
     out[4] = VERSION;
     out[5] = 0;
@@ -305,10 +339,35 @@ pub fn encode_into(entries: &[(&[u8], &[u8])], out: &mut [u8]) -> Result<usize, 
 /// As [`encode_into`].
 #[cfg(feature = "alloc")]
 pub fn encode(entries: &[(&[u8], &[u8])]) -> Result<alloc::vec::Vec<u8>, RecordError> {
-    let mut out = alloc::vec![0u8; encoded_len(entries.iter().copied()).min(MAX_RECORD + 1)];
+    let mut out = alloc::vec![0u8; encoded_len(entries.iter().copied())];
     let n = encode_into(entries, &mut out)?;
     out.truncate(n);
     Ok(out)
+}
+
+/// The most bytes a record answering `refs` takes: the header and CRC, and
+/// one entry per key at the longest value any reference to it takes
+/// ([`Ref::value_bound`]). What an image declares its record may hold; 0
+/// for no reference, an image that takes no record.
+#[must_use]
+pub fn record_bound(refs: &[Ref<'_>]) -> usize {
+    if refs.is_empty() {
+        return 0;
+    }
+    let mut total = HEAD_LEN + CRC_LEN;
+    for (i, r) in refs.iter().enumerate() {
+        if refs[..i].iter().any(|earlier| earlier.key == r.key) {
+            continue;
+        }
+        let value = refs
+            .iter()
+            .filter(|other| other.key == r.key)
+            .map(Ref::value_bound)
+            .max()
+            .unwrap_or(0);
+        total += 1 + r.key.len() + 2 + value;
+    }
+    total
 }
 
 // ── The reference ───────────────────────────────────────────────────────
@@ -320,7 +379,11 @@ pub struct Ref<'a> {
     pub target: u8,
     /// How the value is written: one of the `KIND_*`.
     pub kind: u8,
-    /// Inclusive bounds: an integer's value, a string's or the DER's bytes.
+    /// The params carry the param's default; without one the key is
+    /// required.
+    pub has_default: bool,
+    /// Inclusive bounds: an integer's value, a string's, blob's or the
+    /// DER's bytes, a list's elements.
     pub min: u32,
     pub max: u32,
     pub key: &'a [u8],
@@ -330,58 +393,96 @@ pub struct Ref<'a> {
 
 impl<'a> Ref<'a> {
     /// Read a reference entry's value. `None` for one that breaks the
-    /// layout: a target at or past [`REF_TAG`], an unknown kind, a key that
-    /// is not one, lengths that disagree with the entry, `min > max`.
+    /// layout: a target at or past [`REF_TAG`], an unknown kind, a default
+    /// for certificates (which have none), a key that is not one, lengths
+    /// that disagree with the entry, `min > max`.
     #[must_use]
     pub fn decode(v: &'a [u8]) -> Option<Ref<'a>> {
         let head = v.get(..REF_HEAD)?;
-        let (target, kind) = (head[0], head[1]);
+        let target = head[0];
+        let has_default = head[1] & FLAG_DEFAULT != 0;
+        let kind = head[1] & !FLAG_DEFAULT;
         let (klen, llen) = (usize::from(head[2]), usize::from(head[3]));
         let min = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
         let max = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
         let known = matches!(
             kind,
-            KIND_U8 | KIND_U16 | KIND_U32 | KIND_STR | KIND_STR_CHUNKED | KIND_PEM_CERTS
+            KIND_U8
+                | KIND_U16
+                | KIND_U32
+                | KIND_STR
+                | KIND_STR_CHUNKED
+                | KIND_U16_ARRAY
+                | KIND_BLOB
+                | KIND_PEM_CERTS
         );
-        if target >= REF_TAG || !known || min > max || v.len() != REF_HEAD + klen + llen {
+        if target >= REF_TAG
+            || !known
+            || (has_default && kind == KIND_PEM_CERTS)
+            || min > max
+            || v.len() != REF_HEAD + klen + llen
+        {
             return None;
         }
-        let key = &v[REF_HEAD..REF_HEAD + klen];
+        let key = v.get(REF_HEAD..REF_HEAD + klen)?;
         if !valid_key(key) {
             return None;
         }
         Some(Ref {
             target,
             kind,
+            has_default,
             min,
             max,
             key,
-            label: &v[REF_HEAD + klen..],
+            label: v.get(REF_HEAD + klen..)?,
         })
     }
 
     /// The entry value this reference packs as: the layout above, the label
-    /// cut to fit one basic entry. `None` for a key that is not one.
+    /// cut to fit one basic entry. `None` for a key that is not one, or a
+    /// default for certificates.
     #[cfg(feature = "alloc")]
     #[must_use]
     pub fn encode(&self) -> Option<alloc::vec::Vec<u8>> {
-        if !valid_key(self.key) || self.target >= REF_TAG {
+        if !valid_key(self.key)
+            || self.target >= REF_TAG
+            || self.kind & FLAG_DEFAULT != 0
+            || (self.has_default && self.kind == KIND_PEM_CERTS)
+        {
             return None;
         }
         let room = usize::from(u8::MAX) - REF_HEAD - self.key.len();
         let label = &self.label[..self.label.len().min(room)];
+        let kind = if self.has_default {
+            self.kind | FLAG_DEFAULT
+        } else {
+            self.kind
+        };
         let mut v = alloc::vec::Vec::with_capacity(REF_HEAD + self.key.len() + label.len());
-        v.extend_from_slice(&[
-            self.target,
-            self.kind,
-            self.key.len() as u8,
-            label.len() as u8,
-        ]);
+        v.extend_from_slice(&[self.target, kind, self.key.len() as u8, label.len() as u8]);
         v.extend_from_slice(&self.min.to_le_bytes());
         v.extend_from_slice(&self.max.to_le_bytes());
         v.extend_from_slice(self.key);
         v.extend_from_slice(label);
         Some(v)
+    }
+
+    /// The most bytes a record's value for this reference takes: an
+    /// integer's longest text, a string's or blob's `max`, a list's longest
+    /// text, the PEM text of `max` bytes of DER (base64, line breaks and one
+    /// certificate's armour per 64 bytes of DER at most).
+    #[must_use]
+    pub fn value_bound(&self) -> usize {
+        let max = usize::try_from(self.max).unwrap_or(MAX_VALUE);
+        let n = match self.kind {
+            KIND_U8 | KIND_U16 | KIND_U32 => INT_TEXT,
+            KIND_STR => max.min(usize::from(u8::MAX)),
+            KIND_U16_ARRAY => MAX_ARRAY * ARRAY_ITEM_TEXT,
+            KIND_PEM_CERTS => max.saturating_mul(2).saturating_add(64),
+            _ => max,
+        };
+        n.min(MAX_VALUE)
     }
 }
 
@@ -399,11 +500,11 @@ pub fn refs(params: &[u8]) -> impl Iterator<Item = Option<Ref<'_>>> + '_ {
         .map(|(_, v)| Ref::decode(v))
 }
 
-/// Why a module's references could not be resolved. The module is not
-/// constructed.
+/// Why a module's references could not be resolved. A node refuses the
+/// graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unresolved<'p> {
-    /// The record holds no value for the key, or there is no record.
+    /// The record holds no value for a required key, or there is no record.
     Missing { key: &'p [u8], label: &'p [u8] },
     /// The value is not one the param takes: not a number of its width,
     /// outside its bounds, longer than one entry, no PEM certificate.
@@ -415,6 +516,28 @@ pub enum Unresolved<'p> {
     TooBig,
 }
 
+/// Whether `record` answers `r`: its value is one the param takes, or the
+/// key is absent and the param has a default. What [`resolve`] would say of
+/// `r`, without writing anything.
+///
+/// # Errors
+/// [`Unresolved::Missing`] or [`Unresolved::Malformed`], naming the key and
+/// the param.
+pub fn check<'p>(r: &Ref<'p>, record: Option<&Record<'_>>) -> Result<(), Unresolved<'p>> {
+    let Some(v) = record.and_then(|rec| rec.get(r.key)) else {
+        return if r.has_default {
+            Ok(())
+        } else {
+            Err(missing(r))
+        };
+    };
+    if r.kind == KIND_PEM_CERTS {
+        let n = pem_der(v, None).ok_or(malformed(r))?;
+        return der_within(r, n);
+    }
+    emit(r, v, &mut Out::counter())
+}
+
 /// The most bytes [`resolve`] writes for `params` against `record`: what to
 /// size its output to.
 #[must_use]
@@ -423,9 +546,10 @@ pub fn resolved_bound(params: &[u8], record: Option<&Record<'_>>) -> usize {
         .flatten()
         .map(|r| {
             let n = record.and_then(|rec| rec.get(r.key)).map_or(0, <[u8]>::len);
-            // Each 255-byte chunk's two-byte entry head, or the extended
-            // entry's four; an integer's width is under its text's.
-            n + 2 * (n / usize::from(u8::MAX) + 1) + 4
+            // Each chunk's two-byte entry head, a blob's length, or the
+            // extended entry's four; an integer's width is under its
+            // text's plus four.
+            n + 2 * (n / (usize::from(u8::MAX) - BLOB_HEAD) + 1) + BLOB_HEAD + 4
         })
         .sum();
     params.len() + values
@@ -434,7 +558,9 @@ pub fn resolved_bound(params: &[u8], record: Option<&Record<'_>>) -> usize {
 /// Write `params` into `out` with every reference replaced by its param's
 /// entries, from `record`. The length written.
 ///
-/// Params with no reference are copied as they are.
+/// A reference whose key the record lacks and whose param has a default
+/// leaves the default's entries; one whose key the record holds replaces
+/// them. Params with no reference are copied as they are.
 ///
 /// # Errors
 /// [`Unresolved`]: the first reference that cannot be resolved, a reference
@@ -444,79 +570,98 @@ pub fn resolve<'p>(
     record: Option<&Record<'_>>,
     out: &mut [u8],
 ) -> Result<usize, Unresolved<'p>> {
-    let mut o = Out { buf: out, at: 0 };
+    let mut o = Out::new(out);
     if !has_refs(params) {
         o.put(params)?;
         return Ok(o.at);
     }
     let mut walk = params_tlv::entries(params);
     let start = walk.offset();
-    o.put(&params[..start])?;
+    o.put(params.get(..start).ok_or(Unresolved::BadReference)?)?;
     let payload_at = o.at;
     for (tag, val) in &mut walk {
         if tag == REF_TAG {
             let r = Ref::decode(val).ok_or(Unresolved::BadReference)?;
-            if r.kind != KIND_PEM_CERTS {
-                emit(&r, value_of(&r, record)?, &mut o)?;
+            if r.kind == KIND_PEM_CERTS {
+                continue;
             }
-        } else {
+            match record.and_then(|rec| rec.get(r.key)) {
+                Some(v) => emit(&r, v, &mut o)?,
+                None if r.has_default => {}
+                None => return Err(missing(&r)),
+            }
+        } else if !replaced(params, tag, record) {
             o.put(&[tag, val.len() as u8])?;
             o.put(val)?;
         }
     }
     let pos = walk.offset();
-    if pos + 2 > params.len() || params[pos] != TLV_END {
+    if params.get(pos) != Some(&TLV_END) || pos + 2 > params.len() {
         return Err(Unresolved::BadReference);
     }
     let end_at = o.at + 2;
-    o.put(&params[pos..])?;
+    o.put(params.get(pos..).ok_or(Unresolved::BadReference)?)?;
     if start == 4 && params.first() == Some(&TLV_MAGIC) {
         let n = u16::try_from(end_at - payload_at).unwrap_or(u16::MAX);
-        o.buf[2..4].copy_from_slice(&n.to_le_bytes());
+        o.write_at(2, &n.to_le_bytes())?;
     }
     // Certificates after the terminator, each as one extended entry.
     for r in refs(params) {
         let r = r.ok_or(Unresolved::BadReference)?;
         if r.kind == KIND_PEM_CERTS {
-            let pem = value_of(&r, record)?;
-            let malformed = Unresolved::Malformed {
-                key: r.key,
-                label: r.label,
-            };
+            let pem = record.and_then(|rec| rec.get(r.key)).ok_or(missing(&r))?;
             let head = o.at;
             o.put(&[r.target, 0, 0, 0])?;
             let room = o.buf.get_mut(o.at..).ok_or(Unresolved::TooBig)?;
-            let n = pem_certs_to_der(pem, room).ok_or(if room.len() < pem.len() {
+            let too_small = room.len() < pem.len();
+            let n = pem_der(pem, Some(room)).ok_or(if too_small {
                 Unresolved::TooBig
             } else {
-                malformed
+                malformed(&r)
             })?;
-            if n < r.min as usize || n > r.max as usize || n > usize::from(u16::MAX) {
-                return Err(malformed);
-            }
-            o.buf[head + 2..head + 4].copy_from_slice(&(n as u16).to_be_bytes());
+            der_within(&r, n)?;
+            o.write_at(head + 2, &(n as u16).to_be_bytes())?;
             o.at += n;
         }
     }
     Ok(o.at)
 }
 
-/// The value the record holds for `r`.
-fn value_of<'p, 'r>(r: &Ref<'p>, record: Option<&Record<'r>>) -> Result<&'r [u8], Unresolved<'p>> {
-    record
-        .and_then(|rec| rec.get(r.key))
-        .ok_or(Unresolved::Missing {
-            key: r.key,
-            label: r.label,
-        })
+/// Whether the basic entry under `tag` is a default a record value
+/// replaces: a reference to it has a default, and the record holds its key.
+fn replaced(params: &[u8], tag: u8, record: Option<&Record<'_>>) -> bool {
+    refs(params).flatten().any(|r| {
+        r.target == tag && r.has_default && record.and_then(|rec| rec.get(r.key)).is_some()
+    })
 }
 
-/// Write one resolved reference as its param's entries.
-fn emit<'p>(r: &Ref<'p>, v: &[u8], o: &mut Out<'_>) -> Result<(), Unresolved<'p>> {
-    let malformed = Unresolved::Malformed {
+fn missing<'p>(r: &Ref<'p>) -> Unresolved<'p> {
+    Unresolved::Missing {
         key: r.key,
         label: r.label,
-    };
+    }
+}
+
+fn malformed<'p>(r: &Ref<'p>) -> Unresolved<'p> {
+    Unresolved::Malformed {
+        key: r.key,
+        label: r.label,
+    }
+}
+
+/// `n` bytes of DER within the reference's bounds and one extended entry.
+fn der_within<'p>(r: &Ref<'p>, n: usize) -> Result<(), Unresolved<'p>> {
+    let within = u32::try_from(n).is_ok_and(|n| n >= r.min && n <= r.max);
+    if within && n <= MAX_VALUE {
+        Ok(())
+    } else {
+        Err(malformed(r))
+    }
+}
+
+/// Write one resolved reference as its param's entries (certificates are
+/// written after the terminator, by [`resolve`]).
+fn emit<'p>(r: &Ref<'p>, v: &[u8], o: &mut Out<'_>) -> Result<(), Unresolved<'p>> {
     let within = |n: u64| n >= u64::from(r.min) && n <= u64::from(r.max);
     let width = match r.kind {
         KIND_U8 => 1,
@@ -525,32 +670,104 @@ fn emit<'p>(r: &Ref<'p>, v: &[u8], o: &mut Out<'_>) -> Result<(), Unresolved<'p>
         _ => 0,
     };
     if width != 0 {
-        let n = env_bind::parse_int(v).ok_or(malformed)?;
+        let n = env_bind::parse_int(v).ok_or(malformed(r))?;
         if n >> (8 * width) != 0 || !within(n) {
-            return Err(malformed);
+            return Err(malformed(r));
         }
-        return o.entries(r.target, &n.to_le_bytes()[..width]);
+        return o.entries(r.target, n.to_le_bytes().get(..width).unwrap_or(&[]));
     }
-    if (r.kind == KIND_STR && v.len() > usize::from(u8::MAX)) || !within(v.len() as u64) {
-        return Err(malformed);
+    match r.kind {
+        KIND_U16_ARRAY => {
+            let mut values = [0u8; MAX_ARRAY * 2];
+            let mut count = 0usize;
+            for item in v
+                .split(|&b| b == b',' || b.is_ascii_whitespace())
+                .filter(|s| !s.is_empty())
+            {
+                let n = env_bind::parse_int(item).ok_or(malformed(r))?;
+                if n > u64::from(u16::MAX) || !within(n) {
+                    return Err(malformed(r));
+                }
+                let slot = values
+                    .get_mut(count * 2..count * 2 + 2)
+                    .ok_or(malformed(r))?;
+                slot.copy_from_slice(&(n as u16).to_le_bytes());
+                count += 1;
+            }
+            if count == 0 {
+                return Ok(());
+            }
+            o.put(&[r.target, (count * 2) as u8])?;
+            o.put(values.get(..count * 2).unwrap_or(&[]))
+        }
+        KIND_BLOB => {
+            if v.len() > MAX_VALUE || !within(v.len() as u64) {
+                return Err(malformed(r));
+            }
+            if v.is_empty() {
+                return Ok(());
+            }
+            // The first chunk opens with the blob's length, as the builder
+            // packs a blob.
+            let first = v.len().min(usize::from(u8::MAX) - BLOB_HEAD);
+            let (head, rest) = v.split_at(first);
+            o.put(&[r.target, (first + BLOB_HEAD) as u8])?;
+            o.put(&(v.len() as u16).to_le_bytes())?;
+            o.put(head)?;
+            o.entries(r.target, rest)
+        }
+        _ => {
+            if (r.kind == KIND_STR && v.len() > usize::from(u8::MAX)) || !within(v.len() as u64) {
+                return Err(malformed(r));
+            }
+            o.entries(r.target, v)
+        }
     }
-    o.entries(r.target, v)
 }
 
-/// A bounded writer.
+/// A bounded writer, or a counter that writes nothing ([`check`]).
 struct Out<'a> {
     buf: &'a mut [u8],
     at: usize,
+    count_only: bool,
 }
 
-impl Out<'_> {
+impl<'a> Out<'a> {
+    fn new(buf: &'a mut [u8]) -> Out<'a> {
+        Out {
+            buf,
+            at: 0,
+            count_only: false,
+        }
+    }
+
+    fn counter() -> Out<'a> {
+        Out {
+            buf: &mut [],
+            at: 0,
+            count_only: true,
+        }
+    }
+
     fn put<'p>(&mut self, b: &[u8]) -> Result<(), Unresolved<'p>> {
         let end = self.at.checked_add(b.len()).ok_or(Unresolved::TooBig)?;
+        if !self.count_only {
+            self.buf
+                .get_mut(self.at..end)
+                .ok_or(Unresolved::TooBig)?
+                .copy_from_slice(b);
+        }
+        self.at = end;
+        Ok(())
+    }
+
+    /// Overwrite bytes already written at `at`.
+    fn write_at<'p>(&mut self, at: usize, b: &[u8]) -> Result<(), Unresolved<'p>> {
+        let end = at.checked_add(b.len()).ok_or(Unresolved::TooBig)?;
         self.buf
-            .get_mut(self.at..end)
+            .get_mut(at..end)
             .ok_or(Unresolved::TooBig)?
             .copy_from_slice(b);
-        self.at = end;
         Ok(())
     }
 
@@ -576,14 +793,24 @@ const PEM_END: &[u8] = b"-----END CERTIFICATE-----";
 /// ignored.
 #[must_use]
 pub fn pem_certs_to_der(pem: &[u8], out: &mut [u8]) -> Option<usize> {
+    pem_der(pem, Some(out))
+}
+
+/// [`pem_certs_to_der`] into `out`, or, with none, the length it would
+/// write.
+fn pem_der(pem: &[u8], mut out: Option<&mut [u8]>) -> Option<usize> {
     let mut at = 0usize;
     let mut rest = pem;
     let mut blocks = 0usize;
     while let Some(b) = find(rest, PEM_BEGIN) {
-        let body = &rest[b + PEM_BEGIN.len()..];
+        let body = rest.get(b + PEM_BEGIN.len()..)?;
         let e = find(body, PEM_END)?;
-        at += base64_decode(&body[..e], out.get_mut(at..)?)?;
-        rest = &body[e + PEM_END.len()..];
+        let into = match out.as_deref_mut() {
+            Some(o) => Some(o.get_mut(at..)?),
+            None => None,
+        };
+        at += base64_decode(body.get(..e)?, into)?;
+        rest = body.get(e + PEM_END.len()..)?;
         blocks += 1;
     }
     (blocks > 0).then_some(at)
@@ -605,8 +832,9 @@ fn sextet(c: u8) -> Option<u32> {
     }))
 }
 
-/// Decode standard base64 with padding, whitespace ignored, into `out`.
-fn base64_decode(text: &[u8], out: &mut [u8]) -> Option<usize> {
+/// Decode standard base64 with padding, whitespace ignored, into `out`, or
+/// with none count the bytes it would write.
+fn base64_decode(text: &[u8], mut out: Option<&mut [u8]>) -> Option<usize> {
     let mut acc = 0u32;
     let mut bits = 0u32;
     let mut at = 0usize;
@@ -628,7 +856,9 @@ fn base64_decode(text: &[u8], out: &mut [u8]) -> Option<usize> {
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            *out.get_mut(at)? = (acc >> bits) as u8;
+            if let Some(o) = out.as_deref_mut() {
+                *o.get_mut(at)? = (acc >> bits) as u8;
+            }
             at += 1;
         }
     }

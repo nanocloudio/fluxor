@@ -1,6 +1,14 @@
 //! Build steps as a graph writes them: the keys one takes, and the inline
-//! form, `{ build: "@<name>", from: <path>, params: {…}, timeout_s: <s> }`,
-//! that gives a blob param its bytes.
+//! form, `{ build: "@<name>", from: <path>, params: {…}, output: <export>,
+//! timeout_s: <s> }`, that gives a blob param its bytes.
+//!
+//! A step's stack gives one output per byte export it names, other than the
+//! reserved `diagnostics`, `exit` and `requires` ([`RESERVED_EXPORTS`]);
+//! `output:` picks the one a step's value is, `output` when unwritten. A
+//! step builds from a file or directory, from an earlier asset's output
+//! (`from: "${asset:<name>}"`), or from a published output the project pins
+//! (`from: "@<project>/<name>:<version>"`, [`crate::data`]), and its params
+//! may name earlier assets too.
 //!
 //! The same keys make a build step of an `assets:` entry, which gives a file
 //! a module opens; an inline step gives bytes inside the config. This module
@@ -24,7 +32,19 @@ use crate::params::MAX_LIST_ITEMS;
 pub const BUILD_KEY: &str = "build";
 
 /// The keys an inline step takes.
-const INLINE_KEYS: &[&str] = &[BUILD_KEY, "from", "params", "timeout_s"];
+const INLINE_KEYS: &[&str] = &[BUILD_KEY, "from", "params", "output", "timeout_s"];
+
+/// The export a step's value is when it names none.
+pub const DEFAULT_OUTPUT: &str = "output";
+
+/// Exports of a build-step stack that are no output: what the step says
+/// (`diagnostics`), its status (`exit`), and what its outputs need of the
+/// engines that run them (`requires`).
+pub const RESERVED_EXPORTS: &[&str] = &["diagnostics", "exit", "requires"];
+
+/// The placeholders a step keeps until it runs: an earlier asset's file,
+/// and the build's own context (`${build:target}`, `${build:runtime}`).
+const STEP_PLACEHOLDERS: &[&str] = &["${asset:", "${build:"];
 
 /// The directory of the stack document a step was written in, recorded on
 /// the step between reading the document and [`settle`]. Never written by
@@ -46,6 +66,9 @@ pub struct Spec {
     pub list: bool,
     /// The step's own params.
     pub params: BTreeMap<String, Value>,
+    /// The export of the step's stack its value is ([`DEFAULT_OUTPUT`]
+    /// when unwritten).
+    pub output: String,
     /// The wall-clock bound the step states, seconds.
     pub timeout_s: Option<u32>,
 }
@@ -122,13 +145,42 @@ pub fn parse(m: &Map<String, Value>) -> Result<Spec, String> {
         }
         Some(_) => return Err(FROM.into()),
     };
+    let output = match m.get("output") {
+        None => DEFAULT_OUTPUT.to_string(),
+        Some(Value::String(o)) if !o.is_empty() && !RESERVED_EXPORTS.contains(&o.as_str()) => {
+            o.clone()
+        }
+        Some(_) => {
+            return Err(format!(
+                "`output:` names the export of the step's stack its value is: a name, none of \
+                 {}",
+                RESERVED_EXPORTS.join(", ")
+            ))
+        }
+    };
     Ok(Spec {
         binding: binding.to_string(),
         from,
         list,
         params,
+        output,
         timeout_s,
     })
+}
+
+/// The asset a `from:` names when it is an earlier asset's output,
+/// `${asset:<name>}` and nothing else.
+pub fn from_asset(from: &str) -> Option<&str> {
+    from.strip_prefix("${asset:")?
+        .strip_suffix('}')
+        .filter(|n| !n.is_empty() && !n.contains(['$', '{', '}']))
+}
+
+/// Whether `text` holds a placeholder other than the ones a step keeps
+/// until it runs ([`STEP_PLACEHOLDERS`]).
+fn holds_foreign_placeholder(text: &str) -> bool {
+    text.match_indices("${")
+        .any(|(at, _)| !STEP_PLACEHOLDERS.iter().any(|p| text[at..].starts_with(p)))
 }
 
 /// [`parse`] for an inline step: no other key, and one `from`.
@@ -159,7 +211,8 @@ pub fn parse_marked(step: &Value) -> Result<(Spec, Option<PathBuf>), String> {
     let spec = parse_inline(&m)?;
     let base = Path::new(base.as_ref().and_then(Value::as_str).unwrap_or_default());
     let from = &spec.from[0];
-    let path = (!from.contains("${")).then(|| absolute(&base.join(from)));
+    let path = (!from.contains("${") && !crate::data::is_reference(from))
+        .then(|| absolute(&base.join(from)));
     Ok((spec, path))
 }
 
@@ -435,10 +488,10 @@ pub(crate) fn mark(modules: Vec<Value>, dir: &Path) -> Vec<Value> {
     }
 }
 
-/// The first string of a step's `from` or `params` holding `what`, with the
+/// The first string of a step's `from` or `params` that `holds`, with the
 /// key it is under.
-fn holding<'a>(step: &'a Value, what: &str) -> Option<(String, &'a str)> {
-    let text = |v: &'a Value| v.as_str().filter(|s| s.contains(what));
+fn holding<'a>(step: &'a Value, holds: impl Fn(&str) -> bool) -> Option<(String, &'a str)> {
+    let text = |v: &'a Value| v.as_str().filter(|s| holds(s));
     if let Some(s) = step.get("from").and_then(text) {
         return Some(("from".into(), s));
     }
@@ -450,9 +503,10 @@ fn holding<'a>(step: &'a Value, what: &str) -> Option<(String, &'a str)> {
 
 /// Settle the inline steps of `graph`, its includes expanded and its params
 /// rendered: each is held to the rules of its keys, refused when a
-/// placeholder is left in its `from` or `params`, and its `from` made
-/// absolute against the stack document it was written in, else `dir`, the
-/// graph's directory.
+/// placeholder other than an asset's or the build's is left in its `from` or
+/// `params`, and its `from` made absolute against the stack document it was
+/// written in, else `dir`, the graph's directory, unless it names an
+/// earlier asset.
 pub fn settle(graph: &mut Value, dir: &Path) -> Result<(), String> {
     refuse_stray(graph)?;
     for site in sites(graph) {
@@ -464,18 +518,29 @@ pub fn settle(graph: &mut Value, dir: &Path) -> Result<(), String> {
             .and_then(|m| m.remove(BASE_KEY))
             .and_then(|b| b.as_str().map(PathBuf::from))
             .unwrap_or_else(|| absolute(dir));
-        if let Some((key, text)) = holding(&step, "${") {
+        if let Some((key, text)) = holding(&step, holds_foreign_placeholder) {
             return Err(at(format!(
-                "`{key}` is {text:?} once the graph's params are rendered. A step that gives \
-                 a param its bytes takes no other placeholder than `${{param:<name>}}`; one \
-                 that builds from an asset is an `assets:` entry itself"
+                "`{key}` is {text:?} once the graph's params are rendered. A build step takes \
+                 `${{param:<name>}}`, an earlier asset's `${{asset:<name>}}` and the build's \
+                 `${{build:target}}` or `${{build:runtime}}`, and no other placeholder"
             )));
         }
         let spec = match step.as_object() {
             Some(m) => parse_inline(m).map_err(at)?,
             None => continue,
         };
-        step["from"] = Value::String(absolute(&base.join(&spec.from[0])).display().to_string());
+        let from = &spec.from[0];
+        if let Some(r) = crate::data::reference(from) {
+            r.map_err(at)?;
+        } else if from_asset(from).is_none() {
+            if from.contains("${") {
+                return Err(at(format!(
+                    "`from: {from:?}`: a step builds from a path, from an earlier asset, \
+                     `${{asset:<name>}}` alone, or from a published output"
+                )));
+            }
+            step["from"] = Value::String(absolute(&base.join(from)).display().to_string());
+        }
         site.set(graph, step);
     }
     Ok(())
@@ -490,7 +555,7 @@ pub fn settle_for_package(graph: &mut Value, dir: &Path) -> Result<(), String> {
     const PARAM: &str = "${param:";
     for site in sites(graph) {
         let step = site.step(graph);
-        let held = holding(step, PARAM).or_else(|| {
+        let held = holding(step, |s| s.contains(PARAM)).or_else(|| {
             let build = step.get(BUILD_KEY)?.as_str()?;
             build
                 .contains(PARAM)
@@ -520,11 +585,26 @@ pub fn settle_for_package(graph: &mut Value, dir: &Path) -> Result<(), String> {
 fn refuse_relative_assets(graph: &Value) -> Result<(), String> {
     let relative = |v: &Value| {
         v.as_str()
-            .filter(|s| !s.starts_with("${") && Path::new(s).is_relative())
+            .filter(|s| {
+                !s.starts_with("${") && !crate::data::is_reference(s) && Path::new(s).is_relative()
+            })
             .map(str::to_string)
     };
     let entries = graph.get("assets").and_then(Value::as_array);
     for (i, entry) in entries.into_iter().flatten().enumerate() {
+        let pinned = entry.get(BUILD_KEY).is_none()
+            && entry
+                .get("from")
+                .and_then(Value::as_str)
+                .is_some_and(crate::data::is_reference);
+        if pinned {
+            let name = entry.get("name").and_then(Value::as_str).unwrap_or("?");
+            return Err(format!(
+                "asset '{name}': a package carries no published output as a file, and a launch \
+                 has no pin to read it from. Give a blob param its bytes with `{{ from: … }}`, \
+                 or take the file from the launch, as a `file` param"
+            ));
+        }
         let found = relative(entry).map(|p| ("path", p)).or_else(|| {
             ["path", "from"].into_iter().find_map(|key| {
                 let v = entry.get(key)?;
@@ -549,6 +629,31 @@ fn refuse_relative_assets(graph: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// A step's key from its parts, each length-prefixed after a domain tag:
+/// the composed image, the runtime, the source, then the keys of the assets
+/// its params name, in the order they name them. The build cache files a
+/// step's outputs under it, and a published output's provenance
+/// (`data::Provenance`) states it with its parts.
+pub fn step_key(
+    image: &[u8; 32],
+    runtime: &[u8; 32],
+    source: &[u8; 32],
+    named: &[[u8; 32]],
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"fluxor.asset.step\0");
+    for part in [image, runtime, source] {
+        h.update(32u64.to_le_bytes());
+        h.update(part);
+    }
+    h.update((named.len() as u64).to_le_bytes());
+    for k in named {
+        h.update(k);
+    }
+    h.finalize().into()
 }
 
 #[cfg(test)]
@@ -650,10 +755,6 @@ workloads:
             (
                 "{ build: '@c', from: x, params: { input: y } }",
                 "cannot set `input`",
-            ),
-            (
-                "{ build: '@c', from: '${asset:x}' }",
-                "`from` is \"${asset:x}\"",
             ),
             (
                 "{ build: '@c', from: x, params: { k: 'a${launch:app}' } }",

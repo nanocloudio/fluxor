@@ -518,6 +518,20 @@ pub fn publish_project_into(
         retire.sort();
         retire.dedup();
     }
+    if want(crate::data::KIND) {
+        let names: Vec<String> = crate::packaging::discover(&pr)
+            .data
+            .iter()
+            .filter_map(|p| p.file_stem()?.to_str().map(str::to_string))
+            .collect();
+        retire.extend(outputs_to_retire(
+            &store.read_index()?,
+            &identity.name,
+            &names,
+        ));
+        retire.sort();
+        retire.dedup();
+    }
     let mut prepared: Vec<Prepared> = Vec::new();
 
     let meta_for = |name: &str, input_hex: Option<&str>, ci: &BTreeMap<String, String>| {
@@ -1330,6 +1344,37 @@ fn runtimes_to_retire(
     stale
 }
 
+/// The tags of outputs this project published that `packaging/data/` no
+/// longer declares (`names`), each with the reason: a deleted output leaves
+/// the published set with the publish that follows.
+fn outputs_to_retire(
+    index: &crate::oci_store::ImageIndex,
+    project: &str,
+    names: &[String],
+) -> Vec<(String, &'static str)> {
+    let prefix = format!("{project}/{}/", crate::data::KIND);
+    let mut stale: Vec<(String, &'static str)> = index
+        .manifests
+        .iter()
+        .filter(|d| {
+            d.annotations
+                .get(crate::oci_store::ANN_PROJECT)
+                .map(String::as_str)
+                == Some(project)
+        })
+        .filter_map(|d| d.annotations.get(crate::oci_store::ANN_REF_NAME))
+        .filter(|r| {
+            r.strip_prefix(&prefix)
+                .and_then(|rest| rest.rsplit_once(':'))
+                .is_some_and(|(name, _)| !names.iter().any(|n| n == name))
+        })
+        .map(|r| (r.clone(), "output no longer declared"))
+        .collect();
+    stale.sort();
+    stale.dedup();
+    stale
+}
+
 /// This project's current tags (`:<version>` and `:latest`) in the store's
 /// `index` that a publish at `epoch_hex`, moving the tags in `moving`
 /// (those it repoints or retires), would leave at another epoch, one line
@@ -1606,6 +1651,45 @@ mod tests {
     /// runtime name the project no longer lists, retires with the publish;
     /// a declared board's images, a release binary for another host triple
     /// and another project's runtimes stay.
+    /// An output `packaging/data/` no longer declares retires, both its
+    /// tags; a declared one, and another project's, stay.
+    #[test]
+    fn outputs_the_tree_no_longer_declares_retire() {
+        use super::outputs_to_retire;
+        use crate::oci_store::{
+            Annotations, Descriptor, ImageIndex, ANN_PROJECT, ANN_REF_NAME, MT_OCI_INDEX,
+            MT_OCI_MANIFEST,
+        };
+        let tag = |project: &str, r: &str| {
+            let mut a = Annotations::new();
+            a.insert(ANN_PROJECT.into(), project.into());
+            a.insert(ANN_REF_NAME.into(), r.into());
+            Descriptor {
+                media_type: MT_OCI_MANIFEST.into(),
+                digest: "sha256:00".into(),
+                size: 0,
+                annotations: a,
+            }
+        };
+        let index = ImageIndex {
+            schema_version: 2,
+            media_type: MT_OCI_INDEX.into(),
+            manifests: vec![
+                tag("fonts", "fonts/data/latin:0.1.0"),
+                tag("fonts", "fonts/data/latin:latest"),
+                tag("fonts", "fonts/data/greek:0.1.0"),
+                tag("fonts", "fonts/data/greek:latest"),
+                tag("fonts", "stack/fonts:0.1.0"),
+                tag("other", "other/data/greek:0.1.0"),
+            ],
+        };
+        let got: Vec<String> = outputs_to_retire(&index, "fonts", &["latin".to_string()])
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        assert_eq!(got, ["fonts/data/greek:0.1.0", "fonts/data/greek:latest"]);
+    }
+
     #[test]
     fn runtimes_the_tree_no_longer_produces_retire() {
         use super::runtimes_to_retire;

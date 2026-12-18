@@ -35,6 +35,9 @@ pub mod capacity;
 pub mod ci_schema;
 pub mod compose;
 pub mod contract_claims;
+// Published outputs: a build step's bytes as a data artefact, and the
+// references that pin them.
+pub mod data;
 pub mod deflate;
 pub mod error;
 pub mod file_lock;

@@ -57,7 +57,12 @@ A module's `manifest.toml` declares its surfaces in these fields:
   did-you-mean hint.
 - top-level `capabilities = [...]` — role and surface capabilities the
   module carries (presentation, audio, transport, continuity roles).
-  Validated against `CAPABILITY_NAMES` and canonicalised to lowercase.
+  Validated against `CAPABILITY_NAMES` and canonicalised to lowercase. An
+  engine also declares its own, `<engine>.<feature>` (lowercase `[a-z0-9_]`
+  segments), under a first segment no registered capability uses: what its
+  builds can run, which a `[[variant]]` omits with `omit_capabilities` and
+  an output names in `requires` ([stacks.md](stacks.md#what-an-output-requires)).
+  Those names are opaque; no registry holds them.
 - `[[resources]].requires_contract = "..."` — kernel or provider contracts
   the module needs at runtime (GPIO, SPI, PIO, channel, FS, timer,
   platform DMA, and the rest of the registry's manifest contracts), with an `access`

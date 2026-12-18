@@ -43,43 +43,6 @@ pub struct Override {
 
 static TABLE: OnceLock<Vec<Override>> = OnceLock::new();
 
-/// The provisioning record's bytes, from `--provision`: empty when none was
-/// named, or when the file does not hold one that decodes.
-static PROVISION: OnceLock<Vec<u8>> = OnceLock::new();
-
-/// The provisioning record, read once.
-fn provision_record() -> Option<fluxor_contracts::provision::Record<'static>> {
-    let bytes = PROVISION.get_or_init(|| {
-        let Some(path) = &super::flags::get().provision else {
-            return Vec::new();
-        };
-        match std::fs::read(path) {
-            Ok(b) => match fluxor_contracts::provision::Record::decode(&b) {
-                Some(r) => {
-                    crate::info!(
-                        "[provision] record holds {} key(s), from {}",
-                        r.len(),
-                        path.display()
-                    );
-                    b
-                }
-                None => {
-                    crate::warn!(
-                        "[provision] {} does not hold a provisioning record; none is used",
-                        path.display()
-                    );
-                    Vec::new()
-                }
-            },
-            Err(e) => {
-                crate::warn!("[provision] {}: {e}; no record is used", path.display());
-                Vec::new()
-            }
-        }
-    });
-    fluxor_contracts::provision::Record::decode(bytes)
-}
-
 fn store_path() -> Option<std::path::PathBuf> {
     if let Some(p) = &super::flags::get().param_store {
         return Some(p.clone());
@@ -177,11 +140,12 @@ static MERGED: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
 
 /// The params module `module_id` is handed: its compiled params in place
 /// when it has neither a provisioned param nor a stored override, else its
-/// compiled params with its provisioned params resolved from the
-/// provisioning record and the stored overrides merged over them, in
+/// compiled params with its provisioned params resolved from the node's
+/// provisioning record (`kernel::boot::provision`, the image file's
+/// trailer) and the stored overrides merged over them, in
 /// `MERGED`, sized to what the merge needs and valid until the next call.
-/// `Unprovisioned` (said once, in the log) when a provisioned param has no
-/// value the record gives it.
+/// `Unprovisioned` (said, in the log) when a provisioned param has no value
+/// the record gives it.
 pub fn merged_params(module_id: u16, compiled: &[u8]) -> crate::kernel::sys::hal::RuntimeParams {
     use crate::kernel::sys::hal::RuntimeParams;
     use fluxor_contracts::provision;
@@ -200,7 +164,7 @@ pub fn merged_params(module_id: u16, compiled: &[u8]) -> crate::kernel::sys::hal
     }
     let value_bytes: usize = mine().map(|o| o.value.len()).sum();
     let record = if provisioned {
-        provision_record()
+        crate::kernel::boot::provision::record()
     } else {
         None
     };

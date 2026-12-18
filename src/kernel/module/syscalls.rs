@@ -1362,10 +1362,7 @@ fn primary_dispatch(opcode: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
             None => answer::INVALID,
         },
         #[cfg(fluxor_update_images)]
-        reconfigure::OTA_STAGE_CTRL => match arg.first() {
-            Some(&cmd) => crate::kernel::module::code_region::stage_ctrl(cmd),
-            None => answer::INVALID,
-        },
+        reconfigure::OTA_STAGE_CTRL => crate::kernel::module::code_region::stage_ctrl(arg),
         _ => answer::UNKNOWN_OP,
     }
 }

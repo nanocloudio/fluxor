@@ -2,12 +2,36 @@
 //! registry and activate it through the kernel OTA staging surface.
 //!
 //! See manifest.toml for the wiring (net pair through `tls` in client
-//! mode) and the per-attempt sequence. The module is a straight-line
-//! state machine: manifest GET → epoch gate → blob GET (streamed into
-//! `OTA_STAGE_WRITE` under an incremental SHA-256) → digest check →
-//! `OTA_STAGE_CTRL` COMMIT. One TCP connection per request
-//! (`Connection: close`), exponential backoff on any failure, and an
-//! optional re-poll interval for long-running graphs.
+//! mode). The module is a straight-line state machine over one TCP
+//! connection per request (`Connection: close`), with exponential backoff
+//! on any failure and an optional re-poll interval for long-running graphs.
+//!
+//! An image is the layers its manifest lists, each placed at its
+//! `io.fluxor.image.offset` annotation (0 when it has none: a manifest of
+//! one layer carries the image whole). The manifest is never held: it is
+//! read as it streams (`manifest_scan`), so neither its length nor its
+//! number of layers is bounded here.
+//!
+//! 1. GET the manifest by tag: read it whole, hash it, count its layers and
+//!    read its `io.fluxor.image.epoch` annotation. An epoch not above the
+//!    live one ends the attempt.
+//! 2. GET the manifest again by that digest, from where the last pass left
+//!    it (`Range`). Each layer it completes is first offered to the kernel
+//!    (`OTA_CTRL_COPY`): a layer the running image already holds is staged
+//!    from it, and the read goes on. The first layer it does not hold ends
+//!    the pass.
+//! 3. GET that layer's blob, streamed into `OTA_STAGE_WRITE` at its offset
+//!    under an incremental SHA-256 (in `chunk_bytes` ranges when set),
+//!    then checked against its digest. Back to 2 until every layer is
+//!    staged.
+//! 4. `OTA_CTRL_COMMIT`: the kernel admits the staged image as boot admits
+//!    one (shape, ABI pin, signature, payload digest) before it runs.
+//!
+//! The manifest is untrusted while it streams; a layer is trusted only
+//! once its bytes match its digest, and the image only once the kernel has
+//! checked it. A manifest that lies costs bandwidth, nothing more. A failed
+//! attempt keeps what is staged: when the manifest by tag still has the
+//! same digest, the next attempt resumes at the layer and byte it stopped.
 //!
 //! The registry is named once, by `authority` (`host[:port]`, port 5000
 //! when omitted): its host is the `CMD_CONNECT_TO` target — a name the
@@ -15,15 +39,17 @@
 //! and the string as written is the HTTP `Host:` header. Behind a `ca_dns`
 //! tls client the name is also what the certificate is checked against.
 //!
-//! HTTP subset: HTTP/1.1 responses framed by `Content-Length` (what the
-//! nanocloud registry serves). A chunked response is treated as an
-//! error and logged — not silently mis-read.
+//! HTTP subset: HTTP/1.1 responses framed by `Content-Length`. A chunked
+//! response is treated as an error and logged — not silently mis-read.
 
 #![no_std]
 
 use core::ffi::c_void;
 
-use abi::internal::reconfigure::{OTA_STAGE_CTRL, OTA_STAGE_WRITE};
+use abi::internal::reconfigure::{
+    OTA_CTRL_ABORT, OTA_CTRL_COMMIT, OTA_CTRL_COPY, OTA_CTRL_COPY_LEN, OTA_CTRL_EPOCH,
+    OTA_STAGE_CTRL, OTA_STAGE_WRITE,
+};
 use abi::SyscallTable;
 use fluxor_abi as abi;
 
@@ -42,11 +68,8 @@ use net_proto::{
     MSG_ERROR as NET_MSG_ERROR,
 };
 
-// ── OTA_STAGE_CTRL commands (internal/reconfigure.rs) ────────────────
-
-const CTRL_COMMIT: u8 = 0;
-const CTRL_ABORT: u8 = 1;
-const CTRL_EPOCH: u8 = 2;
+mod manifest_scan;
+use manifest_scan::{Layer, Scan, Step};
 
 // ── Sizing ───────────────────────────────────────────────────────────
 
@@ -57,12 +80,6 @@ const NET_BUF_SIZE: usize = 3 + 2 + 8192;
 const TX_CHUNK: usize = 1024;
 /// HTTP response header accumulator.
 const HDR_BUF_SIZE: usize = 2048;
-/// Whole-manifest buffer. A layered image manifest carries one layer
-/// object (~250 bytes) per fmod plus skeleton/config — ~10 KB for a
-/// 30-module graph.
-const MANIFEST_BUF_SIZE: usize = 16384;
-/// Layer table capacity (skeleton + fmods + config).
-const MAX_LAYERS: usize = 48;
 /// Directive record: `[0x44][counter u64 LE][tag_len u8][tag][sig 64]`,
 /// Ed25519 over `counter_le ‖ tag`.
 const DIRECTIVE_MAGIC: u8 = 0x44;
@@ -96,7 +113,7 @@ enum Phase {
     WaitConnect = 2,
     /// Request bytes queued; response header not complete yet.
     RecvHeader = 3,
-    /// Response body streaming (manifest buffer or stage writes).
+    /// Response body streaming.
     RecvBody = 4,
     /// Waiting for the next poll interval (or parked when poll_s = 0).
     Idle = 5,
@@ -105,8 +122,12 @@ enum Phase {
 }
 
 /// Which request the connection is carrying.
+/// The manifest by tag, read whole (step 1).
 const FETCH_MANIFEST: u8 = 0;
-const FETCH_BLOB: u8 = 1;
+/// The manifest by digest, from where the last pass left it (step 2).
+const FETCH_LAYERS: u8 = 1;
+/// One layer's blob (step 3).
+const FETCH_BLOB: u8 = 2;
 
 #[repr(C)]
 struct State {
@@ -140,12 +161,7 @@ struct State {
     phase: Phase,
     fetching: u8,
     conn_id: u16,
-    /// The id of the connection just finished with: its late MSG_ERROR
-    /// events must not abort the current request (they cost a needless backoff + manifest refetch per
-    /// chunk on the chunked path).
-    prev_conn_id: u16,
     conn_present: u8,
-    started: u8,
 
     state_start_ms: u64,
     backoff_ms: u64,
@@ -155,21 +171,30 @@ struct State {
     hdr_fill: u32,
     content_length: u32,
     body_received: u32,
+    /// Body bytes to drop before the manifest bytes wanted: a registry that
+    /// answers a ranged manifest request whole.
+    skip: u32,
 
-    // Manifest results. `layers_count == 0` after a parse means the
-    // packed (single-blob) form: `blob_digest`/`blob_size` describe it.
-    // Layered form: per-layer digest/size/offset tables, fetched in
-    // offset order; `layer_idx`/`intra_offset` are the fetch cursor.
-    manifest_fill: u32,
+    // Step 1: the manifest by tag, read whole.
+    /// Reads it; its layers are only counted.
+    probe: Scan,
+    manifest_hasher: Sha256,
     image_epoch: u64,
-    blob_size: u32,
-    blob_digest: [u8; 32],
-    layers_count: u16,
-    layer_idx: u16,
+
+    // The update in flight (`updating == 1`): the manifest it stages, by
+    // digest, length and number of layers, and where it has got to.
+    updating: u8,
+    manifest_digest: [u8; 32],
+    manifest_len: u32,
+    layers_total: u32,
+    /// The manifest read up to just after the last layer handled.
+    scan: Scan,
+    /// The layer whose blob is being fetched (`layer_open == 1`), and the
+    /// bytes of it staged. The hasher covers exactly those bytes.
+    layer_open: u8,
+    layer: Layer,
     intra_offset: u32,
-    layer_size: [u32; MAX_LAYERS],
-    layer_offset: [u32; MAX_LAYERS],
-    layer_digest: [[u8; 32]; MAX_LAYERS],
+    hasher: Sha256,
 
     // Directive port (index 1, optional): signed tag re-point /
     // check-now commands. `directive_counter` is the anti-replay
@@ -181,22 +206,11 @@ struct State {
     directive_pubkey: [u8; 32],
     directive_pubkey_len: u8,
 
-    // Blob staging. `resume_offset` carries staged progress across
-    // failed attempts (the AEAD layer guarantees every staged byte is
-    // authentic server data, and the final digest seals the whole
-    // image); the hasher persists with it. Both reset when the
-    // manifest's blob digest changes between attempts.
-    stage_offset: u32,
-    resume_offset: u32,
-    last_blob_digest: [u8; 32],
-    hasher: Sha256,
-
     // TX request in flight.
     tx_len: u16,
     tx_sent: u16,
 
     hdr_buf: [u8; HDR_BUF_SIZE],
-    manifest_buf: [u8; MANIFEST_BUF_SIZE],
     tx_buf: [u8; TX_BUF_SIZE],
     net_buf: [u8; NET_BUF_SIZE],
 }
@@ -392,35 +406,25 @@ fn parse_dec(b: &[u8], at: usize) -> (u64, usize) {
     (v, i - at)
 }
 
-/// Parse 64 lowercase hex chars at `at` into `out`.
-fn parse_hex32(b: &[u8], at: usize, out: &mut [u8; 32]) -> bool {
-    if at + 64 > b.len() {
-        return false;
-    }
-    let nib = |c: u8| -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            _ => None,
-        }
-    };
-    let mut i = 0;
-    while i < 32 {
-        let (hi, lo) = (nib(b[at + i * 2]), nib(b[at + i * 2 + 1]));
-        match (hi, lo) {
-            (Some(h), Some(l)) => out[i] = (h << 4) | l,
-            _ => return false,
-        }
-        i += 1;
-    }
-    true
-}
-
 // ── State machine ────────────────────────────────────────────────────
 
-unsafe fn enter_backoff(s: &mut State) {
-    let sys = &*s.syscalls;
+/// `OTA_STAGE_CTRL` with `arg`.
+unsafe fn stage_ctrl(s: &State, arg: &mut [u8]) -> i32 {
+    ((*s.syscalls).provider_call)(
+        -1,
+        OTA_STAGE_CTRL,
+        arg.as_mut_ptr(),
+        arg.len(),
+        core::ptr::null_mut(),
+        0,
+    )
+}
+
+/// Close the current connection, when there is one. Its late frames are
+/// not this request's: a frame is taken only from the connection present.
+unsafe fn close_conn(s: &mut State) {
     if s.conn_present == 1 {
+        let sys = &*s.syscalls;
         let payload = net_proto::close(s.conn_id, false);
         let _ = net_write_frame(
             sys,
@@ -431,17 +435,21 @@ unsafe fn enter_backoff(s: &mut State) {
             s.net_buf.as_mut_ptr(),
             NET_BUF_SIZE,
         );
-        s.prev_conn_id = s.conn_id;
         s.conn_present = 0;
     }
-    if s.fetching == FETCH_BLOB && s.stage_offset > 0 {
-        // Keep the staged prefix; the next attempt resumes with a
-        // Range request instead of refetching from zero. A resumed
-        // retry only refetches the remainder, so it stays on the
-        // short flat backoff instead of the exponential ramp — the
-        // ramp is for failures that make no progress.
-        s.resume_offset = s.stage_offset;
-        log_msg_num(s, b"[ota_reg] will resume blob at ", s.stage_offset as u64);
+}
+
+unsafe fn enter_backoff(s: &mut State) {
+    let sys = &*s.syscalls;
+    let progressed = s.fetching == FETCH_BLOB && s.intra_offset > 0;
+    close_conn(s);
+    if progressed {
+        // Keep what is staged; the next attempt resumes the layer with a
+        // Range request instead of refetching it. A resumed retry only
+        // refetches the remainder, so it stays on the short flat backoff
+        // instead of the exponential ramp — the ramp is for failures that
+        // make no progress.
+        log_msg_num(s, b"[ota_reg] will resume layer at ", s.intra_offset as u64);
         s.backoff_ms = BACKOFF_INIT_MS;
     } else {
         s.backoff_ms = if s.backoff_ms == 0 {
@@ -460,308 +468,129 @@ unsafe fn start_request(s: &mut State, fetching: u8) {
     s.hdr_fill = 0;
     s.content_length = 0;
     s.body_received = 0;
+    s.skip = 0;
     s.tx_len = 0;
     s.tx_sent = 0;
     s.conn_present = 0;
     if fetching == FETCH_MANIFEST {
-        s.manifest_fill = 0;
-    } else if s.resume_offset > 0 && s.blob_digest == s.last_blob_digest {
-        // Resume a partially staged image: the kernel staging buffer
-        // still holds `resume_offset` verified-prefix bytes and the
-        // hasher matches them (packed: whole image; layered: the
-        // in-flight layer, from `intra_offset`).
-        s.stage_offset = s.resume_offset;
-    } else {
-        s.stage_offset = 0;
-        s.resume_offset = 0;
-        s.layer_idx = 0;
-        s.intra_offset = 0;
-        s.hasher = Sha256::new();
-        if s.layers_count > 0 {
-            // First write must land at the first layer's offset (0 =
-            // the skeleton, which also resets the kernel stage).
-            s.stage_offset = s.layer_offset[0];
-        }
+        s.probe = Scan::new();
+        s.manifest_hasher = Sha256::new();
     }
-    s.last_blob_digest = s.blob_digest;
     s.phase = Phase::Connecting;
 }
 
-/// The blob digest the CURRENT fetch requests: the in-flight layer's
-/// (layered) or the whole image's (packed).
-unsafe fn cur_fetch_digest(s: &State) -> [u8; 32] {
-    if s.layers_count > 0 {
-        s.layer_digest[s.layer_idx as usize]
-    } else {
-        s.blob_digest
-    }
+/// Begin staging the manifest just read: whatever an earlier attempt staged
+/// is discarded, and the manifest is read again from its first byte.
+unsafe fn begin_update(s: &mut State, digest: [u8; 32]) {
+    let mut cmd = [OTA_CTRL_ABORT];
+    let _ = stage_ctrl(s, &mut cmd);
+    s.updating = 1;
+    s.manifest_digest = digest;
+    s.manifest_len = s.probe.consumed();
+    s.layers_total = s.probe.layers();
+    s.scan = Scan::new();
+    s.layer_open = 0;
+    s.intra_offset = 0;
 }
 
-/// Size of the current fetch unit (layer or whole blob).
-unsafe fn cur_fetch_size(s: &State) -> u32 {
-    if s.layers_count > 0 {
-        s.layer_size[s.layer_idx as usize]
-    } else {
-        s.blob_size
+/// Write `v` in decimal through `put`.
+fn put_dec(mut v: u32, put: &mut impl FnMut(&[u8])) {
+    let mut digits = [0u8; 10];
+    let mut d = 0;
+    loop {
+        if let Some(slot) = digits.get_mut(d) {
+            *slot = b'0' + (v % 10) as u8;
+        }
+        v /= 10;
+        d += 1;
+        if v == 0 || d >= digits.len() {
+            break;
+        }
     }
-}
-
-/// Progress within the current fetch unit.
-unsafe fn cur_fetch_pos(s: &State) -> u32 {
-    if s.layers_count > 0 {
-        s.intra_offset
-    } else {
-        s.stage_offset
+    while d > 0 {
+        d -= 1;
+        if let Some(c) = digits.get(d) {
+            put(&[*c]);
+        }
     }
 }
 
 /// Build the GET request for the current fetch into tx_buf.
 unsafe fn build_request(s: &mut State) -> usize {
+    let mut out = [0u8; TX_BUF_SIZE];
     let mut o = 0usize;
-    let mut put = |s: &mut State, bytes: &[u8]| {
-        let n = bytes.len().min(TX_BUF_SIZE - o);
-        s.tx_buf[o..o + n].copy_from_slice(&bytes[..n]);
-        o += n;
-    };
-    put(s, b"GET /v2/");
-    let repo_len = s.repo_len as usize;
-    let repo = s.repo;
-    put(s, &repo[..repo_len]);
-    if s.fetching == FETCH_MANIFEST {
-        put(s, b"/manifests/");
-        let tag_len = s.tag_len as usize;
-        let tag = s.tag;
-        put(s, &tag[..tag_len]);
-    } else {
-        put(s, b"/blobs/sha256:");
-        let digest = cur_fetch_digest(s);
-        let mut text = [0u8; 64];
-        hex::encode(&digest, &mut text);
-        put(s, &text);
-    }
-    put(s, b" HTTP/1.1\r\nHost: ");
-    let authority_len = s.authority_len as usize;
-    let authority = s.authority;
-    put(s, &authority[..authority_len]);
-    if s.fetching == FETCH_MANIFEST {
-        put(s, b"\r\nAccept: application/vnd.oci.image.manifest.v1+json");
-    } else if cur_fetch_pos(s) > 0 || s.chunk_bytes > 0 {
-        // Resume and/or chunked fetch: a bounded range WITHIN the
-        // current fetch unit (a layer, or the packed image).
-        put(s, b"\r\nRange: bytes=");
-        let mut v = cur_fetch_pos(s);
-        let mut digits = [0u8; 10];
-        let mut d = 0;
-        loop {
-            digits[d] = b'0' + (v % 10) as u8;
-            v /= 10;
-            d += 1;
-            if v == 0 {
-                break;
+    let mut put = |bytes: &[u8]| {
+        for &b in bytes {
+            if let Some(slot) = out.get_mut(o) {
+                *slot = b;
+                o += 1;
             }
         }
-        while d > 0 {
-            d -= 1;
-            put(s, &[digits[d]]);
+    };
+    put(b"GET /v2/");
+    put(s.repo.get(..s.repo_len as usize).unwrap_or(&[]));
+    let mut text = [0u8; 64];
+    match s.fetching {
+        FETCH_MANIFEST => {
+            put(b"/manifests/");
+            put(s.tag.get(..s.tag_len as usize).unwrap_or(&[]));
         }
-        put(s, b"-");
-        if s.chunk_bytes > 0 {
-            let end = (cur_fetch_pos(s) + s.chunk_bytes).min(cur_fetch_size(s)) - 1;
-            let mut v = end;
-            let mut d = 0;
-            loop {
-                digits[d] = b'0' + (v % 10) as u8;
-                v /= 10;
-                d += 1;
-                if v == 0 {
-                    break;
+        FETCH_LAYERS => {
+            put(b"/manifests/sha256:");
+            let _ = hex::encode(&s.manifest_digest, &mut text);
+            put(&text);
+        }
+        _ => {
+            put(b"/blobs/sha256:");
+            let _ = hex::encode(&s.layer.digest, &mut text);
+            put(&text);
+        }
+    }
+    put(b" HTTP/1.1\r\nHost: ");
+    put(s.authority.get(..s.authority_len as usize).unwrap_or(&[]));
+    match s.fetching {
+        FETCH_MANIFEST => put(b"\r\nAccept: application/vnd.oci.image.manifest.v1+json"),
+        FETCH_LAYERS => {
+            put(b"\r\nAccept: application/vnd.oci.image.manifest.v1+json");
+            let from = s.scan.consumed();
+            if from > 0 {
+                put(b"\r\nRange: bytes=");
+                put_dec(from, &mut put);
+                put(b"-");
+            }
+        }
+        _ => {
+            if s.intra_offset > 0 || s.chunk_bytes > 0 {
+                // A bounded range within the layer.
+                put(b"\r\nRange: bytes=");
+                put_dec(s.intra_offset, &mut put);
+                put(b"-");
+                if s.chunk_bytes > 0 {
+                    let end = s
+                        .intra_offset
+                        .saturating_add(s.chunk_bytes)
+                        .min(s.layer.size)
+                        .saturating_sub(1);
+                    put_dec(end, &mut put);
                 }
             }
-            while d > 0 {
-                d -= 1;
-                put(s, &[digits[d]]);
-            }
         }
     }
-    put(s, b"\r\nConnection: close\r\n\r\n");
+    put(b"\r\nConnection: close\r\n\r\n");
+    s.tx_buf = out;
     o
-}
-
-/// Flush pending request bytes as CMD_SEND frames. Returns true when
-/// everything is sent.
-unsafe fn flush_tx(s: &mut State) -> bool {
-    let sys = &*s.syscalls;
-    while s.tx_sent < s.tx_len {
-        let remaining = (s.tx_len - s.tx_sent) as usize;
-        let chunk = remaining.min(TX_CHUNK);
-        let mut payload = [0u8; 2 + TX_CHUNK];
-        payload[..2].copy_from_slice(&s.conn_id.to_le_bytes());
-        payload[2..2 + chunk]
-            .copy_from_slice(&s.tx_buf[s.tx_sent as usize..s.tx_sent as usize + chunk]);
-        let wrote = net_write_frame(
-            sys,
-            s.net_out,
-            NET_CMD_SEND,
-            payload.as_ptr(),
-            2 + chunk,
-            s.net_buf.as_mut_ptr(),
-            NET_BUF_SIZE,
-        );
-        if wrote == 0 {
-            return false; // backpressure; retry next step
-        }
-        s.tx_sent += chunk as u16;
-    }
-    true
-}
-
-/// Extract image-layer digest/size + epoch annotation from the manifest.
-unsafe fn parse_manifest(s: &mut State) -> bool {
-    // Layered form first: a skeleton layer marks it. Layers appear in
-    // JSON in publisher order = ascending offset; each carries
-    // digest, size and the `io.fluxor.image.offset` annotation. Field
-    // order within a layer object is fixed by our own serializer
-    // (mediaType, digest, size, annotations), so a sequential scan is
-    // sound.
-    s.layers_count = 0;
-    {
-        // Copy out of self to scan while mutating the tables.
-        let fill = s.manifest_fill as usize;
-        if find(&s.manifest_buf[..fill], b"image.skeleton", 0).is_some() {
-            let mut pos = match find(&s.manifest_buf[..fill], b"\"layers\"", 0) {
-                Some(p) => p,
-                None => return false,
-            };
-            let mut n = 0usize;
-            loop {
-                let m2 = &s.manifest_buf[..fill];
-                let dkey = b"\"digest\":\"sha256:";
-                let d_at = match find(m2, dkey, pos) {
-                    Some(p) => p + dkey.len(),
-                    None => break,
-                };
-                let mut digest = [0u8; 32];
-                if !parse_hex32(m2, d_at, &mut digest) {
-                    log_err(s, b"[ota_reg] layered manifest: bad digest");
-                    return false;
-                }
-                let skey = b"\"size\":";
-                let (size, ndig) = match find(m2, skey, d_at) {
-                    Some(p) => parse_dec(m2, p + skey.len()),
-                    None => (0, 0),
-                };
-                let okey = b"\"io.fluxor.image.offset\":\"";
-                let (off, odig) = match find(m2, okey, d_at) {
-                    Some(p) => parse_dec(m2, p + okey.len()),
-                    None => (0, 0),
-                };
-                if ndig == 0 || odig == 0 || n >= MAX_LAYERS {
-                    log_err(s, b"[ota_reg] layered manifest: layer table overflow/short");
-                    return false;
-                }
-                s.layer_digest[n] = digest;
-                s.layer_size[n] = size as u32;
-                s.layer_offset[n] = off as u32;
-                n += 1;
-                pos = d_at + 64;
-            }
-            if n < 2 {
-                log_err(s, b"[ota_reg] layered manifest: too few layers");
-                return false;
-            }
-            s.layers_count = n as u16;
-            // Change detector for resume: the skeleton digest.
-            s.blob_digest = s.layer_digest[0];
-            // Total assembled size = last layer's end (layers are in
-            // offset order).
-            s.blob_size = s.layer_offset[n - 1] + s.layer_size[n - 1];
-            let ekey = b"\"io.fluxor.image.epoch\":\"";
-            let m2 = &s.manifest_buf[..fill];
-            s.image_epoch = match find(m2, ekey, 0) {
-                Some(p) => parse_dec(m2, p + ekey.len()).0,
-                None => 0,
-            };
-            log_msg_num(s, b"[ota_reg] layered manifest, layers ", n as u64);
-            return true;
-        }
-    }
-    let m = &s.manifest_buf[..s.manifest_fill as usize];
-    // The image layer: our own publisher orders Descriptor fields
-    // mediaType, digest, size — so the digest/size following the image
-    // media type belong to that layer.
-    let at = match find(m, b"application/vnd.nanocloud.fluxor.image.v1", 0) {
-        // Skip the artifactType occurrence (it precedes `config`); take
-        // the LAST occurrence, which is the layer's own mediaType.
-        Some(first) => {
-            let mut last = first;
-            let mut from = first + 1;
-            while let Some(next) = find(m, b"application/vnd.nanocloud.fluxor.image.v1", from) {
-                last = next;
-                from = next + 1;
-            }
-            last
-        }
-        None => {
-            log_err(s, b"[ota_reg] manifest has no image layer");
-            return false;
-        }
-    };
-    let dkey = b"\"digest\":\"sha256:";
-    let d_at = match find(m, dkey, at) {
-        Some(p) => p + dkey.len(),
-        None => {
-            log_err(s, b"[ota_reg] image layer digest missing");
-            return false;
-        }
-    };
-    let mut digest = [0u8; 32];
-    if !parse_hex32(m, d_at, &mut digest) {
-        log_err(s, b"[ota_reg] image layer digest malformed");
-        return false;
-    }
-    s.blob_digest = digest;
-    let skey = b"\"size\":";
-    let (size, ndig) = match find(m, skey, d_at) {
-        Some(p) => parse_dec(m, p + skey.len()),
-        None => (0, 0),
-    };
-    if ndig == 0 || size == 0 {
-        log_err(s, b"[ota_reg] image layer size missing");
-        return false;
-    }
-    s.blob_size = size as u32;
-    // Epoch annotation (manifest-level).
-    let ekey = b"\"io.fluxor.image.epoch\":\"";
-    s.image_epoch = match find(m, ekey, 0) {
-        Some(p) => parse_dec(m, p + ekey.len()).0,
-        None => 0,
-    };
-    true
 }
 
 /// Response-header completion: parse status + Content-Length. Returns
 /// false on any refusal (caller backs off).
 unsafe fn parse_response_header(s: &mut State, header_end: usize) -> bool {
-    let h = &s.hdr_buf[..header_end];
+    let h = &s.hdr_buf[..header_end.min(HDR_BUF_SIZE)];
     // Status line: "HTTP/1.1 NNN ..."
     let (status, _) = if h.len() > 9 { parse_dec(h, 9) } else { (0, 0) };
-    let resumed = s.fetching == FETCH_BLOB && (cur_fetch_pos(s) > 0 || s.chunk_bytes > 0);
-    let ok_status = if resumed { 206 } else { 200 };
-    if status != ok_status {
-        // A server that ignores Range answers 200 with the full body;
-        // restart the current unit from zero rather than mis-append.
-        if resumed && status == 200 && s.layers_count == 0 {
-            s.stage_offset = 0;
-            s.resume_offset = 0;
-            s.hasher = Sha256::new();
-        } else {
-            log_msg_num(s, b"[ota_reg] http status ", status);
-            return false;
-        }
-    }
     // Case-insensitive Content-Length scan.
     let mut cl: u64 = 0;
     let mut have_cl = false;
+    let mut chunked = false;
     let mut i = 0;
     while i + 16 <= h.len() {
         if h[i] == b'\n' {
@@ -778,195 +607,327 @@ unsafe fn parse_response_header(s: &mut State, header_end: usize) -> bool {
                 }
             }
             if line.len() >= 18 && line[..18].eq_ignore_ascii_case(b"transfer-encoding:") {
-                log_err(s, b"[ota_reg] chunked response unsupported");
-                return false;
+                chunked = true;
             }
         }
         i += 1;
+    }
+    if chunked {
+        log_err(s, b"[ota_reg] chunked response unsupported");
+        return false;
     }
     if !have_cl {
         log_err(s, b"[ota_reg] response missing content-length");
         return false;
     }
-    let cap = if s.fetching == FETCH_MANIFEST {
-        MANIFEST_BUF_SIZE as u64
-    } else {
-        // Stage capacity bound is enforced kernel-side too.
-        8 * 1024 * 1024
-    };
-    if cl == 0 || cl > cap {
+    let Ok(cl) = u32::try_from(cl) else {
         log_msg_num(s, b"[ota_reg] bad content-length ", cl);
         return false;
+    };
+    if cl == 0 {
+        log_err(s, b"[ota_reg] empty response");
+        return false;
     }
-    if s.fetching == FETCH_BLOB {
-        let mut expect = cur_fetch_size(s) - cur_fetch_pos(s);
-        if s.chunk_bytes > 0 && s.chunk_bytes < expect {
-            expect = s.chunk_bytes;
+    // The status and length each request takes.
+    let expect = match s.fetching {
+        FETCH_MANIFEST => {
+            if status != 200 {
+                log_msg_num(s, b"[ota_reg] http status ", status);
+                return false;
+            }
+            cl
         }
-        if cl != expect as u64 {
-            log_err(s, b"[ota_reg] blob size mismatch vs manifest");
-            return false;
+        FETCH_LAYERS => {
+            let from = s.scan.consumed();
+            if status == 200 {
+                // Whole, though asked for a range: drop what was read.
+                s.skip = from;
+                s.manifest_len
+            } else if status == 206 && from > 0 {
+                s.manifest_len.saturating_sub(from)
+            } else {
+                log_msg_num(s, b"[ota_reg] http status ", status);
+                return false;
+            }
         }
+        _ => {
+            let ranged = s.intra_offset > 0 || s.chunk_bytes > 0;
+            if status == 200 {
+                // Whole, though asked for a range: start the layer again,
+                // which only the image's first layer can (a stage restarts
+                // at offset 0, and moves only forward from there).
+                if s.intra_offset > 0 {
+                    if s.layer.offset != 0 {
+                        log_err(s, b"[ota_reg] registry ignored a resume range");
+                        return false;
+                    }
+                    s.intra_offset = 0;
+                    s.hasher = Sha256::new();
+                }
+                s.layer.size
+            } else if status == 206 && ranged {
+                let rest = s.layer.size.saturating_sub(s.intra_offset);
+                if s.chunk_bytes > 0 && s.chunk_bytes < rest {
+                    s.chunk_bytes
+                } else {
+                    rest
+                }
+            } else {
+                log_msg_num(s, b"[ota_reg] http status ", status);
+                return false;
+            }
+        }
+    };
+    if cl != expect {
+        log_err(s, b"[ota_reg] response length does not match the manifest");
+        return false;
     }
-    s.content_length = cl as u32;
+    s.content_length = cl;
     true
 }
 
-/// Feed `data` into the current body sink (manifest buffer or the
-/// staging surface + hasher). Returns false on a hard failure.
+/// What the kernel did with a layer offered to it.
+#[derive(PartialEq)]
+enum Offer {
+    /// Staged from the running image.
+    Copied,
+    /// The running image does not hold it: fetch it.
+    Fetch,
+    Failed,
+}
+
+/// Offer a layer to the kernel to stage from the running image.
+unsafe fn offer_layer(s: &mut State, l: &Layer) -> Offer {
+    if l.size == 0 {
+        return Offer::Copied;
+    }
+    let mut arg = [0u8; OTA_CTRL_COPY_LEN];
+    arg[0] = OTA_CTRL_COPY;
+    arg[1..5].copy_from_slice(&l.offset.to_le_bytes());
+    arg[5..9].copy_from_slice(&l.size.to_le_bytes());
+    arg[9..41].copy_from_slice(&l.digest);
+    let rc = stage_ctrl(s, &mut arg);
+    if rc == 0 {
+        Offer::Copied
+    } else if rc == answer::NOT_FOUND {
+        Offer::Fetch
+    } else {
+        log_msg_num(
+            s,
+            b"[ota_reg] stage copy failed rc=-",
+            rc.unsigned_abs() as u64,
+        );
+        Offer::Failed
+    }
+}
+
+/// Feed `data` into the current body sink. Returns false on a hard
+/// failure. May end the current request and start the next one (a layer
+/// to fetch): the caller reads `phase` before it goes on.
 unsafe fn body_bytes(s: &mut State, data: &[u8]) -> bool {
     if data.is_empty() {
         return true;
     }
-    if s.fetching == FETCH_MANIFEST {
-        let fill = s.manifest_fill as usize;
-        let n = data.len().min(MANIFEST_BUF_SIZE - fill);
-        s.manifest_buf[fill..fill + n].copy_from_slice(&data[..n]);
-        s.manifest_fill += n as u32;
-    } else {
-        let sys = &*s.syscalls;
-        s.hasher.update(data);
-        // `arg` = the staging offset; `data` = the bytes staged there.
-        let mut arg = s.stage_offset.to_le_bytes();
-        let rc = (sys.provider_call)(
-            -1,
-            OTA_STAGE_WRITE,
-            arg.as_mut_ptr(),
-            arg.len(),
-            data.as_ptr() as *mut u8,
-            data.len(),
-        );
-        if rc < 0 {
-            log_msg_num(s, b"[ota_reg] stage write failed rc=-", (-rc) as u64);
-            return false;
+    s.body_received = s.body_received.saturating_add(data.len() as u32);
+    match s.fetching {
+        FETCH_MANIFEST => {
+            s.manifest_hasher.update(data);
+            let mut rest = data;
+            while !rest.is_empty() {
+                let (step, n) = s.probe.feed(rest);
+                if step == Step::Bad {
+                    log_err(s, b"[ota_reg] manifest refused");
+                    return false;
+                }
+                rest = rest.get(n..).unwrap_or(&[]);
+            }
+            true
         }
-        s.stage_offset += data.len() as u32;
-        s.intra_offset += data.len() as u32;
+        FETCH_LAYERS => {
+            let skipped = (s.skip as usize).min(data.len());
+            s.skip -= skipped as u32;
+            let mut rest = data.get(skipped..).unwrap_or(&[]);
+            while !rest.is_empty() {
+                let (step, n) = s.scan.feed(rest);
+                rest = rest.get(n..).unwrap_or(&[]);
+                match step {
+                    Step::More => {}
+                    Step::Bad => {
+                        log_err(s, b"[ota_reg] manifest refused");
+                        drop_update(s);
+                        return false;
+                    }
+                    Step::Layer(l) => match offer_layer(s, &l) {
+                        Offer::Copied => {}
+                        Offer::Failed => {
+                            drop_update(s);
+                            return false;
+                        }
+                        Offer::Fetch => {
+                            // The rest of this pass is not needed: the next
+                            // one resumes after this layer.
+                            close_conn(s);
+                            s.layer = l;
+                            s.layer_open = 1;
+                            s.intra_offset = 0;
+                            s.hasher = Sha256::new();
+                            s.backoff_ms = 0;
+                            start_request(s, FETCH_BLOB);
+                            return true;
+                        }
+                    },
+                }
+            }
+            true
+        }
+        _ => {
+            let sys = &*s.syscalls;
+            s.hasher.update(data);
+            // `arg` = the staging offset; `data` = the bytes staged there.
+            let at = s.layer.offset.saturating_add(s.intra_offset);
+            let mut arg = at.to_le_bytes();
+            let rc = (sys.provider_call)(
+                -1,
+                OTA_STAGE_WRITE,
+                arg.as_mut_ptr(),
+                arg.len(),
+                data.as_ptr() as *mut u8,
+                data.len(),
+            );
+            if rc < 0 {
+                log_msg_num(
+                    s,
+                    b"[ota_reg] stage write failed rc=-",
+                    rc.unsigned_abs() as u64,
+                );
+                drop_update(s);
+                return false;
+            }
+            s.intra_offset = s.intra_offset.saturating_add(data.len() as u32);
+            true
+        }
     }
-    s.body_received += data.len() as u32;
+}
+
+/// Give up on the update in flight: what it staged is discarded and the
+/// next attempt starts it over.
+unsafe fn drop_update(s: &mut State) {
+    let mut cmd = [OTA_CTRL_ABORT];
+    let _ = stage_ctrl(s, &mut cmd);
+    s.updating = 0;
+    s.layer_open = 0;
+    s.intra_offset = 0;
+}
+
+/// Park until the next poll.
+unsafe fn idle(s: &mut State) {
+    s.backoff_ms = 0;
+    s.phase = Phase::Idle;
+    s.next_poll_ms = dev_millis(&*s.syscalls) + (s.poll_s as u64) * 1000;
+}
+
+/// Every layer is staged: hand the image to the kernel.
+unsafe fn commit(s: &mut State) -> bool {
+    let mut cmd = [OTA_CTRL_COMMIT];
+    let rc = stage_ctrl(s, &mut cmd);
+    s.updating = 0;
+    s.layer_open = 0;
+    if rc == 0 {
+        log_msg_num(s, b"[ota_reg] committed image epoch ", s.image_epoch);
+        idle(s);
+        true
+    } else if rc == answer::BUSY {
+        log_msg(s, b"[ota_reg] image already live (epoch not newer)");
+        idle(s);
+        true
+    } else {
+        log_msg_num(
+            s,
+            b"[ota_reg] commit refused rc=-",
+            rc.unsigned_abs() as u64,
+        );
+        false
+    }
+}
+
+/// The layer before is staged: commit once every layer is, else read the
+/// manifest on from there.
+unsafe fn after_layer(s: &mut State) -> bool {
+    if s.scan.layers() >= s.layers_total {
+        return commit(s);
+    }
+    s.backoff_ms = 0;
+    start_request(s, FETCH_LAYERS);
     true
 }
 
 /// The current request's body is complete — advance the pipeline.
 /// Returns false to enter backoff.
 unsafe fn body_complete(s: &mut State) -> bool {
-    let sys = &*s.syscalls;
     // The request cycle is over (Connection: close): close our side so
     // the ip conn slot is reclaimed rather than parking in CloseWait —
     // a long retry run would otherwise exhaust the conn table.
-    if s.conn_present == 1 {
-        let payload = net_proto::close(s.conn_id, false);
-        let _ = net_write_frame(
-            sys,
-            s.net_out,
-            NET_CMD_CLOSE,
-            payload.as_ptr(),
-            payload.len(),
-            s.net_buf.as_mut_ptr(),
-            NET_BUF_SIZE,
-        );
-        s.prev_conn_id = s.conn_id;
-        s.conn_present = 0;
-    }
-    if s.fetching == FETCH_MANIFEST {
-        if !parse_manifest(s) {
-            return false;
-        }
-        // Epoch gate: fetch the blob only when it is newer than live.
-        let mut cmd = [CTRL_EPOCH];
-        let live = (sys.provider_call)(
-            -1,
-            OTA_STAGE_CTRL,
-            cmd.as_mut_ptr(),
-            1,
-            core::ptr::null_mut(),
-            0,
-        );
-        if live >= 0 && s.image_epoch <= live as u64 && live > 0 {
-            log_msg_num(s, b"[ota_reg] up to date at epoch ", live as u64);
-            s.phase = Phase::Idle;
-            s.next_poll_ms = dev_millis(sys) + (s.poll_s as u64) * 1000;
-            return true;
-        }
-        log_msg_num(s, b"[ota_reg] manifest ok; image epoch ", s.image_epoch);
-        start_request(s, FETCH_BLOB);
-        true
-    } else {
-        // More of the CURRENT unit (layer or packed image) remains —
-        // chain the next chunk immediately (progress, not failure).
-        if cur_fetch_pos(s) < cur_fetch_size(s) {
-            s.resume_offset = s.stage_offset;
-            s.backoff_ms = 0;
-            log_msg_num(s, b"[ota_reg] blob progress ", s.stage_offset as u64);
-            start_request(s, FETCH_BLOB);
-            return true;
-        }
-        if s.layers_count > 0 {
-            // Layer complete: verify ITS digest (transfer-time
-            // integrity per layer; the kernel still verifies the
-            // whole assembled image at commit).
-            let digest = s.hasher.clone().finalize();
-            if digest[..] != s.layer_digest[s.layer_idx as usize][..] {
-                log_err(s, b"[ota_reg] layer sha256 mismatch; restarting layer");
-                s.intra_offset = 0;
-                s.stage_offset = s.layer_offset[s.layer_idx as usize];
-                s.hasher = Sha256::new();
+    close_conn(s);
+    match s.fetching {
+        FETCH_MANIFEST => {
+            if !s.probe.finish() {
+                log_err(s, b"[ota_reg] manifest incomplete or without layers");
                 return false;
             }
-            if (s.layer_idx as usize) < s.layers_count as usize - 1 {
-                s.layer_idx += 1;
-                s.intra_offset = 0;
-                s.hasher = Sha256::new();
-                s.stage_offset = s.layer_offset[s.layer_idx as usize];
-                s.resume_offset = s.stage_offset;
+            let digest = s.manifest_hasher.clone().finalize();
+            s.image_epoch = s.probe.epoch().unwrap_or(0);
+            // Epoch gate: stage the image only when it is newer than live.
+            let mut cmd = [OTA_CTRL_EPOCH];
+            let live = stage_ctrl(s, &mut cmd);
+            if live > 0 && s.image_epoch <= live as u64 {
+                log_msg_num(s, b"[ota_reg] up to date at epoch ", live as u64);
+                if s.updating == 1 {
+                    drop_update(s);
+                }
+                idle(s);
+                return true;
+            }
+            log_msg_num(s, b"[ota_reg] manifest ok; image epoch ", s.image_epoch);
+            log_msg_num(s, b"[ota_reg] layers ", s.probe.layers() as u64);
+            if s.updating == 1 && digest == s.manifest_digest {
+                // The same image an earlier attempt was staging: resume it.
+                if s.layer_open == 1 {
+                    start_request(s, FETCH_BLOB);
+                    return true;
+                }
+                return after_layer(s);
+            }
+            begin_update(s, digest);
+            start_request(s, FETCH_LAYERS);
+            true
+        }
+        FETCH_LAYERS => {
+            // Read to its end with no layer left to fetch.
+            if !s.scan.finish() || s.scan.layers() != s.layers_total {
+                log_err(s, b"[ota_reg] manifest differs from the one read by tag");
+                drop_update(s);
+                return false;
+            }
+            commit(s)
+        }
+        _ => {
+            // More of the layer remains: chain the next chunk at once
+            // (progress, not failure).
+            if s.intra_offset < s.layer.size {
                 s.backoff_ms = 0;
-                log_msg_num(s, b"[ota_reg] layer done, next ", s.layer_idx as u64);
+                log_msg_num(s, b"[ota_reg] layer progress ", s.intra_offset as u64);
                 start_request(s, FETCH_BLOB);
                 return true;
             }
-            // Last layer landed: the assembled image is complete.
-            s.resume_offset = 0;
-        } else {
-            // Packed image complete: verify the manifest digest.
-            s.resume_offset = 0;
             let digest = s.hasher.clone().finalize();
-            if digest[..] != s.blob_digest[..] {
-                log_err(s, b"[ota_reg] blob sha256 mismatch; discarding");
-                let mut cmd = [CTRL_ABORT];
-                let _ = (sys.provider_call)(
-                    -1,
-                    OTA_STAGE_CTRL,
-                    cmd.as_mut_ptr(),
-                    1,
-                    core::ptr::null_mut(),
-                    0,
-                );
+            if digest[..] != s.layer.digest[..] {
+                log_err(s, b"[ota_reg] layer sha256 mismatch; starting over");
+                drop_update(s);
                 return false;
             }
-        }
-        let mut cmd = [CTRL_COMMIT];
-        let rc = (sys.provider_call)(
-            -1,
-            OTA_STAGE_CTRL,
-            cmd.as_mut_ptr(),
-            1,
-            core::ptr::null_mut(),
-            0,
-        );
-        if rc == 0 {
-            log_msg_num(s, b"[ota_reg] committed image epoch ", s.image_epoch);
-            s.backoff_ms = 0;
-            s.phase = Phase::Idle;
-            s.next_poll_ms = dev_millis(sys) + (s.poll_s as u64) * 1000;
-            true
-        } else if rc == answer::BUSY {
-            log_msg(s, b"[ota_reg] image already live (epoch not newer)");
-            s.phase = Phase::Idle;
-            s.next_poll_ms = dev_millis(sys) + (s.poll_s as u64) * 1000;
-            true
-        } else {
-            log_msg_num(s, b"[ota_reg] commit refused rc=-", (-rc) as u64);
-            false
+            s.layer_open = 0;
+            s.intra_offset = 0;
+            after_layer(s)
         }
     }
 }
@@ -1030,43 +991,36 @@ unsafe fn pump_net(s: &mut State) -> bool {
                         let mut tmp = [0u8; HDR_BUF_SIZE];
                         tmp[..body_in_hdr_len]
                             .copy_from_slice(&s.hdr_buf[body_in_hdr_start..s.hdr_fill as usize]);
-                        if !body_bytes(s, &tmp[..body_in_hdr_len]) {
-                            enter_backoff(s);
+                        if !take_body(s, &tmp[..body_in_hdr_len]) {
                             return true;
                         }
                     }
                     // Any remaining bytes of THIS frame beyond what went
                     // into hdr_buf are also body.
-                    if n < data.len() {
+                    if n < data.len() && s.phase == Phase::RecvBody {
                         data = &data[n..];
                         let mut tmp = [0u8; 8192];
                         let m = data.len().min(8192);
                         tmp[..m].copy_from_slice(&data[..m]);
-                        if !body_bytes(s, &tmp[..m]) {
-                            enter_backoff(s);
+                        if !take_body(s, &tmp[..m]) {
                             return true;
                         }
                     }
-                    if s.body_received >= s.content_length && !body_complete(s) {
-                        enter_backoff(s);
-                    }
+                    finish_body(s);
                 } else if s.hdr_fill as usize >= HDR_BUF_SIZE {
                     log_err(s, b"[ota_reg] oversized response header");
                     enter_backoff(s);
                 }
             } else if s.phase == Phase::RecvBody {
-                let remaining = (s.content_length - s.body_received) as usize;
+                let remaining = s.content_length.saturating_sub(s.body_received) as usize;
                 let take = data.len().min(remaining);
                 let mut tmp = [0u8; 8192];
                 let m = take.min(8192);
                 tmp[..m].copy_from_slice(&data[..m]);
-                if !body_bytes(s, &tmp[..m]) {
-                    enter_backoff(s);
+                if !take_body(s, &tmp[..m]) {
                     return true;
                 }
-                if s.body_received >= s.content_length && !body_complete(s) {
-                    enter_backoff(s);
-                }
+                finish_body(s);
             }
         }
         NET_MSG_CLOSED => {
@@ -1100,6 +1054,53 @@ unsafe fn pump_net(s: &mut State) -> bool {
             }
         }
         _ => {}
+    }
+    true
+}
+
+/// Feed body bytes of the current request; on a failure, back off. False
+/// when the bytes failed.
+unsafe fn take_body(s: &mut State, data: &[u8]) -> bool {
+    if body_bytes(s, data) {
+        true
+    } else {
+        enter_backoff(s);
+        false
+    }
+}
+
+/// The current request's body, if it is still the one being read and is
+/// whole, completes.
+unsafe fn finish_body(s: &mut State) {
+    if s.phase == Phase::RecvBody && s.body_received >= s.content_length && !body_complete(s) {
+        enter_backoff(s);
+    }
+}
+
+/// Flush pending request bytes as CMD_SEND frames. Returns true when
+/// everything is sent.
+unsafe fn flush_tx(s: &mut State) -> bool {
+    let sys = &*s.syscalls;
+    while s.tx_sent < s.tx_len {
+        let remaining = (s.tx_len - s.tx_sent) as usize;
+        let chunk = remaining.min(TX_CHUNK);
+        let mut payload = [0u8; 2 + TX_CHUNK];
+        payload[..2].copy_from_slice(&s.conn_id.to_le_bytes());
+        payload[2..2 + chunk]
+            .copy_from_slice(&s.tx_buf[s.tx_sent as usize..s.tx_sent as usize + chunk]);
+        let wrote = net_write_frame(
+            sys,
+            s.net_out,
+            NET_CMD_SEND,
+            payload.as_ptr(),
+            2 + chunk,
+            s.net_buf.as_mut_ptr(),
+            NET_BUF_SIZE,
+        );
+        if wrote == 0 {
+            return false; // backpressure; retry next step
+        }
+        s.tx_sent += chunk as u16;
     }
     true
 }
@@ -1293,6 +1294,9 @@ pub unsafe extern "C" fn module_new(
     s.phase = Phase::Init;
     s.directive_chan = -1;
     s.hasher = Sha256::new();
+    s.manifest_hasher = Sha256::new();
+    s.probe = Scan::new();
+    s.scan = Scan::new();
     params_def::parse_tlv(s, params, params_len);
     if !adopt_authority(s) {
         log_err(

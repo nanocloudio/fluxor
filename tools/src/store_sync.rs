@@ -435,6 +435,20 @@ pub(crate) fn materialize_artifact(
                 pinned.modules.len()
             ))
         }
+        // A published output is read from the store by the build that
+        // names it; sync proves its bytes are present and intact.
+        crate::data::KIND => {
+            let pinned = crate::data::read(store, e)?;
+            Ok(format!(
+                "output {} ({}; read from the store)",
+                e.reference,
+                if pinned.requires.is_empty() {
+                    "requires nothing".to_string()
+                } else {
+                    format!("requires {}", pinned.requires.join(", "))
+                }
+            ))
+        }
         other => Err(Error::Config(format!(
             "artifact '{}' has kind '{other}', which sync does not know how to materialise",
             e.name
@@ -1057,10 +1071,10 @@ fn published_artifacts(
 }
 
 /// The artifacts of a project index whose sources staleness compares, by
-/// name. A stack is left out: it carries no input digest, and its name may
-/// be a module's (a build step's stack is usually named for its module), so
-/// counting it would report that module stale however often it is
-/// published.
+/// name. A stack and a published output are left out: neither carries a
+/// digest of the project's sources, and either may share a module's name
+/// (a build step's stack is usually named for its module), so counting it
+/// would report that module stale however often it is published.
 fn index_artifacts(
     idx: &crate::oci_store::ImageIndex,
 ) -> Result<BTreeMap<String, Vec<PublishedArtifact>>> {
@@ -1069,7 +1083,7 @@ fn index_artifacts(
         let Some(a) = crate::store_resolve::artifact_from_descriptor(child)? else {
             continue;
         };
-        if a.kind == "stack" {
+        if a.kind == "stack" || a.kind == crate::data::KIND {
             continue;
         }
         out.entry(a.name)

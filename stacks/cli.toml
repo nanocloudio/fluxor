@@ -8,6 +8,10 @@
 #   cli_in.stdin_out  -> app stdin
 #   app stdout/stderr -> cli_out.bytes_in / cli_out.err_in
 #   app exit          -> cli_out.exit_in     ([code: i32 LE]; absent = exit 0)
+#   app files         -> cli_out.file0_in .. file7_in
+#                        (each to `<files_dir>/file0` .. `file7`, put in
+#                        place once its stream ended whole;
+#                        `platform: { cli: { files_dir: <dir> } }`)
 #
 # Linux-only by design: bare-metal targets have no host stdio (§2 non-goals).
 [stack]
@@ -17,6 +21,6 @@ name = "cli"
 match = { family = "linux" }
 modules = [
   { name = "cli_in" },
-  { name = "cli_out" },
+  { name = "cli_out", params = { files_dir = "user:files_dir" } },
 ]
 wiring = []

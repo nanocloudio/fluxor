@@ -37,8 +37,11 @@
 
 /// The params blob layout and its one walk, shared with the kernel and the
 /// tools: `params_tlv::entries` yields the basic section's `(tag, value)`
-/// entries in order, up to the terminator.
-pub use fluxor_contracts::params_tlv::{self, TLV_END, TLV_MAGIC, TLV_VERSION};
+/// entries in order, up to the terminator. `list_items` splits a string
+/// param a graph wrote as a list into its elements, in place.
+pub use fluxor_contracts::params_tlv::{
+    self, list_items, ListItems, LIST_SEPARATOR, TLV_END, TLV_MAGIC, TLV_VERSION,
+};
 
 // Textually scoped, not `#[macro_export]`: every consumer `include!`s
 // this file before invoking the macro, so definition-order visibility

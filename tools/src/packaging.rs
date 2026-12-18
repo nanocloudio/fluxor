@@ -73,6 +73,15 @@ pub struct Shippables {
     pub stacks: Vec<PathBuf>,
     /// `packaging/{service,applet}/*/workload.toml`, services first.
     pub packages: Vec<(Kind, PathBuf)>,
+    /// `packaging/data/*.yaml`, each a published output.
+    pub data: Vec<PathBuf>,
+}
+
+impl Shippables {
+    /// Whether the project ships nothing.
+    pub fn is_empty(&self) -> bool {
+        self.stacks.is_empty() && self.packages.is_empty() && self.data.is_empty()
+    }
 }
 
 fn entries(dir: &Path) -> Vec<PathBuf> {
@@ -84,15 +93,19 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The project's shippables: exactly `packaging/stack/*.yaml`,
-/// `packaging/service/*/workload.toml` and `packaging/applet/*/workload.toml`,
-/// none inside a nested project.
+/// `packaging/service/*/workload.toml`, `packaging/applet/*/workload.toml`
+/// and `packaging/data/*.yaml`, none inside a nested project.
 pub fn discover(project_root: &Path) -> Shippables {
     let own = |p: &PathBuf| p.is_file() && crate::project::is_own_file(project_root, p);
-    let stacks = entries(&project_root.join(STACK_DIR))
-        .into_iter()
-        .filter(|p| p.extension().is_some_and(|e| e == "yaml"))
-        .filter(own)
-        .collect();
+    let yaml_in = |dir: &str| -> Vec<PathBuf> {
+        entries(&project_root.join(dir))
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "yaml"))
+            .filter(own)
+            .collect()
+    };
+    let stacks = yaml_in(STACK_DIR);
+    let data = yaml_in(crate::data::DIR);
     let mut packages = Vec::new();
     for kind in [Kind::Service, Kind::Applet] {
         packages.extend(
@@ -103,7 +116,11 @@ pub fn discover(project_root: &Path) -> Shippables {
                 .map(|p| (kind, p)),
         );
     }
-    Shippables { stacks, packages }
+    Shippables {
+        stacks,
+        packages,
+        data,
+    }
 }
 
 /// Where the project's own stack `name` lives.
@@ -419,7 +436,8 @@ pub fn check_package(path: &Path, project_root: &Path) -> Result<Vec<(PathBuf, S
         .map(|(graph, _, doc, declared)| {
             let values = params::check_values(&declared, crate::stack::graph_dir(graph))?;
             let yaml = serde_yaml::to_value(&doc).map_err(|e| e.to_string())?;
-            let rendered = params::render(&yaml, &values)?;
+            let mut rendered = params::render(&yaml, &values)?;
+            crate::stack::drop_disabled(&mut rendered)?;
             serde_yaml::to_string(&rendered)
                 .map(|t| (graph.clone(), t))
                 .map_err(|e| e.to_string())
@@ -709,6 +727,11 @@ mod tests {
         write(root, "fluxor.toml", "[project]\nname = \"p\"\n");
         write(root, "packaging/stack/a.yaml", "stack: a\nmodules: [x]\n");
         write(root, "packaging/stack/b.yaml", "stack: b\nmodules: [x]\n");
+        write(
+            root,
+            "packaging/data/font.yaml",
+            "build: \"@baker\"\nfrom: f.ttf\n",
+        );
         package(root, "packaging/service", "svc", "service");
         package(root, "packaging/applet", "tool", "cli");
         // Not shippables: another extension, a nested stack directory, the
@@ -759,6 +782,7 @@ mod tests {
         );
         assert_eq!(package_path(root, "demo"), None);
         assert_eq!(package_path(root, "inner"), None);
+        assert_eq!(s.data, vec![root.join("packaging/data/font.yaml")]);
     }
 
     #[test]

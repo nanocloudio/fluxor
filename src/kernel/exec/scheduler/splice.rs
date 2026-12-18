@@ -21,9 +21,13 @@
 //! 9. every name resolves in the loader or the native registry;
 //! 10. interrupt-mode domains: refused to a workload; for the node's graph,
 //!     an `irq` domain's module carries its IRQ and an interrupt entry;
-//! 11. the graph's mailbox groups fit the kernel's group span.
+//! 11. the graph's mailbox groups fit the kernel's group span;
+//! 12. for the node's graph, the node's provisioning record answers every
+//!     provisioned param ([`crate::kernel::boot::provision::check_graph`]):
+//!     a required key it lacks, or a value a param cannot take, refuses the
+//!     graph whole.
 //!
-//! Nothing is allocated before step 11 passes. The add is then staged: its
+//! Nothing is allocated before step 12 passes. The add is then staged: its
 //! owner reserved (the node owner for the node's graph), its slots
 //! assigned, its edges appended and their channels opened. Its modules
 //! instantiate a batch at a time ([`instantiate_batch`]), and [`finish`]
@@ -204,9 +208,8 @@ pub enum AddError {
     GateRefused,
     /// Every isolation slot is held: a gated module would have none.
     IsolationSlotsExhausted,
-    /// A param the module's graph provisions has no value on this board. In
-    /// the node's graph the module is left unconstructed and the graph runs
-    /// without it.
+    /// A param the node's graph provisions has no value this node takes:
+    /// the graph is refused whole.
     Unprovisioned,
 }
 
@@ -974,7 +977,7 @@ pub(crate) fn admit_boot(g: ComposedGraph<'static>, domains: usize) -> Result<St
     stage_add(g, AddAuthority::Node, None, &map, &[], None)
 }
 
-/// Steps 4 to 11. Each module's signing goes to `signings[k]`, or, for the
+/// Steps 4 to 12. Each module's signing goes to `signings[k]`, or, for the
 /// node's graph (an empty `signings`), to its slot `k`.
 fn check(
     g: &ComposedGraph<'_>,
@@ -1018,7 +1021,12 @@ fn check(
         }
     }
     // 11. Groups.
-    map_groups(g.edges(), map)
+    map_groups(g.edges(), map)?;
+    // 12. The node's record answers the node's graph.
+    if authority == AddAuthority::Node && !crate::kernel::boot::provision::check_graph(g) {
+        return Err(AddError::Unprovisioned);
+    }
+    Ok(())
 }
 
 /// Reserve the owner, assign the slots, append the edges and open their
@@ -1467,26 +1475,6 @@ fn complete_load(st: &mut StagedAdd) -> Result<bool, AddError> {
     }
 }
 
-/// Module `k` of the node's graph has a provisioned param with no value: the
-/// graph runs without it. The slot stays empty and is retired once seated,
-/// so its readers see no producer and its producers no reader, as for a
-/// module that has terminated, and no module waits on its readiness. Kept
-/// out of [`instantiate_next`], whose frame every workload add runs in.
-#[cold]
-#[inline(never)]
-fn leave_unconstructed(st: &mut StagedAdd, k: usize) -> Result<(), AddError> {
-    let slot = st.slot(k);
-    settle(st, k)?;
-    sched().ready[slot] = true;
-    super::finalize_module(
-        slot,
-        Some(AddError::Unprovisioned.code()),
-        "unconstructed",
-        " (unprovisioned)",
-    );
-    Ok(())
-}
-
 /// Instantiate module `done` and settle it: `false` when its load completes
 /// later and the node's graph holds it.
 #[inline(never)]
@@ -1514,10 +1502,8 @@ fn instantiate_next(st: &mut StagedAdd) -> Result<bool, AddError> {
     Ok(true)
 }
 
-/// Module `k` was not instantiated. In the node's graph a module whose
-/// provisioned params have no value is left out and the graph runs; any
-/// other failure rolls the add back. Kept out of [`instantiate_next`], whose
-/// frame every workload add runs in.
+/// Module `k` was not instantiated: the add rolls back. Kept out of
+/// [`instantiate_next`], whose frame every workload add runs in.
 #[cold]
 #[inline(never)]
 fn instantiate_failed(
@@ -1526,10 +1512,6 @@ fn instantiate_failed(
     name_hash: u32,
     err: AddError,
 ) -> Result<bool, AddError> {
-    if matches!(err, AddError::Unprovisioned) && st.authority == AddAuthority::Node {
-        leave_unconstructed(st, k)?;
-        return Ok(true);
-    }
     crate::error!(
         "[splice] module {:#010x} at slot {}: {}",
         name_hash,

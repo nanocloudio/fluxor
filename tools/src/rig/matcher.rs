@@ -11,6 +11,10 @@
 //!     deadline; a missed one fails the run and names itself
 //!   * a source with `max_silence_s` must not go quiet for that long once
 //!     it has spoken
+//!   * with a settle time ([`Matcher::with_settle`]), a complete pass set is
+//!     the verdict only once it has stood that long; a fail rule that
+//!     matches meanwhile fails the run, so a pass on something early (an
+//!     image fetched) can say that something else did not follow
 //!
 //! Deadlines are measured from an **anchor**: the moment the power step
 //! finished (the orchestrator says so with [`RunEvent::PowerDone`]), or
@@ -148,6 +152,10 @@ pub struct Matcher {
     boot_at: BTreeMap<Capability, Instant>,
     first_byte_at: BTreeMap<Capability, Instant>,
     last_byte_at: BTreeMap<Capability, Instant>,
+    /// How long a complete pass set must stand; `None` passes at once.
+    settle: Option<Duration>,
+    /// When the pass set (and every expectation) was first complete.
+    complete_at: Option<Instant>,
 }
 
 const CONSOLE_BUFFER_MAX: usize = 16 * 1024;
@@ -191,7 +199,16 @@ impl Matcher {
             boot_at: BTreeMap::new(),
             first_byte_at: BTreeMap::new(),
             last_byte_at: BTreeMap::new(),
+            settle: None,
+            complete_at: None,
         })
+    }
+
+    /// Hold a complete pass set for `settle` before it is the verdict.
+    #[must_use]
+    pub fn with_settle(mut self, settle: Option<Duration>) -> Self {
+        self.settle = settle;
+        self
     }
 
     /// Observe one event at the wall clock's "now" and return the current
@@ -235,7 +252,7 @@ impl Matcher {
             }
         }
         self.check_deadlines(now);
-        self.current_outcome()
+        self.settle_at(now)
     }
 
     /// Re-evaluate deadlines with no new event. The run loop calls this at
@@ -243,14 +260,33 @@ impl Matcher {
     /// not when the next byte happens to arrive.
     pub fn tick(&mut self, now: Instant) -> MatcherOutcome {
         self.check_deadlines(now);
-        self.current_outcome()
+        self.settle_at(now)
     }
 
-    /// Outcome given no further events (called on timeout).
-    pub fn finalize(&self) -> MatcherOutcome {
-        match self.current_outcome() {
+    /// Outcome given no further events (called on timeout). A pass still
+    /// settling did not stand its time, so the run timed out.
+    pub fn finalize(&mut self) -> MatcherOutcome {
+        match self.settle_at(Instant::now()) {
             MatcherOutcome::InProgress => MatcherOutcome::TimedOut,
             other => other,
+        }
+    }
+
+    /// The outcome at `now`: a complete pass set held until it has stood
+    /// the settle time.
+    fn settle_at(&mut self, now: Instant) -> MatcherOutcome {
+        let outcome = self.current_outcome();
+        let MatcherOutcome::Passed { .. } = outcome else {
+            return outcome;
+        };
+        let Some(settle) = self.settle else {
+            return outcome;
+        };
+        let since = *self.complete_at.get_or_insert(now);
+        if now.duration_since(since) >= settle {
+            outcome
+        } else {
+            MatcherOutcome::InProgress
         }
     }
 
@@ -761,13 +797,64 @@ mod tests {
 
     #[test]
     fn timeout_with_partial_match_is_timed_out() {
-        let m = Matcher::new(&[console_rule("stage1"), console_rule("stage2")], &[]).unwrap();
+        let mut m = Matcher::new(&[console_rule("stage1"), console_rule("stage2")], &[]).unwrap();
         assert!(matches!(m.finalize(), MatcherOutcome::TimedOut));
     }
 
     #[test]
     fn no_rules_stays_in_progress() {
-        let m = Matcher::new(&[], &[]).unwrap();
+        let mut m = Matcher::new(&[], &[]).unwrap();
+        assert!(matches!(m.finalize(), MatcherOutcome::TimedOut));
+    }
+
+    // ── settle, on a controlled clock ─────────────────────────────────────
+
+    fn fetched() -> RunEvent {
+        RunEvent::DeployProgress(DeployEvent::ArtifactFetched {
+            filename: "fluxor/kernel_2712.img".into(),
+            client_ip: None,
+            at: std::time::SystemTime::UNIX_EPOCH,
+        })
+    }
+
+    #[test]
+    fn a_settling_pass_stands_only_once_its_time_is_up() {
+        let t0 = Instant::now();
+        let mut m = Matcher::with_expectations(&[netboot_rule()], &[console_rule("ran")], &[], t0)
+            .unwrap()
+            .with_settle(Some(secs(20)));
+        assert!(matches!(
+            m.observe_at(&fetched(), t0),
+            MatcherOutcome::InProgress
+        ));
+        assert!(matches!(m.tick(t0 + secs(19)), MatcherOutcome::InProgress));
+        assert!(matches!(
+            m.tick(t0 + secs(20)),
+            MatcherOutcome::Passed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_fail_rule_while_a_pass_settles_fails_the_run() {
+        let t0 = Instant::now();
+        let mut m = Matcher::with_expectations(&[netboot_rule()], &[console_rule("ran")], &[], t0)
+            .unwrap()
+            .with_settle(Some(secs(20)));
+        m.observe_at(&fetched(), t0);
+        let r = m.observe_at(&serial_bytes(b"the graph ran\n"), t0 + secs(5));
+        assert!(matches!(r, MatcherOutcome::Failed { .. }), "{r:?}");
+        assert!(matches!(
+            m.tick(t0 + secs(30)),
+            MatcherOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_pass_still_settling_at_the_timeout_timed_out() {
+        let mut m = Matcher::new(&[netboot_rule()], &[])
+            .unwrap()
+            .with_settle(Some(secs(3600)));
+        m.observe(&fetched());
         assert!(matches!(m.finalize(), MatcherOutcome::TimedOut));
     }
 

@@ -16,6 +16,13 @@
 //! syntax for a value to reach. A value is substituted once and never
 //! rescanned.
 //!
+//! A string default may name the build that runs a build step:
+//! `${build:target}`, the target the including graph builds for, and
+//! `${build:runtime}`, that target's runtime. The build step fills it in
+//! before its stack is composed, and the step's value is checked as any
+//! other; anywhere else such a default is refused, and a check renders the
+//! param's example instead.
+//!
 //! A graph is never read against the environment, and neither is a stack.
 //! A `${VAR}` or `${VAR:-default}` in either is refused, pointing at
 //! `params:`: a value that comes from the caller is a param the caller
@@ -36,6 +43,51 @@ pub const MAX_PARAMS: usize = 64;
 /// identifiers; a multi-kilobyte value is a file's contents, and a file is
 /// passed by path, as a `file` parameter.
 pub const MAX_PARAM_STRING_BYTES: usize = 4096;
+
+/// The placeholder a default names the build that runs a build step by.
+pub const BUILD_PLACEHOLDER: &str = "${build:";
+
+/// What a default may name of the build: [`BUILD_PLACEHOLDER`]`<name>}`.
+pub const BUILD_NAMES: [&str; 2] = ["target", "runtime"];
+
+/// Whether `v` names the build: a default only a build step fills in.
+pub fn names_build(v: &ParamValue) -> bool {
+    matches!(v, ParamValue::String(s) if s.contains(BUILD_PLACEHOLDER))
+}
+
+/// Each `${build:<name>}` in `s` replaced by what `value` gives `name`;
+/// an unclosed placeholder, or a name not in [`BUILD_NAMES`], is refused.
+pub fn render_build(s: &str, value: impl Fn(&str) -> String) -> Result<String, String> {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find(BUILD_PLACEHOLDER) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + BUILD_PLACEHOLDER.len()..];
+        let end = after
+            .find('}')
+            .ok_or_else(|| format!("unclosed `{BUILD_PLACEHOLDER}` in {s:?}"))?;
+        let name = &after[..end];
+        if !BUILD_NAMES.contains(&name) {
+            return Err(format!(
+                "`{BUILD_PLACEHOLDER}{name}}}` names nothing of the build: it knows \
+                 `target` and `runtime`"
+            ));
+        }
+        out.push_str(&value(name));
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// The refusal of a default that names the build where no build step
+/// fills it in.
+pub fn build_default_unfilled(name: &str) -> String {
+    format!(
+        "param '{name}' defaults to the build that runs a build step \
+         (`${{build:…}}`), and nothing here is one: give it a value"
+    )
+}
 
 /// Longest parameter name, in bytes.
 pub const MAX_PARAM_NAME_BYTES: usize = 64;
@@ -462,8 +514,27 @@ pub fn spec_errors(name: &str, spec: &ParamSpec, needs_default: bool) -> Vec<Str
         }
     }
     errors.extend(values_errors(name, spec));
+    if let Some(d) = spec.default.as_ref().filter(|d| names_build(d)) {
+        if spec.ty != ParamType::String || spec.list {
+            errors.push(format!(
+                "param '{name}' is {} and its default names the build; only a string's may",
+                spec.ty.label()
+            ));
+        }
+        if let ParamValue::String(s) = d {
+            if let Err(e) = render_build(s, |_| String::new()) {
+                errors.push(format!("param '{name}' default: {e}"));
+            }
+        }
+        if spec.example.is_none() {
+            errors.push(format!(
+                "param '{name}' defaults to the build (`${{build:…}}`) and gives no \
+                 example; a check renders its example"
+            ));
+        }
+    }
     for (field, v) in [("default", &spec.default), ("example", &spec.example)] {
-        if let Some(v) = v {
+        if let Some(v) = v.as_ref().filter(|v| field == "example" || !names_build(v)) {
             if let Err(e) = check_value(name, spec, v) {
                 errors.push(format!("{field}: {e}"));
             }
@@ -522,6 +593,7 @@ pub fn check_values(
         let Some(v) = spec
             .default
             .clone()
+            .filter(|d| !names_build(d))
             .or_else(|| spec.example.clone())
             .or_else(|| spec.list.then(|| ParamValue::List(Vec::new())))
         else {
@@ -917,13 +989,15 @@ pub fn parse_graph(text: &str) -> Result<Graph, String> {
 }
 
 /// Graph text → the graph one run builds: parse, check, substitute
-/// `values`, serialise without `params:`.
+/// `values`, drop what a disabled include brought in
+/// ([`crate::stack::drop_disabled`]), serialise without `params:`.
 pub fn render_graph_text(
     template: &str,
     values: &BTreeMap<String, ParamValue>,
 ) -> Result<String, String> {
     let graph = parse_graph(template)?;
-    let rendered = render(&graph.doc, values)?;
+    let mut rendered = render(&graph.doc, values)?;
+    crate::stack::drop_disabled(&mut rendered)?;
     serde_yaml::to_string(&rendered).map_err(|e| format!("serialise graph: {e}"))
 }
 
@@ -1172,6 +1246,7 @@ pub fn resolve_values(
             continue;
         }
         match &spec.default {
+            Some(d) if names_build(d) => errors.push(build_default_unfilled(name)),
             Some(d) => {
                 values.insert(name.clone(), d.clone());
             }
@@ -1209,6 +1284,44 @@ mod tests {
         } else {
             Err(errors.join("; "))
         }
+    }
+
+    #[test]
+    fn a_default_may_name_the_build_and_only_a_build_step_fills_it() {
+        let p = schema(
+            "t: { type: string, default: \"${build:runtime}\", values: [linux, rp2350], \
+             example: linux }",
+        )
+        .unwrap();
+        assert!(names_build(p["t"].default.as_ref().unwrap()));
+        let e = resolve_values(&p, &BTreeMap::new(), &[]).unwrap_err();
+        assert!(e.contains("param 't' defaults to the build"), "{e}");
+        let given = resolve_values(&p, &BTreeMap::new(), &[("t".into(), "rp2350".into())]);
+        assert_eq!(given.unwrap()["t"], ParamValue::String("rp2350".into()));
+        let checked = check_values(&p, Path::new(".")).unwrap();
+        assert_eq!(checked["t"], ParamValue::String("linux".into()));
+
+        for (yaml, says) in [
+            (
+                "t: { type: string, default: \"${build:runtime}\" }",
+                "gives no example",
+            ),
+            (
+                "t: { type: string, default: \"${build:host}\", example: x }",
+                "names nothing of the build",
+            ),
+            (
+                "t: { type: string, default: \"${build:runtime\", example: x }",
+                "unclosed",
+            ),
+        ] {
+            let e = schema(yaml).unwrap_err();
+            assert!(e.contains(says), "{yaml}: {e}");
+        }
+        assert_eq!(
+            render_build("--t=${build:target}/${build:runtime}", |n| n.to_uppercase()),
+            Ok("--t=TARGET/RUNTIME".into())
+        );
     }
 
     const GOOD: &str = r#"

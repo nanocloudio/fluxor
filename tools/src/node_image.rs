@@ -12,9 +12,18 @@ use sha2::Digest as _;
 use crate::error::{Error, Result};
 
 /// The header of an image whose header lies at address `base` and carries
-/// `modules` then `config`: offsets from `place`, the payload digest and this
-/// tree's ABI-surface pin. Unsigned.
-pub fn header(base: u64, modules: &[u8], config: &[u8], epoch: u64) -> Result<Header> {
+/// `modules` then `config`: offsets from `place`, the payload digest, this
+/// tree's ABI-surface pin, the bound of the provisioning record the config's
+/// references derive (`provision::record_bound`) and where that record lies,
+/// `record_addr` (0 for the trailer after the payload;
+/// `provision::record_addr` for a board that keeps it in flash). Unsigned.
+pub fn header(
+    base: u64,
+    modules: &[u8],
+    config: &[u8],
+    epoch: u64,
+    record_addr: u64,
+) -> Result<Header> {
     let (modules_offset, config_offset) = node_image::place(base, modules.len() as u64);
     let narrow = |v: u64, what: &str| {
         u32::try_from(v)
@@ -31,6 +40,8 @@ pub fn header(base: u64, modules: &[u8], config: &[u8], epoch: u64) -> Result<He
         config_size: narrow(config.len() as u64, "config size")?,
         digest: h.finalize().into(),
         abi_pin: crate::hash::abi_surface_digest(),
+        record_bound: crate::provision::record_bound(config)?,
+        record_addr,
     })
 }
 
@@ -57,14 +68,16 @@ pub fn header_bytes(header: &Header, seed: Option<&[u8; 32]>) -> [u8; node_image
 }
 
 /// A whole image based at 0, as long as its payload: header, the module
-/// table at its offset, the config at its, the gaps erased (0xFF).
+/// table at its offset, the config at its, the gaps erased (0xFF). Its
+/// record lies at `record_addr` (as [`header`]).
 pub fn compose(
     modules: &[u8],
     config: &[u8],
     epoch: u64,
+    record_addr: u64,
     seed: Option<&[u8; 32]>,
 ) -> Result<Vec<u8>> {
-    let h = header(0, modules, config, epoch)?;
+    let h = header(0, modules, config, epoch, record_addr)?;
     let mut out = vec![0xFFu8; h.end() as usize];
     out[..node_image::HEADER_SIZE].copy_from_slice(&header_bytes(&h, seed));
     let m = h.modules_offset as usize;
@@ -98,7 +111,7 @@ pub fn with_config(
              config (`$FLUXOR_SIGNING_KEY`, `[signing] key`)"
         )));
     }
-    compose(h.modules(image), config, h.epoch, seed)
+    compose(h.modules(image), config, h.epoch, h.record_addr, seed)
 }
 
 #[cfg(test)]
@@ -113,7 +126,7 @@ mod tests {
         let modules = vec![0x11u8; 300];
         let config = vec![0x22u8; 70];
         let seed = [5u8; 32];
-        let img = compose(&modules, &config, 9, Some(&seed)).expect("composes");
+        let img = compose(&modules, &config, 9, 0, Some(&seed)).expect("composes");
         let h = read(&img, "img").expect("reads");
         assert_eq!(h.epoch, 9);
         assert_eq!(h.modules_offset, 4096);
@@ -144,14 +157,14 @@ mod tests {
     /// digest, and refuses to leave a signed image unsigned.
     #[test]
     fn a_replaced_config_is_rehashed() {
-        let img = compose(&[0x33u8; 64], &[1u8; 40], 4, None).expect("composes");
+        let img = compose(&[0x33u8; 64], &[1u8; 40], 4, 0, None).expect("composes");
         let out = with_config(&img, &[2u8; 90], None, "img").expect("unsigned stays unsigned");
         let (a, b) = (read(&img, "a").unwrap(), read(&out, "b").unwrap());
         assert_eq!(b.epoch, 4);
         assert_eq!(b.modules(&out), a.modules(&img));
         assert_eq!(b.config(&out), &[2u8; 90][..]);
         assert_ne!(a.digest, b.digest);
-        let signed = compose(&[0x33u8; 64], &[1u8; 40], 4, Some(&[3u8; 32])).unwrap();
+        let signed = compose(&[0x33u8; 64], &[1u8; 40], 4, 0, Some(&[3u8; 32])).unwrap();
         assert!(with_config(&signed, &[2u8; 90], None, "img").is_err());
     }
 
@@ -159,7 +172,7 @@ mod tests {
     /// boundary of the address it runs at, not of the header.
     #[test]
     fn placement_aligns_the_table_absolutely() {
-        let h = header(0x1003_2100, &[0u8; 16], &[0u8; 8], 0).unwrap();
+        let h = header(0x1003_2100, &[0u8; 16], &[0u8; 8], 0, 0).unwrap();
         assert_eq!(0x1003_2100 + u64::from(h.modules_offset), 0x1003_3000);
         assert_eq!(h.config_offset, h.modules_offset + 256);
     }

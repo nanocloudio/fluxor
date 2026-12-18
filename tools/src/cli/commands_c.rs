@@ -320,33 +320,20 @@ fn cmd_run_dispatch(config_path: Option<&PathBuf>, flags: RunFlags, verbose: boo
         )));
     }
 
-    // The record goes to the runtime as a file of its own bytes, readable
-    // by this user alone (it holds secrets), and is removed once the run
-    // ends.
-    let mut runtime_flags = flags.runtime_flags.clone();
-    let record_file = match &flags.provision {
-        Some(path) => {
-            let rec = provision::record_from_file(path)?;
-            let file =
-                std::env::temp_dir().join(format!("fluxor-provision-{}.rec", std::process::id()));
-            write_private(&file, &rec)?;
-            runtime_flags.push(format!("--provision={}", file.display()));
-            Some(file)
-        }
-        None => None,
-    };
-    let result = cmd_run(
+    let record = flags
+        .provision
+        .as_deref()
+        .map(provision::record_from_file)
+        .transpose()?;
+    cmd_run(
         config_path,
         flags.ca.as_deref(),
+        record.as_deref(),
         flags.module_root.as_deref(),
-        &runtime_flags,
+        &flags.runtime_flags,
         &flags.args,
         verbose,
-    );
-    if let Some(file) = record_file {
-        let _ = std::fs::remove_file(file);
-    }
-    result
+    )
 }
 
 /// Write `bytes` to a new file only this user can read.
@@ -375,12 +362,28 @@ struct ProvisionArgs {
     flash: bool,
 }
 
-/// `fluxor provision`: a board's provisioning record, alone or in one UF2
-/// with its application image (`provision`).
+/// The image `fluxor provision --image` checks a record against, and writes
+/// it with.
+enum ProvisionImage {
+    /// An RP application UF2: the record goes in the board's provisioning
+    /// sector.
+    Uf2(Vec<u8>),
+    /// A raw image holding a node image at `at` (a process host's graph file,
+    /// a RAM-loaded firmware image): the record is its trailer.
+    Raw {
+        bytes: Vec<u8>,
+        at: usize,
+        header: fluxor_abi::wire::node_image::Header,
+    },
+}
+
+/// `fluxor provision`: a node's provisioning record, alone, in one UF2 with
+/// an RP application image, or as the trailer of any other node image
+/// (`provision`).
 fn cmd_provision(a: &ProvisionArgs) -> Result<()> {
     if a.target.is_none() && a.image.is_none() {
         return Err(Error::Config(
-            "fluxor provision: name the board (--target) or the application (--image)".into(),
+            "fluxor provision: name the board (--target) or the image (--image)".into(),
         ));
     }
     if a.output.is_none() && !a.flash {
@@ -398,19 +401,37 @@ fn cmd_provision(a: &ProvisionArgs) -> Result<()> {
     for s in &a.set_file {
         values.add_file(s)?;
     }
-    let rec = values.record()?;
     let project_root = crate::project::root_for_config(Path::new("."));
 
-    // The image, its required keys, and the board it is for.
+    // The image, the keys it declares, and the record they make.
+    let mut blobs = std::collections::BTreeSet::new();
+    // Where a UF2 image's header says its record lies.
+    let mut named_at = None;
     let image = match &a.image {
         Some(p) => {
+            let what = p.display().to_string();
             let bytes =
-                std::fs::read(p).map_err(|e| Error::Config(format!("{}: {e}", p.display())))?;
-            let memory = parse_uf2(&bytes)?;
-            let config = provision::uf2_config(&memory)
-                .map_err(|e| Error::Config(format!("{}: {e}", p.display())))?;
-            let required = provision::required_keys(&config)?;
-            let missing = provision::missing(&required, &values);
+                std::fs::read(p).map_err(|e| Error::Config(format!("{what}: {e}")))?;
+            let (image, config, bound) = match parse_uf2(&bytes) {
+                Ok(memory) => {
+                    let config = provision::uf2_config(&memory)
+                        .map_err(|e| Error::Config(format!("{what}: {e}")))?;
+                    let (_, header) = crate::find_node_image(&memory)?;
+                    named_at = Some(header.record_addr);
+                    (ProvisionImage::Uf2(bytes), config, header.record_bound)
+                }
+                Err(_) => {
+                    let (at, header) = provision::find_raw_image(&bytes, &what)?;
+                    let config = header.config(&bytes[at..]).to_vec();
+                    (
+                        ProvisionImage::Raw { bytes, at, header },
+                        config,
+                        header.record_bound,
+                    )
+                }
+            };
+            let keys = provision::keys(&config)?;
+            let missing = provision::missing(&keys, &values);
             if !missing.is_empty() {
                 let list: Vec<String> = missing
                     .iter()
@@ -420,29 +441,53 @@ fn cmd_provision(a: &ProvisionArgs) -> Result<()> {
                     })
                     .collect();
                 return Err(Error::Config(format!(
-                    "{} requires {} key(s) not given: {}",
-                    p.display(),
+                    "{what} requires {} key(s) not given: {}",
                     missing.len(),
                     list.join("; ")
                 )));
             }
-            let unused: Vec<&str> = values
-                .keys()
-                .filter(|k| !required.contains_key(*k))
-                .collect();
+            let unused: Vec<&str> = values.keys().filter(|k| !keys.contains_key(*k)).collect();
             if !unused.is_empty() {
                 eprintln!(
                     "note: the image names no param with {} (kept in the record)",
                     unused.join(", ")
                 );
             }
-            Some((bytes, required))
+            blobs = keys
+                .iter()
+                .filter(|(_, u)| u.blob)
+                .map(|(k, _)| k.clone())
+                .collect();
+            Some((image, config, bound))
         }
         None => None,
     };
-    let target = match (&a.target, &image) {
+    let rec = values.record(&blobs)?;
+    if let Some((_, config, bound)) = &image {
+        let bad = provision::malformed(config, &rec)?;
+        if !bad.is_empty() {
+            let list: Vec<String> = bad.iter().map(|(k, l)| format!("{k} (for {l})")).collect();
+            return Err(Error::Config(format!(
+                "the image's params do not take the value of {}",
+                list.join("; ")
+            )));
+        }
+        if rec.len() as u64 > u64::from(*bound) {
+            return Err(Error::Config(format!(
+                "the record is {} bytes, over the {bound}-byte bound the image declares",
+                rec.len()
+            )));
+        }
+    }
+
+    // The board an RP record is written for.
+    let uf2_image = match &image {
+        Some((ProvisionImage::Uf2(bytes), ..)) => Some(bytes),
+        _ => None,
+    };
+    let target = match (&a.target, uf2_image) {
         (Some(t), _) => Some(target::load_target(t, &project_root)?),
-        (None, Some((bytes, _))) => {
+        (None, Some(bytes)) => {
             let family = uf2::family_of(bytes).unwrap_or(0);
             let mut found = None;
             for silicon in ["rp2350", "rp2040"] {
@@ -466,12 +511,23 @@ fn cmd_provision(a: &ProvisionArgs) -> Result<()> {
         .and_then(|t| t.build.as_ref().map(|b| b.uf2_family_id))
         .unwrap_or(UF2_FAMILY_RP2350);
 
-    let uf2_out = image.is_some()
+    let raw_image = matches!(&image, Some((ProvisionImage::Raw { .. }, ..)));
+    if raw_image && a.flash {
+        return Err(Error::Config(
+            "fluxor provision --flash writes an RP board; a node image of another target takes \
+             its record as a trailer (-o <FILE>)"
+                .into(),
+        ));
+    }
+    let uf2_out = uf2_image.is_some()
         || a.flash
-        || a.output
-            .as_ref()
-            .is_some_and(|o| o.extension().is_some_and(|e| e.eq_ignore_ascii_case("uf2")));
-    let bytes = if uf2_out {
+        || (!raw_image
+            && a.output
+                .as_ref()
+                .is_some_and(|o| o.extension().is_some_and(|e| e.eq_ignore_ascii_case("uf2"))));
+    let bytes = if let Some((ProvisionImage::Raw { bytes, at, header }, ..)) = &image {
+        provision::with_trailer(bytes, *at, header, &rec)?
+    } else if uf2_out {
         let layout = layout.ok_or_else(|| {
             Error::Config(format!(
                 "board '{}' has no flash partition to write a provisioning record into: \
@@ -479,13 +535,17 @@ fn cmd_provision(a: &ProvisionArgs) -> Result<()> {
                 a.target.as_deref().unwrap_or("?")
             ))
         })?;
-        let family = image
-            .as_ref()
-            .and_then(|(b, _)| uf2::family_of(b))
-            .unwrap_or(family);
+        if let Some(at) = named_at.filter(|&at| at != provision::record_addr(&layout)) {
+            return Err(Error::Config(format!(
+                "the image keeps its record at {at:#x}, not in the provisioning sector of board                  '{}' ({:#x}): it was built for another board",
+                a.target.as_deref().unwrap_or("?"),
+                provision::record_addr(&layout)
+            )));
+        }
+        let family = uf2_image.and_then(|b| uf2::family_of(b)).unwrap_or(family);
         let blocks = provision::record_uf2(&rec, &layout, family)?;
-        match &image {
-            Some((img, _)) => provision::merge_uf2(img, &blocks, &layout)?,
+        match uf2_image {
+            Some(img) => provision::merge_uf2(img, &blocks, &layout)?,
             None => {
                 let mut b = blocks;
                 fix_uf2_block_numbers(&mut b);
@@ -493,6 +553,21 @@ fn cmd_provision(a: &ProvisionArgs) -> Result<()> {
             }
         }
     } else {
+        // The record alone, for a board whose sector holds it.
+        if layout.is_some() {
+            provision::check_record_room(
+                u32::try_from(rec.len()).unwrap_or(u32::MAX),
+                u64::from(crate::modules::sdk_layout::flash_layout::PROVISION_SIZE),
+                "the board's provisioning sector",
+            )
+            .map_err(|_| {
+                Error::Config(format!(
+                    "the record is {} bytes, over the {}-byte sector it is written to",
+                    rec.len(),
+                    crate::modules::sdk_layout::flash_layout::PROVISION_SIZE
+                ))
+            })?;
+        }
         rec.clone()
     };
 
@@ -1343,6 +1418,7 @@ mod scenario_readiness_probe {
 fn cmd_run(
     config_path: &Path,
     ca: Option<&Path>,
+    record: Option<&[u8]>,
     module_root: Option<&Path>,
     runtime_flags: &[String],
     app_args: &[String],
@@ -1389,6 +1465,13 @@ fn cmd_run(
             "fluxor run --runtime-flag: runtime flags apply to a process host's runs only".into(),
         ));
     }
+    if record.is_some() && result.runtime.is_none() {
+        return Err(Error::Config(
+            "fluxor run --provision: a record applies to a process host's runs only; \
+             `fluxor provision` writes one for a board"
+                .into(),
+        ));
+    }
 
     match result.family.as_str() {
         _ if result.runtime.is_some() => {
@@ -1403,6 +1486,19 @@ fn cmd_run(
                     crate::signing::seed(None, &crate::project::root_for_config(config_path))?;
                 workload_src::write_widened_image(&image, &widened, pem, seed.as_ref())?;
                 image = widened;
+            }
+            // The node's record rides after the image as its trailer, in a
+            // copy readable by this user alone (it holds secrets).
+            if let Some(rec) = record {
+                let bytes = std::fs::read(&image)?;
+                let what = image.display().to_string();
+                let header = crate::node_image::read(&bytes, &what)?;
+                let provisioned = out_dir.join("graph.provisioned.img");
+                write_private(
+                    &provisioned,
+                    &provision::with_trailer(&bytes, 0, &header, rec)?,
+                )?;
+                image = provisioned;
             }
             // The runtime is the target's, under the resolved project root, so
             // `fluxor run <config>` finds it regardless of the caller's cwd.
@@ -2409,10 +2505,52 @@ fn cmd_build_dispatch(path: Option<&PathBuf>, flags: BuildFlags, verbose: bool) 
             let output = require_output("workload")?;
             cmd_workload_image(path, &output, flags.module_root.as_deref(), verbose)
         }
+        Some("graph") => {
+            let output = require_output("graph")?;
+            cmd_emit_graph(
+                path,
+                &output,
+                flags.target.as_deref(),
+                flags.module_root.as_deref(),
+                verbose,
+            )
+        }
         Some(other) => Err(Error::Config(format!(
-            "unknown --emit form '{other}' (expected uf2|bin|firmware|node|table|workload)"
+            "unknown --emit form '{other}' (expected uf2|bin|firmware|node|table|workload|graph)"
         ))),
     }
+}
+
+/// `fluxor build <graph> --emit=graph -o <file>`: the graph resolved
+/// ([`crate::workload_src::resolve_graph`]): its includes expanded and each
+/// build step's bytes written out, so what carries it needs no source,
+/// stack or toolchain of its steps. It builds to the image its source
+/// builds to.
+fn cmd_emit_graph(
+    graph: &Path,
+    output: &Path,
+    target_override: Option<&str>,
+    module_root: Option<&Path>,
+    verbose: bool,
+) -> Result<()> {
+    let written = std::fs::read_to_string(graph)
+        .map_err(|e| Error::Config(format!("read graph {}: {e}", graph.display())))?;
+    let project_root = fluxor_tools::project::root_for_config(graph);
+    let config: serde_json::Value = serde_yaml::from_str(&written)
+        .map_err(|e| Error::Config(format!("{}: parse graph: {e}", graph.display())))?;
+    let target = resolve_target(&config, target_override, &project_root)?;
+    let (resolved, _) = crate::workload_src::resolve_graph(
+        graph,
+        written,
+        &project_root,
+        &target,
+        module_root,
+        verbose,
+    )?;
+    crate::store_sync::write_file_atomic(output, resolved.as_bytes(), false)
+        .map_err(|e| Error::Config(format!("{}: {e}", output.display())))?;
+    println!("  graph {} → {}", graph.display(), output.display());
+    Ok(())
 }
 
 /// `fluxor id-table` — export a graph's observability id-table:

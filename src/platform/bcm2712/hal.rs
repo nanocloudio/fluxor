@@ -292,10 +292,11 @@ fn bcm_workload_dispatch(
 /// require an owner field in each of those tables, which they do not
 /// carry: the body is empty by design.
 fn bcm_release_module_handles(_module_idx: crate::kernel::exec::scheduler::ModuleId) {}
-/// No runtime parameter store on bcm2712: every module gets its compiled
-/// params in place.
-fn bcm_runtime_params(_module_id: u16, _compiled: &[u8]) -> crate::kernel::sys::hal::RuntimeParams {
-    crate::kernel::sys::hal::RuntimeParams::Compiled
+/// No runtime parameter store on bcm2712: a module gets its compiled params
+/// in place, its provisioned params written out from the node's record
+/// (`kernel::boot::provision::runtime_params`).
+fn bcm_runtime_params(_module_id: u16, compiled: &[u8]) -> crate::kernel::sys::hal::RuntimeParams {
+    crate::kernel::boot::provision::runtime_params(compiled)
 }
 
 /// A register aperture (`MMIO_OPEN`) is one gigabyte of the board's device

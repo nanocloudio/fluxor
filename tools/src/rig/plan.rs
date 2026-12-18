@@ -65,6 +65,12 @@ pub struct Plan {
     pub pass_rules: Vec<ObservationRule>,
     pub fail_rules: Vec<ObservationRule>,
     pub expect_rules: Vec<ExpectRule>,
+    /// Seconds a pass must stand before it is the verdict
+    /// (`Scenario::settle_s`).
+    pub settle_s: Option<u32>,
+    /// The record written into the built image before it is deployed
+    /// (`Scenario::provision`).
+    pub provision: Option<crate::rig::scenario::Provision>,
     pub artifact: ArtifactPlan,
     pub lock_path: Option<PathBuf>,
     pub run_record: RunRecord,
@@ -205,6 +211,8 @@ pub fn build_plan(inputs: PlanInputs<'_>) -> Result<Plan> {
         pass_rules: scenario.pass.clone(),
         fail_rules: scenario.fail.clone(),
         expect_rules: scenario.expect.clone(),
+        settle_s: scenario.settle_s,
+        provision: scenario.provision.clone(),
         artifact,
         lock_path,
         run_record,
@@ -764,6 +772,26 @@ impl fmt::Display for Plan {
                 }
                 writeln!(f, "    {} {}", e.source, parts.join(", "))?;
             }
+        }
+        if let Some(s) = self.settle_s {
+            writeln!(
+                f,
+                "  settle            {s}s: a pass stands only if no fail rule matches"
+            )?;
+        }
+        if let Some(p) = &self.provision {
+            let keys: Vec<&str> = p
+                .set
+                .keys()
+                .chain(p.set_file.keys())
+                .map(String::as_str)
+                .collect();
+            writeln!(
+                f,
+                "  provision         {} key(s): {}",
+                keys.len(),
+                keys.join(", ")
+            )?;
         }
         writeln!(f, "  lifecycle budget  {}s", self.lifecycle_budget_s)?;
         writeln!(f, "  run id            {}", self.run_record.run_id)?;

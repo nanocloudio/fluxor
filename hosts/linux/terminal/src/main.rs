@@ -27,7 +27,7 @@ use fluxor_host_lane::provider::{self, Call, Handler, Identity, Outbox, Poll, Pr
 use fluxor_host_lane::ring::Push;
 use fluxor_provider_terminal::stream::{read_stream, write_stream};
 use fluxor_provider_terminal::{
-    args_refusal, argv_record, input, output, Act, Args, Completion, Role, CHUNK,
+    args_refusal, argv_record, input, output, Act, Args, Completion, Role, CHUNK, EXIT_CUT,
 };
 
 /// The most one read of standard input takes: what a pipe holds, so a bulk
@@ -395,34 +395,110 @@ impl Sink {
     }
 }
 
+/// One file port's file: written as `<name>.part` beside where it goes,
+/// and renamed into place once its stream ended whole, so a file there is
+/// always a whole stream.
+struct FileOut {
+    part: std::path::PathBuf,
+    whole: std::path::PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl FileOut {
+    /// Start the file port `i` writes under `dir`, any file an earlier run
+    /// left there removed first.
+    fn start(dir: &std::path::Path, i: usize) -> std::io::Result<FileOut> {
+        let name = output::file_name(i).unwrap_or("file");
+        let whole = dir.join(name);
+        let part = dir.join(format!("{name}.part"));
+        std::fs::create_dir_all(dir)?;
+        match std::fs::remove_file(&whole) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let file = std::fs::File::create(&part)?;
+        Ok(FileOut {
+            part,
+            whole,
+            file: Some(file),
+        })
+    }
+
+    /// Write `rec`; `false` once the file cannot be written, which loses
+    /// the stream.
+    fn write(&mut self, rec: &[u8]) -> bool {
+        use std::io::Write as _;
+        let written = self.file.as_mut().is_some_and(|f| f.write_all(rec).is_ok());
+        if !written {
+            self.file = None;
+        }
+        written
+    }
+
+    /// The stream ended: put the file in place when it is whole, else drop
+    /// it. `false` when it is not in place.
+    fn finish(&mut self, cut: bool) -> bool {
+        let file = self.file.take();
+        let placed = !cut
+            && file.is_some_and(|f| f.sync_all().is_ok())
+            && std::fs::rename(&self.part, &self.whole).is_ok();
+        if !placed {
+            let _ = std::fs::remove_file(&self.part);
+        }
+        placed
+    }
+}
+
 struct Out {
     bell: Bell,
     stdout: Option<Sink>,
     stderr: Option<Sink>,
+    files: Vec<Option<FileOut>>,
     end: Completion,
 }
 
 impl Out {
-    fn start(args: &Args) -> Out {
+    fn start(args: &Args) -> Result<Out, String> {
         let bell = Bell::new();
         let stdout = args.wired[output::BYTES].then(|| Sink::start(libc::STDOUT_FILENO, &bell));
         let stderr = args.wired[output::ERR].then(|| Sink::start(libc::STDERR_FILENO, &bell));
-        Out {
+        let mut files = Vec::with_capacity(output::FILES);
+        for i in output::FIRST_FILE..output::COUNT {
+            files.push(match (&args.files_dir, args.wired[i]) {
+                (Some(dir), true) => Some(
+                    FileOut::start(std::path::Path::new(dir), i)
+                        .map_err(|e| format!("`{}` under {dir}: {e}", output::NAMES[i]))?,
+                ),
+                _ => None,
+            });
+        }
+        Ok(Out {
             bell,
             stdout,
             stderr,
+            files,
             end: Completion::new(&args.wired),
-        }
+        })
+    }
+
+    fn file(&mut self, i: usize) -> Option<&mut FileOut> {
+        let k = i.checked_sub(output::FIRST_FILE)?;
+        self.files.get_mut(k)?.as_mut()
     }
 
     /// Wait, at most `limit`, until every frame taken is on its
-    /// descriptor (or its reader has gone).
-    fn settle_within(&self, limit: Duration) {
+    /// descriptor (or its reader has gone); `false` when some is not.
+    fn settle_within(&self, limit: Duration) -> bool {
         let until = std::time::Instant::now() + limit;
-        while !(self.stdout.as_ref().is_none_or(Sink::settled)
-            && self.stderr.as_ref().is_none_or(Sink::settled))
-            && std::time::Instant::now() < until
-        {
+        loop {
+            let settled = self.stdout.as_ref().is_none_or(Sink::settled)
+                && self.stderr.as_ref().is_none_or(Sink::settled);
+            if settled {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
             self.bell.quiet();
             fluxor_host_lane::control::wait_either(-1, Some(self.bell.0), Duration::from_millis(5));
         }
@@ -478,12 +554,28 @@ impl Handler for Out {
                 }
                 self.act(out);
             }
-            _ => {}
+            _ => {
+                let lost = self.file(i).is_some_and(|f| !f.write(rec));
+                if lost {
+                    fluxor_host_lane::error!(
+                        "[cli] `{}` could not be written: its file is lost",
+                        output::NAMES[i]
+                    );
+                    self.end.lost();
+                }
+            }
         }
     }
 
-    fn ended(&mut self, i: usize, out: &mut Outbox<'_>) {
-        self.end.ended(i);
+    fn ended(&mut self, i: usize, cut: bool, out: &mut Outbox<'_>) {
+        if cut {
+            fluxor_host_lane::error!(
+                "[cli] `{}` ended short of its whole",
+                output::NAMES.get(i).copied().unwrap_or("?")
+            );
+        }
+        let lost = self.file(i).is_some_and(|f| !f.finish(cut));
+        self.end.ended(i, cut || lost);
         self.act(out);
     }
 
@@ -560,13 +652,25 @@ fn main() {
             served
         }
         Role::Out => {
-            let mut h = Out::start(&args);
+            let mut h = match Out::start(&args) {
+                Ok(h) => h,
+                Err(why) => {
+                    let _ = provider::unable(&why);
+                    std::process::exit(1);
+                }
+            };
             // Stopped: what the runtime committed reaches the descriptors
-            // before the provider exits, within the stop's grace.
+            // before the provider exits, within the stop's grace; output
+            // that does not is lost, and said so.
             let served = lane.serve(&mut h).and_then(|()| lane.drain_ports(&mut h));
-            h.settle_within(Duration::from_millis(
+            if !h.settle_within(Duration::from_millis(
                 fluxor_contracts::host_lane::STOP_GRACE_MS * 4 / 5,
-            ));
+            )) {
+                fluxor_host_lane::error!(
+                    "[cli] output did not reach its descriptor before the stop"
+                );
+                std::process::exit(EXIT_CUT);
+            }
             served
         }
     };

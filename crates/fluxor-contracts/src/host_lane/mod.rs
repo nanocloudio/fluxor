@@ -85,7 +85,7 @@
 //! | `LANE_RING` | `[key:u8][dir:u8]` | either | a doorbell on a dynamic lane's ring |
 //! | `GATE` | `[on:u8][index:u8][owner slot:u16][owner generation:u32][flags:u8][grants]` | runtime | what the owner whose commands arrive on a port's records (`on` = [`gate::PORT`], `index` its entry) or on a dynamic lane (`on` = [`gate::LANE`], `index` its key) may claim now |
 //! | `OWNER_RELEASED` | `[slot:u16][generation:u32]` | runtime, then provider | that owner is freed: let go of everything held for it; the provider answers with the same message once it has |
-//! | `END` | `[entry:u8][dir:u8]` | either, to or from a provider that takes ends ([`wants::ENDS`]) | no more records on that ring: sent after its last record, so the ring's reader has the end once it has seen `END` and then found the ring empty |
+//! | `END` | `[entry:u8][dir:u8][how:u8]` | either, to or from a provider that takes ends ([`wants::ENDS`]) | no more records on that ring: sent after its last record, so the ring's reader has the end once it has seen `END` and then found the ring empty; `how` ([`end`]) says whether the stream is whole or was cut short (its producer set `SET_ERR`, or failed) |
 //! | `SETTLE` | — | provider that takes ends | end each of its inputs as soon as the runtime's side of it is empty, without waiting for its producers |
 //! | `EXIT` | `[status:i32]` | provider that takes ends | the run is over with `status`; the runtime accepts it from the run's terminal alone |
 //! | `METRICS` | — | runtime, to a provider that reports metrics ([`wants::METRICS`]) | report your readings now; sent only while something collects telemetry, at most one unanswered |
@@ -155,6 +155,17 @@ pub mod handles {
     pub const MAX: usize = 64;
     /// A `LANE` `ADD`: the DOWN ring, then the UP ring.
     pub const LANE_ADD: usize = 2;
+}
+
+/// How a stream ended, as `END`'s `how` byte.
+pub mod end {
+    /// Every record its producer wrote.
+    pub const WHOLE: u8 = 0;
+    /// Short of its whole: what arrived is not the stream, and a reader
+    /// that keeps it keeps a fault.
+    pub const CUT: u8 = 1;
+    /// Bytes of an `END` message.
+    pub const LEN: usize = 4;
 }
 
 /// What a provider takes beyond calls and port records, as `HELLO`'s

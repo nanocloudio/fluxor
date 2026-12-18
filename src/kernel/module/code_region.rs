@@ -499,17 +499,29 @@ pub fn stage_write(offset: usize, data: &[u8]) -> i32 {
     0
 }
 
-/// `OTA_STAGE_CTRL` command byte.
-pub const CTRL_COMMIT: u8 = 0;
-pub const CTRL_ABORT: u8 = 1;
-pub const CTRL_EPOCH: u8 = 2;
-
-/// `OTA_STAGE_CTRL`: commit or abort the streamed image, or query the live
-/// epoch (returned as a non-negative i32, saturated).
-pub fn stage_ctrl(cmd: u8) -> i32 {
+/// `OTA_STAGE_CTRL`: commit or abort the streamed image, query the live
+/// epoch (returned as a non-negative i32, saturated), or stage a region of
+/// the running image by digest ([`stage_copy`]). `arg` is the whole
+/// argument, command byte first.
+pub fn stage_ctrl(arg: &[u8]) -> i32 {
+    use crate::abi::internal::reconfigure::{
+        OTA_CTRL_ABORT, OTA_CTRL_COMMIT, OTA_CTRL_COPY, OTA_CTRL_COPY_LEN, OTA_CTRL_EPOCH,
+    };
+    let Some(&cmd) = arg.first() else {
+        return answer::INVALID;
+    };
     match cmd {
-        CTRL_COMMIT => commit(),
-        CTRL_ABORT => {
+        OTA_CTRL_COMMIT => commit(),
+        OTA_CTRL_COPY => {
+            let Some(a) = arg.get(..OTA_CTRL_COPY_LEN) else {
+                return answer::INVALID;
+            };
+            let word = |at: usize| u32::from_le_bytes([a[at], a[at + 1], a[at + 2], a[at + 3]]);
+            let mut digest = [0u8; 32];
+            digest.copy_from_slice(&a[9..41]);
+            stage_copy(word(1) as usize, word(5) as usize, &digest)
+        }
+        OTA_CTRL_ABORT => {
             // SAFETY: scheduler-thread statics.
             let (stream, header) = unsafe {
                 (
@@ -521,13 +533,70 @@ pub fn stage_ctrl(cmd: u8) -> i32 {
             header.fill(0);
             0
         }
-        CTRL_EPOCH => {
+        OTA_CTRL_EPOCH => {
             // SAFETY: scheduler-thread static.
             let e = unsafe { LIVE_EPOCH };
             e.min(i32::MAX as u64) as i32
         }
         _ => answer::INVALID,
     }
+}
+
+/// Stage at `dst` the region of the running image that is exactly `size`
+/// bytes and hashes to `digest`: one of the running module table's modules,
+/// one of its programs, or its program section whole. These are the layers
+/// an image is published as, so a layer the node already runs is never
+/// fetched. Only regions of that size are hashed. The bytes go through
+/// [`stage_write`], under its rules. `NOT_FOUND` when the running image
+/// holds no such region.
+///
+/// The running image is the one the static loader reads: the image the node
+/// booted, or the last one committed. Its bytes stay mapped while a stream is
+/// staged, since only a commit's rebuild releases them.
+pub fn stage_copy(dst: usize, size: usize, digest: &[u8; 32]) -> i32 {
+    if size == 0 {
+        return answer::INVALID;
+    }
+    // SAFETY: scheduler-thread context, as every OTA stage call; the loader
+    // is re-pointed only by a commit or a boot, neither of which runs here.
+    let loader = unsafe { crate::kernel::exec::scheduler::static_loader() };
+    let mut found: Option<&'static [u8]> = None;
+    loader.for_each_entry(|_, bytes| {
+        if found.is_none() && bytes.len() == size && hashes_to(bytes, digest) {
+            // SAFETY: the module table's bytes stay mapped for as long as the
+            // loader reads them (see above), past this call.
+            found = Some(unsafe { core::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) });
+        }
+    });
+    if found.is_none() {
+        loader.for_each_program(|bytes| {
+            if found.is_none() && bytes.len() == size && hashes_to(bytes, digest) {
+                // SAFETY: as for a module, above.
+                found = Some(unsafe { core::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) });
+            }
+        });
+    }
+    if found.is_none() {
+        if let Some((base, len)) = loader.program_section() {
+            // SAFETY: `program_section` bounds the section inside the mapped
+            // image it answers for.
+            let section = unsafe { core::slice::from_raw_parts(base, len) };
+            if len == size && hashes_to(section, digest) {
+                found = Some(section);
+            }
+        }
+    }
+    match found {
+        Some(bytes) => stage_write(dst, bytes),
+        None => answer::NOT_FOUND,
+    }
+}
+
+/// Whether `bytes` hash to `digest` under SHA-256.
+fn hashes_to(bytes: &[u8], digest: &[u8; 32]) -> bool {
+    let mut h = crate::kernel::security::crypto::sha256::Sha256::new();
+    h.update(bytes);
+    h.finalize()[..] == digest[..]
 }
 
 fn commit() -> i32 {

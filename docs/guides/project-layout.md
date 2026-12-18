@@ -26,18 +26,21 @@ Source: `tools/src/packaging.rs`, `tools/src/store_resolve.rs`
 2. fmods and runtimes;
 3. stacks: `packaging/stack/*.yaml`, each named for the stack it holds;
 4. workload packages: `packaging/service/*/workload.toml` and
-   `packaging/applet/*/workload.toml`, each directory named for its package.
+   `packaging/applet/*/workload.toml`, each directory named for its package;
+5. published outputs: `packaging/data/*.yaml`, each one build step whose
+   bytes publish as `<project>/data/<name>:<version>`
+   ([stacks.md](../architecture/stacks.md#published-outputs)).
 
-One discovery finds 3 and 4, and `fluxor ci` checks exactly what it finds,
-the way the publish reads it: stacks render, and workload packages' graphs, includes
+One discovery finds 3 to 5, and `fluxor ci` checks exactly what it finds,
+the way the publish reads it: stacks render, workload packages' graphs, includes
 expanded and rendered with their params' defaults and examples, pass
-`fluxor build --check`. A directory with its own `fluxor.toml` or `.fluxor`
+`fluxor build --check`, and each output's step runs. A directory with its own `fluxor.toml` or `.fluxor`
 is another project and ships its own. A stack document anywhere else is not
 published, though any graph can include it by path. Example and test
 graphs anywhere else are checked by the `examples` phase and the project's
 tests, and never published.
 
-`fluxor publish --only source|fmod|runtime|stack|package` narrows the sweep;
+`fluxor publish --only source|fmod|runtime|stack|package|data` narrows the sweep;
 `fluxor publish --dry-run` lists everything it would publish and writes
 nothing.
 
@@ -67,8 +70,10 @@ name it stops referencing has no pin after the next update. Stack and
 workload package names are unique across the ecosystem; a name two dependencies
 publish, or none does, is refused with the reason. A name the
 project ships itself resolves to its own `packaging/` and is never pinned.
-`fluxor sync` verifies and materialises the pins. Module pins come from each
-dependency's index.
+A published output named as `from: "@<project>/<name>:<version>"`, wherever
+it stands in a file the project versions, is pinned from that project's tag
+`<project>/data/<name>:<version>`. `fluxor sync` verifies and materialises
+the pins. Module pins come from each dependency's index.
 
 A `[uses.stacks]` binding is pinned whether or not a graph uses it, and its
 stack resolves from whichever project in the store publishes it, not only

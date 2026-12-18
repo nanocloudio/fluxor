@@ -18,8 +18,9 @@ use crate::error::{Error, Result};
 // Bin-root helper (cli/commands_c.rs, flat `include!` scope).
 use crate::resolve_project_root;
 use fluxor_tools::oci_store::{
-    self, git_source_rev, sha256_hex_prefixed, ArtifactMeta, OciStore, PackageArtifact,
-    StackArtifact, ANN_KIND, ANN_REF_NAME, ANN_TARGET, PROVENANCE_LOCAL, PROVENANCE_PUBLISHED,
+    self, git_source_rev, sha256_hex_prefixed, ArtifactMeta, DataArtifact, OciStore,
+    PackageArtifact, StackArtifact, ANN_KIND, ANN_REF_NAME, ANN_TARGET, PROVENANCE_LOCAL,
+    PROVENANCE_PUBLISHED,
 };
 use fluxor_tools::store_remote;
 
@@ -430,6 +431,53 @@ pub fn stage_stack(
         prepared,
         reference,
         modules: modules.len(),
+    })
+}
+
+/// Stage a published output: run the step `packaging/data/<name>.yaml`
+/// holds and stage the output it names, under the project's version.
+pub fn stage_data(path: &Path, store: &OciStore, verbose: bool) -> Result<Staged> {
+    let project_root = crate::project::root_for_config(path);
+    let doc = crate::data::read_document(path).map_err(Error::Config)?;
+    let built = crate::graph_assets::build_output(&doc, path, verbose)?;
+    let (identity, epoch_hex, source_rev, provenance) = shippable_meta(&project_root, false)?;
+    let reference = crate::data::Reference {
+        project: identity.name.clone(),
+        name: doc.name.clone(),
+        version: identity.version.clone(),
+    }
+    .tag();
+    let origin = serde_json::to_vec(&built.provenance)
+        .map_err(|e| Error::Config(format!("{}: provenance: {e}", path.display())))?;
+    let key_hex = built.provenance.key.clone();
+    let meta = ArtifactMeta {
+        project: &identity.name,
+        provenance,
+        source_rev: source_rev.as_deref(),
+        abi_surface_hex: &epoch_hex,
+        input_digest_hex: Some(&key_hex),
+        ci_digest_hex: None,
+    };
+    let prepared = store
+        .prepare_data(
+            &DataArtifact {
+                name: &doc.name,
+                bytes: &built.bytes,
+                media_type: built
+                    .media_type
+                    .as_deref()
+                    .unwrap_or(crate::oci_store::MT_FLUXOR_DATA),
+                requires: &built.requires,
+                provenance: &origin,
+                ref_name: &reference,
+            },
+            &meta,
+        )
+        .map_err(lift_error)?;
+    Ok(Staged {
+        prepared,
+        reference,
+        modules: 0,
     })
 }
 

@@ -159,6 +159,9 @@ fn params(acc: &mut u32, b: &[u8], out: &mut [u8]) {
         fold(acc, u64::from(tag) + v.len() as u64);
     }
     fold(acc, Entries::offset(&walk) as u64);
+    for item in params_tlv::list_items(b) {
+        fold(acc, item.len() as u64);
+    }
     fold(
         acc,
         params_tlv::merge_room(n, usize::from(byte(b, 1))) as u64,

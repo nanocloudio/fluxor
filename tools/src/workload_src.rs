@@ -78,7 +78,7 @@ struct GraphFacts {
 }
 
 /// The facts of a package graph. The graph is the expanded one
-/// ([`package_graph`]): facts read from a graph that still includes stacks
+/// ([`resolve_graph`]): facts read from a graph that still includes stacks
 /// would miss their modules, so one is refused.
 fn graph_facts(template: &str) -> Result<GraphFacts> {
     let doc = params::parse_graph(template).map_err(Error::Config)?.doc;
@@ -366,24 +366,29 @@ fn includes_stacks(doc: &serde_yaml::Value) -> bool {
             .is_some_and(|w| w.iter().any(|x| x.get(INCLUDE_KEY).is_some()))
 }
 
-/// The graph a package carries for the graph file at `graph_path`, whose text
-/// is `written`, and the graph's params: the text as written when it
-/// includes no stack and gives no param its bytes by a build step, else the
-/// graph with every include expanded against the graph's own location and
-/// `project_root`'s pins, and the bytes of every such step written out
-/// (`{hex: …}`), its `params:` kept. The steps run here, whatever the
-/// emission is for, so the package needs nothing of theirs: no source, no
-/// stack, no module.
+/// The resolve pass: the graph file at `graph_path`, whose text is
+/// `written`, built for `target`, as one that needs nothing of its build
+/// steps, its includes or its pins, and the graph's params. The text as
+/// written when it includes no stack and gives no param its bytes by a
+/// build step or a published output, else the graph with every include
+/// expanded against the graph's own location and `project_root`'s pins, and
+/// the bytes of every such step or output written out (`{hex: …}`, with the
+/// `requires:` its step said), its `params:` kept. The steps run here, so
+/// what carries the graph needs nothing of theirs: no source, no stack, no
+/// module, no store. A module's variant is chosen where the graph composes,
+/// from the `requires:` it carries, so it builds to the image its source
+/// does.
 ///
-/// The expansion reads the graph as the build does, so a package's graph is
-/// what building the source graph would have built, and its
-/// `${param:<name>}` placeholders — the graph's own, and those it forwards
-/// into its includes — stay for a run to render.
-fn package_graph(
+/// A workload package carries this graph, and `fluxor build <graph>
+/// --emit=graph` writes it. The expansion reads the graph as the build
+/// does, so the resolved graph is what building the source graph would have
+/// built, and its `${param:<name>}` placeholders — the graph's own, and
+/// those it forwards into its includes — stay for a run to render.
+pub(crate) fn resolve_graph(
     graph_path: &Path,
     written: String,
     project_root: &Path,
-    host: &crate::target::TargetDescriptor,
+    target: &crate::target::TargetDescriptor,
     module_root: Option<&Path>,
     verbose: bool,
 ) -> Result<(String, BTreeMap<String, ParamSpec>)> {
@@ -392,7 +397,8 @@ fn package_graph(
         fluxor_tools::stack::read_expanded(graph_path, project_root, None).map_err(at)?;
     crate::build_step::settle_for_package(&mut doc, fluxor_tools::stack::graph_dir(graph_path))
         .map_err(at)?;
-    let builds = !crate::build_step::sites(&doc).is_empty();
+    let builds =
+        !crate::build_step::sites(&doc).is_empty() || !crate::data::blob_values(&doc).is_empty();
     let raw: serde_yaml::Value =
         serde_yaml::from_str(&written).map_err(|e| at(format!("parse graph: {e}")))?;
     if !includes_stacks(&raw) && !builds {
@@ -402,7 +408,7 @@ fn package_graph(
         let r = crate::module_resolver::ModuleResolver::for_graph(
             &doc,
             graph_path,
-            Some(host),
+            Some(target),
             module_root,
         )?;
         crate::graph_assets::build_params(
@@ -520,7 +526,7 @@ pub fn emit_package(
         let graph_path = manifest_dir.join(&imp.graph);
         let written = std::fs::read_to_string(&graph_path)
             .map_err(|e| Error::Config(format!("read graph {}: {e}", graph_path.display())))?;
-        let (template, declared) = package_graph(
+        let (template, declared) = resolve_graph(
             &graph_path,
             written,
             &project_root,
@@ -2611,7 +2617,7 @@ buffer_bytes = 32768
                     as: s\n    modules: []\n",
         );
         std::fs::write(&graph, text).unwrap();
-        let (carried, _) = package_graph(
+        let (carried, _) = resolve_graph(
             &graph,
             text.to_string(),
             dir.path(),

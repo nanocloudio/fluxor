@@ -31,7 +31,7 @@ const LOCKFILE_NAME: &str = "fluxor.lock";
 /// One pinned artifact — the uniform lockfile entry for every kind.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Artifact {
-    /// `module` | `source` | `runtime` | `package` | `stack`.
+    /// `module` | `source` | `runtime` | `package` | `stack` | `data`.
     pub kind: String,
     /// Artifact name (module name, source-tree name, runtime binary
     /// name, package name, stack name).
@@ -385,7 +385,7 @@ pub fn artifact_from_descriptor(d: &Descriptor) -> Result<Option<Artifact>> {
                 content: None,
             }
         }
-        "package" | "stack" => Artifact {
+        "package" | "stack" | "data" => Artifact {
             kind: kind.clone(),
             name: last_segment,
             project,
@@ -513,6 +513,9 @@ pub struct References {
     /// `fluxor.toml::[uses] packages`, other than the project's own
     /// `packaging/` packages.
     pub packages: BTreeSet<String>,
+    /// Every published output a file the project versions names by
+    /// `from: "@<project>/<name>:<version>"`.
+    pub data: BTreeSet<crate::data::Reference>,
 }
 
 /// What this project references by name: every stack a graph it versions
@@ -526,6 +529,10 @@ pub struct References {
 pub fn references(project_root: &Path) -> Result<References> {
     let mut refs = References::default();
     let bindings = crate::project::bound_stacks(project_root).map_err(Error::Config)?;
+    let me = crate::project::project_identity(project_root)
+        .ok()
+        .flatten()
+        .map(|i| i.name);
     for rel in crate::project::tracked_files(project_root, &["*.yaml", "*.yml"]) {
         let path = project_root.join(&rel);
         if !crate::project::is_own_file(project_root, &path) {
@@ -600,6 +607,21 @@ pub fn references(project_root: &Path) -> Result<References> {
         let Ok(doc) = serde_json::to_value(&doc) else {
             continue;
         };
+        let mut named = Vec::new();
+        crate::data::references_in(&doc, &mut named);
+        for r in named {
+            let r = r.map_err(|why| Error::Config(format!("{}: {why}", path.display())))?;
+            if me.as_deref() == Some(r.project.as_str()) {
+                return Err(Error::Config(format!(
+                    "{}: `from: \"{r}\"` names an output this project publishes — it builds \
+                     from the step in {}/{}.yaml, never from its own publish",
+                    path.display(),
+                    crate::data::DIR,
+                    r.name
+                )));
+            }
+            refs.data.insert(r);
+        }
         for site in crate::build_step::sites(&doc) {
             let build = site.step(&doc).get(crate::build_step::BUILD_KEY);
             let bound = build
@@ -734,6 +756,23 @@ fn pin_references(
     out: &mut Vec<Artifact>,
 ) -> Result<BTreeMap<String, Vec<String>>> {
     let mut via: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for r in &refs.data {
+        let tag = r.tag();
+        let d = store.resolve(&tag).map_err(|_| {
+            Error::Config(format!(
+                "output `{r}` is named, but the store holds no `{tag}` — publish it from \
+                 project '{}' (`fluxor publish`)",
+                r.project
+            ))
+        })?;
+        let mut a = artifact_from_descriptor(&d)?
+            .filter(|a| a.kind == crate::data::KIND)
+            .ok_or_else(|| Error::Config(format!("`{tag}` is no published output")))?;
+        if let Ok(m) = store.read_manifest(&d) {
+            a.content = Some(content_digest(&m));
+        }
+        out.push(a);
+    }
     if refs.stacks.is_empty() && refs.packages.is_empty() && refs.bound.is_empty() {
         return Ok(via);
     }
@@ -1375,6 +1414,42 @@ mod tests {
         store.commit_plan(&txn, plan, prepared, None).unwrap();
     }
 
+    /// Publish `bytes` as output `name` of project `owner` at 0.1.0,
+    /// requiring `requires`.
+    fn publish_output(store: &OciStore, owner: &str, name: &str, bytes: &[u8], requires: &[&str]) {
+        let reference = format!("{owner}/data/{name}:0.1.0");
+        let requires: Vec<String> = requires.iter().map(|r| r.to_string()).collect();
+        let provenance = crate::data::test_provenance(bytes);
+        let meta = crate::oci_store::ArtifactMeta {
+            project: owner,
+            provenance: crate::oci_store::PROVENANCE_LOCAL,
+            source_rev: None,
+            abi_surface_hex: "00",
+            input_digest_hex: Some(&provenance.key),
+            ci_digest_hex: None,
+        };
+        let provenance = serde_json::to_vec(&provenance).unwrap();
+        let txn = store.begin_publish().unwrap();
+        let prepared = vec![store
+            .prepare_data(
+                &crate::oci_store::DataArtifact {
+                    name,
+                    bytes,
+                    media_type: crate::oci_store::MT_FLUXOR_DATA,
+                    requires: &requires,
+                    provenance: &provenance,
+                    ref_name: &reference,
+                },
+                &meta,
+            )
+            .unwrap()];
+        let index = store.read_index().unwrap();
+        let plan = store
+            .plan_publish(&index, owner, "0.1.0", &prepared, None, &[])
+            .unwrap();
+        store.commit_plan(&txn, plan, prepared, None).unwrap();
+    }
+
     fn git(root: &Path, args: &[&str]) {
         let out = std::process::Command::new("git")
             .args(args)
@@ -1531,6 +1606,68 @@ mod tests {
             "{e}"
         );
         assert!(read_store_lock(&root).unwrap().is_none(), "nothing written");
+    }
+
+    /// A published output a graph names by `from:` is pinned from its tag,
+    /// with no dependency on its publisher, and reads back as its bytes and
+    /// requirements; one the store does not hold refuses the update, and a
+    /// project never names its own.
+    #[test]
+    fn a_named_output_is_pinned_from_its_tag_and_reads_back() {
+        let _env = crate::oci_store::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        let no_workspace = dir.path().join("no-workspace.toml");
+        let _scope = crate::oci_store::EnvScope::set(&[
+            ("FLUXOR_STORE", &store_dir),
+            ("FLUXOR_WORKSPACE", &no_workspace),
+        ]);
+        let store = OciStore::open(&store_dir).unwrap();
+        publish_output(
+            &store,
+            "fonts",
+            "latin",
+            b"glyphs",
+            &["font.atlas", "font.kern"],
+        );
+        let root = dir.path().join("consumer");
+        std::fs::create_dir_all(&root).unwrap();
+        consumer(&root, &[], None);
+        let graph = |from: &str| {
+            std::fs::write(
+                root.join("examples/g.yaml"),
+                crate::test_host::sub(&format!(
+                    "target: $HOST\nmodules:\n  - name: m\n    type: cli_out\n    \
+                     image: {{ from: \"{from}\" }}\n"
+                )),
+            )
+            .unwrap();
+            git(&root, &["add", "-A"]);
+        };
+
+        graph("@fonts/latin:0.1.0");
+        cmd_update(&root, None).unwrap();
+        let lock = read_store_lock(&root).unwrap().unwrap();
+        let pins: Vec<(&str, &str, &str)> = lock
+            .artifacts
+            .iter()
+            .map(|a| (a.kind.as_str(), a.project.as_str(), a.reference.as_str()))
+            .collect();
+        assert_eq!(pins, [("data", "fonts", "fonts/data/latin:0.1.0")]);
+        let r = crate::data::reference("@fonts/latin:0.1.0")
+            .unwrap()
+            .unwrap();
+        let pinned = crate::data::pinned(&root, &r).unwrap();
+        assert_eq!(std::fs::read(&pinned.file).unwrap(), b"glyphs");
+        assert_eq!(pinned.requires, ["font.atlas", "font.kern"]);
+
+        graph("@fonts/latin:0.2.0");
+        let e = cmd_update(&root, None).unwrap_err().to_string();
+        assert!(e.contains("holds no `fonts/data/latin:0.2.0`"), "{e}");
+
+        graph("@consumer/own:0.0.1");
+        let e = cmd_update(&root, None).unwrap_err().to_string();
+        assert!(e.contains("names an output this project publishes"), "{e}");
     }
 
     /// Append `text` to the consumer's `fluxor.toml` and restage.
