@@ -7,8 +7,9 @@
 // close, error and the stream's peer, consumed unchanged by HTTP, MQTT and
 // TLS. Nothing a particular pair of stages shares rides here: the
 // retransmission hand-off between a transport and a record layer that keeps
-// its own copy is `stream_retx`, the trace context is `stream_trace`, and
-// the continuity cursors are `stream_cursor`. A connection carries those
+// its own copy is `stream_retx`, the trace context is `stream_trace`, the
+// continuity cursors are `stream_cursor`, and the send limit that keeps one
+// slow peer from holding its lane is `stream_credit`. A connection carries those
 // only when it asked for them and the transport granted them
 // ([`flag`]), on the same channel and in order with its stream.
 //
@@ -129,8 +130,13 @@ pub mod flag {
     /// consumer acknowledges it (`CMD_CURSOR_DELIVERED`); a takeover hands
     /// the resuming consumer `MSG_CURSOR_RESUMED`.
     pub const CURSORS: u8 = 0x02;
+    /// `stream_credit`: the transport reports how far the consumer may send
+    /// on the connection without holding its lane (`MSG_SEND_CREDIT`). A
+    /// transport grants it on a connection whose send bytes it keeps
+    /// itself, and never with `RETX`.
+    pub const CREDIT: u8 = 0x08;
     /// Every bit a consumer may ask for.
-    pub const REQUESTABLE: u8 = TRACE | CURSORS;
+    pub const REQUESTABLE: u8 = TRACE | CURSORS | CREDIT;
     /// `stream_retx`, granted and never asked for: the transport keeps no
     /// copy of what this connection sends. It reports the peer's
     /// acknowledgements (`MSG_RETX_ACK`) and asks for bytes again

@@ -119,10 +119,17 @@ const NET_WASM: NetCeilings = NetCeilings {
     local_addresses: 8,
     packet_hold: 8,
 };
-/// The embedded (RP-class) profile.
+/// The embedded (RP-class) profile, as rp2350 builds it.
 const NET_EMBEDDED: NetCeilings = NetCeilings {
     tcp_connections: 8,
     datagram_endpoints: 8,
+    local_addresses: 8,
+    packet_hold: 4,
+};
+/// The embedded profile as rp2040 builds it (`fluxor_abi = "thumbv6m"`).
+const NET_EMBEDDED_TINY: NetCeilings = NetCeilings {
+    tcp_connections: 4,
+    datagram_endpoints: 3,
     local_addresses: 8,
     packet_hold: 4,
 };
@@ -269,7 +276,7 @@ impl TargetFacts {
                 trust_system: false,
                 seal_provenance: None,
                 vault_custody_ceiling: vault_custody::SOFTWARE,
-                net: NET_EMBEDDED,
+                net: NET_EMBEDDED_TINY,
                 step_budget_us: STEP_BUDGET_DEFAULT_TICK_US,
                 nic_tx_drain: false,
                 counters: NO_COUNTERS,

@@ -63,13 +63,15 @@ send, receive, close, error. The contract is stream-only: only
 report (`MSG_PEER` 0x07) names the stream's remote end once, before its
 first data.
 
-Three sidebands ride the stream's own channel as surfaces of their own,
+Four sidebands ride the stream's own channel as surfaces of their own,
 each owning a dense range of the `net_tlv` values: `stream_retx`
 (0xD0–0xD2, the retransmission hand-off to a consumer that keeps its own
-copy of what it sends), `stream_trace` (0xD3, the trace context) and
-`stream_cursor` (0xD4–0xD6, the continuity cursors). A connection carries
+copy of what it sends), `stream_trace` (0xD3, the trace context),
+`stream_cursor` (0xD4–0xD6, the continuity cursors) and `stream_credit`
+(0xD7, how far a consumer may send on a connection without holding its
+lane). A connection carries
 one only when its consumer asked (`flags` on `CMD_BIND` /
-`CMD_CONNECT_TO`: `TRACE`, `CURSORS`) and its provider granted it
+`CMD_CONNECT_TO`: `TRACE`, `CURSORS`, `CREDIT`) and its provider granted it
 (`flags_granted`; `RETX` is granted, never asked, where every consumer of
 the channel declares `retains_send`). Every consumer of a fanned channel
 skips unknown types and connections it does not hold. Record sizes are

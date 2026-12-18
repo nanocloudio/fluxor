@@ -28,13 +28,16 @@
 use super::{abi, heap_alloc, tcp, SyscallTable};
 
 /// Blocks a pool may hold: the table of them is compiled in, the blocks
-/// are not. Two on an MCU-class target, where a block is held only while a
-/// burst is unacknowledged, so two connections sending at once — or one
-/// sending while another waits a round trip — fit it.
+/// are not. Four on an MCU-class target, so a graph may size its pool
+/// (`tcp_send_pool`) for every stream RP2040's table holds: a block is
+/// held while a burst is unacknowledged, and a peer whose window stays
+/// shut holds one until `tcp_retries` gives it up, so a pool with fewer
+/// blocks than the streams sending at once can be pinned whole by stalled
+/// peers. The default pool takes two of them (`POOL_DEFAULT`).
 #[cfg(target_arch = "aarch64")]
 pub const POOL_BLOCKS: usize = 128;
 #[cfg(not(target_arch = "aarch64"))]
-pub const POOL_BLOCKS: usize = 2;
+pub const POOL_BLOCKS: usize = 4;
 
 /// A block's bytes when the graph declares none (`tcp_send_buf`): two MSS
 /// on an MCU-class target — a block must take the largest command the
@@ -46,8 +49,15 @@ pub const BLOCK_DEFAULT: u32 = 64 * 1024;
 pub const BLOCK_DEFAULT: u32 = 2 * tcp::MSS as u32;
 
 /// The pool when the graph declares none (`tcp_send_pool`): every block
-/// the table holds, of the default size.
+/// the table holds where the region is elastic, and two on an MCU-class
+/// target, where the pool is heap taken at construction whether or not a
+/// stream ever uses it — two connections sending at once, or one sending
+/// while another waits a round trip.
+#[cfg(target_arch = "aarch64")]
 pub const POOL_DEFAULT: u32 = POOL_BLOCKS as u32 * BLOCK_DEFAULT;
+#[cfg(not(target_arch = "aarch64"))]
+pub const POOL_DEFAULT: u32 = 2 * BLOCK_DEFAULT;
+const _: () = assert!(POOL_DEFAULT / BLOCK_DEFAULT <= POOL_BLOCKS as u32);
 
 /// The heap a block costs beyond its bytes on an MCU-class target, where
 /// blocks come from the heap: its allocation header.

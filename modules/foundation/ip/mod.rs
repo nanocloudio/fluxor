@@ -785,6 +785,11 @@ const NET_OUT_FRAME_MAX: usize = NET_FRAME_HDR
         abi::contracts::net::stream_trace::CTX_LEN
     };
 
+const _: () = assert!(
+    NET_FRAME_HDR + abi::contracts::net::stream_credit::CREDIT_LEN <= NET_OUT_FRAME_MAX
+        && NET_FRAME_HDR + abi::contracts::net::stream_retx::ACK_LEN <= NET_OUT_FRAME_MAX
+);
+
 /// One queued control frame.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -794,8 +799,10 @@ struct EvSlot {
 }
 
 /// Each lane's event queue, its reserved floor, when the graph declares none
-/// (`lane_events`). An accept is announced only with two slots free (its
-/// `MSG_ACCEPTED` and peer report), and a command's answer takes two at most.
+/// (`lane_events`). A stream is announced only with a slot free for each
+/// frame of its announcement (`MSG_ACCEPTED` or `MSG_CONNECTED`, its peer
+/// report, and its trace context and first send limit where granted), and
+/// a command's answer takes two at most.
 const LANE_EVENTS_DEFAULT: u8 = 8;
 /// Fast-path halves one lane holds at once when the graph declares none
 /// (`lane_pairs`).
@@ -4147,8 +4154,9 @@ unsafe fn net_send_peer(s: &mut IpState, conn_id: u16) -> bool {
 /// for both, and is otherwise refused whole (`false`).
 unsafe fn net_announce(s: &mut IpState, conn_id: u16, accepted: bool, local_port: u16) -> bool {
     let lane = out_lane_conn(s, conn_id as usize);
-    let traced = conn_flags(s, conn_id as usize) & net_flag::TRACE != 0;
-    let need = if traced { 3 } else { 2 };
+    let flags = conn_flags(s, conn_id as usize);
+    let need =
+        2 + (flags & net_flag::TRACE != 0) as usize + (flags & net_flag::CREDIT != 0) as usize;
     if lane_evt(s, lane) >= 0 && ev_room(s, lane) < need {
         ev_drain_lane(s, lane);
         if ev_room(s, lane) < need {
@@ -4164,7 +4172,10 @@ unsafe fn net_announce(s: &mut IpState, conn_id: u16, accepted: bool, local_port
         }
         ok
     };
-    first && net_send_peer(s, conn_id) && net_send_trace_ctx(s, conn_id)
+    first
+        && net_send_peer(s, conn_id)
+        && net_send_trace_ctx(s, conn_id)
+        && net_send_first_credit(s, conn_id)
 }
 
 /// `MSG_CONNECTED` and the stream's peer report (see [`net_announce`]).
@@ -4301,29 +4312,41 @@ unsafe fn net_send_ack(
     (sys.channel_write)(ch, frame.as_ptr(), frame.len()) == frame.len() as i32
 }
 
+/// Whether stream `c` is past its handshake and still has a peer whose
+/// acknowledgements mean something to its consumer.
+#[inline(always)]
+fn acks_reportable(c: &tcp::TcpConn) -> bool {
+    !c.is_datagram
+        && matches!(
+            c.state,
+            tcp::TcpState::Established
+                | tcp::TcpState::CloseWait
+                | tcp::TcpState::FinWait1
+                | tcp::TcpState::FinWait2
+                | tcp::TcpState::Closing
+                | tcp::TcpState::LastAck
+        )
+}
+
 /// The peer's acknowledgement on stream `idx` moved: release what it covers
-/// from this module's copy, or — for a connection granted `RETX`, whose
-/// consumer holds the only copy of the bytes in flight — tell the consumer
-/// (`MSG_RETX_ACK`) if that moved since it was last told.
+/// from this module's copy, and for a connection granted `CREDIT` tell its
+/// consumer how far it may now send (`report_credit`); or — for one granted
+/// `RETX`, whose consumer holds the only copy of the bytes in flight — tell
+/// the consumer (`MSG_RETX_ACK`) if that moved since it was last told.
 unsafe fn report_ack(s: &mut IpState, idx: usize, queue: bool) {
     if idx >= s.tcp_conns.len() || s.loopback_peer[idx] >= 0 {
         return;
     }
-    if (*s.tcp_conns.ptr(idx)).flags & net_flag::RETX == 0 {
+    let flags = (*s.tcp_conns.ptr(idx)).flags;
+    if flags & net_flag::RETX == 0 {
         sbuf_trim(s, idx);
+        if flags & net_flag::CREDIT != 0 {
+            report_credit(s, idx, queue);
+        }
         return;
     }
     let c = &*s.tcp_conns.ptr(idx);
-    let synced = matches!(
-        c.state,
-        tcp::TcpState::Established
-            | tcp::TcpState::CloseWait
-            | tcp::TcpState::FinWait1
-            | tcp::TcpState::FinWait2
-            | tcp::TcpState::Closing
-            | tcp::TcpState::LastAck
-    );
-    if c.is_datagram || !synced || c.ack_told == c.snd_una {
+    if !acks_reportable(c) || c.ack_told == c.snd_una {
         return;
     }
     let (una, isn) = (c.snd_una, c.iss.wrapping_add(1));
@@ -4335,6 +4358,86 @@ unsafe fn report_ack(s: &mut IpState, idx: usize, queue: bool) {
     if net_send_ack(s, idx as u16, una, isn, queue) {
         (*s.tcp_conns.ptr_mut(idx)).ack_told = una;
     }
+}
+
+/// The send limit of `CREDIT` stream `idx`: the stream offset its block's
+/// room reaches. This module keeps every byte the stream has sent and the
+/// peer has not acknowledged, and stages the rest behind them, all in the
+/// one block, so what it takes without holding the lane ends a block past
+/// `SND.UNA`.
+#[inline(always)]
+unsafe fn credit_limit(s: &IpState, idx: usize) -> u32 {
+    let c = &*s.tcp_conns.ptr(idx);
+    c.snd_una
+        .wrapping_sub(c.iss.wrapping_add(1))
+        .wrapping_add(s.send_pool.grant())
+}
+
+/// Tell the consumer of `CREDIT` stream `idx` how far it may send
+/// (`MSG_SEND_CREDIT`), when the acknowledgement has moved far enough since
+/// it was last told (`ack_told`) to matter: a quarter of the block, or
+/// everything sent and staged. Unless `queue`, the report goes only
+/// straight onto an idle channel, like `net_send_ack`'s; one that does not
+/// go out leaves `ack_told` behind, and the timer sweep tries it again.
+unsafe fn report_credit(s: &mut IpState, idx: usize, queue: bool) {
+    let c = &*s.tcp_conns.ptr(idx);
+    // A dial whose `MSG_CONNECTED` waits for room (`NOTIFY_CONNECTED`) has
+    // not been announced: its first limit goes with the announcement.
+    if !acks_reportable(c) || c.pending_close_notify == NOTIFY_CONNECTED {
+        return;
+    }
+    let (una, told) = (c.snd_una, c.ack_told);
+    let moved = una.wrapping_sub(told);
+    if moved == 0 {
+        return;
+    }
+    let drained = una == c.snd_nxt && tcp::staged(c) == 0;
+    if !queue && !drained && moved < s.send_pool.grant() / 4 {
+        return;
+    }
+    if net_send_credit(s, idx as u16, credit_limit(s, idx), queue) {
+        (*s.tcp_conns.ptr_mut(idx)).ack_told = una;
+    }
+}
+
+/// A `MSG_SEND_CREDIT` `[conn_id][limit]` for stream `conn_id`: queued when
+/// `queue`, else written only straight onto an idle channel (see
+/// `net_send_ack`).
+unsafe fn net_send_credit(s: &mut IpState, conn_id: u16, limit: u32, queue: bool) -> bool {
+    use abi::contracts::net::stream_credit::{credit, MSG_SEND_CREDIT};
+    let p = credit(conn_id, limit);
+    let mut frame = [0u8; NET_OUT_FRAME_MAX];
+    let len = ctl_frame(&mut frame, MSG_SEND_CREDIT, &p);
+    let frame = &frame[..len];
+    if queue {
+        return net_send_or_queue(s, frame);
+    }
+    let lane = out_lane_conn(s, conn_id as usize);
+    let ch = lane_evt(s, lane);
+    if ch < 0 {
+        return true;
+    }
+    if ev_queued(s, lane) != 0 {
+        return false;
+    }
+    let sys = &*s.syscalls;
+    (sys.channel_write)(ch, frame.as_ptr(), frame.len()) == frame.len() as i32
+}
+
+/// The first send limit of a stream granted `CREDIT`, queued with its
+/// announcement: until it arrives its consumer may send nothing. `true`
+/// when the stream was not granted it.
+unsafe fn net_send_first_credit(s: &mut IpState, conn_id: u16) -> bool {
+    let idx = conn_id as usize;
+    if conn_flags(s, idx) & net_flag::CREDIT == 0 {
+        return true;
+    }
+    if !net_send_credit(s, conn_id, credit_limit(s, idx), true) {
+        return false;
+    }
+    let c = &mut *s.tcp_conns.ptr_mut(idx);
+    c.ack_told = c.snd_una;
+    true
 }
 
 // ─── datagram emitters ──────────────────────────────────────────
@@ -4632,12 +4735,15 @@ unsafe fn channel_facts(sys: &SyscallTable, ch: i32) -> Option<(u16, u8)> {
 
 /// The sidebands this module grants of those `requested` on the lane being
 /// served: `TRACE` when asked; `RETX` when every consumer of the lane's
-/// events retains what it sends. `CURSORS` is a record layer's to serve,
-/// never this transport's.
+/// events retains what it sends; `CREDIT` when asked on a lane this module
+/// retains for (a `RETX` consumer is told every acknowledgement already).
+/// `CURSORS` is a record layer's to serve, never this transport's. A
+/// loopback pair, which has no acknowledgements to report, drops `CREDIT`
+/// as it pairs (`connect_loopback`).
 unsafe fn grant_flags(s: &IpState, requested: u8) -> u8 {
-    let mut g = requested & net_flag::TRACE;
+    let mut g = requested & (net_flag::TRACE | net_flag::CREDIT);
     if lane_at(s, s.cur_lane).is_some_and(|l| l.retx != 0) {
-        g |= net_flag::RETX;
+        g = (g & !net_flag::CREDIT) | net_flag::RETX;
     }
     g
 }
@@ -10653,7 +10759,9 @@ unsafe fn connect_loopback(s: &mut IpState, dst_slot: u16, port: u16, requester_
         c.local_port = local_port;
         c.local_slot = src_slot;
         c.connect_tag = requester_tag;
-        c.flags = s.dial_flags;
+        // A pair has no wire and so no acknowledgements: no send limit to
+        // report, and its consumers send as they do without the grant.
+        c.flags = s.dial_flags & !net_flag::CREDIT;
         c.retransmit_timer = 0;
         c.lane = dialler_lane;
     }
@@ -10668,7 +10776,7 @@ unsafe fn connect_loopback(s: &mut IpState, dst_slot: u16, port: u16, requester_
         v.local_port = port;
         v.local_slot = dst_slot;
         v.owner_tag = listener_owner;
-        v.flags = listener_flags;
+        v.flags = listener_flags & !net_flag::CREDIT;
         v.connect_tag = REQUESTER_TAG_NONE;
         v.retransmit_timer = 0;
         v.lane = listener_lane;

@@ -564,8 +564,8 @@ params:
   target:
     type: string
     default: "${build:runtime}"
-    values: [linux, bcm2712, rp2350, rp2040]
-    example: linux
+    values: [bcm2712, rp2350, rp2040, wasm]
+    example: bcm2712
 ```
 
 A step that leaves such a param out takes the default rendered for the

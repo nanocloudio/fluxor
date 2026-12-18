@@ -2362,7 +2362,7 @@ wiring:
                 .replace(
                     "    example: v.img\n",
                     "    example: v.img\n  label:\n    type: string\n    \
-                     default: \"${build:runtime}\"\n    example: linux\n",
+                     default: \"${build:runtime}\"\n    example: bcm2712\n",
                 )
                 .replace("\"vol-${param:block_size}\"", "${param:label}"),
         )
@@ -2372,7 +2372,7 @@ wiring:
             .unwrap_err();
         assert!(e.contains("param 'label' defaults to the build"), "{e}");
         assert!(sb
-            .expand(one_volume(json!({"image": "d.img", "label": "linux"})))
+            .expand(one_volume(json!({"image": "d.img", "label": "bcm2712"})))
             .is_ok());
     }
 

@@ -556,7 +556,7 @@ selected at compile time via `cfg(target_arch)`:
 |---|---|---|
 | `profile_host` | `target_arch = "aarch64"` (process host, bcm2712, uefi) | `TARGET_CLASS = HOST`, http `MAX_CONCURRENT_CONNS = 256`, ip `MAX_TCP_CONNS = 65536`, tls `MAX_SESSIONS = 512` |
 | `profile_wasm` | `target_arch = "wasm32"` | `TARGET_CLASS = HOST`, http `MAX_CONCURRENT_CONNS = 256`, ip `MAX_TCP_CONNS = 256`, tls `MAX_SESSIONS = 64` |
-| `profile_embedded` | anything else (`thumbv*`) | `TARGET_CLASS = SMALL` (rp2350) / `TINY` (rp2040), http `MAX_CONCURRENT_CONNS = 4` / `1`, ip `MAX_TCP_CONNS = 8` / `2` |
+| `profile_embedded` | anything else (`thumbv*`) | `TARGET_CLASS = SMALL` (rp2350) / `TINY` (rp2040), http `MAX_CONCURRENT_CONNS = 4` / `1`, ip `MAX_TCP_CONNS = 8` / `4`, tls `MAX_SESSIONS = 2` |
 
 `TARGET_CLASS` (`abi::config::target_class::{TINY, SMALL, HOST}`) is the
 coarse memory class a module scales its own buffers by: TINY for a state

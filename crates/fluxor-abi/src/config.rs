@@ -378,7 +378,7 @@ mod profile_wasm {
 
 // ── Embedded (rp2350, rp2040) ──────────────────────────────────────────────
 //
-// 256-512 KiB SRAM. Single-conn HTTP, tight everything.
+// 256-512 KiB SRAM. A few connections, tight everything.
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32")))]
 mod profile_embedded {
@@ -401,8 +401,8 @@ mod profile_embedded {
         // Four slots cost 4 x (2048 + 4100) ~= 24 KiB. That is 10% of RP2350's
         // arena and 37% of RP2040's, so the smaller die serves ONE connection:
         // a single-page local UI, not a browser opening parallel sockets. The
-        // SDK asserts `MAX_CONCURRENT_CONNS <= ip::MAX_TCP_CONNS`, so this moves
-        // with the connection table below.
+        // SDK asserts `MAX_CONCURRENT_CONNS <= ip::MAX_TCP_CONNS`; the table
+        // below also holds the listener and whatever else the node dials.
         #[cfg(not(fluxor_abi = "thumbv6m"))]
         pub const MAX_CONCURRENT_CONNS: usize = 4;
         #[cfg(fluxor_abi = "thumbv6m")]
@@ -446,22 +446,31 @@ mod profile_embedded {
     }
 
     pub mod ip {
-        // A `TcpConn` is ~2.2 KiB, most of it the bounded reorder buffer, so the
-        // table is the dominant term in `ip`'s module state: 8 slots measure
-        // 41,656 B of RP2040's 65,536 B arena. Two slots is what a sensor node
-        // holds at once — one broker session and one inbound request — and
-        // measures 20,600 B with the reorder cut below.
+        // The table is the dominant term in `ip`'s module state. On RP2350 a
+        // `TcpConn` is ~2.2 KiB, most of it the bounded reorder buffer. On
+        // RP2040 the reorder buffer is cut to two 256 B segments and a slot
+        // is ~0.7 KiB: four slots measure 20,696 B of `ip`'s state, two
+        // measured 19,232 B.
+        //
+        // A listener holds a slot of its own (`CMD_BIND` takes one in
+        // `Listen`), so the table must count it: a sensor node that serves
+        // HTTP beside an MQTT session needs the listener, the broker session
+        // and one inbound request. Two slots leave no room for the request;
+        // four hold all three and a second request or dial, and the table
+        // must be a power of two.
         #[cfg(not(fluxor_abi = "thumbv6m"))]
         pub const MAX_TCP_CONNS: usize = 8;
         #[cfg(fluxor_abi = "thumbv6m")]
-        pub const MAX_TCP_CONNS: usize = 2;
+        pub const MAX_TCP_CONNS: usize = 4;
         /// Datagram endpoints; see profile_host.
         /// Endpoints are allocated from the connection table's first slots, and
-        /// the SDK asserts the bound, so this follows `MAX_TCP_CONNS`.
+        /// the SDK asserts the bound, so this follows `MAX_TCP_CONNS`. Three on
+        /// RP2040: a log sink, SIP and RTP with RTCP muxed on it (DHCP and DNS
+        /// hold none), leaving the table one slot that only a stream can take.
         #[cfg(not(fluxor_abi = "thumbv6m"))]
         pub const MAX_DG_ENDPOINTS: usize = 8;
         #[cfg(fluxor_abi = "thumbv6m")]
-        pub const MAX_DG_ENDPOINTS: usize = 2;
+        pub const MAX_DG_ENDPOINTS: usize = 3;
         /// Transport-continuity shadows; see profile_host.
         pub const MAX_TCP_SHADOWS: usize = 1;
         /// Multi-homing address-table size.
@@ -471,13 +480,16 @@ mod profile_embedded {
     }
 
     pub mod tls {
-        /// One session is what the rp2350's arena holds beside the wifi
-        /// stack: a session is about 34 KiB of module heap on a 32-bit core
-        /// (`SESSION_HEAP_BYTES`, with its ephemeral key), and the tls
-        /// instance's state around it another `MODULE_STATE_BYTES`. The
-        /// `sessions` parameter cannot exceed this. A session serves either
-        /// record layer, so a DTLS instance pays for no second pool.
-        pub const MAX_SESSIONS: usize = 1;
+        /// The ceiling on the `sessions` parameter, not what an instance
+        /// pays for: each seat is module heap that only a graph asking for it
+        /// is charged (about 39 KiB on a 32-bit core, `SESSION_HEAP_BYTES`
+        /// with its ephemeral key). Two lets an RP2350 hold a broker session
+        /// and an HTTPS request at once; two seats are already some 77 KiB
+        /// of the 240 KiB arena before the wifi stack, so three is not
+        /// offered. A session serves either record layer, so a DTLS instance
+        /// pays for no second pool. The tls module does not build for
+        /// RP2040.
+        pub const MAX_SESSIONS: usize = 2;
     }
 
     pub mod quic {

@@ -1289,8 +1289,8 @@ mod tests {
     #[test]
     fn a_default_may_name_the_build_and_only_a_build_step_fills_it() {
         let p = schema(
-            "t: { type: string, default: \"${build:runtime}\", values: [linux, rp2350], \
-             example: linux }",
+            "t: { type: string, default: \"${build:runtime}\", values: [bcm2712, rp2350], \
+             example: bcm2712 }",
         )
         .unwrap();
         assert!(names_build(p["t"].default.as_ref().unwrap()));
@@ -1299,7 +1299,7 @@ mod tests {
         let given = resolve_values(&p, &BTreeMap::new(), &[("t".into(), "rp2350".into())]);
         assert_eq!(given.unwrap()["t"], ParamValue::String("rp2350".into()));
         let checked = check_values(&p, Path::new(".")).unwrap();
-        assert_eq!(checked["t"], ParamValue::String("linux".into()));
+        assert_eq!(checked["t"], ParamValue::String("bcm2712".into()));
 
         for (yaml, says) in [
             (

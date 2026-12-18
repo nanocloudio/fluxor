@@ -216,6 +216,7 @@ accepts, and a provider grants only what it serves.
 | `TRACE` 0x01 | `stream_trace` | `0xD3` `MSG_TRACE_CTX` `[conn_id][trace_id: 16][parent_span_id: 8][trace_flags: u8]` |
 | `CURSORS` 0x02 | `stream_cursor` | `0xD4` `MSG_CURSOR_HORIZON` `[conn_id][bytes_through: u64]`; `0xD5` `MSG_CURSOR_RESUMED` `[conn_id][consumer_cursor: u64][in_bytes: u64][out_bytes: u64]`; `0xD6` `CMD_CURSOR_DELIVERED` `[conn_id][consumer_cursor: u64][in_bytes: u64]` |
 | `RETX` 0x04 (granted, never asked) | `stream_retx` | `0xD0` `MSG_RETX_ACK` `[conn_id][acked_seq: u32][isn: u32]`; `0xD1` `MSG_RETX_REQUEST` `[conn_id][from_seq: u32]`; `0xD2` `CMD_RETX_RESEND` `[conn_id][seq: u32][data…]` |
+| `CREDIT` 0x08 | `stream_credit` | `0xD7` `MSG_SEND_CREDIT` `[conn_id][limit: u32]` |
 
 An undefined bit in a request is refused INVALID. Every consumer on a
 fanned channel skips a message type it does not know and a `conn_id` it
@@ -260,11 +261,13 @@ retransmit, RFC 5827), the RTO and each partial acknowledgement in recovery
 `CMD_SEND` is looked at before it is taken from the lane and taken only as
 far as the window and the block's room reach; the rest stays on the lane's
 channel, and the lane reads nothing past it until the connection can take
-more — the same back-pressure a full NIC ring applies, confined to the one
-connection that cannot make progress and bounded by its give-up: every
-other connection on the lane sends from what it staged, as acknowledgements
-open their windows (a push queue tries each once per step; the sweep
-catches the rest). A connection whose peer's window stays closed probes it
+more — the same back-pressure a full NIC ring applies, bounded by the
+connection's give-up. Every other connection on the lane goes on sending
+what it staged as acknowledgements open their windows (a push queue tries
+each once per step; the sweep catches the rest), but none of their new
+commands is read, their closes included, until the held one is taken. A
+consumer that serves several connections on one lane asks for `CREDIT`
+(below) and never writes a command past it. A connection whose peer's window stays closed probes it
 with one byte past the window on the RTO schedule (RFC 9293 §3.8.6.1), and
 `tcp_retries` unanswered probes end it. The RTO is RFC 6298's, in
 milliseconds of the module's clock: SRTT and RTTVAR from Karn-filtered
@@ -291,13 +294,32 @@ frame, and its consumer keeps nothing. The host net provider never grants `RETX`
 the host's TCP retains. A workload's lanes are not marked; `ip` retains
 for them.
 
+**Send credit.** On a connection granted `CREDIT`, which `ip` grants when
+asked wherever it retains (never beside `RETX`, nor on a loopback pair),
+`ip` tells the consumer how far it may send (`MSG_SEND_CREDIT`): `limit`,
+a stream offset counted from the stream's first byte modulo 2^32, one
+block past what the peer has acknowledged, which is as far as the
+connection's own block takes data. The first limit (one block) is queued
+with the stream's announcement, after `MSG_PEER` and `MSG_TRACE_CTX`; later
+ones go when a quarter of the block has been acknowledged since the last,
+and when everything sent has been, written straight onto an idle channel
+and otherwise retried by the sweep. A consumer that keeps the bytes it has
+sent on each connection within its limit (`stream_credit::fits`) never
+holds its lane, so one peer whose window stays shut holds only its own
+stream. The limit is room in the connection's block. A connection that
+has given its block back takes another from the pool when it next sends,
+and while every block is held by other connections even a send within the
+limit waits. A graph that must isolate every stream sizes `tcp_send_pool`
+for the streams that may send at once.
+
 The pool is `tcp_send_pool` bytes, as many blocks as it holds, and the
 composer derives it from the graph (`send_pool_param` on the port): none
 where no consumer of `ip.net_out` opens a stream (`datagram_only` on its
 input — `dns`, `quic`, `sntp`) and `ip` serves no workload lane; one block
 where every stream consumer retains (`retains_send` — `tls`, which still
 stages behind a closed window) and no lane is served; else the default
-pool's blocks of the instance's `tcp_send_buf`. On the RPs the heap grows
+pool's blocks of the instance's `tcp_send_buf` (two on the RPs, whose
+table holds four; 128 on aarch64). On the RPs the heap grows
 by the pool, so a datagram-only graph pays nothing for it. `tcp_send_buf:
 0` or `tcp_send_pool: 0` gives `ip` no blocks. The composer refuses either
 when a consumer of `ip.net_out` may open a stream (`send_buffer_param`,

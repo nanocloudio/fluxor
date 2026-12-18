@@ -239,11 +239,12 @@ pub struct TcpConn {
     pub in_recovery: bool,
     pub recover_seq: u32, // snd_nxt at recovery entry (fast retransmit or RTO)
 
-    /// `SND.UNA` as last reported to a `RETX` connection's consumer
+    /// `SND.UNA` as last reported to the consumer: to a `RETX` connection's
     /// (`MSG_RETX_ACK`), which releases the send bytes it retains up to
-    /// there. The segment that
-    /// moves `SND.UNA` reports it; one whose report found the consumer's
-    /// channel full is reported again by the timer sweep.
+    /// there, or to a `CREDIT` connection's as the send limit a block past
+    /// it (`MSG_SEND_CREDIT`). The segment that moves `SND.UNA` reports it;
+    /// one whose report found the consumer's channel full is reported again
+    /// by the timer sweep.
     pub ack_told: u32,
 
     // Jacobson/Karn RTT estimation (RFC 6298), in milliseconds of the
@@ -497,8 +498,8 @@ pub const RTO_MAX: u16 = 60_000;
 pub const RTO_GRANULARITY_MS: u32 = 50;
 
 /// Maximum TCP connections (incl. LISTEN, ESTABLISHED, FIN_WAIT_*,
-/// TIME_WAIT). Each `TcpConn` is ~6 KiB on aarch64 and ~2.2 KiB on the RPs
-/// (`reorder_buf` dominates).
+/// TIME_WAIT). Each `TcpConn` is ~6 KiB on aarch64, ~2.2 KiB on RP2350 and
+/// ~0.7 KiB on RP2040 (`reorder_buf` dominates).
 ///
 /// Sized per board like the rest of the system: see `abi::config::ip` for
 /// the per-board profile. Tied to `http::MAX_CONCURRENT_CONNS` —
@@ -508,8 +509,8 @@ pub const RTO_GRANULARITY_MS: u32 = 50;
 pub use super::abi::config::ip::MAX_TCP_CONNS;
 /// The `small_table` variant's table: four slots — three datagram endpoints
 /// and one TCP connection — or the profile's table where that is smaller.
-/// Every slot is a whole connection record, some 6 KiB on aarch64 and 2.2 KiB
-/// on the RPs with its reorder buffer, whatever it ends up carrying, so a graph whose traffic is a few
+/// Every slot is a whole connection record, some 6 KiB on aarch64, 2.2 KiB
+/// on RP2350 and 0.7 KiB on RP2040 with its reorder buffer, whatever it ends up carrying, so a graph whose traffic is a few
 /// datagrams pays for four rather than the profile's table.
 #[cfg(feature = "small_table")]
 pub const MAX_TCP_CONNS: usize = if super::abi::config::ip::MAX_TCP_CONNS < 4 {

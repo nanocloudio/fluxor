@@ -106,6 +106,9 @@ pub mod contracts {
         /// platform or a module provider and reported per entry.
         pub mod route;
         pub mod session_ctrl;
+        /// How far a consumer may send on a connection without holding its
+        /// lane.
+        pub mod stream_credit;
         /// The continuity cursors between a record layer and its consumer.
         pub mod stream_cursor;
         /// The retransmission hand-off between a transport and a consumer

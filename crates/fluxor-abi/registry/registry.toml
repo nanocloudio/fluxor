@@ -3023,7 +3023,7 @@ manifest = true
 
 [[msgset]]
 name = "net_tlv"
-members = ["net_proto", "stream_retx", "stream_trace", "stream_cursor", "datagram", "packet", "session_ctrl", "identity", "peer_identity", "mux"]
+members = ["net_proto", "stream_retx", "stream_trace", "stream_cursor", "stream_credit", "datagram", "packet", "session_ctrl", "identity", "peer_identity", "mux"]
 
   [[msgset.msg]]
   surface = "net_proto"
@@ -3115,6 +3115,11 @@ members = ["net_proto", "stream_retx", "stream_trace", "stream_cursor", "datagra
   name = "CMD_CURSOR_DELIVERED"
   value = 0xD6
 
+  [[msgset.msg]]
+  surface = "stream_credit"
+  name = "MSG_SEND_CREDIT"
+  value = 0xD7
+
   [[msgset.range]]
   surface = "net_proto"
   first = 0x01
@@ -3139,6 +3144,11 @@ members = ["net_proto", "stream_retx", "stream_trace", "stream_cursor", "datagra
   surface = "stream_cursor"
   first = 0xD4
   last = 0xD6
+
+  [[msgset.range]]
+  surface = "stream_credit"
+  first = 0xD7
+  last = 0xD7
 
   [[msgset.range]]
   surface = "datagram"

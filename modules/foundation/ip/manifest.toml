@@ -212,7 +212,7 @@ buffer_size = 1024
 # MCU-class target, `LANE_HEAP_BYTES` each at the declared defaults. Each
 # peer (`max_peers`) is an ARP entry (28 B) and its pending-request slot
 # (8 B); the base holds the segment's sixteen.
-heap_per_param = { base = { default = 2240, aarch64 = 16777216 }, params = [
+heap_per_param = { base = { default = 2272, aarch64 = 16777216 }, params = [
     { tag = 34, default = { default = 5840, aarch64 = 8388608 }, bytes_each = { default = 1, aarch64 = 0 } },
     { tag = 32, default = 0, bytes_each = { default = 1628, aarch64 = 0 } },
     { tag = 12, default = { default = 0, aarch64 = 16 }, bytes_each = { default = 1948, aarch64 = 0 } },
@@ -244,8 +244,8 @@ evidence = "tests/harness/tests/execution_envelope_ip.rs"
 # DHCP and a log sink -- rather than the profile's. Datagram endpoints take
 # whole connection slots, so on RP2350 the default table is eight slots of
 # some 2.2 KiB each whatever they carry; `small_table` holds four, inline on
-# every target. Where the profile's table is already smaller (RP2040's two),
-# it is the profile's.
+# every target. Where the profile's table is no larger (RP2040's four), it is
+# the profile's, so on RP2040 the two variants hold the same table.
 [[variant]]
 name     = "full"
 features = []

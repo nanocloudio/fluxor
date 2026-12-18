@@ -1431,6 +1431,22 @@ pub mod msg {
         pub const MSG_SC_CONTINUITY: u8 = 0x9a;
         pub const MSG_SC_ERROR: u8 = 0x9f;
     }
+    pub mod stream_credit {
+        pub const MSG_SEND_CREDIT: u8 = 0xd7;
+        /// Value ranges this surface owns, each filled densely.
+        pub const RANGE_COUNT: usize = 1;
+        /// The `i`th range this surface owns, `(first, last)`.
+        pub const fn range(i: usize) -> Option<(u8, u8)> {
+            match i {
+                0 => Some((0xd7, 0xd7)),
+                _ => None,
+            }
+        }
+        /// Whether this surface owns message type `v`.
+        pub const fn owns(v: u8) -> bool {
+            matches!(v, 0xd7..=0xd7)
+        }
+    }
     pub mod stream_cursor {
         pub const MSG_CURSOR_HORIZON: u8 = 0xd4;
         pub const MSG_CURSOR_RESUMED: u8 = 0xd5;
