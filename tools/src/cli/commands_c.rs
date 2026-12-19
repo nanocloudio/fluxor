@@ -410,8 +410,7 @@ fn cmd_provision(a: &ProvisionArgs) -> Result<()> {
     let image = match &a.image {
         Some(p) => {
             let what = p.display().to_string();
-            let bytes =
-                std::fs::read(p).map_err(|e| Error::Config(format!("{what}: {e}")))?;
+            let bytes = std::fs::read(p).map_err(|e| Error::Config(format!("{what}: {e}")))?;
             let (image, config, bound) = match parse_uf2(&bytes) {
                 Ok(memory) => {
                     let config = provision::uf2_config(&memory)
@@ -466,7 +465,14 @@ fn cmd_provision(a: &ProvisionArgs) -> Result<()> {
     if let Some((_, config, bound)) = &image {
         let bad = provision::malformed(config, &rec)?;
         if !bad.is_empty() {
-            let list: Vec<String> = bad.iter().map(|(k, l)| format!("{k} (for {l})")).collect();
+            let keys = provision::keys(config)?;
+            let list: Vec<String> = bad
+                .iter()
+                .map(|(k, l)| match keys.get(k).filter(|u| !u.names.is_empty()) {
+                    Some(u) => format!("{k} (for {l}; one of: {})", u.names.join(", ")),
+                    None => format!("{k} (for {l})"),
+                })
+                .collect();
             return Err(Error::Config(format!(
                 "the image's params do not take the value of {}",
                 list.join("; ")
@@ -2106,15 +2112,16 @@ fn cmd_lint_presentation(project_root_override: Option<&Path>) -> Result<()> {
 }
 
 /// The targets `fluxor modules build` builds for: `--target T` or `--all`.
-fn modules_build_targets(target: Option<String>, all: bool) -> Result<modules_build::TargetSelector> {
+fn modules_build_targets(
+    target: Option<String>,
+    all: bool,
+) -> Result<modules_build::TargetSelector> {
     match (target, all) {
         (Some(t), false) => Ok(modules_build::TargetSelector::One(t)),
         (None, true) => Ok(modules_build::TargetSelector::All),
-        (None, false) => {
-            Err(Error::Module(
-                "`fluxor modules build` requires `--target T` or `--all`".to_string(),
-            ))
-        }
+        (None, false) => Err(Error::Module(
+            "`fluxor modules build` requires `--target T` or `--all`".to_string(),
+        )),
         (Some(_), true) => {
             // clap's `conflicts_with` should catch this, but guard
             // anyway so the error surfaces as a Module error rather

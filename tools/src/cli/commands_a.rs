@@ -293,7 +293,12 @@ fn print_required_keys(config: &[u8]) -> Result<()> {
     for (key, u) in &keys {
         let at: Vec<&str> = u.labels.iter().map(String::as_str).collect();
         let default = if u.required { "" } else { "  default" };
-        println!("  {key}  ({}){default}", at.join(", "));
+        let names = if u.names.is_empty() {
+            String::new()
+        } else {
+            format!("  one of: {}", u.names.join(", "))
+        };
+        println!("  {key}  ({}){default}{names}", at.join(", "));
     }
     Ok(())
 }
@@ -710,8 +715,8 @@ fn check_state_budget(
             total += bytes;
         }
         // A gated heap is committed whole, wherever it sits.
-        let grows = !gated
-            && kernel.grows_past(heap, m.manifest.arena_bytes as u64, raw_arena(params));
+        let grows =
+            !gated && kernel.grows_past(heap, m.manifest.arena_bytes as u64, raw_arena(params));
         rows.push((m.name.clone(), bytes, grows.then_some(heap)));
     }
     // Elastic grants come from the state arena too, up to the plan's
@@ -1155,8 +1160,13 @@ fn program_section_placements(
     bases
         .into_iter()
         .map(|(place, base)| {
-            let header =
-                crate::node_image::header(base, modules_data, config_data, 0, provision::record_addr(&layout))?;
+            let header = crate::node_image::header(
+                base,
+                modules_data,
+                config_data,
+                0,
+                provision::record_addr(&layout),
+            )?;
             Ok((
                 place,
                 base + u64::from(header.modules_offset) + u64::from(section_at),
@@ -2160,8 +2170,8 @@ fn cmd_node_image(
 #[cfg(test)]
 mod state_budget_tests {
     use super::{
-        check_program_regions, check_stack_budget, KernelCarves, check_state_budget, image_overflow_refusal,
-        program_section_placements,
+        check_program_regions, check_stack_budget, check_state_budget, image_overflow_refusal,
+        program_section_placements, KernelCarves,
     };
     use crate::manifest::Manifest;
     use crate::modules::ModuleInfo;
@@ -2752,7 +2762,10 @@ mod state_budget_tests {
             carve(128) + carve(declared as u32)
         );
         assert!(host.grows_past(cap, declared, false));
-        assert_eq!(host.module(128, cap, declared, true), carve(128) + carve(cap as u32));
+        assert_eq!(
+            host.module(128, cap, declared, true),
+            carve(128) + carve(cap as u32)
+        );
         assert!(!host.grows_past(cap, declared, true));
         assert!(!host.grows_past(declared, declared, false));
         let pico = carves(&crate::target::load_target("pico2w", &root).expect("pico2w target"));

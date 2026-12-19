@@ -2409,6 +2409,7 @@ fn provision_credential_refs(name: &str, sources: &CredentialSources) -> Vec<(Ve
             max: PROVISIONED_CREDENTIAL_MAX,
             key: key.as_bytes(),
             label: label.as_bytes(),
+            choices: &[],
         })
         .encode()
         {
@@ -2451,7 +2452,10 @@ pub(crate) fn lift_credential_sources(
     module: Value,
     declares: impl Fn(&str) -> bool,
 ) -> Result<(Value, Value, CredentialSources)> {
-    let validated = module;
+    let mut validated = module;
+    if let Some(obj) = validated.as_object_mut() {
+        hoist_wrapped_keys(name, obj, &CREDENTIAL_KEYS, &declares)?;
+    }
     let mut packed = validated.clone();
     let mut sources = CredentialSources::default();
     let Some(obj) = validated.as_object() else {
@@ -2544,7 +2548,11 @@ const VERIFY_HOSTNAME_MAX: usize = 64;
 /// joined with commas, an empty value dropped (it names nothing). An
 /// `{env: NAME}` binding is left for the node to fill at `CREATE`, where
 /// the module holds the value to the same rule and refuses to construct
-/// on one that breaks it.
+/// on one that breaks it. A provisioned value (`${provision:<key>}`, or
+/// `{provision: <key>, default: <value>}`) arrives on the board, where the
+/// param's own bounds hold it and the module its own rule; its default is
+/// held to a literal's rule here and packed in a literal's form, an empty
+/// one kept (dropping it would make the key required).
 pub(crate) fn normalize_peer_names(
     name: &str,
     type_name: &str,
@@ -2554,51 +2562,32 @@ pub(crate) fn normalize_peer_names(
     let Some(obj) = module.as_object_mut() else {
         return Ok(module);
     };
+    hoist_wrapped_keys(name, obj, &PEER_NAME_KEYS, &declares)?;
     for key in PEER_NAME_KEYS {
         if !declares(key) {
             continue;
         }
-        let Some(v) = obj.get(key) else {
+        let Some(v) = obj.get_mut(key) else {
             continue;
         };
         if v.as_object().is_some_and(|o| o.contains_key("env")) {
             continue;
         }
-        // `${provision:<key>}`: the value arrives on the board, where the
-        // param's own bounds hold it and the module its own rule.
         if v.as_str()
             .and_then(schema::provision::placeholder_key)
             .is_some()
         {
             continue;
         }
-        let packed = match key {
-            "alpn" => alpn_param(name, type_name, Some(v))?,
-            _ => {
-                let Some(text) = v.as_str() else {
-                    return Err(Error::Config(format!(
-                        "module '{name}': {key} is a string or an `{{env: NAME}}` binding"
-                    )));
-                };
-                if text.is_empty() {
-                    None
-                } else if key == "verify_uri" {
-                    check_verify_uri(text)
-                        .map_err(|e| Error::Config(format!("module '{name}': {e}")))?;
-                    Some(text.to_string())
-                } else if text.len() > VERIFY_HOSTNAME_MAX {
-                    return Err(Error::Config(format!(
-                        "module '{name}': verify_hostname is {} bytes, over the \
-                         {VERIFY_HOSTNAME_MAX}-byte limit: a truncated name would \
-                         authenticate a different host",
-                        text.len()
-                    )));
-                } else {
-                    Some(text.to_string())
-                }
+        if let Some(p) = v.as_object_mut().filter(|o| o.contains_key("provision")) {
+            if let Some(default) = p.get("default") {
+                let packed = peer_name(name, type_name, key, default)
+                    .map_err(|e| Error::Config(format!("{e} (the default of `{key}`)")))?;
+                p.insert("default".into(), Value::String(packed.unwrap_or_default()));
             }
-        };
-        match packed {
+            continue;
+        }
+        match peer_name(name, type_name, key, v)? {
             Some(text) => {
                 obj.insert(key.to_string(), Value::String(text));
             }
@@ -2608,6 +2597,67 @@ pub(crate) fn normalize_peer_names(
         }
     }
     Ok(module)
+}
+
+/// Move the `keys` a module declares out of its `params:` wrapper onto the
+/// entry, where the packer reads them first, so a key's build-time rule
+/// holds it wherever it is written. A key written in both places is
+/// refused: the packer would take one and silently drop the other.
+fn hoist_wrapped_keys(
+    name: &str,
+    obj: &mut serde_json::Map<String, Value>,
+    keys: &[&str],
+    declares: impl Fn(&str) -> bool,
+) -> Result<()> {
+    let Some(inner) = obj.get_mut("params").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    let mut lifted = Vec::new();
+    for key in keys.iter().filter(|k| declares(k)) {
+        if let Some(v) = inner.remove(*key) {
+            lifted.push((*key, v));
+        }
+    }
+    if inner.is_empty() {
+        obj.remove("params");
+    }
+    for (key, v) in lifted {
+        if obj.contains_key(key) {
+            return Err(Error::Config(format!(
+                "module '{name}': `{key}` is set both on the module and under `params:`; \
+                 set it once"
+            )));
+        }
+        obj.insert(key.to_string(), v);
+    }
+    Ok(())
+}
+
+/// One peer-name value under its key's rule, in the form it packs as;
+/// `None` for an empty one.
+fn peer_name(name: &str, type_name: &str, key: &str, v: &Value) -> Result<Option<String>> {
+    if key == "alpn" {
+        return alpn_param(name, type_name, Some(v));
+    }
+    let Some(text) = v.as_str() else {
+        return Err(Error::Config(format!(
+            "module '{name}': {key} is a string or an `{{env: NAME}}` binding"
+        )));
+    };
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if key == "verify_uri" {
+        check_verify_uri(text).map_err(|e| Error::Config(format!("module '{name}': {e}")))?;
+    } else if text.len() > VERIFY_HOSTNAME_MAX {
+        return Err(Error::Config(format!(
+            "module '{name}': verify_hostname is {} bytes, over the \
+             {VERIFY_HOSTNAME_MAX}-byte limit: a truncated name would \
+             authenticate a different host",
+            text.len()
+        )));
+    }
+    Ok(Some(text.to_string()))
 }
 
 /// The longest runtime credential path: the module's `CRED_PATH_MAX`, one
@@ -3911,7 +3961,8 @@ mod tests {
         let schema = schema::ParamSchema::from_bytes(&b).expect("schema bytes");
         let value = serde_json::json!({ "provision": "mqtt.port", "default": 1883 });
         let flat = serde_json::json!({ "name": "m", "type": "mqtt", "port": value.clone() });
-        let wrapped = serde_json::json!({ "name": "m", "type": "mqtt", "params": { "port": value } });
+        let wrapped =
+            serde_json::json!({ "name": "m", "type": "mqtt", "params": { "port": value } });
         let pack = |module: &serde_json::Value| {
             validate_yaml_params(module, &schema, "mqtt")
                 .unwrap_or_else(|e| panic!("{module}: {e}"));
@@ -3937,6 +3988,128 @@ mod tests {
         .to_string();
         assert!(e.contains("unknown param 'prot'"), "{e}");
         assert!(!e.contains("prot.provision"), "{e}");
+    }
+
+    /// An enum param a node's record names packs an enum reference whose
+    /// choices are the names `allow` lists, in its order (every name by
+    /// value without one), so the node turns the record's name into the
+    /// param's number. A default must be a name `allow` lists; `allow` takes
+    /// the enum's names only, each once, and only on an enum.
+    #[test]
+    fn a_provisioned_enum_carries_the_names_its_graph_allows() {
+        use schema::provision::{self, KIND_ENUM};
+        let mut seal = schema::raw_param(3, 0, 0, "seal");
+        *seal.last_mut().unwrap() = 3;
+        for (v, n) in [(0u8, "hardware"), (1, "none"), (2, "owner")] {
+            seal.push(v);
+            seal.push(n.len() as u8);
+            seal.extend_from_slice(n.as_bytes());
+        }
+        let mut b = vec![b'S', b'P', 1, 2];
+        b.extend_from_slice(&seal);
+        b.extend_from_slice(&schema::raw_param(4, 1, 0, "port"));
+        let schema = schema::ParamSchema::from_bytes(&b).expect("schema bytes");
+        let pack = |extra: serde_json::Value| -> std::result::Result<Vec<u8>, String> {
+            let mut module = serde_json::json!({ "name": "vault", "type": "key_vault" });
+            for (k, v) in extra.as_object().unwrap() {
+                module[k] = v.clone();
+            }
+            validate_yaml_params(&module, &schema, "key_vault").map_err(|e| e.to_string())?;
+            let mut entry = vec![0u8; 512];
+            let n = schema::build_params_from_schema(
+                &module,
+                &schema,
+                &mut entry,
+                0,
+                None,
+                "key_vault",
+            )?;
+            entry.truncate(n);
+            Ok(entry)
+        };
+        let names = |entry: &[u8]| -> (bool, Vec<String>) {
+            let r = provision::refs(entry)
+                .next()
+                .expect("a reference")
+                .expect("decodes");
+            assert_eq!(r.kind, KIND_ENUM);
+            assert_eq!(r.target, 3);
+            let names = r
+                .choice_names()
+                .map(|n| String::from_utf8_lossy(n).into_owned())
+                .collect();
+            (r.has_default, names)
+        };
+        let resolved = |entry: &[u8], value: &str| -> Vec<(u8, Vec<u8>)> {
+            let rec = provision::encode(&[(b"nanocloud.vault-seal".as_slice(), value.as_bytes())])
+                .unwrap();
+            let rec = provision::Record::decode(&rec);
+            let mut out = vec![0u8; provision::resolved_bound(entry, rec.as_ref())];
+            let n = provision::resolve(entry, rec.as_ref(), &mut out).expect(value);
+            out.truncate(n);
+            fluxor_contracts::params_tlv::entries(&out)
+                .map(|(t, v)| (t, v.to_vec()))
+                .collect()
+        };
+
+        let required = serde_json::json!({ "seal": {
+            "provision": "nanocloud.vault-seal", "allow": ["none", "hardware"]
+        }});
+        let e = pack(required).expect("a required enum with an allow list");
+        assert_eq!(names(&e), (false, vec!["none".into(), "hardware".into()]));
+        assert_eq!(resolved(&e, "none"), vec![(3, vec![1])]);
+        assert_eq!(resolved(&e, "hardware"), vec![(3, vec![0])]);
+
+        let every =
+            pack(serde_json::json!({ "seal": "${provision:nanocloud.vault-seal}" })).unwrap();
+        assert_eq!(
+            names(&every).1,
+            vec!["hardware", "none", "owner"],
+            "every name, by value"
+        );
+
+        let defaulted = pack(serde_json::json!({ "seal": {
+            "provision": "nanocloud.vault-seal", "default": "none", "allow": ["none", "hardware"]
+        }}))
+        .expect("a default allow lists");
+        assert!(names(&defaulted).0);
+        let rec = provision::encode(&[]).unwrap();
+        let rec = provision::Record::decode(&rec);
+        let mut out = vec![0u8; provision::resolved_bound(&defaulted, rec.as_ref())];
+        let n = provision::resolve(&defaulted, rec.as_ref(), &mut out).unwrap();
+        let kept: Vec<_> = fluxor_contracts::params_tlv::entries(&out[..n])
+            .map(|(t, v)| (t, v.to_vec()))
+            .collect();
+        assert_eq!(kept, vec![(3, vec![1])], "the default stands");
+
+        for (bad, says) in [
+            (
+                serde_json::json!({"provision": "k", "default": "owner", "allow": ["none", "hardware"]}),
+                "not one `allow` lists",
+            ),
+            (
+                serde_json::json!({"provision": "k", "allow": ["none", "otp"]}),
+                "`otp`, which is not one of its values",
+            ),
+            (
+                serde_json::json!({"provision": "k", "allow": ["none", "none"]}),
+                "twice",
+            ),
+            (
+                serde_json::json!({"provision": "k", "allow": [1]}),
+                "as names",
+            ),
+            (
+                serde_json::json!({"provision": "k", "allow": []}),
+                "at least one",
+            ),
+        ] {
+            let e = pack(serde_json::json!({ "seal": bad.clone() })).unwrap_err();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+        let e =
+            pack(serde_json::json!({ "port": { "provision": "k", "allow": ["a"] } })).unwrap_err();
+        assert!(e.contains("not an enum"), "{e}");
     }
 
     /// A one-param schema as an `.fmod` embeds it: `decision`, a blob (tag 15).

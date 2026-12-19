@@ -22,6 +22,7 @@ pub mod crypto {
     pub mod ed25519;
     pub mod hmac;
     pub mod hmac_job;
+    pub mod hmac_sha1;
     pub mod ml_dsa;
     pub mod p256;
     pub mod p256_m0;

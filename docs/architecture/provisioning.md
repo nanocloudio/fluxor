@@ -39,10 +39,24 @@ board whose record lacks the key:
 ```
 
 A param written `${provision:<key>}` has none: its key is **required**. An
-object takes `provision` and `default` and nothing else, and is one param
-value wherever it is written: on the module entry, as here, or under its
-`params:`. A `trust` or
+object takes `provision`, `default` and `allow` and nothing else, and is one
+param value wherever it is written: on the module entry, as here, or under
+its `params:`. A `trust` or
 `cert_file` param has no default, and neither has a `u16_array`.
+
+An enum param's record value is one of its names. `allow` lists the names a
+node's record may give it; without one it takes every name the module
+declares. A default must be a name `allow` lists:
+
+```yaml
+- name: vault
+  type: key_vault
+  seal: { provision: vault.seal, allow: [none, hardware] }
+```
+
+A choice that weakens a node, such as keeping a vault's records unsealed,
+belongs in each node's record. Give such a param no default, so a record
+without the key leaves the module out.
 
 Keys are `[a-z0-9._-]{1,48}`. They are names, never module indexes, so a
 record serves every graph whose keys it holds, whatever their module order: a
@@ -53,7 +67,9 @@ board is re-flashed with a rewired application and keeps its record.
 The builder packs each provisioned param as a **reference** in the module's
 params TLV, under the reserved tag `0xEC`: the param's own tag, its kind, its
 schema bounds, the key, and `<module>.<param>` for the log
-(`fluxor_contracts::provision`). A reference with a default carries a flag,
+(`fluxor_contracts::provision`). An enum's reference also lists the names it
+may take and their values, so the kernel turns a record's name into the
+param's value with no enum table of its own. A reference with a default carries a flag,
 and the param's default is packed as its ordinary entries after it. Every
 param type can be provisioned, within the bound its module declares (a
 type's ceiling when it declares none):
@@ -61,6 +77,7 @@ type's ceiling when it declares none):
 | Param type | The record's value | Written as |
 |------------|--------------------|------------|
 | `u8`, `u16`, `u32` | decimal or `0x` hex text | its entry |
+| `enum` | one of the names its reference lists, exactly | its value, one byte |
 | `str`, `str_chunked` | the bytes | its entry; a plain `str` is at most 255 bytes |
 | `u16_array` | integers separated by commas or spaces, at most 127 | one entry |
 | `blob` | the bytes | the blob's length, then its chunks, as the builder packs one |
@@ -111,7 +128,7 @@ Before each module of the node's graph is constructed, the kernel checks
 every reference its params carry against the record. A required key the
 record lacks, or a value the param cannot take (not a number of its width,
 outside the param's bounds, a string or blob past its bound, more than 127
-list items, no PEM certificate), leaves that module out of the node's graph,
+list items, no PEM certificate, a name an enum does not list), leaves that module out of the node's graph,
 with every module the wiring makes depend on it: one that reads an edge, or
 a lane's events, from a module left out. The rest of the graph boots, the
 network and its telemetry among it, so the node comes up and says what it

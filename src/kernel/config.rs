@@ -488,6 +488,11 @@ mod profile_mcu {
     use crate::abi::contracts::resource as res;
 }
 
+/// The boot log's hold (`kernel::sys::log_ring`): the first bytes the
+/// kernel logs, kept whole for a consumer that attaches after the ring has
+/// wrapped past them. A quarter of the ring on every profile.
+pub const LOG_BOOT_HOLD: usize = LOG_RING_CAPACITY / 4;
+
 const _: () = assert!(
     LOG_RING_CAPACITY.is_power_of_two(),
     "the log ring is indexed by mask"

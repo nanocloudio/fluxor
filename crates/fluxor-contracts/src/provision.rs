@@ -42,6 +42,7 @@
 //!   8    4   max        u32 LE, inclusive
 //!  12    k   key
 //! 12+k   l   label      `<module>.<param>`, named in the kernel's log
+//! 12+k+l c   choices    KIND_ENUM only: count × [value u8][name_len u8][name]
 //! ```
 //!
 //! A reference without [`FLAG_DEFAULT`] is **required**: a record without
@@ -57,11 +58,15 @@
 //! as no entry; a list of integers (`KIND_U16_ARRAY`, separated by commas
 //! or spaces, at most [`MAX_ARRAY`]) as one entry of u16 LE; a blob
 //! (`KIND_BLOB`) as a blob param is packed, its first chunk opened by its
-//! u16 LE length. `KIND_PEM_CERTS` takes one or more PEM `CERTIFICATE`
+//! u16 LE length. An enum (`KIND_ENUM`) takes one of the names its
+//! reference's choices list, exactly, and is written as that choice's value,
+//! one byte: a name it does not list, or a number, is a value it cannot take.
+//! The choices are the enum's names the graph allows the param, so the
+//! kernel needs no enum table of its own. `KIND_PEM_CERTS` takes one or more PEM `CERTIFICATE`
 //! blocks and writes their DER, concatenated, as one extended entry
 //! (`[target][0x00][len u16 BE][der]`) after the basic section's terminator:
 //! where the builder puts a certificate bundle it embeds from a file.
-//! `min`/`max` bound an integer's value, a string's, blob's or the DER's
+//! `min`/`max` (0 for an enum) bound an integer's value, a string's, blob's or the DER's
 //! bytes, a list's elements. A value outside them, or one its kind cannot
 //! hold, is [`Unresolved::Malformed`]; a required key the record lacks, or
 //! no record, is [`Unresolved::Missing`]. [`check`] reaches the same verdict
@@ -98,6 +103,9 @@ pub const KIND_BLOB: u8 = 5;
 /// A reference's value is PEM certificates, written as their DER in one
 /// extended entry.
 pub const KIND_PEM_CERTS: u8 = 7;
+/// A reference's value is an enum's name, one of its choices, written as
+/// that choice's value in one byte.
+pub const KIND_ENUM: u8 = 8;
 /// Set in a reference's kind byte: the params carry the param's default.
 pub const FLAG_DEFAULT: u8 = 0x80;
 /// The most elements a provisioned list holds: one entry's worth of u16.
@@ -389,6 +397,50 @@ pub struct Ref<'a> {
     pub key: &'a [u8],
     /// `<module>.<param>`.
     pub label: &'a [u8],
+    /// [`KIND_ENUM`]: the names the param takes and their values, `count ×
+    /// [value u8][name_len u8][name]`, at least one, no name twice; empty
+    /// for every other kind.
+    pub choices: &'a [u8],
+}
+
+/// The `(value, name)` pairs of a choice table; `None` for a table that
+/// breaks its layout: a length past its end, an empty name, a name twice.
+fn choice_pairs(table: &[u8]) -> Option<impl Iterator<Item = (u8, &[u8])> + '_> {
+    let mut at = 0;
+    let mut n = 0usize;
+    while at < table.len() {
+        let len = usize::from(*table.get(at + 1)?);
+        let name = table.get(at + 2..at + 2 + len)?;
+        if name.is_empty() {
+            return None;
+        }
+        let dup = Choices { table, at: 0 }
+            .take(n)
+            .any(|(_, seen)| seen == name);
+        if dup {
+            return None;
+        }
+        at += 2 + len;
+        n += 1;
+    }
+    (n > 0).then_some(Choices { table, at: 0 })
+}
+
+/// Walks a choice table [`choice_pairs`] checked.
+struct Choices<'a> {
+    table: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Iterator for Choices<'a> {
+    type Item = (u8, &'a [u8]);
+    fn next(&mut self) -> Option<(u8, &'a [u8])> {
+        let value = *self.table.get(self.at)?;
+        let len = usize::from(*self.table.get(self.at + 1)?);
+        let name = self.table.get(self.at + 2..self.at + 2 + len)?;
+        self.at += 2 + len;
+        Some((value, name))
+    }
 }
 
 impl<'a> Ref<'a> {
@@ -415,17 +467,28 @@ impl<'a> Ref<'a> {
                 | KIND_U16_ARRAY
                 | KIND_BLOB
                 | KIND_PEM_CERTS
+                | KIND_ENUM
         );
+        let named = REF_HEAD + klen + llen;
+        let sized = if kind == KIND_ENUM {
+            v.len() > named
+        } else {
+            v.len() == named
+        };
         if target >= REF_TAG
             || !known
             || (has_default && kind == KIND_PEM_CERTS)
             || min > max
-            || v.len() != REF_HEAD + klen + llen
+            || !sized
         {
             return None;
         }
         let key = v.get(REF_HEAD..REF_HEAD + klen)?;
         if !valid_key(key) {
+            return None;
+        }
+        let choices = v.get(named..)?;
+        if kind == KIND_ENUM && choice_pairs(choices).is_none() {
             return None;
         }
         Some(Ref {
@@ -435,48 +498,84 @@ impl<'a> Ref<'a> {
             min,
             max,
             key,
-            label: v.get(REF_HEAD + klen..)?,
+            label: v.get(REF_HEAD + klen..named)?,
+            choices,
         })
     }
 
+    /// The value of the choice named `name`; `None` for a name the
+    /// reference does not list, or a reference that is not an enum's.
+    #[must_use]
+    pub fn choice(&self, name: &[u8]) -> Option<u8> {
+        if self.kind != KIND_ENUM {
+            return None;
+        }
+        choice_pairs(self.choices)?.find_map(|(value, n)| (n == name).then_some(value))
+    }
+
+    /// The names an enum's reference lists, in order; none for any other
+    /// kind.
+    pub fn choice_names(&self) -> impl Iterator<Item = &'a [u8]> + 'a {
+        let table = if self.kind == KIND_ENUM && choice_pairs(self.choices).is_some() {
+            self.choices
+        } else {
+            &[]
+        };
+        Choices { table, at: 0 }.map(|(_, name)| name)
+    }
+
     /// The entry value this reference packs as: the layout above, the label
-    /// cut to fit one basic entry. `None` for a key that is not one, or a
-    /// default for certificates.
+    /// cut to fit one basic entry beside the key and choices. `None` for a
+    /// key that is not one, a default for certificates, choices that break
+    /// their layout or are given to another kind, or a key and choices past
+    /// one entry.
     #[cfg(feature = "alloc")]
     #[must_use]
     pub fn encode(&self) -> Option<alloc::vec::Vec<u8>> {
+        let choices_ok = if self.kind == KIND_ENUM {
+            choice_pairs(self.choices).is_some()
+        } else {
+            self.choices.is_empty()
+        };
         if !valid_key(self.key)
             || self.target >= REF_TAG
             || self.kind & FLAG_DEFAULT != 0
             || (self.has_default && self.kind == KIND_PEM_CERTS)
+            || !choices_ok
         {
             return None;
         }
-        let room = usize::from(u8::MAX) - REF_HEAD - self.key.len();
+        let room =
+            usize::from(u8::MAX).checked_sub(REF_HEAD + self.key.len() + self.choices.len())?;
         let label = &self.label[..self.label.len().min(room)];
         let kind = if self.has_default {
             self.kind | FLAG_DEFAULT
         } else {
             self.kind
         };
-        let mut v = alloc::vec::Vec::with_capacity(REF_HEAD + self.key.len() + label.len());
+        let mut v = alloc::vec::Vec::with_capacity(
+            REF_HEAD + self.key.len() + label.len() + self.choices.len(),
+        );
         v.extend_from_slice(&[self.target, kind, self.key.len() as u8, label.len() as u8]);
         v.extend_from_slice(&self.min.to_le_bytes());
         v.extend_from_slice(&self.max.to_le_bytes());
         v.extend_from_slice(self.key);
         v.extend_from_slice(label);
+        v.extend_from_slice(self.choices);
         Some(v)
     }
 
     /// The most bytes a record's value for this reference takes: an
     /// integer's longest text, a string's or blob's `max`, a list's longest
     /// text, the PEM text of `max` bytes of DER (base64, line breaks and one
-    /// certificate's armour per 64 bytes of DER at most).
+    /// certificate's armour per 64 bytes of DER at most), an enum's longest
+    /// name.
     #[must_use]
     pub fn value_bound(&self) -> usize {
         let max = usize::try_from(self.max).unwrap_or(MAX_VALUE);
         let n = match self.kind {
             KIND_U8 | KIND_U16 | KIND_U32 => INT_TEXT,
+            KIND_ENUM => self.choice_names().map(<[u8]>::len).max().unwrap_or(0),
             KIND_STR => max.min(usize::from(u8::MAX)),
             KIND_U16_ARRAY => MAX_ARRAY * ARRAY_ITEM_TEXT,
             KIND_PEM_CERTS => max.saturating_mul(2).saturating_add(64),
@@ -507,7 +606,8 @@ pub enum Unresolved<'p> {
     /// The record holds no value for a required key, or there is no record.
     Missing { key: &'p [u8], label: &'p [u8] },
     /// The value is not one the param takes: not a number of its width,
-    /// outside its bounds, longer than one entry, no PEM certificate.
+    /// outside its bounds, longer than one entry, no PEM certificate, a name
+    /// an enum's choices do not list.
     Malformed { key: &'p [u8], label: &'p [u8] },
     /// A reference that breaks its layout, or params with no terminator: not
     /// an image the tools built.
@@ -662,6 +762,10 @@ fn der_within<'p>(r: &Ref<'p>, n: usize) -> Result<(), Unresolved<'p>> {
 /// Write one resolved reference as its param's entries (certificates are
 /// written after the terminator, by [`resolve`]).
 fn emit<'p>(r: &Ref<'p>, v: &[u8], o: &mut Out<'_>) -> Result<(), Unresolved<'p>> {
+    if r.kind == KIND_ENUM {
+        let value = r.choice(v).ok_or(malformed(r))?;
+        return o.entries(r.target, &[value]);
+    }
     let within = |n: u64| n >= u64::from(r.min) && n <= u64::from(r.max);
     let width = match r.kind {
         KIND_U8 => 1,

@@ -35,10 +35,13 @@ use fluxor_contracts::params_tlv::{LIST_SEPARATOR, TLV_END, TLV_MAGIC, TLV_VERSI
 pub use fluxor_contracts::provision;
 
 /// A provisioned param as a graph writes it: `${provision:<key>}`, or
-/// `{provision: <key>, default: <value>}`.
+/// `{provision: <key>, default: <value>, allow: [<name>, ...]}` (`default`
+/// and `allow` each optional).
 struct ProvisionBinding {
     key: String,
     default: Option<Value>,
+    /// An enum's names the record may give it; `None` takes every name.
+    allow: Option<Vec<String>>,
 }
 
 /// Read a provisioned param. `Ok(None)` for any other value.
@@ -51,6 +54,7 @@ fn provision_binding(
         return Ok(Some(ProvisionBinding {
             key: key.into(),
             default: None,
+            allow: None,
         }));
     }
     let Some(obj) = value.as_object().filter(|o| o.contains_key("provision")) else {
@@ -59,33 +63,55 @@ fn provision_binding(
     let at = || format!("module '{module_name}': parameter '{param}'");
     if let Some(k) = obj
         .keys()
-        .find(|k| !matches!(k.as_str(), "provision" | "default"))
+        .find(|k| !matches!(k.as_str(), "provision" | "default" | "allow"))
     {
         return Err(format!(
-            "{}: a provisioned param takes `provision` and `default`, not `{k}`",
+            "{}: a provisioned param takes `provision`, `default` and `allow`, not `{k}`",
             at()
         ));
     }
     let key = obj["provision"]
         .as_str()
         .ok_or_else(|| format!("{}: `provision` names a key", at()))?;
+    let allow = match obj.get("allow") {
+        None => None,
+        Some(v) => Some(
+            v.as_array()
+                .filter(|a| !a.is_empty())
+                .and_then(|a| {
+                    a.iter()
+                        .map(|n| n.as_str().map(String::from))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "{}: `allow` lists the enum's names the record may give it, at least \
+                         one, as names: {v}",
+                        at()
+                    )
+                })?,
+        ),
+    };
     Ok(Some(ProvisionBinding {
         key: key.into(),
         default: obj.get("default").cloned(),
+        allow,
     }))
 }
 
-/// Pack `param`'s provisioning reference to `key` at `pos`; the position
-/// after it. `has_default`: the param's default follows it.
+/// Pack `param`'s provisioning reference to `binding`'s key at `pos`; the
+/// position after it. A binding with a default has it follow the reference.
 fn pack_provision_ref(
     param: &SchemaParam,
-    key: &str,
-    has_default: bool,
+    binding: &ProvisionBinding,
     label: &str,
     entry: &mut [u8],
     pos: usize,
     module_name: &str,
 ) -> Result<usize, String> {
+    let key = binding.key.as_str();
+    let has_default = binding.default.is_some();
+    let allow = binding.allow.as_deref();
     let at = || format!("module '{module_name}': parameter '{}'", param.name);
     if ENV_BINDS.with(|binds| binds.borrow().is_some()) {
         return Err(format!(
@@ -108,7 +134,9 @@ fn pack_provision_ref(
             param.tag
         ));
     }
+    let choices = enum_choices(param, allow).map_err(|e| format!("{}: {e}", at()))?;
     let kind = match param.ptype {
+        _ if !choices.is_empty() => provision::KIND_ENUM,
         ParamType::U8 => env_bind::KIND_U8,
         ParamType::U16 => env_bind::KIND_U16,
         ParamType::U32 => env_bind::KIND_U32,
@@ -121,19 +149,71 @@ fn pack_provision_ref(
         target: param.tag,
         kind,
         has_default,
-        min: param.min,
-        max: param.max,
+        min: if choices.is_empty() { param.min } else { 0 },
+        max: if choices.is_empty() { param.max } else { 0 },
         key: key.as_bytes(),
         label: label.as_bytes(),
+        choices: &choices,
     }
     .encode()
-    .ok_or_else(|| format!("{}: `${{provision:{key}}}` is not a key", at()))?;
+    .ok_or_else(|| {
+        format!(
+            "{}: `${{provision:{key}}}` is not a key, or it and the enum's names pass one \
+             config entry",
+            at()
+        )
+    })?;
     put_provision_ref(&rec, entry, pos).ok_or_else(|| {
         format!(
             "{}: its provisioning reference does not fit the module's config entry",
             at()
         )
     })
+}
+
+/// The choice table of an enum param's reference (`provision::Ref::choices`):
+/// the names `allow` lists, in its order, or every name the schema declares,
+/// by value. Empty for a param that is not an enum; `allow` on one is
+/// refused, as is a name the enum does not declare or one listed twice.
+fn enum_choices(param: &SchemaParam, allow: Option<&[String]>) -> Result<Vec<u8>, String> {
+    if param.enums.is_empty() {
+        return match allow {
+            Some(_) => Err("`allow` lists an enum's names, and this param is not an enum".into()),
+            None => Ok(Vec::new()),
+        };
+    }
+    let names: Vec<(String, u8)> = match allow {
+        Some(list) => {
+            let mut out: Vec<(String, u8)> = Vec::new();
+            for n in list {
+                let v = *param.enums.get(n).ok_or_else(|| {
+                    let mut known: Vec<&String> = param.enums.keys().collect();
+                    known.sort();
+                    format!("`allow` names `{n}`, which is not one of its values: {known:?}")
+                })?;
+                if out.iter().any(|(seen, _)| seen == n) {
+                    return Err(format!("`allow` names `{n}` twice"));
+                }
+                out.push((n.clone(), v));
+            }
+            out
+        }
+        None => {
+            let mut all: Vec<(String, u8)> =
+                param.enums.iter().map(|(n, &v)| (n.clone(), v)).collect();
+            all.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            all
+        }
+    };
+    let mut table = Vec::new();
+    for (name, value) in names {
+        let len =
+            u8::try_from(name.len()).map_err(|_| format!("enum name `{name}` is too long"))?;
+        table.push(value);
+        table.push(len);
+        table.extend_from_slice(name.as_bytes());
+    }
+    Ok(table)
 }
 
 /// Write one packed reference entry at `pos`: the position after it, or
@@ -878,15 +958,26 @@ pub fn build_instance_params(
             .flatten()
         {
             let label = format!("{instance}.{}", param.name);
-            pos = pack_provision_ref(
-                param,
-                &p.key,
-                p.default.is_some(),
-                &label,
-                entry,
-                pos,
-                module_name,
-            )?;
+            if let (Some(allow), Some(default)) = (&p.allow, &p.default) {
+                let named = match default {
+                    Value::String(n) => Some(n.clone()),
+                    v => v.as_u64().and_then(|n| {
+                        param
+                            .enums
+                            .iter()
+                            .find(|&(_, &e)| u64::from(e) == n)
+                            .map(|(name, _)| name.clone())
+                    }),
+                };
+                if !named.is_some_and(|n| allow.contains(&n)) {
+                    return Err(format!(
+                        "module '{module_name}': parameter '{}': its default `{default}` is not \
+                         one `allow` lists ({allow:?})",
+                        param.name
+                    ));
+                }
+            }
+            pos = pack_provision_ref(param, &p, &label, entry, pos, module_name)?;
             match p.default {
                 Some(default) => {
                     if param.ptype == ParamType::U16Array {

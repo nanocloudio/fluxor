@@ -30,6 +30,20 @@
 //!   active the ring still records, so a consumer that arrives later, and
 //!   `read_tail` in a panic handler, have history to read.
 //!
+//! # The boot hold
+//!
+//! The ring keeps the last `CAPACITY` bytes, and a consumer that attaches
+//! from the backlog (`log_net` once its endpoint is bound, a console opened
+//! after boot) may attach after the ring has wrapped past the lines boot
+//! said once: instantiation, the readiness gates, the boot record. So the
+//! first [`BOOT_HOLD`] bytes the kernel logs are also kept, whole records
+//! only, in a hold of their own. A consumer attaching from the backlog after
+//! the ring has wrapped past any of them is given the hold first, then the
+//! ring from where the hold ends, or, when the ring has lost bytes beyond
+//! the hold too, from its first whole record, those lost bytes counted in
+//! the consumer's dropped bytes once the hold is sent, so its gap marker
+//! falls where the gap is.
+//!
 //! # Why drop-new rather than overwrite
 //!
 //! Overwrite-on-full would require the producer to mutate consumer tail
@@ -37,6 +51,7 @@
 //! Drop-new leaves every tail to its consumer.
 
 use super::ring::{DropUnit, Pushed, Ring, WhenIdle};
+use crate::arch::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Ring capacity, from the kernel's capacity profile
 /// (`config::LOG_RING_CAPACITY`): a power of two, sized to cover early boot
@@ -57,9 +72,35 @@ const LOCAL: usize = 0;
 /// Consumer slot of the net drain.
 const NET: usize = 1;
 
-/// A log ring: one byte ring with a local and a net consumer. The kernel's
-/// is [`LOG`], which the functions of this module act on.
-pub struct LogRing(Ring<CAPACITY, 2>);
+/// The boot hold's size (`config::LOG_BOOT_HOLD`): the first bytes logged,
+/// kept for a consumer that attaches after the ring has wrapped past them.
+pub const BOOT_HOLD: usize = crate::kernel::config::LOG_BOOT_HOLD;
+
+/// A log ring: one byte ring with a local and a net consumer, and the boot
+/// hold. The kernel's is [`LOG`], which the functions of this module act on.
+pub struct LogRing {
+    ring: Ring<CAPACITY, 2>,
+    /// The first records logged, `hold_len` bytes of them: ring positions
+    /// `0..hold_len`.
+    hold: core::cell::UnsafeCell<[u8; BOOT_HOLD]>,
+    hold_len: AtomicU32,
+    /// Whether the next record may join the hold: cleared for good by the
+    /// first that does not fit, so the hold is always a prefix of the log.
+    hold_open: AtomicBool,
+    /// Per consumer: the hold bytes it is to be given before the ring, and
+    /// how many of them it has been.
+    replay_end: [AtomicU32; 2],
+    replay_sent: [AtomicU32; 2],
+    /// Per consumer: ring bytes lost between the hold and where its tail
+    /// starts, counted as dropped once the hold is sent.
+    gap: [AtomicU32; 2],
+}
+
+// SAFETY: hold bytes are written only under the ring's lock, at and past
+// `hold_len`, before `hold_len` is published past them (Release); they are
+// read only below a `hold_len` read with Acquire. Every other field is
+// atomic or the ring's own.
+unsafe impl Sync for LogRing {}
 
 /// The kernel's log ring.
 pub static LOG: LogRing = LogRing::new();
@@ -73,7 +114,15 @@ impl Default for LogRing {
 impl LogRing {
     /// An empty ring with both consumers inactive.
     pub const fn new() -> Self {
-        Self(Ring::new(WhenIdle::Retain, DropUnit::Bytes))
+        Self {
+            ring: Ring::new(WhenIdle::Retain, DropUnit::Bytes),
+            hold: core::cell::UnsafeCell::new([0; BOOT_HOLD]),
+            hold_len: AtomicU32::new(0),
+            hold_open: AtomicBool::new(true),
+            replay_end: [const { AtomicU32::new(0) }; 2],
+            replay_sent: [const { AtomicU32::new(0) }; 2],
+            gap: [const { AtomicU32::new(0) }; 2],
+        }
     }
 
     /// Activate the local consumer. Called by the platform runtime once the
@@ -88,8 +137,8 @@ impl LogRing {
     /// back-pressured on it while the flag was false). Idempotent on
     /// subsequent calls.
     pub fn activate_local(&self) {
-        if !self.0.is_active(LOCAL) {
-            self.0.activate(&self.0.lock(), LOCAL, |head| head);
+        if !self.ring.is_active(LOCAL) {
+            self.ring.activate(&self.ring.lock(), LOCAL, |head| head);
         }
     }
 
@@ -103,17 +152,14 @@ impl LogRing {
     ///
     /// The ring only ever holds the last `CAPACITY` bytes: with no consumer
     /// active the producer overwrites freely, so the backlog is bounded by the
-    /// ring, not by how long the board has been up.
+    /// ring and the boot hold, not by how long the board has been up.
     pub fn activate_local_from_backlog(&self) {
-        if !self.0.is_active(LOCAL) {
-            self.0
-                .activate(&self.0.lock(), LOCAL, |head| self.backlog_tail(head));
-        }
+        self.activate_from_backlog(LOCAL);
     }
 
     /// Deactivate the local consumer.
     pub fn disable_local(&self) {
-        self.0.deactivate(&self.0.lock(), LOCAL);
+        self.ring.deactivate(&self.ring.lock(), LOCAL);
     }
 
     /// Publish one record: a whole log line, or the whole of what one caller
@@ -121,25 +167,111 @@ impl LogRing {
     /// consumer is dropped whole and counted in that consumer's dropped bytes.
     #[inline]
     pub fn push_record(&self, bytes: &[u8]) {
-        let _ = self.0.push_bytes(bytes);
+        let _ = self.ring.push_then(
+            bytes.len(),
+            |i| bytes[i],
+            |pos| self.hold_record(pos, bytes),
+        );
     }
 
     /// Publish one record only if every active consumer keeps a quarter of
-    /// the ring free after it ([`Ring::try_push`]), so a producer that fills
+    /// the ring free after it ([`Ring::try_push_then`]), so a producer that fills
     /// the ring as fast as it drains never crowds out the kernel's own
     /// records. A refusal is counted in the dropped bytes of each consumer it
     /// would have crowded, as a drop is.
     pub fn try_push_record(&self, bytes: &[u8]) -> Pushed {
-        self.0.try_push(bytes.len(), CAPACITY / 4, |i| bytes[i])
+        self.ring.try_push_then(
+            bytes.len(),
+            CAPACITY / 4,
+            |i| bytes[i],
+            |pos| self.hold_record(pos, bytes),
+        )
+    }
+
+    /// Keep a record just published at ring position `pos` in the boot hold,
+    /// if the hold is still the whole log so far and has room for it. Under
+    /// the ring's lock.
+    fn hold_record(&self, pos: u32, bytes: &[u8]) {
+        if !self.hold_open.load(Ordering::Relaxed) {
+            return;
+        }
+        let len = self.hold_len.load(Ordering::Relaxed);
+        if pos != len || len as usize + bytes.len() > BOOT_HOLD {
+            self.hold_open.store(false, Ordering::Relaxed);
+            return;
+        }
+        let base = self.hold.get().cast::<u8>();
+        for (i, &b) in bytes.iter().enumerate() {
+            // SAFETY: `len + i < BOOT_HOLD`; past `hold_len`, so no reader
+            // looks here until the store below publishes it.
+            unsafe { core::ptr::write_volatile(base.add(len as usize + i), b) };
+        }
+        self.hold_len
+            .store(len + bytes.len() as u32, Ordering::Release);
+    }
+
+    /// Activate `slot` from the backlog, unless it is active already: its
+    /// tail at the oldest whole record the ring holds, or, when the ring has
+    /// wrapped past any of the boot hold, the hold first and the ring from
+    /// where the hold ends (or from its first whole record, the bytes
+    /// between counted as dropped once the hold is sent).
+    fn activate_from_backlog(&self, slot: usize) {
+        if self.ring.is_active(slot) {
+            return;
+        }
+        let held = self.ring.lock();
+        let (mut replay, mut gap) = (0u32, 0u32);
+        let activated = self.ring.activate(&held, slot, |head| {
+            let hold_len = self.hold_len.load(Ordering::Acquire);
+            if head as usize <= CAPACITY || hold_len == 0 {
+                return self.backlog_tail(head);
+            }
+            replay = hold_len;
+            // The hold ends on a record boundary: where the ring still holds
+            // it, the ring resumes exactly there.
+            if head.wrapping_sub(CAPACITY as u32) <= hold_len {
+                return hold_len;
+            }
+            let tail = self.backlog_tail(head);
+            gap = tail.wrapping_sub(hold_len);
+            tail
+        });
+        if activated {
+            self.replay_end[slot].store(replay, Ordering::Relaxed);
+            self.replay_sent[slot].store(0, Ordering::Relaxed);
+            self.gap[slot].store(gap, Ordering::Relaxed);
+        }
+    }
+
+    /// Drain `slot`: the boot hold it is owed first, then its gap counted,
+    /// then the ring.
+    fn drain_slot(&self, slot: usize, out: &mut [u8]) -> usize {
+        let end = self.replay_end[slot].load(Ordering::Relaxed);
+        let sent = self.replay_sent[slot].load(Ordering::Relaxed);
+        if sent < end {
+            let n = core::cmp::min((end - sent) as usize, out.len());
+            let base = self.hold.get().cast::<u8>().cast_const();
+            for (i, o) in out[..n].iter_mut().enumerate() {
+                // SAFETY: below `end`, a `hold_len` read with Acquire.
+                *o = unsafe { core::ptr::read_volatile(base.add(sent as usize + i)) };
+            }
+            self.replay_sent[slot].store(sent + n as u32, Ordering::Relaxed);
+            return n;
+        }
+        let gap = self.gap[slot].swap(0, Ordering::Relaxed);
+        if gap > 0 {
+            self.ring.count_dropped(slot, gap);
+        }
+        self.ring.drain_bytes(slot, out)
     }
 
     /// Drain for the local (platform-owned) debug transport. Advances the
     /// local tail only.
     pub fn drain_local(&self, out: &mut [u8]) -> usize {
-        if !self.0.is_active(LOCAL) {
+        if !self.ring.is_active(LOCAL) {
             return 0;
         }
-        self.0.drain_bytes(LOCAL, out)
+        self.drain_slot(LOCAL, out)
     }
 
     /// Drain for the net-side consumer (`LOG_RING_DRAIN` syscall). Advances
@@ -158,14 +290,11 @@ impl LogRing {
     /// instantiation, and any refusal during it — on a board whose only
     /// other transport is a serial line that may not be attached.
     ///
-    /// The ring holds at most `CAPACITY` bytes, so the replay is bounded by
-    /// the ring rather than by how long the board took to get an address.
+    /// The replay is bounded by the ring and the boot hold rather than by
+    /// how long the board took to get an address.
     pub fn drain_net(&self, out: &mut [u8]) -> usize {
-        if !self.0.is_active(NET) {
-            self.0
-                .activate(&self.0.lock(), NET, |head| self.backlog_tail(head));
-        }
-        self.0.drain_bytes(NET, out)
+        self.activate_from_backlog(NET);
+        self.drain_slot(NET, out)
     }
 
     /// The oldest byte a backlog replay should start at, given `head`.
@@ -194,7 +323,7 @@ impl LogRing {
             return start;
         }
         for i in 0..retained {
-            if self.0.byte_at(start.wrapping_add(i as u32)) == b'\n' {
+            if self.ring.byte_at(start.wrapping_add(i as u32)) == b'\n' {
                 return start.wrapping_add(i as u32 + 1);
             }
         }
@@ -203,12 +332,12 @@ impl LogRing {
 
     /// Atomically read and clear the local-tail dropped-byte counter.
     pub fn take_dropped_local(&self) -> u32 {
-        self.0.take_dropped(LOCAL)
+        self.ring.take_dropped(LOCAL)
     }
 
     /// Atomically read and clear the net-tail dropped-byte counter.
     pub fn take_dropped_net(&self) -> u32 {
-        self.0.take_dropped(NET)
+        self.ring.take_dropped(NET)
     }
 
     /// Snapshot the most recent `out.len()` bytes of ring history into `out`
@@ -227,12 +356,12 @@ impl LogRing {
     /// with this call may yield slightly truncated or partially-updated
     /// bytes; the call will not corrupt memory.
     pub fn read_tail(&self, out: &mut [u8]) -> usize {
-        let head = self.0.head();
+        let head = self.ring.head();
         let history = core::cmp::min(head as usize, CAPACITY);
         let n = core::cmp::min(out.len(), history);
         let start = head.wrapping_sub(n as u32);
         for (i, o) in out[..n].iter_mut().enumerate() {
-            *o = self.0.byte_at(start.wrapping_add(i as u32));
+            *o = self.ring.byte_at(start.wrapping_add(i as u32));
         }
         n
     }

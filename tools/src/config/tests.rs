@@ -4230,8 +4230,15 @@ access = "read"
                 Some(DeviceKey::Provisioned),
             )
             .expect("a provisioned board seals its store");
-            validate_key_vault(&graph("none", true), &n, &m, Some(rt), target, Some(key_of(target)))
-                .expect("seal: none needs no key");
+            validate_key_vault(
+                &graph("none", true),
+                &n,
+                &m,
+                Some(rt),
+                target,
+                Some(key_of(target)),
+            )
+            .expect("seal: none needs no key");
             validate_key_vault(
                 &graph("hardware", false),
                 &n,
@@ -4243,24 +4250,125 @@ access = "read"
             .expect("no store, nothing to refuse to keep");
         }
         let host = crate::test_host::host();
-        validate_key_vault(&graph("hardware", true), &n, &m, Some(host), host, Some(key_of(host)))
-            .expect("a process host keeps its sealing key itself");
+        validate_key_vault(
+            &graph("hardware", true),
+            &n,
+            &m,
+            Some(host),
+            host,
+            Some(key_of(host)),
+        )
+        .expect("a process host keeps its sealing key itself");
 
         // A board claiming a key on a part with nowhere to hold one.
         let dir = tempfile::tempdir().unwrap();
         let targets = dir.path().join("targets");
         std::fs::create_dir_all(targets.join("boards")).unwrap();
         std::fs::create_dir_all(targets.join("silicon")).unwrap();
-        std::fs::copy(root.join("targets/silicon/rp2040.toml"), targets.join("silicon/rp2040.toml"))
-            .unwrap();
+        std::fs::copy(
+            root.join("targets/silicon/rp2040.toml"),
+            targets.join("silicon/rp2040.toml"),
+        )
+        .unwrap();
         let pico = std::fs::read_to_string(root.join("targets/boards/pico.toml")).unwrap();
         std::fs::write(
             targets.join("boards/pico.toml"),
             format!("{pico}\n[device_key]\nprovisioned = true\n"),
         )
         .unwrap();
-        let e = crate::target::load_target("pico", dir.path()).unwrap_err().to_string();
+        let e = crate::target::load_target("pico", dir.path())
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("nowhere to hold"), "{e}");
+    }
+
+    /// A seal the node's record names is judged by the modes it may be
+    /// given. `hardware` on a board that may hold a device key is admitted
+    /// (the vault refuses to construct on a node without one, and the node
+    /// leaves it out); a `hardware` default there is refused as a literal
+    /// is; `owner`, and `hardware` where no node of the target could run
+    /// it, are refused.
+    #[test]
+    fn a_provisioned_seal_is_judged_by_the_modes_it_may_be_given() {
+        use crate::target::DeviceKey;
+        let mut m = HashMap::new();
+        m.insert(
+            "vault".to_string(),
+            Manifest {
+                provides: vec!["key_vault".to_string()],
+                ..Manifest::default()
+            },
+        );
+        let n = names(&["vault"]);
+        let check = |seal: serde_json::Value, rt: &str, target: &str, key: DeviceKey| {
+            let g = json!({
+                "modules": [{"name": "vault", "seal": seal, "image": 16384}],
+                "wiring": [{"from": "nvme.blocks", "to": "vault.blocks"}],
+            });
+            validate_key_vault(&g, &n, &m, Some(rt), target, Some(key)).map_err(|e| e.to_string())
+        };
+        let allow = |default: Option<&str>| {
+            let mut v = json!({"provision": "nanocloud.vault-seal", "allow": ["none", "hardware"]});
+            if let Some(d) = default {
+                v["default"] = json!(d);
+            }
+            v
+        };
+        for (rt, target) in [("bcm2712", "pi5"), ("rp2350", "pico2w")] {
+            check(allow(None), rt, target, DeviceKey::Unprovisioned)
+                .expect("each node's record names its seal; boot judges hardware");
+            check(allow(Some("none")), rt, target, DeviceKey::Unprovisioned)
+                .expect("a none default needs no key");
+            let e = check(
+                allow(Some("hardware")),
+                rt,
+                target,
+                DeviceKey::Unprovisioned,
+            )
+            .unwrap_err();
+            assert!(
+                e.contains("default: hardware") && e.contains("[device_key] provisioned = true"),
+                "{e}"
+            );
+            check(allow(Some("hardware")), rt, target, DeviceKey::Provisioned)
+                .expect("a board that declares its key");
+            let e = check(allow(None), rt, target, DeviceKey::Absent).unwrap_err();
+            assert!(
+                e.contains("holds no device key") && e.contains("Drop `hardware`"),
+                "{e}"
+            );
+            check(
+                json!({"provision": "nanocloud.vault-seal", "allow": ["none"]}),
+                rt,
+                target,
+                DeviceKey::Absent,
+            )
+            .expect("none alone needs no key");
+        }
+        // `owner` is a workload's: a seal that may be given it is refused.
+        for owner in [
+            json!("${provision:nanocloud.vault-seal}"),
+            json!({"provision": "nanocloud.vault-seal", "allow": ["none", "owner"]}),
+        ] {
+            let e = check(owner.clone(), "bcm2712", "pi5", DeviceKey::Provisioned).unwrap_err();
+            assert!(e.contains("allow: [none, hardware]"), "{owner}: {e}");
+        }
+        // No node of a target without a sealing key could run `hardware`.
+        let e = check(allow(None), "uefi", "qemu-uefi-arm64", DeviceKey::Absent).unwrap_err();
+        assert!(
+            e.contains("no sealing key") && e.contains("Drop `hardware`"),
+            "{e}"
+        );
+        check(
+            json!({"provision": "nanocloud.vault-seal", "allow": ["none"]}),
+            "uefi",
+            "qemu-uefi-arm64",
+            DeviceKey::Absent,
+        )
+        .expect("none needs no platform key");
+        let host = crate::test_host::host();
+        check(allow(Some("hardware")), host, host, DeviceKey::Absent)
+            .expect("a process host keeps its sealing key itself");
     }
 
     #[test]
@@ -6507,11 +6615,17 @@ mod dynamic_capacity_tests {
         // `slots` (tag 1, u8) is 32 on the instance; the schema default 8
         // when the graph leaves it unset.
         let integers = [(1u8, 8u32)];
-        let wide = instance_demand(&json!({}), "vault", Some(&vault), &tlv_of(&[(1, &[32])]), &integers)
-            .unwrap();
+        let wide = instance_demand(
+            &json!({}),
+            "vault",
+            Some(&vault),
+            &tlv_of(&[(1, &[32])]),
+            &integers,
+        )
+        .unwrap();
         assert_eq!(wide, vec![("handles", 32)]);
-        let plain = instance_demand(&json!({}), "vault", Some(&vault), &tlv_of(&[]), &integers)
-            .unwrap();
+        let plain =
+            instance_demand(&json!({}), "vault", Some(&vault), &tlv_of(&[]), &integers).unwrap();
         assert_eq!(plain, vec![("handles", 8)]);
         let demand = vec![
             InstanceDemand {
@@ -6711,8 +6825,15 @@ mod dynamic_capacity_tests {
             params: Vec::new(),
         });
         assert_eq!(
-            instance_heap_cap("http", &module, Some(&m), &tlv_of(&[]), &HeapPlan::default(), &wired)
-                .unwrap(),
+            instance_heap_cap(
+                "http",
+                &module,
+                Some(&m),
+                &tlv_of(&[]),
+                &HeapPlan::default(),
+                &wired
+            )
+            .unwrap(),
             Some(1500)
         );
         // The loader refuses the base-less type at its source.
@@ -9779,8 +9900,8 @@ mod boot_plan_tests {
     fn declared_handles_past_the_route_table_are_refused() {
         check_boot_plan("wasm", &shape(2, 1), NONE, &figures(&[("handles", 128)]))
             .expect("the static table holds 128");
-        let e = check_boot_plan("wasm", &shape(2, 1), NONE, &figures(&[("handles", 129)]))
-            .unwrap_err();
+        let e =
+            check_boot_plan("wasm", &shape(2, 1), NONE, &figures(&[("handles", 129)])).unwrap_err();
         assert!(
             e.contains("pool 'handles' to 129") && e.contains("static table of 128"),
             "{e}"
@@ -9793,9 +9914,18 @@ mod boot_plan_tests {
             &figures(&[("handles", limit + 1)]),
         )
         .unwrap_err();
-        assert!(e.contains("pool 'handles'") && e.contains("handle index range"), "{e}");
+        assert!(
+            e.contains("pool 'handles'") && e.contains("handle index range"),
+            "{e}"
+        );
         // On a target that grows its table, the declaration is the table.
-        let plan = plan_pool("rp2350", "handles", &shape(2, 1), &figures(&[("handles", 40)]), NONE);
+        let plan = plan_pool(
+            "rp2350",
+            "handles",
+            &shape(2, 1),
+            &figures(&[("handles", 40)]),
+            NONE,
+        );
         assert_eq!((plan.derived, plan.reserve), (40, 16));
     }
 
@@ -10218,6 +10348,185 @@ mod check_mode_file_tests {
         );
     }
 
+    /// A peer name or credential written under the `params:` wrapper is
+    /// held to the same build-time rule as one on the entry: it is moved
+    /// onto the entry first. Set in both places it is refused, since the
+    /// packer would take one and drop the other.
+    #[test]
+    fn peer_names_and_credentials_under_params_hold_the_entrys_rule() {
+        let all = |_: &str| true;
+        let m = normalize_peer_names(
+            "cli",
+            "tls",
+            json!({"params": {"alpn": ["h2", "http/1.1"], "verify_hostname": "a.example"}}),
+            all,
+        )
+        .unwrap();
+        assert_eq!(
+            m,
+            json!({"alpn": "h2,http/1.1", "verify_hostname": "a.example"})
+        );
+        // Other wrapped keys stay in the wrapper.
+        let m = normalize_peer_names(
+            "cli",
+            "tls",
+            json!({"params": {"verify_uri": "spiffe://c.example/p/", "port": 1}}),
+            all,
+        )
+        .unwrap();
+        assert_eq!(
+            m,
+            json!({"verify_uri": "spiffe://c.example/p/", "params": {"port": 1}})
+        );
+        // A provisioned one's default is checked there too.
+        let m = normalize_peer_names(
+            "cli",
+            "tls",
+            json!({"params": {"alpn": {"provision": "peer.alpn", "default": ["h2"]}}}),
+            all,
+        )
+        .unwrap();
+        assert_eq!(
+            m,
+            json!({"alpn": {"provision": "peer.alpn", "default": "h2"}})
+        );
+        for (bad, says) in [
+            (
+                json!({"params": {"verify_uri": "spiffe://"}}),
+                "must be scheme://authority/path",
+            ),
+            (
+                json!({"params": {"verify_hostname": {"provision": "h", "default": "a".repeat(70)}}}),
+                "the default of `verify_hostname`",
+            ),
+            (
+                json!({"alpn": "h2", "params": {"alpn": "h3"}}),
+                "both on the module and under `params:`",
+            ),
+        ] {
+            let err = normalize_peer_names("cli", "tls", bad, all).unwrap_err();
+            assert!(format!("{err:?}").contains(says), "{err:?}");
+        }
+        // Undeclared keys stay where they are.
+        let other = json!({"params": {"alpn": ["x"]}});
+        assert_eq!(
+            normalize_peer_names("m", "mqtt", other.clone(), |_| false).unwrap(),
+            other
+        );
+
+        // Credentials: a wrapped `${file:}` is lifted to be embedded, not
+        // packed as a string; a relative runtime path is refused.
+        let (_, packed, sources) = lift_credential_sources(
+            "srv",
+            json!({"params": {"cert_file": "${file:/build/cert.pem}", "trust": "system"}}),
+            all,
+        )
+        .unwrap();
+        assert_eq!(packed, json!({}));
+        assert_eq!(sources.cert.as_deref(), Some("${file:/build/cert.pem}"));
+        assert_eq!(sources.trust.as_deref(), Some("system"));
+        let err = lift_credential_sources("srv", json!({"params": {"key_file": "key.pem"}}), all)
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("absolute path"), "{err:?}");
+        let err = lift_credential_sources(
+            "srv",
+            json!({"trust": "system", "params": {"trust": "/ca.pem"}}),
+            all,
+        )
+        .unwrap_err();
+        assert!(format!("{err:?}").contains("both on the module"), "{err:?}");
+    }
+
+    /// A provisioned peer name, written `{provision: <key>, default:
+    /// <value>}` as `${provision:<key>}` is, arrives on the board: it packs
+    /// a reference, and its default is held to the rule a literal is and
+    /// packed in a literal's form (`alpn`'s list joined). A bad default is
+    /// refused at build.
+    #[test]
+    fn a_provisioned_peer_name_packs_a_reference_and_its_default_holds_a_literals_rule() {
+        use crate::schema::provision;
+        let all = |_: &str| true;
+        let schema = peer_name_schema();
+        let pack = |module: Value| {
+            let m =
+                normalize_peer_names("srv", "tls", module, all).unwrap_or_else(|e| panic!("{e}"));
+            let mut entry = vec![0u8; 512];
+            let end =
+                crate::schema::build_params_from_schema(&m, &schema, &mut entry, 0, None, "tls")
+                    .unwrap();
+            entry.truncate(end);
+            entry
+        };
+        let cases = [
+            (
+                "verify_hostname",
+                24u8,
+                json!("peer.cell.example"),
+                b"peer.cell.example".to_vec(),
+            ),
+            (
+                "verify_uri",
+                25,
+                json!("spiffe://cell.example/device/peers/"),
+                b"spiffe://cell.example/device/peers/".to_vec(),
+            ),
+            (
+                "alpn",
+                26,
+                json!(["h2", "http/1.1"]),
+                b"h2,http/1.1".to_vec(),
+            ),
+        ];
+        for (key, tag, default, packed) in cases {
+            for with_default in [false, true] {
+                let mut v = json!({"provision": format!("peer.{key}")});
+                if with_default {
+                    v["default"] = default.clone();
+                }
+                let entry = pack(json!({ key: v }));
+                let refs: Vec<_> = provision::refs(&entry).map(Option::unwrap).collect();
+                assert_eq!(refs.len(), 1, "{key}");
+                assert_eq!(refs[0].target, tag, "{key}");
+                assert_eq!(refs[0].has_default, with_default, "{key}");
+                let mut out = vec![0u8; provision::resolved_bound(&entry, None)];
+                let resolved = provision::resolve(&entry, None, &mut out);
+                if with_default {
+                    let n = resolved.expect("the default stands");
+                    let kept: Vec<_> = fluxor_contracts::params_tlv::entries(&out[..n])
+                        .map(|(t, v)| (t, v.to_vec()))
+                        .collect();
+                    assert_eq!(kept, vec![(tag, packed.clone())], "{key}");
+                } else {
+                    assert!(resolved.is_err(), "{key}: required, and no record");
+                }
+            }
+        }
+        for (bad, says) in [
+            (
+                json!({"verify_uri": {"provision": "peer.uri", "default": "spiffe://"}}),
+                "must be scheme://authority/path",
+            ),
+            (
+                json!({"verify_hostname": {
+                    "provision": "peer.host",
+                    "default": format!("{}.example", "a".repeat(60)),
+                }}),
+                "over the 64-byte limit",
+            ),
+            (
+                json!({"alpn": {"provision": "peer.alpn", "default": "h2,,x"}}),
+                "alpn name ''",
+            ),
+        ] {
+            let err = normalize_peer_names("srv", "tls", bad.clone(), all).unwrap_err();
+            let err = format!("{err:?}");
+            assert!(
+                err.contains(says) && err.contains("the default of"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
     #[test]
     fn alpn_is_a_name_or_a_list_held_whole() {
         let s = |v: serde_json::Value| alpn_param("m", "tls", Some(&v));
@@ -10566,7 +10875,8 @@ mod edge_bound_tests {
     fn provider(inline: Option<u32>) -> Manifest {
         let mut p = port(0, "in", "ExchangeRequest");
         if let Some(n) = inline {
-            p.facts.insert("inline_body".to_string(), vec![n.to_string()]);
+            p.facts
+                .insert("inline_body".to_string(), vec![n.to_string()]);
         }
         Manifest {
             ports: vec![p],
@@ -10674,7 +10984,11 @@ mod edge_bound_tests {
             vec![reader("VideoEncoded", 4096)],
         );
         checked.unwrap();
-        assert_eq!(entry, src(), "nothing is written for a port with no adaptive bound");
+        assert_eq!(
+            entry,
+            src(),
+            "nothing is written for a port with no adaptive bound"
+        );
         let e = compose(
             producer("VideoEncoded", 4096, None),
             src(),
@@ -10705,7 +11019,9 @@ mod edge_bound_tests {
     #[test]
     fn a_requester_that_cannot_honour_a_providers_inline_body_is_refused() {
         // A provider taking the default is served by any requester.
-        compose(requester(false), src(), vec![provider(None)]).1.unwrap();
+        compose(requester(false), src(), vec![provider(None)])
+            .1
+            .unwrap();
         let e = compose(requester(false), src(), vec![provider(Some(0))])
             .1
             .unwrap_err()

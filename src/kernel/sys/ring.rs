@@ -57,7 +57,7 @@ pub enum Pushed {
     Dropped,
     /// Dropped because no consumer is active and the ring discards then.
     NoConsumer,
-    /// Written as history while no consumer is active ([`Ring::try_push`]
+    /// Written as history while no consumer is active ([`Ring::try_push_then`]
     /// alone reports it; [`Ring::push`] answers `Written`).
     Unread,
 }
@@ -147,7 +147,21 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
 
     /// Publish a record of `len` bytes whose byte `i` is `byte(i)`, whole or
     /// not at all.
+    #[inline]
     pub fn push(&self, len: usize, byte: impl FnMut(usize) -> u8) -> Pushed {
+        self.push_then(len, byte, |_| {})
+    }
+
+    /// [`push`](Self::push), calling `written(pos)` with the record's ring
+    /// position once it is published, still under the lock: so what
+    /// `written` records follows the ring's own order of records, whichever
+    /// cores push.
+    pub fn push_then(
+        &self,
+        len: usize,
+        byte: impl FnMut(usize) -> u8,
+        written: impl FnOnce(u32),
+    ) -> Pushed {
         if len == 0 {
             return Pushed::Written;
         }
@@ -179,6 +193,7 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
             return Pushed::Dropped;
         }
         self.write_at(head, len, byte);
+        written(head);
         Pushed::Written
     }
 
@@ -188,7 +203,14 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
     /// each consumer it would have crowded (`Dropped`). With no consumer
     /// active it is kept as history when [`WhenIdle::Retain`] (`Unread`) and
     /// discarded otherwise (`NoConsumer`).
-    pub fn try_push(&self, len: usize, reserve: usize, byte: impl FnMut(usize) -> u8) -> Pushed {
+    /// `written(pos)` is called as [`push_then`](Self::push_then) calls it.
+    pub fn try_push_then(
+        &self,
+        len: usize,
+        reserve: usize,
+        byte: impl FnMut(usize) -> u8,
+        written: impl FnOnce(u32),
+    ) -> Pushed {
         if len == 0 {
             return Pushed::Written;
         }
@@ -217,6 +239,7 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
             return Pushed::NoConsumer;
         }
         self.write_at(head, len, byte);
+        written(head);
         if any_active {
             Pushed::Written
         } else {
@@ -236,12 +259,6 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
         }
         self.head
             .store(head.wrapping_add(len as u32), Ordering::Release);
-    }
-
-    /// [`push`](Self::push) a byte slice.
-    #[inline]
-    pub fn push_bytes(&self, bytes: &[u8]) -> Pushed {
-        self.push(bytes.len(), |i| bytes[i])
     }
 
     /// Every active consumer counts a record that cannot fit at all.
@@ -341,6 +358,13 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
     #[inline]
     pub fn take_dropped(&self, slot: usize) -> u32 {
         self.dropped[slot].swap(0, Ordering::Relaxed)
+    }
+
+    /// Add `n` to `slot`'s dropped counter: bytes its consumer will never be
+    /// given, counted where it can see them.
+    #[inline]
+    pub fn count_dropped(&self, slot: usize, n: u32) {
+        self.dropped[slot].fetch_add(n, Ordering::Relaxed);
     }
 
     /// `slot`'s dropped counter, left as it is.

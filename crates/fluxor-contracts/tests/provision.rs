@@ -5,7 +5,8 @@ use fluxor_contracts::params_tlv::{self, TLV_END, TLV_MAGIC, TLV_VERSION};
 use fluxor_contracts::provision::{
     check, encode, encode_into, has_refs, pem_certs_to_der, placeholder_key, record_bound, resolve,
     resolved_bound, valid_key, Record, RecordError, Ref, Unresolved, CRC_LEN, FLAG_DEFAULT,
-    HEAD_LEN, KIND_BLOB, KIND_PEM_CERTS, KIND_U16_ARRAY, MAX_ARRAY, MAX_KEY, MAX_VALUE, REF_TAG,
+    HEAD_LEN, KIND_BLOB, KIND_ENUM, KIND_PEM_CERTS, KIND_U16_ARRAY, MAX_ARRAY, MAX_KEY, MAX_VALUE,
+    REF_TAG,
 };
 
 fn record(entries: &[(&str, &str)]) -> Vec<u8> {
@@ -142,6 +143,7 @@ fn reference(target: u8, kind: u8, min: u32, max: u32, key: &str, label: &str) -
         max,
         key: key.as_bytes(),
         label: label.as_bytes(),
+        choices: &[],
     }
     .encode()
     .expect("a reference")
@@ -509,6 +511,7 @@ fn with_default(target: u8, kind: u8, max: u32, key: &str) -> Vec<u8> {
         max,
         key: key.as_bytes(),
         label: b"m.p",
+        choices: &[],
     }
     .encode()
     .expect("a reference")
@@ -552,6 +555,7 @@ fn certificates_have_no_default() {
         max: 4096,
         key: b"mqtt.ca",
         label: b"t.trust",
+        choices: &[],
     };
     assert!(r.encode().is_none());
     let mut v = reference(12, KIND_PEM_CERTS, 1, 4096, "mqtt.ca", "t.trust");
@@ -640,6 +644,7 @@ fn check_reaches_resolves_verdict_without_writing() {
         max,
         key: key.as_bytes(),
         label: b"m.p",
+        choices: &[],
     };
     assert_eq!(check(&r(KIND_STR, 8, "s", false), Some(&rec)), Ok(()));
     assert!(matches!(
@@ -683,6 +688,7 @@ fn the_record_bound_is_derived_from_the_keys_and_their_types() {
         max,
         key: key.as_bytes(),
         label: b"m.p",
+        choices: &[],
     };
     let refs = [
         r(KIND_U16, 65535, "port"),
@@ -705,4 +711,170 @@ fn the_record_bound_is_derived_from_the_keys_and_their_types() {
     assert_eq!(encode(&e).unwrap().len(), want);
     // A plain string is one entry, whatever its max says.
     assert_eq!(r(KIND_STR, 5000, "s").value_bound(), 255);
+}
+
+// ── Enums ───────────────────────────────────────────────────────────────
+
+/// A choice table: `[value][name_len][name]` per name.
+fn choices(names: &[(u8, &str)]) -> Vec<u8> {
+    let mut t = Vec::new();
+    for (v, n) in names {
+        t.push(*v);
+        t.push(n.len() as u8);
+        t.extend_from_slice(n.as_bytes());
+    }
+    t
+}
+
+fn enum_ref(
+    target: u8,
+    has_default: bool,
+    key: &str,
+    label: &str,
+    table: &[u8],
+) -> Option<Vec<u8>> {
+    Ref {
+        target,
+        kind: KIND_ENUM,
+        has_default,
+        min: 0,
+        max: 0,
+        key: key.as_bytes(),
+        label: label.as_bytes(),
+        choices: table,
+    }
+    .encode()
+}
+
+/// An enum's reference carries the names the graph allows it, so the
+/// kernel turns a record's name into its value with no table of its own;
+/// a label is cut before a choice is.
+#[test]
+fn an_enum_reference_carries_its_choices() {
+    let table = choices(&[(1, "none"), (0, "hardware")]);
+    let v = enum_ref(3, false, "nanocloud.vault-seal", "vault.seal", &table).expect("encodes");
+    let r = Ref::decode(&v).expect("decodes");
+    assert_eq!(r.kind, KIND_ENUM);
+    assert_eq!(r.label, b"vault.seal");
+    assert_eq!(r.choices, &table[..]);
+    assert_eq!(r.choice(b"hardware"), Some(0));
+    assert_eq!(r.choice(b"none"), Some(1));
+    assert_eq!(r.choice(b"owner"), None, "a name the graph did not allow");
+    assert_eq!(r.choice(b"0"), None, "a number is not a name");
+    let names: Vec<&[u8]> = r.choice_names().collect();
+    assert_eq!(
+        names,
+        vec![&b"none"[..], &b"hardware"[..]],
+        "in the graph's order"
+    );
+    assert_eq!(r.value_bound(), 8, "its longest name");
+
+    let long = "m".repeat(400);
+    let v = enum_ref(3, false, "k", &long, &table).expect("the label is cut");
+    assert_eq!(v.len(), 255, "one basic entry");
+    let r = Ref::decode(&v).expect("decodes");
+    assert_eq!(r.choices, &table[..], "every choice kept");
+
+    // Tables that break their layout, and choices on another kind.
+    for bad in [
+        Vec::new(),
+        choices(&[(0, "")]),
+        choices(&[(0, "none"), (1, "none")]),
+        vec![0, 9, b'n'],
+    ] {
+        assert!(enum_ref(3, false, "k", "m.p", &bad).is_none(), "{bad:?}");
+    }
+    let r = Ref {
+        target: 3,
+        kind: KIND_U8,
+        has_default: false,
+        min: 0,
+        max: 2,
+        key: b"k",
+        label: b"m.p",
+        choices: &table,
+    };
+    assert!(r.encode().is_none(), "choices belong to an enum");
+    let key = "k".repeat(48);
+    let wide: Vec<(u8, String)> = (0..8)
+        .map(|i| (i, format!("{i}{}", "n".repeat(30))))
+        .collect();
+    let wide: Vec<(u8, &str)> = wide.iter().map(|(v, n)| (*v, n.as_str())).collect();
+    assert!(
+        enum_ref(3, false, &key, "m.p", &choices(&wide)).is_none(),
+        "a key and choices past one entry"
+    );
+
+    // A decoded entry whose table is cut short is no reference.
+    let v = enum_ref(3, false, "k", "m.p", &table).unwrap();
+    assert!(Ref::decode(&v[..v.len() - 1]).is_none());
+    assert!(Ref::decode(&v[..12 + 1 + 3]).is_none(), "no table at all");
+}
+
+/// A record names an enum's value; the node writes the value it stands for,
+/// and refuses a name the reference does not list, or a number, as a value
+/// out of range is refused.
+#[test]
+fn an_enum_resolves_from_its_name() {
+    let table = choices(&[(1, "none"), (0, "hardware")]);
+    let p = params(
+        &[
+            (
+                REF_TAG,
+                enum_ref(3, false, "vault.seal", "vault.seal", &table).unwrap(),
+            ),
+            (5, vec![7]),
+        ],
+        &[],
+    );
+    for (name, value) in [("hardware", 0u8), ("none", 1)] {
+        let rec = record(&[("vault.seal", name)]);
+        let rec = Record::decode(&rec);
+        let out = resolved(&p, rec.as_ref()).expect(name);
+        assert_eq!(basic(&out), vec![(3, vec![value]), (5, vec![7])], "{name}");
+        let r = Ref::decode(&p[6..6 + p[5] as usize]).unwrap();
+        assert_eq!(check(&r, rec.as_ref()), Ok(()), "{name}");
+    }
+    for bad in ["owner", "0", "Hardware", "hardware ", ""] {
+        let rec = record(&[("vault.seal", bad)]);
+        let rec = Record::decode(&rec);
+        assert_eq!(
+            resolved(&p, rec.as_ref()),
+            Err(Unresolved::Malformed {
+                key: b"vault.seal",
+                label: b"vault.seal"
+            }),
+            "{bad:?}"
+        );
+        let r = Ref::decode(&p[6..6 + p[5] as usize]).unwrap();
+        assert!(check(&r, rec.as_ref()).is_err(), "{bad:?}");
+    }
+    let empty = record(&[]);
+    assert_eq!(
+        resolved(&p, Record::decode(&empty).as_ref()),
+        Err(Unresolved::Missing {
+            key: b"vault.seal",
+            label: b"vault.seal"
+        }),
+        "a required enum with no value"
+    );
+
+    // With a default, the record's name replaces it.
+    let p = params(
+        &[
+            (
+                REF_TAG,
+                enum_ref(3, true, "vault.seal", "vault.seal", &table).unwrap(),
+            ),
+            (3, vec![1]),
+        ],
+        &[],
+    );
+    assert_eq!(basic(&resolved(&p, None).unwrap()), vec![(3, vec![1])]);
+    let rec = record(&[("vault.seal", "hardware")]);
+    let out = resolved(&p, Record::decode(&rec).as_ref()).unwrap();
+    assert_eq!(basic(&out), vec![(3, vec![0])], "replaced, not doubled");
+
+    let r = Ref::decode(&p[6..6 + p[5] as usize]).unwrap();
+    assert_eq!(record_bound(&[r]), HEAD_LEN + CRC_LEN + 1 + 10 + 2 + 8);
 }

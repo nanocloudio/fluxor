@@ -277,7 +277,7 @@ pub fn write_crash(crash: Crash) {
 pub fn write_crash_with(fill: impl FnOnce(&mut Crash)) {
     #[cfg(feature = "embedded-platform")]
     {
-        use core::sync::atomic::{compiler_fence, Ordering};
+        use crate::arch::atomic::{compiler_fence, Ordering};
         let block = (&raw mut CRASH_BLOCK).cast::<Stored>();
         // SAFETY: the block is this module's alone, sized and aligned for a
         // `Stored`; the marker is cleared before the body is written and set

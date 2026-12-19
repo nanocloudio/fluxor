@@ -35,6 +35,9 @@ pub struct KeyUse {
     pub required: bool,
     /// Some param takes it as a blob: its value is bytes, not text.
     pub blob: bool,
+    /// The names an enum's value may be: those every enum param naming the
+    /// key takes, in the first one's order. Empty when no enum names it.
+    pub names: Vec<String>,
 }
 
 /// Every reference an image's config carries, by the module that carries it.
@@ -60,6 +63,7 @@ fn with_refs<T>(config: &[u8], f: impl FnOnce(&[record::Ref<'_>]) -> T) -> Resul
 pub fn keys(config: &[u8]) -> Result<BTreeMap<String, KeyUse>> {
     with_refs(config, |refs| {
         let mut keys: BTreeMap<String, KeyUse> = BTreeMap::new();
+        let mut named: BTreeSet<&[u8]> = BTreeSet::new();
         for r in refs {
             let k = keys
                 .entry(String::from_utf8_lossy(r.key).into_owned())
@@ -68,6 +72,17 @@ pub fn keys(config: &[u8]) -> Result<BTreeMap<String, KeyUse>> {
                 .insert(String::from_utf8_lossy(r.label).into_owned());
             k.required |= !r.has_default;
             k.blob |= r.kind == record::KIND_BLOB;
+            if r.kind == record::KIND_ENUM {
+                let these: Vec<String> = r
+                    .choice_names()
+                    .map(|n| String::from_utf8_lossy(n).into_owned())
+                    .collect();
+                if named.insert(r.key) {
+                    k.names = these;
+                } else {
+                    k.names.retain(|n| these.contains(n));
+                }
+            }
         }
         keys
     })

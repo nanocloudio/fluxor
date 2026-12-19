@@ -291,7 +291,16 @@ to persist is kept as a sealed record.
   boards are provisioned says so (`[device_key] provisioned = true`). The
   catalog's `pi5` and `pico2w` boards declare none; a fleet of provisioned
   boards is described by a board file of its own. A board cannot claim a key
-  on silicon with no `[device_key] store`. `owner`: the record key is derived from a 32-byte key the node agent
+  on silicon with no `[device_key] store`. A node's provisioning record
+  may name the seal instead (`seal: { provision: <key>, allow: [none,
+  hardware] }`, `provisioning.md`). The composer then judges each mode
+  `allow` lists. It refuses `owner`. It refuses `hardware` on a target with
+  no sealing key, or one none of whose boards can hold a device key, and a
+  `hardware` default on a board that does not declare one. A node given
+  `hardware` without a key is held at boot: its vault refuses to construct,
+  and the node leaves it out and names it. No mode picks `hardware` or
+  `none` by whether a key is present, since that would keep records
+  readable on a board meant to seal them. `owner`: the record key is derived from a 32-byte key the node agent
   writes to the vault's `seal_in` port over the caller lane the composer
   wires into a workload graph, before any labelled op, which is how a
   workload's own vault, over its own storage, keeps keys that follow that

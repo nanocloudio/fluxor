@@ -2202,7 +2202,11 @@ pub(crate) fn refuse_credential_forms(
         return Ok(());
     };
     for key in CREDENTIAL_KEYS {
-        let Some(spec) = module.get(key).and_then(|v| v.as_str()) else {
+        let Some(spec) = module
+            .get(key)
+            .or_else(|| module.get("params").and_then(|p| p.get(key)))
+            .and_then(|v| v.as_str())
+        else {
             continue;
         };
         if let Some(path) = crate::trust_anchors::file_source(spec) {
@@ -2903,9 +2907,9 @@ fn owner_key_lanes(
         if !provides_vault {
             continue;
         }
-        let seal = vault_seal_mode(entry)
+        let seal = vault_seal_modes(entry)
             .map_err(|e| Error::Config(format!("workload {pi}: `{name}`: {e}")))?;
-        if seal != "owner" {
+        if seal.literal() != Some("owner") {
             continue;
         }
         let (_, _, port) =

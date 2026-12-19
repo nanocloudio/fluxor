@@ -3439,23 +3439,97 @@ fn vault_param_u64(entry: &Value, key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// The `seal` mode a `key_vault` instance runs: `hardware` (the default),
-/// `none` or `owner`, as a name.
-fn vault_seal_mode(entry: &Value) -> Result<&'static str> {
+/// The `seal` modes, by name and in their enum's order.
+const SEAL_MODES: [&str; 3] = ["hardware", "none", "owner"];
+
+/// The `seal` modes a `key_vault` instance may run.
+pub(crate) struct SealModes {
+    /// Every mode it may run: the one a literal names (`hardware` when it
+    /// names none), or those a provisioned seal's `allow` lists (every mode
+    /// without one).
+    pub modes: Vec<&'static str>,
+    /// A provisioned seal's default: the mode of a node whose record lacks
+    /// its key.
+    pub default: Option<&'static str>,
+    /// The node's provisioning record names the mode, at boot.
+    pub provisioned: bool,
+}
+
+impl SealModes {
+    /// Whether it may run `mode`.
+    pub fn may(&self, mode: &str) -> bool {
+        self.modes.contains(&mode)
+    }
+
+    /// The one mode the graph names: a literal's.
+    pub fn literal(&self) -> Option<&'static str> {
+        (!self.provisioned).then(|| self.modes[0])
+    }
+}
+
+/// A seal mode by name or number (`hardware` 0, `none` 1, `owner` 2).
+fn seal_mode_of(v: &Value) -> Result<&'static str> {
+    SEAL_MODES
+        .iter()
+        .enumerate()
+        .find(|&(i, &name)| v.as_str() == Some(name) || v.as_u64() == Some(i as u64))
+        .map(|(_, &name)| name)
+        .ok_or_else(|| {
+            Error::Config(format!(
+                "`seal: {v}` is not a key_vault seal mode: hardware | none | owner"
+            ))
+        })
+}
+
+/// The `seal` modes a `key_vault` instance may run, as the graph writes its
+/// `seal`: a literal, `${provision:<key>}`, or `{provision: <key>, default:
+/// <mode>, allow: [<mode>, ...]}` (the packer holds the object's own shape).
+pub(crate) fn vault_seal_modes(entry: &Value) -> Result<SealModes> {
     let v = entry
         .get("seal")
         .or_else(|| entry.get("params").and_then(|p| p.get("seal")));
-    match v {
-        None => Ok("hardware"),
-        Some(v) => match (v.as_str(), v.as_u64()) {
-            (Some("hardware"), _) | (_, Some(0)) => Ok("hardware"),
-            (Some("none"), _) | (_, Some(1)) => Ok("none"),
-            (Some("owner"), _) | (_, Some(2)) => Ok("owner"),
-            _ => Err(Error::Config(format!(
-                "`seal: {v}` is not a key_vault seal mode: hardware | none | owner"
-            ))),
-        },
+    let Some(v) = v else {
+        return Ok(SealModes {
+            modes: vec!["hardware"],
+            default: None,
+            provisioned: false,
+        });
+    };
+    if v.as_str()
+        .and_then(crate::schema::provision::placeholder_key)
+        .is_some()
+    {
+        return Ok(SealModes {
+            modes: SEAL_MODES.to_vec(),
+            default: None,
+            provisioned: true,
+        });
     }
+    if let Some(obj) = v.as_object().filter(|o| o.contains_key("provision")) {
+        let default = obj.get("default").map(seal_mode_of).transpose()?;
+        let modes = match obj.get("allow").and_then(Value::as_array) {
+            Some(list) => list
+                .iter()
+                .map(|n| match n.as_str() {
+                    Some(_) => seal_mode_of(n),
+                    None => Err(Error::Config(format!(
+                        "`seal`'s `allow` lists modes by name: {n}"
+                    ))),
+                })
+                .collect::<Result<Vec<_>>>()?,
+            None => SEAL_MODES.to_vec(),
+        };
+        return Ok(SealModes {
+            modes,
+            default,
+            provisioned: true,
+        });
+    }
+    Ok(SealModes {
+        modes: vec![seal_mode_of(v)?],
+        default: None,
+        provisioned: false,
+    })
 }
 
 /// Whether `custody` names the token: `token` or 1.
@@ -3488,6 +3562,13 @@ fn vault_has_token_client(rt: &str) -> bool {
 ///   board that holds one (`device_key`, the target's `[device_key]`): the
 ///   vault refuses to construct over a store with no key to seal it, and a
 ///   board model that does not declare its boards provisioned holds none.
+/// - a seal the node's record names (`${provision:<key>}`, `{provision:
+///   <key>, default: <mode>, allow: [...]}`) is judged by the modes it may
+///   be given: `owner` is refused, as is `hardware` where the target has no
+///   sealing key or no board of it holds a device key, and a `hardware`
+///   default by the rule above. A board that may hold a key is judged at
+///   boot, where the vault refuses to construct without one and the node
+///   leaves it out.
 /// - `custody: token` needs the vault's `key_custody` client, which its RP
 ///   builds do not carry.
 /// - with `blocks` wired, `image` is the size of each A/B slot: a whole
@@ -3516,7 +3597,7 @@ pub fn validate_key_vault(
         else {
             continue;
         };
-        let seal = vault_seal_mode(entry).map_err(|e| Error::Config(format!("`{name}`: {e}")))?;
+        let seal = vault_seal_modes(entry).map_err(|e| Error::Config(format!("`{name}`: {e}")))?;
         let blocks = format!("{name}.blocks");
         let wired = config
             .get("wiring")
@@ -3525,7 +3606,15 @@ pub fn validate_key_vault(
                 w.iter()
                     .any(|e| e.get("to").and_then(Value::as_str) == Some(blocks.as_str()))
             });
-        if seal == "owner" {
+        if seal.provisioned && seal.may("owner") {
+            return Err(Error::Config(format!(
+                "`{name}` takes its seal from the node's record and may be given `owner`, which \
+                 only a workload's vault has: the node agent writes that key over the caller \
+                 lane the composer wires into a workload graph (`key_vault.seal_in`). List the \
+                 modes a node may take: `allow: [none, hardware]`."
+            )));
+        }
+        if seal.may("owner") {
             return Err(Error::Config(format!(
                 "`{name}` keeps its records under its owner's key (`seal: owner`), which only \
                  a workload's vault has: the node agent writes that key over the caller lane \
@@ -3543,7 +3632,14 @@ pub fn validate_key_vault(
                 )));
             }
             let facts = crate::target_facts::TargetFacts::for_runtime(rt);
-            if seal == "hardware" && facts.seal_provenance.is_none() {
+            if seal.provisioned && seal.may("hardware") && facts.seal_provenance.is_none() {
+                return Err(Error::Config(format!(
+                    "`{name}` takes its seal from the node's record and may be given \
+                     `hardware`, and runtime `{rt}` has no sealing key: every node given it \
+                     would leave the vault out. Drop `hardware` from `allow`."
+                )));
+            }
+            if seal.literal() == Some("hardware") && facts.seal_provenance.is_none() {
                 return Err(Error::Config(format!(
                     "`{name}` seals its records under the platform's key (`seal: hardware`, \
                      the default), and runtime `{rt}` has no sealing key: the vault could \
@@ -3554,7 +3650,33 @@ pub fn validate_key_vault(
             let device_unique =
                 facts.seal_provenance == Some(crate::target_facts::seal_provenance::DEVICE_UNIQUE);
             let provisioned = device_key == Some(crate::target::DeviceKey::Provisioned);
-            if seal == "hardware" && wired && device_unique && !provisioned {
+            let needs_key = wired && device_unique && !provisioned;
+            // A seal the record names is judged at boot as well: the vault
+            // refuses to construct over a store with no key to seal it, and
+            // the node leaves it out. Here, a mode no board of the target
+            // can run, and a default.
+            if seal.provisioned
+                && seal.may("hardware")
+                && needs_key
+                && device_key != Some(crate::target::DeviceKey::Unprovisioned)
+            {
+                return Err(Error::Config(format!(
+                    "`{name}` takes its seal from the node's record and may be given \
+                     `hardware` with its records kept on `{blocks}`, and target `{target}` \
+                     holds no device key: every node given it would leave the vault out. \
+                     Drop `hardware` from `allow`."
+                )));
+            }
+            if seal.provisioned && seal.default == Some("hardware") && needs_key {
+                return Err(Error::Config(format!(
+                    "`{name}` seals the records it keeps on `{blocks}` under the board's \
+                     device key when the node's record names no seal (`default: hardware`), \
+                     and board `{target}` does not declare a device key \
+                     (`[device_key] provisioned = true`). Without one the vault refuses to \
+                     construct. Drop the default, so every node's record names its seal."
+                )));
+            }
+            if seal.literal() == Some("hardware") && needs_key {
                 let held = match device_key {
                     Some(crate::target::DeviceKey::Unprovisioned) => format!(
                         "board `{target}` does not declare a device key: its OTP holds one \
