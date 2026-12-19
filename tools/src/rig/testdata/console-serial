@@ -8,7 +8,9 @@ image's output at stage, the power double writes a boot and the new
 image's output at cycle. After each pass it writes how far it has emitted
 to `<feed>.read`. Binding `boot_on_open` emits a boot event
 on attach, before `ready` — what a backend must never do for a device that
-was already running, and what the orchestrator must ignore.
+was already running, and what the orchestrator must ignore. Binding
+`fail_open` exits 1 before `ready`, saying on stderr that `device` could
+not be opened, as a console whose serial device is absent does.
 """
 import base64
 import json
@@ -36,6 +38,11 @@ def main():
         global STOP
         STOP = True
 
+    if binding.get("fail_open"):
+        device = binding.get("device", "?")
+        print(f"console-serial: opening {device}: [Errno 2] No such file or directory",
+              file=sys.stderr)
+        return 1
     signal.signal(signal.SIGTERM, on_term)
     # What a backend reports on opening comes before `ready`: it is part of
     # the open, and the orchestrator does not act until `ready`.

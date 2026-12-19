@@ -283,7 +283,15 @@ to persist is kept as a sealed record.
   platform key never leaves the kernel) — the Pi 5's OTP device key, the
   RP2350's OTP seal key once provisioned, a process host's root key.
   The composer refuses `hardware` on a target with no sealing key (RP2040,
-  UEFI). `owner`: the record key is derived from a 32-byte key the node agent
+  UEFI). A part's OTP holds a key only once provisioned, and a vault with a
+  store wired refuses to construct without one, so on bare metal the
+  composer also refuses `hardware` over a wired store unless the board file
+  declares its key: the silicon file says where the part can hold one
+  (`[device_key] store = "otp"`, bcm2712 and rp2350), and a board whose
+  boards are provisioned says so (`[device_key] provisioned = true`). The
+  catalog's `pi5` and `pico2w` boards declare none; a fleet of provisioned
+  boards is described by a board file of its own. A board cannot claim a key
+  on silicon with no `[device_key] store`. `owner`: the record key is derived from a 32-byte key the node agent
   writes to the vault's `seal_in` port over the caller lane the composer
   wires into a workload graph, before any labelled op, which is how a
   workload's own vault, over its own storage, keeps keys that follow that

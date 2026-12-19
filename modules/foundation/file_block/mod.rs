@@ -260,11 +260,13 @@ const JOB_PREFLUSH: u8 = 0;
 const JOB_XFER: u8 = 1;
 const JOB_FENCE: u8 = 2;
 
-/// The open machine (`open_phase`): open, size, extend, fence the extension.
+/// The open machine (`open_phase`): open, size, extend, fence the extension,
+/// size again.
 const OPEN_OPEN: u8 = 0;
 const OPEN_STAT: u8 = 1;
 const OPEN_EXTEND: u8 = 2;
 const OPEN_FSYNC: u8 = 3;
+const OPEN_RESTAT: u8 = 4;
 
 /// Whether an `fs` answer is "not decided yet": `RETRY` (nothing moved,
 /// ask again) or `IN_PROGRESS` (taken; the identical re-ask collects it).
@@ -625,7 +627,11 @@ pub unsafe extern "C" fn module_provider_dispatch(
 }
 
 /// Open the image, and extend it to `min_blocks` if it is shorter: a step
-/// machine that resumes at the call it stopped on. `RETRY` means not
+/// machine that resumes at the call it stopped on. The extension writes the
+/// last block past the end, which the fs contract's `SEEK` past the end and
+/// zero-filling `WRITE` grow the file to; the file is sized again after its
+/// fence, and an image still short of `min_blocks` is refused (`NO_SPACE`)
+/// rather than served as blocks it does not hold. `RETRY` means not
 /// decided yet (the provider answered `RETRY`, or `IN_PROGRESS` for a call
 /// it took and that is re-asked identically next step).
 unsafe fn open_image(s: &mut FileBlockState) -> i32 {
@@ -697,7 +703,7 @@ unsafe fn open_image(s: &mut FileBlockState) -> i32 {
                 }
                 s.job.done += n as u64;
             }
-            _ => {
+            OPEN_FSYNC => {
                 let rc = fsync(s);
                 if undecided(rc) {
                     return answer::RETRY;
@@ -706,7 +712,23 @@ unsafe fn open_image(s: &mut FileBlockState) -> i32 {
                     return rc;
                 }
                 s.job = Job::new();
-                s.block_count = s.min_blocks;
+                s.open_phase = OPEN_RESTAT;
+            }
+            _ => {
+                let mut st = [0u8; fs::stat::LEN];
+                let rc = s.fs(s.file, fs::STAT, st.as_mut_ptr(), st.len());
+                if rc == answer::RETRY {
+                    return answer::RETRY;
+                }
+                if rc < 0 {
+                    return rc;
+                }
+                let size =
+                    u64::from_le_bytes([st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]]);
+                if size < s.min_blocks * u64::from(bs) {
+                    return answer::NO_SPACE;
+                }
+                s.block_count = size / u64::from(bs);
                 sized = true;
             }
         }

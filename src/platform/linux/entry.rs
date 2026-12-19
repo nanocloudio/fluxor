@@ -382,6 +382,7 @@ pub fn main() {
         );
     }
     crate::kernel::boot::provision::install(header.record_window(image));
+    crate::kernel::boot::record::set_image(header.epoch, &header.digest);
     loader::reset_state_arena();
     let modules = header.modules(image);
     super::assets::install(header.config(image));

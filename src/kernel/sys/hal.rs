@@ -755,9 +755,9 @@ pub enum RuntimeParams {
     TooLarge(usize),
     /// A param the graph provisions has no value in the node's
     /// provisioning record, or one the param does not take. The platform has
-    /// said which; the instance is refused. The node's graph is checked
-    /// against the record before any of it is constructed
-    /// (`boot::provision::check_graph`), so this answers only what that
+    /// said which; the instance is refused. Each module of the node's graph
+    /// is checked against the record before it is constructed
+    /// (`boot::provision::module_answers`), so this answers only what that
     /// check cannot see.
     Unprovisioned,
 }

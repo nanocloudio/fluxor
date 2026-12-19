@@ -207,6 +207,22 @@ struct EnvBinding {
     required: bool,
 }
 
+/// Whether the object `value` under entry key `key` is ONE param value
+/// rather than a group of nested params: a blob param's inline
+/// `{hex: …}` / `{bytes: […]}`, an env binding, or a provisioned param
+/// (`{provision: <key>, default?}`). The packer keeps such a value whole
+/// and the builder's unknown-key check looks it up by `key`; both ask here,
+/// so a form that packs is never refused, at module level or under
+/// `params:`.
+pub fn is_whole_value(schema: &ParamSchema, key: &str, value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    schema.find(key).is_some_and(|p| p.ptype == ParamType::Blob)
+        || is_env_binding(value)
+        || obj.contains_key("provision")
+}
+
 /// Whether `value` is an env binding (`{env: NAME, default?, required?}`).
 fn is_env_binding(value: &Value) -> bool {
     value.as_object().is_some_and(|o| o.contains_key("env"))
@@ -792,21 +808,10 @@ pub fn build_instance_params(
                 continue;
             }
 
-            // A blob param's inline `{hex: …}` / `{bytes: […]}` entry is ONE
-            // value, not a group of params: kept whole, never flattened.
-            let is_blob = |name: &str| {
-                schema
-                    .name_map
-                    .get(name)
-                    .is_some_and(|&i| schema.params[i].ptype == ParamType::Blob)
-            };
-            if value.is_object()
-                && (is_blob(key)
-                    || is_env_binding(value)
-                    || value
-                        .as_object()
-                        .is_some_and(|o| o.contains_key("provision")))
-            {
+            // A blob's inline bytes, an env binding or a provisioned param
+            // is ONE value, not a group of params: kept whole, never
+            // flattened.
+            if is_whole_value(schema, key, value) {
                 kv.insert(key.clone(), value.clone());
                 continue;
             }

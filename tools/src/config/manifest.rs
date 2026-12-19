@@ -575,12 +575,117 @@ fn derive_send_pools(
     Ok(())
 }
 
+/// The consumer ports of output `out_index` on module `from`, one per edge,
+/// fans included.
+fn consumers_of<'m>(
+    from: usize,
+    out_index: u8,
+    edges: &[(u16, u16, u8, u8, u8)],
+    module_names: &[String],
+    manifests: &'m HashMap<String, Manifest>,
+) -> Vec<&'m crate::manifest::PortSpec> {
+    edges
+        .iter()
+        .filter(|&&(f, _, _, fpi, _)| f as usize == from && fpi == out_index)
+        .filter_map(|&(_, to, to_port, _, tpi)| {
+            manifests
+                .get(&module_names[to as usize])?
+                .find_port_spec(if to_port == 1 { 2 } else { 0 }, tpi)
+        })
+        .collect()
+}
+
+/// The request body bytes provider input `in_port` takes inline in a HEAD:
+/// its `inline_body` fact, `exchange::PAYLOAD_MAX` when it states none.
+fn inline_body_of(in_port: &crate::manifest::PortSpec) -> u64 {
+    in_port
+        .facts
+        .get("inline_body")
+        .and_then(|v| v.first())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(fluxor_abi::contracts::exchange::PAYLOAD_MAX as u64)
+}
+
+/// Write each output's negotiated figures into the instance, where the
+/// instance leaves them unset:
+///
+/// - `record_limit_param`: the smallest of the port's `max_record` and every
+///   consumer's `accepts_record` (an undeclared one bounds nothing). Every
+///   consumer of a fan reads the same records, so the bound is the fan's
+///   narrowest.
+/// - `inline_body_param`: the smallest `inline_body` among the providers the
+///   port feeds (`inline_body_of`).
+///
+/// An output that feeds nothing writes nothing. What the graph sets
+/// is kept, and held to the same bounds by `validate_record_limits`, which
+/// also refuses a bound below the producer's `record_floor`. The values are
+/// written into the entries, so they are packed.
+pub(crate) fn derive_edge_bounds(
+    modules: &mut [Value],
+    edges: &[(u16, u16, u8, u8, u8)],
+    module_names: &[String],
+    manifests: &HashMap<String, Manifest>,
+) {
+    for (i, name) in module_names.iter().enumerate() {
+        let Some(manifest) = manifests.get(name) else {
+            continue;
+        };
+        let Some(module) = modules
+            .iter_mut()
+            .find(|m| m.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+        else {
+            continue;
+        };
+        for out_port in manifest.ports.iter().filter(|p| p.direction == 1) {
+            let consumers = consumers_of(i, out_port.index, edges, module_names, manifests);
+            // An output that feeds nothing negotiates nothing: two outputs of
+            // which a graph wires one may share a param.
+            if consumers.is_empty() {
+                continue;
+            }
+            let mut derived = Vec::new();
+            if let Some(param) = out_port.record_limit_param.as_deref() {
+                let bound = consumers
+                    .iter()
+                    .map(|c| c.accepts_record)
+                    .filter(|&a| a > 0)
+                    .fold(out_port.max_record, u32::min);
+                derived.push((param, u64::from(bound)));
+            }
+            if let Some(param) = out_port.inline_body_param.as_deref() {
+                let inline = consumers
+                    .iter()
+                    .map(|c| inline_body_of(c))
+                    .min()
+                    .unwrap_or(fluxor_abi::contracts::exchange::PAYLOAD_MAX as u64);
+                derived.push((param, inline));
+            }
+            for (param, value) in derived {
+                if entry_param(module, param).is_some() {
+                    continue;
+                }
+                if let Some(obj) = module.as_object_mut() {
+                    obj.insert(param.to_string(), serde_json::json!(value));
+                }
+            }
+        }
+    }
+}
+
 /// Per-edge record bounds and send retention.
 ///
 /// 1. A producer port's `max_record` (the largest frame it writes, header
 ///    included) must not exceed the consumer port's `accepts_record` (the
 ///    largest it reads). Checked per wiring entry, so every consumer of a
-///    fanned output is held to it.
+///    fanned output is held to it. A port with a `record_limit_param` writes
+///    no more than the bound written there (`derive_edge_bounds`): it is
+///    refused only where a consumer accepts less than its `record_floor`,
+///    or where the graph sets the bound outside floor..=the edge's ceiling.
+/// 3. An `ExchangeRequest` edge's requester inlines no more request body in
+///    a HEAD than the provider's `inline_body` fact: by the figure it learns
+///    through `inline_body_param`, or by an `inline_body` fact of its own. A
+///    requester with neither is refused against a provider that takes less
+///    than `exchange::PAYLOAD_MAX`.
 /// 2. An output that names a `send_buffer_param` holds what its streams
 ///    send in blocks of it — for retransmission where the consumer keeps no
 ///    copy, and behind a closed window for every consumer: an instance that
@@ -619,7 +724,33 @@ fn validate_record_limits(
         else {
             continue;
         };
-        if out_port.max_record > 0
+        if let Some(param) = out_port.record_limit_param.as_deref() {
+            let set = instance_param(from_name, param);
+            let floor = out_port.record_floor;
+            let accepts = (in_port.accepts_record > 0).then_some(in_port.accepts_record);
+            if let Some(accepts) = accepts.filter(|&a| a < floor) {
+                return Err(Error::Config(format!(
+                    "wiring[{i}] ({} → {}): the consumer accepts records of at most \
+                     {accepts} B (`accepts_record`), below the {floor} B the producer needs \
+                     at least (`record_floor`), so no bound serves both. Raise the \
+                     consumer's bound.",
+                    from_specs[i], to_specs[i]
+                )));
+            }
+            if let Some(v) = set {
+                let ceiling = accepts.map_or(out_port.max_record, |a| a.min(out_port.max_record));
+                if v < u64::from(floor) || v > u64::from(ceiling) {
+                    return Err(Error::Config(format!(
+                        "wiring[{i}] ({} → {}): `{from_name}` sets `{param}: {v}`, outside \
+                         the {floor}..={ceiling} B this edge admits: the producer's \
+                         `record_floor` up to the smaller of its `max_record` and the \
+                         consumer's `accepts_record`. Leave `{param}` unset and the \
+                         composer writes the edge's bound.",
+                        from_specs[i], to_specs[i]
+                    )));
+                }
+            }
+        } else if out_port.max_record > 0
             && in_port.accepts_record > 0
             && out_port.max_record > in_port.accepts_record
         {
@@ -630,6 +761,44 @@ fn validate_record_limits(
                  consumer's bound or lower the producer's.",
                 from_specs[i], to_specs[i], out_port.max_record, in_port.accepts_record
             )));
+        }
+        if out_port.content_type == in_port.content_type
+            && crate::manifest::CONTENT_TYPES.get(out_port.content_type as usize)
+                == Some(&"ExchangeRequest")
+        {
+            let takes = inline_body_of(in_port);
+            let declared = out_port
+                .facts
+                .get("inline_body")
+                .and_then(|v| v.first())
+                .and_then(|v| v.parse::<u64>().ok());
+            let sends = match out_port.inline_body_param.as_deref() {
+                Some(param) => instance_param(from_name, param).or(Some(takes)),
+                None => declared,
+            };
+            let max = fluxor_abi::contracts::exchange::PAYLOAD_MAX as u64;
+            match sends {
+                Some(n) if n <= takes => {}
+                Some(n) => {
+                    return Err(Error::Config(format!(
+                        "wiring[{i}] ({} → {}): the requester inlines up to {n} B of a \
+                         request body in its HEAD, but the provider takes {takes} B inline \
+                         (`inline_body`) before it grants credit for the rest.",
+                        from_specs[i], to_specs[i]
+                    )));
+                }
+                None if takes < max => {
+                    return Err(Error::Config(format!(
+                        "wiring[{i}] ({} → {}): the provider takes {takes} B of a request \
+                         body inline (`inline_body`), but the requester's port declares no \
+                         `inline_body_param` to learn it by, nor an `inline_body` fact of its \
+                         own, so it may inline up to {max} B. Wire a requester that sends \
+                         the rest of a body under credit.",
+                        from_specs[i], to_specs[i]
+                    )));
+                }
+                None => {}
+            }
         }
         let retention_params = out_port
             .send_buffer_param

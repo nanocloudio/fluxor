@@ -194,12 +194,16 @@ fn rp_spin_ms(ms: u64) {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
-    let crash = (&raw mut CRASH_DATA) as *mut u32;
-    // SAFETY: an 8-word .uninit array; magic written last so a recorder that
-    // faults part-way leaves an incomplete record reading as invalid.
-    unsafe {
-        core::ptr::write_volatile(crash.add(1), PANIC_MARKER);
-        core::ptr::write_volatile(crash, CRASH_MAGIC);
+    {
+        use crate::kernel::boot::record::{write_crash_with, Cause, Crash};
+        let core = crate::platform::chip::core_id() as u32;
+        write_crash_with(|c| {
+            *c = Crash::new(Cause::Panic, core);
+            c.set_now();
+            if let Some(loc) = info.location() {
+                c.set_at(loc.file(), loc.line());
+            }
+        });
     }
 
     // A panic on core 1 ends core 1: the UART is core 0's, and a reset
@@ -240,10 +244,6 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     crate::arch::cortex_m::system_reset()
 }
 
-/// Written where the fault handler puts the faulting PC, so a crash record
-/// from a panic is distinguishable from one from a fault.
-const PANIC_MARKER: u32 = 0x5041_4E49; // "PANI"
-
 /// The entry point, called by the reset handler once `.data` and `.bss` are
 /// initialised (`platform/rp/boot.rs` declares it `extern "C"`).
 ///
@@ -258,6 +258,10 @@ const PANIC_MARKER: u32 = 0x5041_4E49; // "PANI"
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fluxor_rp_main() -> ! {
     use crate::platform::chip::{SYS_CLK_HZ, XOSC_HZ};
+
+    // The crash record the last run left, taken before anything of this
+    // run could write it.
+    crate::kernel::boot::record::take_crash();
 
     // A board the liveness watchdog reset was wedged: go to BOOTSEL rather
     // than boot the same image into the same wedge.
@@ -460,54 +464,6 @@ fn report_buses() {
     }
 }
 
-/// The last run's crash record, in `.uninit`: not zeroed at startup, so it
-/// survives a software reset. The panic handler writes it; the domain loop
-/// reports it once, [`CRASH_CHECK_DELAY_MS`] after boot.
-/// Layout: [0]=magic, [1]=PC, [2]=LR, [3]=module, [4]=tick, [5]=R0,
-/// [6]=CFSR, [7]=BFAR.
-#[link_section = ".uninit.CRASH_DATA"]
-#[no_mangle]
-static mut CRASH_DATA: core::mem::MaybeUninit<[u32; 8]> = core::mem::MaybeUninit::uninit();
-
-/// The marker of a valid crash record.
-const CRASH_MAGIC: u32 = 0xDEAD_BEEF;
-
-/// Wall-clock delay after boot before the crash record is read, by when a
-/// USB console is up.
-const CRASH_CHECK_DELAY_MS: u64 = 30_000;
-
-/// Whether this boot has read the crash record.
-static CRASH_CHECKED: crate::arch::atomic::AtomicBool = crate::arch::atomic::AtomicBool::new(false);
-
-/// Report the last run's crash record, once, [`CRASH_CHECK_DELAY_MS`] after
-/// boot.
-fn crash_info_once() {
-    use crate::arch::atomic::Ordering;
-    if CRASH_CHECKED.load(Ordering::Relaxed)
-        || crate::kernel::sys::hal::now_millis() < CRASH_CHECK_DELAY_MS
-    {
-        return;
-    }
-    CRASH_CHECKED.store(true, Ordering::Relaxed);
-    // SAFETY: CRASH_DATA is in `.uninit`; 8 words, the marker re-cleared
-    // after the read so it runs once per boot.
-    unsafe {
-        let crash = (&raw const CRASH_DATA) as *const u32;
-        if core::ptr::read_volatile(crash) == CRASH_MAGIC {
-            let pc = core::ptr::read_volatile(crash.add(1));
-            let lr = core::ptr::read_volatile(crash.add(2));
-            let module = core::ptr::read_volatile(crash.add(3));
-            let prev_tick = core::ptr::read_volatile(crash.add(4));
-            let r0 = core::ptr::read_volatile(crash.add(5));
-            let cfsr = core::ptr::read_volatile(crash.add(6));
-            let bfar = core::ptr::read_volatile(crash.add(7));
-            crate::error!("[crash] pc={pc:08x} lr={lr:08x} r0={r0:08x} mod={module} t={prev_tick}");
-            crate::error!("[crash] cfsr={cfsr:08x} bfar={bfar:08x}");
-            core::ptr::write_volatile((&raw mut CRASH_DATA) as *mut u32, 0);
-        }
-    }
-}
-
 /// Core 0's count of the time since it last fed the watchdog, which reports
 /// a stall once.
 #[cfg(feature = "smp")]
@@ -583,7 +539,7 @@ fn rp_run_domain_loop(module_count: usize) -> bool {
         }
         #[cfg(not(feature = "smp"))]
         crate::platform::rp::watchdog::feed();
-        crash_info_once();
+        scheduler::maybe_emit_alive(u64::from(scheduler::pass_count(0)), None);
         crate::platform::rp::providers::exclusive(crate::platform::rp::io::gpio::poll_gpio_edges);
 
         let pass = scheduler::pass::tick_all();
@@ -749,21 +705,19 @@ fn reset_for_core1_fault(fault: crate::platform::rp::core1::NodeFault) -> ! {
         fault.bfar,
         fault.module
     );
-    let crash = (&raw mut CRASH_DATA) as *mut u32;
-    // SAFETY: the 8-word `.uninit` record; the magic is written last.
-    unsafe {
-        let pc = match fault.kind {
-            NodeFaultKind::Fault => fault.pc,
-            NodeFaultKind::Panic => PANIC_MARKER,
+    {
+        use crate::kernel::boot::record::{write_crash, Cause, Crash};
+        let cause = match fault.kind {
+            NodeFaultKind::Fault => Cause::Fault,
+            NodeFaultKind::Panic => Cause::Panic,
         };
-        core::ptr::write_volatile(crash.add(1), pc);
-        core::ptr::write_volatile(crash.add(2), fault.lr);
-        core::ptr::write_volatile(crash.add(3), fault.module);
-        core::ptr::write_volatile(crash.add(4), scheduler::pass_count(0));
-        core::ptr::write_volatile(crash.add(5), 0);
-        core::ptr::write_volatile(crash.add(6), fault.cfsr);
-        core::ptr::write_volatile(crash.add(7), fault.bfar);
-        core::ptr::write_volatile(crash, CRASH_MAGIC);
+        let mut crash = Crash::new(cause, 1).now();
+        crash.pc = u64::from(fault.pc);
+        crash.lr = u64::from(fault.lr);
+        crash.module = fault.module;
+        crash.status = u64::from(fault.cfsr);
+        crash.address = u64::from(fault.bfar);
+        write_crash(crash);
     }
     crate::platform::rp::core1::stop();
     let until = crate::platform::rp::timer::now_us().saturating_add(FAULT_REPORT_US);
@@ -911,6 +865,22 @@ pub extern "C" fn fluxor_fault_park(
     #[cfg(feature = "smp")]
     crate::platform::rp::core1::stop();
     crate::platform::rp::watchdog::disarm();
+    {
+        use crate::kernel::boot::record::{write_crash, Cause, Crash};
+        let mut crash = Crash::new(Cause::Fault, 0).now();
+        crash.pc = u64::from(pc);
+        crash.lr = u64::from(lr);
+        crash.status = u64::from(cfsr);
+        crash.address = u64::from(bfar);
+        // SAFETY: null, or the caller's decoded trap, live for this call.
+        if let Some(p) = unsafe { panic.as_ref() } {
+            crash.module = p.module as u32;
+            if let Some((file, line, _)) = p.location() {
+                crash = crash.at(file, line);
+            }
+        }
+        write_crash(crash);
+    }
     use core::fmt::Write as _;
     let mut w = crate::platform::rp::usb::console::FixedWriter {
         buf: [0; 192],

@@ -399,7 +399,11 @@ stream facts under `[variant.ports.<name>.facts]` (the memory facts of
 [av_capability_surface.md](av_capability_surface.md)). The
 bytes are added to the type's heap figure, which a `heap_per_param` (or
 `heap_from_params`) rule states; a manifest with the wired rule and no such
-figure is refused, as is one naming a port the module does not declare. A
+figure is refused, as is one naming a port the module does not declare.
+`[capacities] heap_cap` is no such figure: it is a floor for an elastic
+heap, and a type committed whole takes none. The composer holds the same
+line for a type it is handed in any form — any per-unit rule with no figure
+to add to refuses the instance rather than packing a cap without its bytes. A
 rule's terms are held to the param schema at `pack` as `heap_per_param`'s
 are. Instances of the type are committed whole (tag `0xEE`).
 
@@ -407,8 +411,13 @@ are. Instances of the type are committed whole (tag `0xEE`).
 
 What a module will ask of a kernel pool at run time is declared demand
 (`capacity::DECLARED_DEMAND`: `store_subscriptions` → `store_subs`,
-`store_subscribers` → `events`), summed by the composer into the boot config's `DMND` section
-and added to the pool's derived size. A per-type constant
+`store_subscribers` → `events`, `handles` → `handles`), summed by the composer
+into the boot config's `DMND` section and added to the pool's derived size.
+`handles` is what an instance holds open at once of the handles a module
+provider mints (a key vault declares one per `slots`): the kernel's route
+table is the platform's own provider slots, plus the graph's declared
+handles, plus the reserve, and `--check` refuses a declaration past a static
+table (wasm) or the handle index range. A per-type constant
 (`store_subscriptions = 2`) overstates or understates a module whose
 instances watch what their params name, so the type can count it instead:
 

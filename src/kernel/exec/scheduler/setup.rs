@@ -406,9 +406,13 @@ pub fn prepare_graph() -> Result<super::splice::StagedAdd, i32> {
 
 /// Instantiate the node's graph [`prepare_graph`] staged and publish it
 /// (`splice::instantiate_batch`, `splice::finish`, as a live add): a module
-/// at a time, `each(slot)` after each one; `wait()` between polls of a load
-/// that completes later, within the shared poll budget. The module count,
-/// or the negative answer that refused the graph, which is then idle.
+/// at a time, `each(slot)` after each one that came up; `wait()` between
+/// polls of a load that completes later, within the shared poll budget. A
+/// module that does not come up, its load not completing within that budget
+/// among the reasons, is left out with every module that depends on it, and
+/// the rest runs (`splice`'s boot policy); the boot record names each one
+/// ([`crate::kernel::boot::record`]), said here and on every heartbeat. The
+/// graph's module count, or the negative answer that refused publishing it.
 pub fn instantiate_graph(
     mut st: super::splice::StagedAdd,
     wait: &mut dyn FnMut(),
@@ -426,13 +430,17 @@ pub fn instantiate_graph(
                         walk.next_entry(),
                         walk.polls()
                     );
-                    super::splice::abandon(st);
-                    return Err(crate::kernel::sys::answer::TIMED_OUT);
+                    super::splice::leave_out_loading(&mut st);
+                    walk.advance_instantiated();
+                    continue;
                 }
                 wait();
             }
             Ok(_) => {
-                each(st.slot(walk.next_entry()));
+                let k = walk.next_entry();
+                if !st.is_left_out(k) {
+                    each(st.slot(k));
+                }
                 walk.advance_instantiated();
             }
             Err(why) => {
@@ -449,6 +457,7 @@ pub fn instantiate_graph(
         crate::error!("[graph] node graph not published: {}", why.name());
         why.code()
     })?;
+    crate::kernel::boot::record::report();
     Ok(n)
 }
 

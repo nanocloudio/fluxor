@@ -3483,19 +3483,22 @@ fn vault_has_token_client(rt: &str) -> bool {
 ///   rp2040 among them) is refused: `SEAL_KEY_DERIVE` would answer `UNKNOWN_OP`.
 ///   `none` keeps records readable and `owner` takes its key from the node
 ///   agent; neither needs one.
+/// - `seal: hardware` with a store wired, on bare metal whose sealing key
+///   is a device-unique key (`seal_provenance::DEVICE_UNIQUE`), needs a
+///   board that holds one (`device_key`, the target's `[device_key]`): the
+///   vault refuses to construct over a store with no key to seal it, and a
+///   board model that does not declare its boards provisioned holds none.
 /// - `custody: token` needs the vault's `key_custody` client, which its RP
 ///   builds do not carry.
 /// - with `blocks` wired, `image` is the size of each A/B slot: a whole
 ///   number of 512-byte sectors, at least one.
-/// - `slots` keys are each a handle the kernel routes, so they fit the
-///   node's `handles` pool (`capacity: { handles: N }`, else the target's
-///   default reserve).
 pub fn validate_key_vault(
     config: &Value,
     module_names: &[String],
     manifests: &HashMap<String, Manifest>,
     runtime: Option<&str>,
     target: &str,
+    device_key: Option<crate::target::DeviceKey>,
 ) -> Result<()> {
     let Some(mods) = config.get("modules").and_then(Value::as_array) else {
         return Ok(());
@@ -3514,6 +3517,14 @@ pub fn validate_key_vault(
             continue;
         };
         let seal = vault_seal_mode(entry).map_err(|e| Error::Config(format!("`{name}`: {e}")))?;
+        let blocks = format!("{name}.blocks");
+        let wired = config
+            .get("wiring")
+            .and_then(Value::as_array)
+            .is_some_and(|w| {
+                w.iter()
+                    .any(|e| e.get("to").and_then(Value::as_str) == Some(blocks.as_str()))
+            });
         if seal == "owner" {
             return Err(Error::Config(format!(
                 "`{name}` keeps its records under its owner's key (`seal: owner`), which only \
@@ -3540,15 +3551,27 @@ pub fn validate_key_vault(
                      medium holds the keys) or place it on a target that seals."
                 )));
             }
+            let device_unique =
+                facts.seal_provenance == Some(crate::target_facts::seal_provenance::DEVICE_UNIQUE);
+            let provisioned = device_key == Some(crate::target::DeviceKey::Provisioned);
+            if seal == "hardware" && wired && device_unique && !provisioned {
+                let held = match device_key {
+                    Some(crate::target::DeviceKey::Unprovisioned) => format!(
+                        "board `{target}` does not declare a device key: its OTP holds one \
+                         only once provisioned, and the board file does not say it is \
+                         (`[device_key] provisioned = true`)"
+                    ),
+                    _ => format!("target `{target}` holds no device key"),
+                };
+                return Err(Error::Config(format!(
+                    "`{name}` seals the records it keeps on `{blocks}` under the board's \
+                     device key (`seal: hardware`, the default), and {held}. Without one the \
+                     vault refuses to construct. Build for a board file that declares its \
+                     provisioned key, or set `seal: none` (records kept readable: whoever \
+                     holds the medium holds the keys)."
+                )));
+            }
         }
-        let blocks = format!("{name}.blocks");
-        let wired = config
-            .get("wiring")
-            .and_then(Value::as_array)
-            .is_some_and(|w| {
-                w.iter()
-                    .any(|e| e.get("to").and_then(Value::as_str) == Some(blocks.as_str()))
-            });
         let image = vault_param_u64(entry, "image", 0);
         if wired && (image < 512 || !image.is_multiple_of(512)) {
             return Err(Error::Config(format!(
@@ -3563,21 +3586,6 @@ pub fn validate_key_vault(
                  `{blocks}`, so it would hold that heap and persist nothing. Wire a block \
                  source to `{blocks}`, or drop `image`."
             )));
-        }
-        let slots = vault_param_u64(entry, "slots", 8);
-        let handles = config
-            .get("capacity")
-            .and_then(|c| c.get("handles"))
-            .and_then(Value::as_u64)
-            .or_else(|| crate::capacity::kernel_pool_default_reserve(target, "handles"));
-        if let Some(h) = handles {
-            if slots > h {
-                return Err(Error::Config(format!(
-                    "`{name}` holds up to {slots} keys (`slots`), and each open key is a \
-                     handle the kernel routes, but the node's `handles` pool reserves {h}. \
-                     Lower `slots`, or raise `capacity: {{ handles: {slots} }}`."
-                )));
-            }
         }
     }
     Ok(())

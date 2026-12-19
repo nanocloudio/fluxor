@@ -1505,7 +1505,7 @@ fn handle_elastic_alloc(arg: &mut [u8]) -> i32 {
     let pool = crate::abi::contracts::resource::POOL_ELASTIC_REGION;
     // A target whose elastic ceiling is 0 grants nothing.
     if crate::kernel::config::ELASTIC_REGION_SIZE == 0 {
-        crate::kernel::sys::resource_ledger::deny(pool);
+        crate::kernel::sys::resource_ledger::deny_said(pool, "the target grants none");
         return crate::kernel::sys::answer::NO_SPACE;
     }
     let Some(len) = bytes
@@ -1516,7 +1516,7 @@ fn handle_elastic_alloc(arg: &mut [u8]) -> i32 {
     };
     let (live, _) = STATE.granted_to_modules();
     if !crate::kernel::sys::resource_ledger::enforced_allows(pool, (live + len) as u64) {
-        crate::kernel::sys::resource_ledger::deny(pool);
+        crate::kernel::sys::resource_ledger::deny_said(pool, "at its enforced limit");
         return crate::kernel::sys::answer::NO_SPACE;
     }
     match STATE.alloc(len, PAGE, Owner::Module(idx as ModuleId)) {

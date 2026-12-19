@@ -34,7 +34,12 @@ per transfer.
 Every record is one channel record: a 16-byte prefix
 `[kind u8][flags u8][id: 14 bytes]`, then the kind's payload. `RECORD_MAX`
 (8192) bounds a record in either direction; a record longer than that, or one
-whose lengths disagree with its size, is refused rather than read short.
+whose lengths disagree with its size, is refused rather than read short. A
+port may write to a smaller bound the composer negotiates for it
+(`record_limit_param`, [record bounds](pipeline.md#record-bounds)): it
+splits a body into BODY records at that bound, and a requester whose HEAD
+fields alone cannot fit it sends nothing and answers its own client with its
+binding's "too large" outcome (HTTP 431 when the header fields did not fit).
 
 | Kind | Request direction | Response direction |
 |------|-------------------|--------------------|
@@ -48,8 +53,9 @@ whose lengths disagree with its size, is refused rather than read short.
 The request HEAD is `[op u8][verb u8][target_len u16][meta_len u16]
 [peer_len u16][resp_credit u32]` then target, meta, peer and the first body
 bytes; the response HEAD is `[outcome u8][detail u16][meta_len u16]` then
-meta and the first body bytes. A HEAD carries as much of the body inline as
-fits; `MORE` in its flags says BODY records follow, and a HEAD or BODY
+meta and the first body bytes. A response HEAD carries as much of the body
+inline as fits and its credit allows; a request HEAD no more than the
+provider takes inline (below). `MORE` in its flags says BODY records follow, and a HEAD or BODY
 without `MORE` ends that direction. The other flags are `HOLD` (a held
 exchange, either direction), `BROADCAST` (request: every ordering unit) and
 `RAISED` (response: below).
@@ -167,8 +173,21 @@ Flow is credit-based in both directions, and only body bytes count. The
 requester names in its HEAD how many response-body bytes it will take
 (`resp_credit`) and raises that with CREDIT records; the provider never sends
 past it. The provider grants request-body credit the same way, and the
-requester sends no request body past its HEAD until it has some. The first
-request-body credit is also the provider's consent to the body. A side that
+requester sends no request body past its HEAD until it has some.
+
+The request direction's counterpart of `resp_credit` is declared rather than
+sent: a provider's `request_in` states how many request-body bytes it takes
+inline in a HEAD, before it has heard of the request, as the `inline_body`
+fact of `exchange.request` (`PAYLOAD_MAX` when it states none). The composer
+writes the smallest figure among the providers a requester's port feeds into
+the requester's `inline_body_param`; the requester inlines at most that and
+sends the rest as BODY under credit. A requester whose port has no
+`inline_body_param` (nor an `inline_body` fact of its own, which it then keeps
+to) is refused against a provider that takes less than `PAYLOAD_MAX`, a relay
+among them. Inline bytes count against no credit, so a provider consents to a
+body twice: to its inline bytes by declaring `inline_body`, and to the rest by
+its first CREDIT. One that declares `inline_body = 0` hears of every body
+before a byte of it arrives. A side that
 holds a body back stops granting, and the other stops sending that exchange's
 body and nothing else's.
 

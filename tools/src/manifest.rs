@@ -1369,6 +1369,25 @@ pub struct PortSpec {
     /// marked retaining, so an instance with any keeps its pool. Output
     /// ports only, beside a `send_pool_param`.
     pub send_pool_lanes_param: Option<String>,
+    /// The module parameter the composer writes this output's record bound
+    /// into (`record_limit_param`): the smallest of `max_record` and every
+    /// consumer's `accepts_record`, so a producer that can split what it
+    /// writes (a BODY or UNIT fragment) writes no record its narrowest
+    /// consumer cannot read. An instance that sets the param keeps its
+    /// figure, held to the same bounds. Output ports only, beside a
+    /// `max_record` and a `record_floor`; tools-side only, never serialised.
+    pub record_limit_param: Option<String>,
+    /// The smallest record bound this output works with (`record_floor`): the
+    /// composer refuses an edge whose consumer accepts less. Output ports
+    /// only, beside a `record_limit_param`.
+    pub record_floor: u32,
+    /// The module parameter the composer writes the request body bytes a
+    /// HEAD may carry inline into (`inline_body_param`): the smallest
+    /// `inline_body` fact among the providers this `ExchangeRequest` output
+    /// feeds, `exchange::PAYLOAD_MAX` for one that declares none. A
+    /// requester inlines at most that and sends the rest as BODY under
+    /// credit. Output ports only; tools-side only, never serialised.
+    pub inline_body_param: Option<String>,
     /// The output this input's records leave by, as they came (`forwards =
     /// "<output port>"`): the module passes them through and holds none of
     /// its own, so the ring into the input is part of the one link the
@@ -3584,6 +3603,35 @@ impl Manifest {
                      `send_pool_param`: the lanes keep a pool only where there is one"
                 )));
             }
+            if direction != 1
+                && (p.record_limit_param.is_some()
+                    || p.record_floor.is_some()
+                    || p.inline_body_param.is_some())
+            {
+                return Err(Error::Module(format!(
+                    "port '{port_label}' declares `record_limit_param`, `record_floor` or \
+                     `inline_body_param`, but it is an input: what a producer writes is a \
+                     property of its output"
+                )));
+            }
+            if p.record_limit_param.is_some() != p.record_floor.is_some()
+                || p.record_limit_param.is_some() && p.max_record.is_none()
+            {
+                return Err(Error::Module(format!(
+                    "port '{port_label}' declares one of `record_limit_param` and \
+                     `record_floor` without the other, or without `max_record`: an \
+                     adaptive bound lies between the smallest record the producer works \
+                     with and the largest it writes"
+                )));
+            }
+            if p.inline_body_param.is_some()
+                && CONTENT_TYPES[content_type as usize] != "ExchangeRequest"
+            {
+                return Err(Error::Module(format!(
+                    "port '{port_label}' declares `inline_body_param`, but it carries no \
+                     exchange requests: the figure bounds a request HEAD's inline body"
+                )));
+            }
             if CONTENT_TYPES[content_type as usize] == "NetProto" {
                 let missing = if direction == 1 {
                     p.max_record.is_none().then_some("max_record")
@@ -3713,8 +3761,26 @@ impl Manifest {
                 send_buffer_param: p.send_buffer_param.clone(),
                 send_pool_param: p.send_pool_param.clone(),
                 send_pool_lanes_param: p.send_pool_lanes_param.clone(),
+                record_limit_param: p.record_limit_param.clone(),
+                record_floor: match &p.record_floor {
+                    Some(v) => v.resolve(abi, "record_floor")?,
+                    None => 0,
+                },
+                inline_body_param: p.inline_body_param.clone(),
                 forwards: p.forwards.clone(),
             });
+        }
+        for output in ports.iter().filter(|p| p.record_limit_param.is_some()) {
+            if output.record_floor == 0 || output.record_floor > output.max_record {
+                return Err(Error::Module(format!(
+                    "port '{}' declares `record_floor = {}` against `max_record = {}`: the \
+                     floor is the smallest record the producer works with, above 0 and no \
+                     larger than the largest it writes",
+                    output.name.as_deref().unwrap_or("?"),
+                    output.record_floor,
+                    output.max_record
+                )));
+            }
         }
         for input in &ports {
             let Some(to) = &input.forwards else {
@@ -5060,6 +5126,9 @@ impl Manifest {
                 send_buffer_param: None,
                 send_pool_param: None,
                 send_pool_lanes_param: None,
+                record_limit_param: None,
+                record_floor: 0,
+                inline_body_param: None,
                 forwards: None,
             });
             offset += 4;
@@ -6453,6 +6522,12 @@ struct TomlPort {
     send_pool_param: Option<String>,
     /// See [`PortSpec::send_pool_lanes_param`]. Output ports only.
     send_pool_lanes_param: Option<String>,
+    /// See [`PortSpec::record_limit_param`]. Output ports only.
+    record_limit_param: Option<String>,
+    /// See [`PortSpec::record_floor`]. Output ports only.
+    record_floor: Option<CapacityValue>,
+    /// See [`PortSpec::inline_body_param`]. `ExchangeRequest` outputs only.
+    inline_body_param: Option<String>,
     /// See [`PortSpec::forwards`]. Input ports only.
     forwards: Option<String>,
 }
@@ -6895,6 +6970,9 @@ mod tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            record_limit_param: None,
+            record_floor: 0,
+            inline_body_param: None,
             forwards: None,
         });
         m.ports.push(PortSpec {
@@ -6920,6 +6998,9 @@ mod tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            record_limit_param: None,
+            record_floor: 0,
+            inline_body_param: None,
             forwards: None,
         });
         let bytes = m.to_bytes();
@@ -6964,6 +7045,9 @@ mod tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            record_limit_param: None,
+            record_floor: 0,
+            inline_body_param: None,
             forwards: None,
         });
         let pb = plain.to_bytes();
@@ -7103,6 +7187,9 @@ mod tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            record_limit_param: None,
+            record_floor: 0,
+            inline_body_param: None,
             forwards: None,
         });
         m.resources.push(ResourceClaim {

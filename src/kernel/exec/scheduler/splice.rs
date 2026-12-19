@@ -21,19 +21,28 @@
 //! 9. every name resolves in the loader or the native registry;
 //! 10. interrupt-mode domains: refused to a workload; for the node's graph,
 //!     an `irq` domain's module carries its IRQ and an interrupt entry;
-//! 11. the graph's mailbox groups fit the kernel's group span;
-//! 12. for the node's graph, the node's provisioning record answers every
-//!     provisioned param ([`crate::kernel::boot::provision::check_graph`]):
-//!     a required key it lacks, or a value a param cannot take, refuses the
-//!     graph whole.
+//! 11. the graph's mailbox groups fit the kernel's group span.
 //!
-//! Nothing is allocated before step 12 passes. The add is then staged: its
+//! Nothing is allocated before step 11 passes. The add is then staged: its
 //! owner reserved (the node owner for the node's graph), its slots
 //! assigned, its edges appended and their channels opened. Its modules
 //! instantiate a batch at a time ([`instantiate_batch`]), and [`finish`]
 //! gates them on each other, splices their order into each domain's order
 //! with every peer core parked, hands interrupt-mode modules to their
 //! dispatchers and activates the owner.
+//!
+//! A live add is all or nothing: a module that does not come up rolls the
+//! whole add back. The node's graph is not: it is what the node runs, and a
+//! node that runs none of it says nothing, the network and its telemetry
+//! being modules of it. So a module of the node's graph that does not come
+//! up is left out, and boot goes on: one that refuses to construct, whose
+//! provisioned param the node's record does not answer
+//! ([`crate::kernel::boot::provision::module_answers`]), whose load does not
+//! complete ([`leave_out_loading`]) or whose lane is refused. [`finish`]
+//! then leaves out every module the graph's wiring makes depend on one (it
+//! reads an edge, or a lane's events, from a left-out module), runs the
+//! rest, and the boot record ([`crate::kernel::boot::record`]) names each
+//! one left out and why.
 //!
 //! What an add holds while staged is a view over the caller's blob, re-read
 //! in each phase, and the global slot of each of its modules.
@@ -48,6 +57,7 @@ use crate::abi::contracts::resource::{OWNER_LINE_BUFFER, OWNER_LINE_STATE, OWNER
 use crate::kernel::boot::config::ModuleEntry;
 use crate::kernel::exec::step_guard::{FaultPolicy, ModuleFaultInfo};
 use crate::kernel::module::loader::{DynamicModulePending, ModuleLoader, Signing};
+use crate::kernel::workload::bitmask::ModuleMask;
 use crate::kernel::workload::owner::{OwnerHandle, OwnerState, OWNER_NODE};
 use fluxor_contracts::boot_config::ExecMode;
 use fluxor_contracts::graph::{self, ComposedGraph, EdgeRecord, Endpoint, ModuleRecord};
@@ -88,6 +98,19 @@ pub fn add_capacity() -> usize {
 
 /// Adds staged now.
 static mut STAGED: usize = 0;
+
+/// The node graph's modules left out of this boot, by slot. Held here rather
+/// than in the [`StagedAdd`], which moves by value: only the node's graph
+/// leaves modules out, and there is one. Scheduler thread only; cleared as
+/// the node graph is admitted.
+static mut LEFT_OUT: ModuleMask = ModuleMask::EMPTY;
+
+/// The node graph's left-out set.
+fn left_out_mask() -> &'static mut ModuleMask {
+    // SAFETY: scheduler thread only, and no reference outlives the call it
+    // is taken in.
+    unsafe { &mut *core::ptr::addr_of_mut!(LEFT_OUT) }
+}
 
 /// One staged add's claim on the node's staging capacity, given back when
 /// the add is published or rolled back.
@@ -209,7 +232,7 @@ pub enum AddError {
     /// Every isolation slot is held: a gated module would have none.
     IsolationSlotsExhausted,
     /// A param the node's graph provisions has no value this node takes:
-    /// the graph is refused whole.
+    /// the module is left out of the node's graph.
     Unprovisioned,
 }
 
@@ -855,6 +878,11 @@ impl StagedAdd {
         self.n()
     }
 
+    /// Whether the node graph's `k`-th module was left out of this boot.
+    pub fn is_left_out(&self, k: usize) -> bool {
+        self.authority == AddAuthority::Node && left_out_mask().test(self.slot(k))
+    }
+
     /// The global slot of the add's `k`-th module.
     pub fn slot(&self, k: usize) -> usize {
         if self.authority == AddAuthority::Node {
@@ -972,12 +1000,14 @@ pub(crate) fn admit_boot(g: ComposedGraph<'static>, domains: usize) -> Result<St
     }
     // 2-3: the config parser decoded it, and a node graph carries no owner,
     // caps or flags.
+    crate::kernel::boot::record::clear_left_out();
+    *left_out_mask() = ModuleMask::EMPTY;
     let mut map = [0u8; 256];
     check(&g, AddAuthority::Node, domains, &mut map, &mut [])?;
     stage_add(g, AddAuthority::Node, None, &map, &[], None)
 }
 
-/// Steps 4 to 12. Each module's signing goes to `signings[k]`, or, for the
+/// Steps 4 to 11. Each module's signing goes to `signings[k]`, or, for the
 /// node's graph (an empty `signings`), to its slot `k`.
 fn check(
     g: &ComposedGraph<'_>,
@@ -1021,12 +1051,7 @@ fn check(
         }
     }
     // 11. Groups.
-    map_groups(g.edges(), map)?;
-    // 12. The node's record answers the node's graph.
-    if authority == AddAuthority::Node && !crate::kernel::boot::provision::check_graph(g) {
-        return Err(AddError::Unprovisioned);
-    }
-    Ok(())
+    map_groups(g.edges(), map)
 }
 
 /// Reserve the owner, assign the slots, append the edges and open their
@@ -1131,13 +1156,15 @@ fn assign_slots(st: &mut StagedAdd) -> Result<(), AddError> {
             if scan >= ceiling
                 || (scan >= module_slots() && s.grow_module_tables(scan + 1).is_err())
             {
-                crate::warn!(
-                    "[splice] add refused: pool 'module_slots' at its ceiling of {ceiling} \
-                     (derived + live-add reserve)"
-                );
-                crate::kernel::sys::resource_ledger::deny(
+                if crate::kernel::sys::resource_ledger::deny(
                     crate::abi::contracts::resource::POOL_MODULE_SLOTS,
-                );
+                    "an add past its ceiling",
+                ) {
+                    crate::warn!(
+                        "[splice] add refused: pool 'module_slots' at its ceiling of {ceiling} \
+                         (derived + live-add reserve)"
+                    );
+                }
                 return Err(AddError::NoFreeSlot);
             }
             let candidate = scan;
@@ -1169,11 +1196,15 @@ fn append_edges(st: &StagedAdd, map: &[u8; 256]) -> Result<(), AddError> {
     if edge_base + e > edge_ceiling
         || (edge_base + e > sched().edges.len() && sched().grow_edge_tables(edge_base + e).is_err())
     {
-        crate::warn!(
-            "[splice] add refused: pool 'channels' at its ceiling of {edge_ceiling} edges \
-             (derived + live-add reserve)"
-        );
-        crate::kernel::sys::resource_ledger::deny(crate::abi::contracts::resource::POOL_CHANNELS);
+        if crate::kernel::sys::resource_ledger::deny(
+            crate::abi::contracts::resource::POOL_CHANNELS,
+            "an add past its ceiling",
+        ) {
+            crate::warn!(
+                "[splice] add refused: pool 'channels' at its ceiling of {edge_ceiling} edges \
+                 (derived + live-add reserve)"
+            );
+        }
         return Err(AddError::TooManyEdges);
     }
     // A workload's lane resolves now (step 5 checked it does); a node
@@ -1431,7 +1462,8 @@ pub fn seat_step_budget(slot: usize, b: StepBudget) {
 /// `Ok(true)` once every module is in. A load that completes later holds
 /// the node's graph (`Ok(false)` with [`StagedAdd::loading`]: the caller
 /// waits and calls again) and refuses a workload's. An error rolls the whole
-/// add back.
+/// add back; in the node's graph a module that does not come up is left out
+/// instead ([`StagedAdd::is_left_out`]) and the batch goes on.
 pub fn instantiate_batch(st: &mut StagedAdd, max: usize) -> Result<bool, AddError> {
     let n = st.n();
     // The batch counts from the module a completing load holds.
@@ -1469,6 +1501,11 @@ fn complete_load(st: &mut StagedAdd) -> Result<bool, AddError> {
             e.log("scheduler");
             // What its construction held goes back before the slot is.
             drop(pending);
+            if st.authority == AddAuthority::Node {
+                leave_out(st, k, AddError::Instantiate.name(), None);
+                st.done = k + 1;
+                return Ok(true);
+            }
             rollback(st, k + 1);
             Err(AddError::Instantiate)
         }
@@ -1483,6 +1520,11 @@ fn instantiate_next(st: &mut StagedAdd) -> Result<bool, AddError> {
     let slot = st.slot(k);
     let entry = entry_of(&module_at(&st.graph, k), slot);
     seat_step_budget(slot, entry.budget);
+    if st.authority == AddAuthority::Node
+        && !crate::kernel::boot::provision::module_answers(entry.params())
+    {
+        return instantiate_failed(st, k, entry.name_hash, AddError::Unprovisioned);
+    }
     match instantiate_one(&entry, slot) {
         Ok(None) => {}
         Ok(Some(pending)) if st.authority == AddAuthority::Node => {
@@ -1502,7 +1544,8 @@ fn instantiate_next(st: &mut StagedAdd) -> Result<bool, AddError> {
     Ok(true)
 }
 
-/// Module `k` was not instantiated: the add rolls back. Kept out of
+/// Module `k` was not instantiated: a live add rolls back, the node's
+/// graph leaves the module out and goes on. Kept out of
 /// [`instantiate_next`], whose frame every workload add runs in.
 #[cold]
 #[inline(never)]
@@ -1518,8 +1561,62 @@ fn instantiate_failed(
         st.slot(k),
         err.name()
     );
+    if st.authority == AddAuthority::Node {
+        leave_out(st, k, err.name(), None);
+        st.done = k + 1;
+        return Ok(true);
+    }
     rollback(st, k + 1);
     Err(err)
+}
+
+/// Leave the node graph's module `k` out of this boot: what its
+/// construction held goes back, its slot is left empty under a new
+/// generation (so nothing that named the old one, a lane target among them,
+/// reaches it), and the boot record names it.
+#[cold]
+#[inline(never)]
+fn leave_out(st: &mut StagedAdd, k: usize, why: &'static str, behind: Option<usize>) {
+    let slot = st.slot(k);
+    let name_hash = module_at(&st.graph, k).name_hash;
+    free_slot(slot);
+    left_out_mask().set(slot);
+    match behind {
+        Some(b) => crate::warn!(
+            "[splice] node module {name_hash:#010x} at slot {slot} left out: it depends on slot {b}"
+        ),
+        None => {
+            crate::warn!("[splice] node module {name_hash:#010x} at slot {slot} left out: {why}")
+        }
+    }
+    crate::kernel::boot::record::left_out(crate::kernel::boot::record::LeftOut {
+        slot: slot as u16,
+        name_hash,
+        why,
+        behind: behind.map(|b| b as u16),
+    });
+}
+
+/// The node's graph waited out the load of module `done`: abort the load,
+/// leave the module out, and go on with the next.
+pub fn leave_out_loading(st: &mut StagedAdd) {
+    debug_assert_eq!(st.authority, AddAuthority::Node);
+    if let Some(pending) = st.pending.take() {
+        // SAFETY: the load this add started for module `done`.
+        unsafe { pending.abort() };
+    }
+    let k = st.done;
+    leave_out(st, k, "its load did not complete", None);
+    st.done = k + 1;
+}
+
+/// Free what `slot` holds: its module and everything it opened.
+fn free_slot(slot: usize) {
+    let s = sched();
+    crate::kernel::module::syscalls::release_module_handles(slot as ModuleId);
+    super::free_module_state(slot);
+    s.type_hash[slot] = 0;
+    s.slot_generation[slot] = s.slot_generation[slot].wrapping_add(1);
 }
 
 /// Instantiate one module into `slot`: `Some` with a load that completes
@@ -1659,6 +1756,11 @@ fn settle(st: &mut StagedAdd, k: usize) -> Result<(), AddError> {
                 cap,
                 buffers,
             );
+            if st.authority == AddAuthority::Node {
+                leave_out(st, k, AddError::StateCapExceeded.name(), None);
+                st.done = k + 1;
+                return Ok(());
+            }
             rollback(st, k + 1);
             return Err(AddError::StateCapExceeded);
         }
@@ -1683,7 +1785,10 @@ fn settle(st: &mut StagedAdd, k: usize) -> Result<(), AddError> {
 /// dispatchers and activate the owner. Each lane resolves here by the name
 /// its target declared ([`lanes::resolve`]), a node graph's included, and
 /// its edges take the target as their end. A lane that resolves nowhere or
-/// that the target cannot take rolls the whole add back.
+/// that the target cannot take rolls a live add back; in the node's graph it
+/// leaves out the module writing it. The node's graph first leaves out each
+/// module that depends on one left out ([`leave_out_dependents`]), and
+/// publishes the rest.
 ///
 /// [`lanes::resolve`]: crate::kernel::workload::lanes::resolve
 pub fn finish(mut st: StagedAdd) -> Result<OwnerHandle, AddError> {
@@ -1692,42 +1797,28 @@ pub fn finish(mut st: StagedAdd) -> Result<OwnerHandle, AddError> {
     let edge_base = st.edge_base;
     let n = st.n();
     let e = st.e();
-    for (i, r) in st.graph.edges().enumerate() {
-        let Endpoint::Lane { key, target } = r.to else {
-            continue;
+    let system = st.authority == AddAuthority::Node;
+    // Each pass that refuses a lane leaves a module out, so the passes end.
+    loop {
+        if system {
+            leave_out_dependents(&mut st);
+        }
+        let Err((writer, rc)) = attach_lanes(&st) else {
+            break;
         };
-        let events_edge = st.graph.edges().position(|x| x.from == r.to);
-        let commands = sched().edges[edge_base + i].channel;
-        let events = events_edge.map_or(-1, |j| sched().edges[edge_base + j].channel);
-        let reader = events_edge
-            .and_then(|j| st.graph.edges().nth(j))
-            .map(|x| x.to);
-        let owner = lane_owner(&st, r.from, reader);
-        let rc = match (owner, crate::kernel::workload::lanes::resolve(target)) {
-            (None, _) => crate::kernel::sys::answer::DENIED,
-            (Some(owner), Some(slot)) => {
-                let s = sched();
-                s.edges[edge_base + i].to_module = slot;
-                if let Some(j) = events_edge {
-                    s.edges[edge_base + j].from_module = slot;
-                }
-                // SAFETY: scheduler thread; both channels were opened for
-                // this owner's edges.
-                unsafe {
-                    crate::kernel::workload::lanes::attach(owner, key, slot, commands, events)
-                }
+        detach_lanes(&st);
+        match writer {
+            Some(k) if system => {
+                leave_out(&mut st, k, AddError::LaneAttachFailed.name(), None);
+                crate::warn!("[splice] node module at slot {k}: its lane refused: {rc}");
             }
-            (Some(_), None) => crate::kernel::sys::answer::NO_DEVICE,
-        };
-        if rc != 0 {
-            crate::warn!(
-                "[splice] owner slot {} lane {key} to {target:#010x} refused: {rc}",
-                handle.slot,
-            );
-            rollback(&mut st, n);
-            return Err(AddError::LaneAttachFailed);
+            _ => {
+                rollback(&mut st, n);
+                return Err(AddError::LaneAttachFailed);
+            }
         }
     }
+    let live = |slot: usize| !(system && slot < module_slots() && left_out_mask().test(slot));
     // The ready gate between the new modules: a module waits on each module
     // of the graph that feeds it from earlier in the graph's order (an edge
     // back up the order closes a cycle the composer accepted, and gating it
@@ -1756,6 +1847,9 @@ pub fn finish(mut st: StagedAdd) -> Result<OwnerHandle, AddError> {
         };
         if let Some((a, b)) = ends {
             let (from, to) = (st.slot(usize::from(a)), st.slot(usize::from(b)));
+            if !live(from) || !live(to) {
+                continue;
+            }
             let s = sched();
             s.completion_mask[to].set(from);
             if gates {
@@ -1763,7 +1857,6 @@ pub fn finish(mut st: StagedAdd) -> Result<OwnerHandle, AddError> {
             }
         }
     }
-    let system = st.authority == AddAuthority::Node;
     super::gate_contract_consumers(if system { None } else { Some(handle) });
     downstream_latency(&st);
 
@@ -1771,8 +1864,11 @@ pub fn finish(mut st: StagedAdd) -> Result<OwnerHandle, AddError> {
     let mut affected: u32 = 0;
     for l in st.graph.order() {
         let slot = st.slot(usize::from(l));
-        affected |= super::splice_into_order(slot);
+        if live(slot) {
+            affected |= super::splice_into_order(slot);
+        }
     }
+    // The slots the add holds, a left-out module's empty one among them.
     sched().active_module_count += n;
     super::refresh_domains(affected);
     // Wake-on-write for the new edges: same domain, direct edges only. An
@@ -1784,6 +1880,7 @@ pub fn finish(mut st: StagedAdd) -> Result<OwnerHandle, AddError> {
         let s = sched();
         for edge in s.edges[edge_base..edge_base + e].iter() {
             if !edge.wake_on_write
+                || !live(edge.to_module)
                 || edge.channel < 0
                 || edge.bridge_slot >= 0
                 || edge.consumer_channel >= 0
@@ -1809,6 +1906,106 @@ pub fn finish(mut st: StagedAdd) -> Result<OwnerHandle, AddError> {
         crate::kernel::exec::domains::release_quiesce();
     }
     Ok(handle)
+}
+
+/// Hand each of the add's lanes to its target: `Err((writer, rc))` for the
+/// first one refused, `writer` the local index of the module writing its
+/// commands when one of the add's own does. In the node's graph a lane whose
+/// writer is left out is not attached.
+fn attach_lanes(st: &StagedAdd) -> Result<(), (Option<usize>, i32)> {
+    let edge_base = st.edge_base;
+    let system = st.authority == AddAuthority::Node;
+    for (i, r) in st.graph.edges().enumerate() {
+        let Endpoint::Lane { key, target } = r.to else {
+            continue;
+        };
+        let writer = match r.from {
+            Endpoint::New(a) => Some(usize::from(a)),
+            _ => None,
+        };
+        if system && writer.is_some_and(|k| st.is_left_out(k)) {
+            continue;
+        }
+        let events_edge = st.graph.edges().position(|x| x.from == r.to);
+        let commands = sched().edges[edge_base + i].channel;
+        let events = events_edge.map_or(-1, |j| sched().edges[edge_base + j].channel);
+        let reader = events_edge
+            .and_then(|j| st.graph.edges().nth(j))
+            .map(|x| x.to);
+        let owner = lane_owner(st, r.from, reader);
+        let rc = match (owner, crate::kernel::workload::lanes::resolve(target)) {
+            (None, _) => crate::kernel::sys::answer::DENIED,
+            (Some(owner), Some(slot)) => {
+                let s = sched();
+                s.edges[edge_base + i].to_module = slot;
+                if let Some(j) = events_edge {
+                    s.edges[edge_base + j].from_module = slot;
+                }
+                // SAFETY: scheduler thread; both channels were opened for
+                // this owner's edges.
+                unsafe {
+                    crate::kernel::workload::lanes::attach(owner, key, slot, commands, events)
+                }
+            }
+            (Some(_), None) => crate::kernel::sys::answer::NO_DEVICE,
+        };
+        if rc != 0 {
+            crate::warn!(
+                "[splice] owner slot {} lane {key} to {target:#010x} refused: {rc}",
+                st.handle.slot,
+            );
+            return Err((writer, rc));
+        }
+    }
+    Ok(())
+}
+
+/// Detach every lane the add attached: its owner's, and in the node's graph
+/// those of each owner stamped on one of its modules ([`lane_owner`]).
+fn detach_lanes(st: &StagedAdd) {
+    let handle = st.handle;
+    // SAFETY: scheduler thread, before the owner's channels close.
+    unsafe { crate::kernel::workload::lanes::detach(handle) };
+    if st.authority == AddAuthority::Node {
+        for k in 0..st.n() {
+            let owner = super::module_owner(st.slot(k));
+            if owner != handle {
+                // SAFETY: as above.
+                unsafe { crate::kernel::workload::lanes::detach(owner) };
+            }
+        }
+    }
+}
+
+/// Leave out each module of the node's graph that depends on one left out:
+/// one an edge feeds from a left-out module, and the reader of the events
+/// of a lane a left-out module writes. To a fixed point, so a chain goes
+/// whole.
+fn leave_out_dependents(st: &mut StagedAdd) {
+    loop {
+        let mut next: Option<(usize, usize)> = None;
+        for r in st.graph.edges() {
+            let (from, to) = match (r.from, r.to) {
+                (Endpoint::New(a), Endpoint::New(b)) => (usize::from(a), usize::from(b)),
+                (Endpoint::New(a), Endpoint::Lane { .. }) => {
+                    let reader = st.graph.edges().find(|x| x.from == r.to).map(|x| x.to);
+                    match reader {
+                        Some(Endpoint::New(b)) => (usize::from(a), usize::from(b)),
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            if st.is_left_out(from) && !st.is_left_out(to) {
+                next = Some((to, from));
+                break;
+            }
+        }
+        let Some((k, behind)) = next else {
+            return;
+        };
+        leave_out(st, k, "depends on a module left out", Some(st.slot(behind)));
+    }
 }
 
 /// Each new module's downstream latency, sinks first: the most any module
@@ -1841,6 +2038,9 @@ fn register_isr_modules(st: &StagedAdd) {
     let mut min_period_us = u32::MAX;
     let mut core_min_us = [u32::MAX; MAX_DOMAINS];
     for k in 0..st.n() {
+        if st.is_left_out(k) {
+            continue;
+        }
         match super::register_isr_module(s, &s.modules, st.slot(k), true) {
             Some(super::IsrRegistration::Timer { period_us, core }) => {
                 min_period_us = min_period_us.min(period_us);
@@ -1910,32 +2110,17 @@ fn rollback(st: &mut StagedAdd, instantiated: usize) {
     if !system {
         crate::kernel::module::provider::notify_owner_released(handle);
     }
-    // The lanes this add attached: its owner's, and in the node's graph
-    // those of each owner stamped on one of its modules ([`lane_owner`]).
-    // SAFETY: scheduler thread, before the owner's channels close.
-    unsafe { crate::kernel::workload::lanes::detach(handle) };
-    if system {
-        for k in 0..st.n() {
-            let owner = super::module_owner(st.slot(k));
-            if owner != handle {
-                // SAFETY: as above.
-                unsafe { crate::kernel::workload::lanes::detach(owner) };
-            }
-        }
-    }
+    // The lanes this add attached, before the owner's channels close.
+    detach_lanes(st);
     debug_assert_eq!(
         crate::kernel::workload::lanes::lanes_of(handle),
         0,
         "a rolled-back add leaves no lane of its owner"
     );
-    let s = sched();
     for k in 0..instantiated.min(st.n()) {
-        let slot = st.slot(k);
-        crate::kernel::module::syscalls::release_module_handles(slot as ModuleId);
-        super::free_module_state(slot);
-        s.type_hash[slot] = 0;
-        s.slot_generation[slot] = s.slot_generation[slot].wrapping_add(1);
+        free_slot(st.slot(k));
     }
+    let s = sched();
     for k in 0..st.n() {
         super::set_module_owner(st.slot(k), OWNER_NODE);
     }

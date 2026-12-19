@@ -312,7 +312,8 @@ fn generate_config_impl(
     let manifests = manifests;
 
     // Send pools are sized from the graph: what each instance retains for
-    // its consumers depends on who consumes it, which the wiring says. Each
+    // its consumers depends on who consumes it, which the wiring says. So
+    // are the record bounds and inline-body figures a port negotiates. Each
     // lane target then serves the node graph's lanes beside its workload
     // lanes, which the pool was sized for.
     let modules_with_pools;
@@ -339,6 +340,7 @@ fn generate_config_impl(
                         Some(u64::from(p.default))
                     };
                     derive_send_pools(&mut list, &edges, &names, &manifests, &default_of)?;
+                    derive_edge_bounds(&mut list, &edges, &names, &manifests);
                     let lanes = assign_node_lanes(config, &edges, &names, &types, &manifests)?;
                     add_node_lanes(&mut list, &lanes, &names, &manifests, &default_of, r)?;
                     check_lane_capacity(&list, &names, &manifests, target_name, r)?;
@@ -705,6 +707,7 @@ fn generate_config_impl(
         &manifests,
         runtime_owned.as_deref(),
         target_name,
+        target_desc.as_ref().map(|d| d.device_key),
     )?;
     // A module provider and the modules it serves share a domain (provider
     // code runs on the caller's core); one live-added workloads may reach

@@ -486,7 +486,10 @@ pub fn channel_open_for_module(config: &[u8], opener: ModuleId) -> i32 {
         crate::abi::contracts::resource::POOL_CHANNELS,
         in_use_count() as u32 + 1,
     ) {
-        crate::kernel::sys::resource_ledger::deny(crate::abi::contracts::resource::POOL_CHANNELS);
+        crate::kernel::sys::resource_ledger::deny_said(
+            crate::abi::contracts::resource::POOL_CHANNELS,
+            "at its enforced limit",
+        );
         return crate::kernel::sys::answer::NO_SPACE;
     }
     let mut from = 0;
@@ -515,11 +518,15 @@ pub fn channel_open_for_module(config: &[u8], opener: ModuleId) -> i32 {
     }
     // Slot table at its ceiling — an accounted capacity denial, not a busy
     // peer.
-    crate::warn!(
-        "[channel] open refused: pool 'channels' at its ceiling of {} slots",
-        CHANNELS.len()
-    );
-    crate::kernel::sys::resource_ledger::deny(crate::abi::contracts::resource::POOL_CHANNELS);
+    if crate::kernel::sys::resource_ledger::deny(
+        crate::abi::contracts::resource::POOL_CHANNELS,
+        "slot table at its ceiling",
+    ) {
+        crate::warn!(
+            "[channel] open refused: pool 'channels' at its ceiling of {} slots",
+            CHANNELS.len()
+        );
+    }
     crate::kernel::sys::answer::NO_SPACE
 }
 

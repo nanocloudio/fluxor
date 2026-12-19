@@ -226,8 +226,10 @@ pub fn execute_plan(plan: &Plan, profile: &RigProfile, options: &RunOptions) -> 
     record.reports = std::mem::take(&mut session.reports);
 
     // 8 — teardown, on every path.
-    let diagnose = matches!(record.verdict, Verdict::Failed | Verdict::TimedOut)
-        || (record.verdict == Verdict::Aborted && options.diagnose_on_abort);
+    let diagnose = matches!(
+        record.verdict,
+        Verdict::Failed | Verdict::TimedOut | Verdict::Dark
+    ) || (record.verdict == Verdict::Aborted && options.diagnose_on_abort);
     let teardown = session.teardown(diagnose);
     let clean = teardown.clean;
     let marked = if clean {
@@ -610,6 +612,12 @@ struct Session<'a> {
     power_started: bool,
     power_done: bool,
     booted: BTreeSet<Capability>,
+    /// Whether any transport delivered bytes the matcher saw: output from
+    /// this run's target.
+    heard: bool,
+    /// The last artifact fetch the deploy watch reported, as
+    /// `<file> -> <client>`.
+    fetched: Option<String>,
 }
 
 impl<'a> Session<'a> {
@@ -638,6 +646,8 @@ impl<'a> Session<'a> {
             // everything the transports say is this run's.
             power_done: plan.power_actions.is_empty() || backends.power.is_none(),
             booted: BTreeSet::new(),
+            heard: false,
+            fetched: None,
         }
     }
 
@@ -673,6 +683,9 @@ impl<'a> Session<'a> {
         match self.attach() {
             Ok(()) => {}
             Err(e) => return aborted(format!("attaching transports: {e}")),
+        }
+        if let Some(outcome) = self.unopened_console() {
+            return outcome;
         }
 
         // 5 — deploy artifact (actuator), unless the operator keeps the
@@ -755,7 +768,86 @@ impl<'a> Session<'a> {
         }
 
         // 7 — wait for pass/fail/expectation/timeout.
-        self.match_loop()
+        let outcome = self.match_loop();
+        self.dark_or(outcome)
+    }
+
+    /// A console that a scenario rule reads from and that closed without
+    /// ever saying `ready` could not be opened; every rule on it would wait
+    /// out the timeout. The run ends here, before anything touches the
+    /// rig, naming the console and what its backend said.
+    fn unopened_console(&self) -> Option<MatchOutcome> {
+        let read: BTreeSet<Capability> = self
+            .plan
+            .pass_rules
+            .iter()
+            .chain(self.plan.fail_rules.iter())
+            .map(|r| r.source)
+            .chain(self.plan.expect_rules.iter().map(|e| e.source))
+            .collect();
+        for (cap, _, binding) in &self.backends.consoles {
+            if !read.contains(cap) {
+                continue;
+            }
+            let Some(handle) = self.transports.iter().find(|h| h.source() == *cap) else {
+                continue;
+            };
+            if !handle.closed_unopened() {
+                continue;
+            }
+            let device = binding
+                .get("device")
+                .and_then(|v| match v {
+                    BindingValue::Secret(s) if !s.is_secret() => Some(s.expose().to_string()),
+                    _ => None,
+                })
+                .map(|d| format!(" (device {d})"))
+                .unwrap_or_default();
+            let said = handle
+                .stderr_tail(Duration::from_millis(500))
+                .map(|t| format!(": {t}"))
+                .unwrap_or_default();
+            return Some(MatchOutcome {
+                verdict: Verdict::NoConsole,
+                primary_source: Some(cap.as_str().to_string()),
+                reason: Some(format!(
+                    "{}{device} could not be opened{said}",
+                    cap.as_str()
+                )),
+            });
+        }
+        None
+    }
+
+    /// A timeout with no output at all is a dark target, not a slow one.
+    fn dark_or(&self, outcome: MatchOutcome) -> MatchOutcome {
+        if outcome.verdict != Verdict::TimedOut || self.heard {
+            return outcome;
+        }
+        let mut sources: Vec<&str> = self
+            .transports
+            .iter()
+            .map(|h| h.source().as_str())
+            .collect();
+        sources.sort_unstable();
+        let after = match &self.fetched {
+            Some(f) => format!("image fetched ({f})"),
+            None if self.options.skip_deploy => "power step".to_string(),
+            None => "deploy".to_string(),
+        };
+        MatchOutcome {
+            verdict: Verdict::Dark,
+            primary_source: None,
+            reason: Some(format!(
+                "{after}, then no output on {} within {}s",
+                if sources.is_empty() {
+                    "any transport".to_string()
+                } else {
+                    sources.join(", ")
+                },
+                self.plan.effective_timeout_s
+            )),
+        }
     }
 
     fn attach(&mut self) -> Result<()> {
@@ -863,7 +955,9 @@ impl<'a> Session<'a> {
                 if let Some(f) = self.byte_logs.get_mut(source) {
                     let _ = f.write_all(bytes);
                 }
-                self.visible(*source)
+                let visible = self.visible(*source);
+                self.heard |= visible && !bytes.is_empty();
+                visible
             }
             RunEvent::Boot { source } => {
                 if self.power_started {
@@ -885,13 +979,15 @@ impl<'a> Session<'a> {
                 client_ip,
                 ..
             }) => {
-                eprintln!(
-                    "[rig] deploy fetch: {filename}{}",
+                let fetch = format!(
+                    "{filename}{}",
                     client_ip
                         .as_deref()
                         .map(|ip| format!(" -> {ip}"))
                         .unwrap_or_default()
                 );
+                eprintln!("[rig] deploy fetch: {fetch}");
+                self.fetched = Some(fetch);
                 true
             }
             RunEvent::DeployProgress(DeployEvent::Error(msg)) => {
@@ -1579,9 +1675,7 @@ fn provision_artifact(plan: &Plan, built: Option<&ArtifactOutput>) -> Result<()>
     let permissions = std::fs::metadata(image)
         .map_err(|e| Error::Config(format!("rig run: {}: {e}", image.display())))?
         .permissions();
-    let exe = std::env::current_exe()
-        .map_err(|e| Error::Config(format!("rig run: locating this fluxor: {e}")))?;
-    let mut cmd = Command::new(exe);
+    let mut cmd = crate::ci::self_invoke();
     cmd.arg("provision").arg("--image").arg(image);
     for (k, v) in &p.set {
         cmd.arg("--set").arg(format!("{k}={v}"));

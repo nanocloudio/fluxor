@@ -600,6 +600,22 @@ is honest rather than degraded. The host provider serves `RMDIR`, `LINK` and
 `readlink(2)` already answer them. `SEEK` takes exactly `[offset u64]` and
 answers 0.
 
+An offset past the end of the file is a position, not an error and not a
+clamp: `SEEK` there answers 0, `STAT` still reports the old size (a seek
+alone grows nothing), a `READ` there answers 0 (end of file), and the next
+`WRITE` lands at that offset, the bytes between the old end and it reading
+back as zeros. A provider whose format holds no sparse files writes those
+zeros — fat32 does, before the write's own bytes, answering `RETRY` with
+none of them taken until the gap is filled. A provider never answers 0 for
+a seek it moved anywhere but the offset asked: one it cannot reach answers
+a failure and leaves the offset where it was (`INVALID` past what the
+format addresses, fat32's 4 GiB). A consumer that extends a file this way
+sizes it again with `STAT` before relying on the length — `file_block`
+refuses an image still short of its `min_blocks` (`NO_SPACE`). The rule is
+held by fat32's conformance tests
+(`fat32_write_contract::write_contract_seek_past_the_end_zero_fills_from_the_next_write`)
+and the process host's file provider tests.
+
 The contract carries no permission model: no user, group or mode bits. Who
 may reach a file is decided by which owner's root the provider resolves it in
 (§5, "What a workload reaches"), never by credentials stored on the file. A

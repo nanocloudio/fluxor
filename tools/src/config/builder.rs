@@ -1794,9 +1794,13 @@ impl HeapPlan {
 /// An explicit cap below what the params need is kept, and warned: the module
 /// will refuse its params. One below a figure that includes per-demand bytes
 /// is refused, naming both: the pool is planned to a ceiling the instance
-/// could not serve. Under a `counting` plan a `heap_per_demand` type always
-/// answers a cap — the placeholder [`patch_heap_cap`] replaces — and is
-/// silent.
+/// could not serve. Under a `counting` plan a type whose cap the plan writes
+/// (`heap_per_demand`, or `heap_when_wired`, whose wiring is read only once
+/// the graph is) always answers a cap — the placeholder [`patch_heap_cap`]
+/// replaces — and is silent. Without it a `heap_from_params` type whose
+/// params fit `included` would pack no cap tag, leaving the plan nothing to
+/// write its wired figure over. A type that states a per-unit rule with no
+/// figure for it to add to is refused rather than sized.
 fn instance_heap_cap(
     name: &str,
     module: &Value,
@@ -1837,7 +1841,32 @@ fn instance_heap_cap(
             ))
         })
     };
-    if plan.counting && manifest.is_some_and(|m| m.heap_per_demand.is_some()) {
+    // A per-unit rule adds to the type's figure, so a type that states one
+    // with no figure to add to has no cap to give: the bytes would be
+    // dropped, or its `heap_cap` floor (no base: the manifest refuses it
+    // beside these rules) would stand without them. Refused, not sized.
+    if let Some(m) = manifest {
+        let adds: Vec<&str> = [
+            (m.heap_per_demand.is_some(), "heap_per_demand"),
+            (m.heap_per_param.is_some(), "heap_per_param"),
+            (!m.heap_when_wired.is_empty(), "heap_when_wired"),
+        ]
+        .into_iter()
+        .filter_map(|(has, key)| has.then_some(key))
+        .collect();
+        if !adds.is_empty() && type_figure().is_none() {
+            return Err(Error::Config(format!(
+                "module '{name}': its type states `[capacities] {}`, which adds to the type's \
+                 heap figure, but no rule states that figure — a `heap_from_params` rule, or a \
+                 `base` on `heap_per_param` or `heap_per_demand`. Its manifest did not pass the \
+                 module manifest check; rebuild the module from a manifest that declares a base.",
+                adds.join("` + `")
+            )));
+        }
+    }
+    if plan.counting
+        && manifest.is_some_and(|m| m.heap_per_demand.is_some() || !m.heap_when_wired.is_empty())
+    {
         return match explicit {
             Some(n) => Ok(Some(n)),
             None => type_figure()
@@ -2101,15 +2130,27 @@ fn validate_yaml_params(
             continue;
         }
 
-        // A blob param's inline `{hex: …}` / `{bytes: […]}` entry is its one
-        // value, not a group of nested params (see
-        // `schema::build_params_from_schema`).
-        if value.is_object()
-            && schema
-                .find(key)
-                .is_some_and(|p| p.ptype == schema::ParamType::Blob)
-        {
-            continue;
+        // One value written as an object (a blob's inline bytes, an env
+        // binding, `{provision: <key>, default: <value>}`) is checked as the
+        // param `key`, as the packer reads it, not as nested params.
+        if schema::is_whole_value(schema, key, value) {
+            let mut candidates = vec![key.clone()];
+            if key.contains('.') {
+                candidates.push(key.replace('.', "_"));
+            }
+            if candidates.iter().any(|c| schema.find(c).is_some()) {
+                continue;
+            }
+            let suggestion = candidates
+                .iter()
+                .filter_map(|c| closest_param_name(c, schema))
+                .next();
+            return Err(Error::Config(format!(
+                "module '{}': unknown param '{}'{}",
+                module_name,
+                key,
+                format_hint(suggestion, schema),
+            )));
         }
         if let Some(inner_obj) = value.as_object() {
             // `params: { ... }` is a transparent wrapper (see
@@ -3857,6 +3898,45 @@ mod tests {
         }
         let wrapped = check(json!({ "params": { "max_conns": 70000 } }));
         assert!(wrapped.is_err(), "the params: wrapper is checked too");
+    }
+
+    /// `{provision: <key>, default: <value>}` is one param value, at module
+    /// level as under `params:`: both forms pass the unknown-key check and
+    /// pack the same bytes. An object of that form under a key the module
+    /// does not have is refused naming the key, not `<key>.provision`.
+    #[test]
+    fn a_provisioned_param_object_is_the_same_at_module_level_and_under_params() {
+        let mut b = vec![b'S', b'P', 1, 1];
+        b.extend_from_slice(&schema::raw_param(10, 1, 0, "port"));
+        let schema = schema::ParamSchema::from_bytes(&b).expect("schema bytes");
+        let value = serde_json::json!({ "provision": "mqtt.port", "default": 1883 });
+        let flat = serde_json::json!({ "name": "m", "type": "mqtt", "port": value.clone() });
+        let wrapped = serde_json::json!({ "name": "m", "type": "mqtt", "params": { "port": value } });
+        let pack = |module: &serde_json::Value| {
+            validate_yaml_params(module, &schema, "mqtt")
+                .unwrap_or_else(|e| panic!("{module}: {e}"));
+            let mut entry = vec![0u8; 256];
+            let n = schema::build_params_from_schema(module, &schema, &mut entry, 0, None, "mqtt")
+                .unwrap_or_else(|e| panic!("{module}: {e}"));
+            entry.truncate(n);
+            entry
+        };
+        let a = pack(&flat);
+        assert!(!a.is_empty());
+        assert_eq!(a, pack(&wrapped), "both forms pack the same bytes");
+
+        let e = validate_yaml_params(
+            &serde_json::json!({
+                "name": "m", "type": "mqtt",
+                "prot": { "provision": "mqtt.port", "default": 1883 }
+            }),
+            &schema,
+            "mqtt",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("unknown param 'prot'"), "{e}");
+        assert!(!e.contains("prot.provision"), "{e}");
     }
 
     /// A one-param schema as an `.fmod` embeds it: `decision`, a blob (tag 15).

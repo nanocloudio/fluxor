@@ -283,6 +283,15 @@ pub unsafe extern "C" fn exception_dump(elr: u64, esr: u64, far: u64, vector: u3
     if EXCEPTION_DEPTH.fetch_add(1, Ordering::Relaxed) > 0 {
         return;
     }
+    // The crash record the next boot reports.
+    {
+        use crate::kernel::boot::record::{write_crash, Cause, Crash};
+        let mut crash = Crash::new(Cause::Fault, c as u32).now();
+        crash.pc = elr;
+        crash.status = esr;
+        crash.address = far;
+        write_crash(crash);
+    }
     // Store the exception state at the platform's fixed stash address, for
     // an emulator monitor to read when no console works yet:
     // `(qemu) xp /4gx <stash>`.

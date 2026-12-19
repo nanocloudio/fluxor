@@ -371,7 +371,8 @@ fn refuse_in(profile: &crate::kernel::config::CapacityProfile, pool: u16, why: &
         pool_name(pool),
         derived.saturating_add(reserve),
     );
-    deny(pool);
+    // Said above, in full: a boot refusal is no run.
+    let _ = deny(pool, "refused at boot");
 }
 
 /// A kernel table could not be sized to what the boot config asks; the
@@ -452,13 +453,153 @@ pub fn planned() -> bool {
     PLANNED.load(Ordering::Relaxed)
 }
 
-/// Count a capacity refusal against `pool` and push one immediate `POOL`
-/// record. The refusing site returns `answer::NO_SPACE` to its caller.
-pub fn deny(pool: u16) {
-    let Some(i) = idx(pool) else { return };
+/// Count a capacity refusal against `pool` for `cause` and push one
+/// immediate `POOL` record. `true` when the refusal is the first of a run
+/// for that pool and cause: the caller says it, in whatever detail it has
+/// ([`deny_said`] says it plainly). A refusal inside a run is counted, and
+/// the run's count is said as one `N more` line at most every
+/// [`REFUSAL_SUMMARY_MS`] (and on the heartbeat, [`flush_refusals`]), so a
+/// pool refusing every step says so a line at a time, not a line a step. The
+/// refusing site returns `answer::NO_SPACE` (or its own refusal) to its
+/// caller.
+pub fn deny(pool: u16, cause: &'static str) -> bool {
+    let Some(i) = idx(pool) else { return false };
     DENIALS[i].fetch_add(1, Ordering::Relaxed);
     if crate::kernel::sys::telemetry_ring::is_enabled() {
         emit_one(pool, crate::kernel::sys::hal::now_micros());
+    }
+    refusal_run(pool, cause)
+}
+
+/// [`deny`], saying the first refusal of a run as
+/// `[ledger] pool '<pool>' refused: <cause>`.
+pub fn deny_said(pool: u16, cause: &'static str) {
+    if deny(pool, cause) {
+        crate::warn!("[ledger] pool '{}' refused: {cause}", pool_name(pool));
+    }
+}
+
+/// The longest a run of refusals goes unsaid: its `N more` line comes at
+/// most this long after the line before it. A pool and cause that have not
+/// refused for as long start a new run, said in full.
+pub const REFUSAL_SUMMARY_MS: u32 = 10_000;
+
+/// The pools and causes refusal runs are kept for; one past them is said
+/// in full every time.
+const REFUSAL_RUNS: usize = 16;
+
+/// One pool and cause's run: its key (`pool << 16 | cause hash`, 0 free), the
+/// cause, when its last line was said, and the refusals since.
+struct RefusalRun {
+    key: AtomicU32,
+    cause_ptr: crate::arch::atomic::AtomicUsize,
+    cause_len: crate::arch::atomic::AtomicUsize,
+    said_ms: AtomicU32,
+    unsaid: AtomicU32,
+}
+
+static RUNS: [RefusalRun; REFUSAL_RUNS] = [const {
+    RefusalRun {
+        key: AtomicU32::new(0),
+        cause_ptr: crate::arch::atomic::AtomicUsize::new(0),
+        cause_len: crate::arch::atomic::AtomicUsize::new(0),
+        said_ms: AtomicU32::new(0),
+        unsaid: AtomicU32::new(0),
+    }
+}; REFUSAL_RUNS];
+
+fn refusal_now_ms() -> u32 {
+    if crate::kernel::sys::hal::is_initialised() {
+        crate::kernel::sys::hal::now_millis() as u32
+    } else {
+        0
+    }
+}
+
+/// `pool`'s run for `cause`: claimed on its first refusal.
+fn run_of(pool: u16, cause: &'static str) -> Option<&'static RefusalRun> {
+    // FNV-1a of the cause, folded to 16 bits and never 0.
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in cause.as_bytes() {
+        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+    }
+    let key = (u32::from(pool) << 16) | ((h ^ (h >> 16)) & 0xFFFF).max(1);
+    if let Some(r) = RUNS.iter().find(|r| r.key.load(Ordering::Acquire) == key) {
+        return Some(r);
+    }
+    for r in RUNS.iter() {
+        if r.key
+            .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            r.cause_ptr
+                .store(cause.as_ptr() as usize, Ordering::Relaxed);
+            r.cause_len.store(cause.len(), Ordering::Release);
+            r.said_ms.store(refusal_now_ms(), Ordering::Relaxed);
+            r.unsaid.store(0, Ordering::Relaxed);
+            return None;
+        }
+        if r.key.load(Ordering::Acquire) == key {
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// Whether this refusal starts a run, said in full; otherwise it is counted,
+/// and the run's `N more` line said when it is due.
+fn refusal_run(pool: u16, cause: &'static str) -> bool {
+    let Some(r) = run_of(pool, cause) else {
+        // A new run, or no room to keep one: said in full.
+        return true;
+    };
+    let now = refusal_now_ms();
+    let since = now.wrapping_sub(r.said_ms.load(Ordering::Relaxed));
+    if r.unsaid.load(Ordering::Relaxed) == 0 && since >= REFUSAL_SUMMARY_MS {
+        r.said_ms.store(now, Ordering::Relaxed);
+        return true;
+    }
+    r.unsaid.fetch_add(1, Ordering::Relaxed);
+    if since >= REFUSAL_SUMMARY_MS {
+        say_run(r, now);
+    }
+    false
+}
+
+/// Say `r`'s refusals since its last line, if any.
+fn say_run(r: &RefusalRun, now: u32) {
+    let n = r.unsaid.swap(0, Ordering::Relaxed);
+    if n == 0 {
+        return;
+    }
+    let since = now.wrapping_sub(r.said_ms.swap(now, Ordering::Relaxed));
+    let pool = (r.key.load(Ordering::Acquire) >> 16) as u16;
+    let len = r.cause_len.load(Ordering::Acquire);
+    let ptr = r.cause_ptr.load(Ordering::Relaxed) as *const u8;
+    let cause = if ptr.is_null() {
+        ""
+    } else {
+        // SAFETY: `ptr`, `len` were stored from a `&'static str` when the
+        // run was claimed, `len` released after `ptr`.
+        unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) }
+    };
+    crate::warn!(
+        "[ledger] pool '{}' refused {n} more in {since} ms: {cause}",
+        pool_name(pool)
+    );
+}
+
+/// Say every run's refusals not yet said once its line is due: the
+/// heartbeat's, so a run that stops refusing still has its count said.
+pub fn flush_refusals() {
+    let now = refusal_now_ms();
+    for r in RUNS.iter() {
+        if r.key.load(Ordering::Acquire) != 0
+            && r.unsaid.load(Ordering::Relaxed) != 0
+            && now.wrapping_sub(r.said_ms.load(Ordering::Relaxed)) >= REFUSAL_SUMMARY_MS
+        {
+            say_run(r, now);
+        }
     }
 }
 
@@ -539,7 +680,7 @@ pub fn module_deny(pool: u16, module_idx: usize) -> i32 {
     if !crate::kernel::module::provider::is_pool_provider(pool, module_idx) {
         return answer::DENIED;
     }
-    deny(pool);
+    deny_said(pool, "refused by the module serving it");
     0
 }
 

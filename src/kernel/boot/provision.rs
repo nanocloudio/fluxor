@@ -9,16 +9,17 @@
 //! of the kernel: it is the node's, so the graph of an update image resolves
 //! from the record the node booted with.
 //!
-//! Before any module of the node's graph is constructed, [`check_graph`]
-//! checks every reference the graph carries against the record and names
+//! Before a module of the node's graph is constructed, [`module_answers`]
+//! checks every reference its params carry against the record and names
 //! each key that does not answer: a required key the record lacks, or a
-//! value its param cannot take. One such key refuses the whole graph, so
-//! nothing runs half-constructed. A module's references are written out from
-//! the record as it is constructed (`hal::RuntimeParams`); a platform with
-//! no parameter store of its own resolves them through [`runtime_params`].
+//! value its param cannot take. One such key leaves the module out of the
+//! node's graph, with every module that depends on it, and the rest boots
+//! (`scheduler::splice`), so the node comes up to say what it lacks. A
+//! module's references are written out from the record as it is constructed
+//! (`hal::RuntimeParams`); a platform with no parameter store of its own
+//! resolves them through [`runtime_params`].
 
 use crate::arch::atomic::{AtomicU8, Ordering};
-use fluxor_contracts::graph::ComposedGraph;
 use fluxor_contracts::provision::{self, Record, Unresolved};
 
 /// 0 = not read yet, 1 = read.
@@ -78,31 +79,23 @@ pub fn say(why: Unresolved<'_>) {
     }
 }
 
-/// Whether the node's record answers every reference `graph` carries. Each
-/// one that does not is named; `false` refuses the graph whole.
-pub fn check_graph(graph: &ComposedGraph<'_>) -> bool {
+/// Whether the node's record answers every reference a module's `params`
+/// carry. Each one that does not is named; `false` leaves the module out of
+/// the node's graph.
+pub fn module_answers(params: &[u8]) -> bool {
     let record = record();
-    let mut failed = 0usize;
-    for m in graph.modules() {
-        for r in provision::refs(m.params) {
-            let verdict = match r {
-                Some(r) => provision::check(&r, record.as_ref()),
-                None => Err(Unresolved::BadReference),
-            };
-            if let Err(why) = verdict {
-                say(why);
-                failed += 1;
-            }
+    let mut answered = true;
+    for r in provision::refs(params) {
+        let verdict = match r {
+            Some(r) => provision::check(&r, record.as_ref()),
+            None => Err(Unresolved::BadReference),
+        };
+        if let Err(why) = verdict {
+            say(why);
+            answered = false;
         }
     }
-    if failed != 0 {
-        crate::error!(
-            "[provision] {} provisioned param(s) have no value this node takes; the graph is \
-             refused",
-            failed
-        );
-    }
-    failed == 0
+    answered
 }
 
 /// Bytes of the buffer a module's references are written out in where the

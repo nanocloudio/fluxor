@@ -283,6 +283,39 @@ hundred bytes for control channels, 2048 bytes for PCM audio, several KiB
 for network frames, and tens of KiB for mailbox video frames — a ring
 sized to the records its edge carries.
 
+### Record bounds
+
+A port that writes records declares the largest it writes, header included
+(`max_record`), and a port that reads them may declare the largest it
+accepts (`accepts_record`). The composer refuses every wiring edge, each
+consumer of a fan separately, whose producer may write more than its
+consumer accepts.
+
+A producer that can split what it writes (an exchange BODY, an encoded
+UNIT fragment) declares its bound adaptive instead: `record_limit_param`
+names the module parameter the bound goes in, and `record_floor` the
+smallest record it can work with (an exchange requester's floor is the HEAD
+of its longest target and meta). The composer writes into that parameter the
+smallest of the port's `max_record` and every consumer's `accepts_record`
+(an undeclared one bounds nothing): a fan's consumers read the same records,
+so the bound is the fan's narrowest. It refuses the graph only where a
+consumer accepts less than the floor. A graph may set the parameter itself;
+the value is kept and held to floor..=the smallest of `max_record` and the
+consumers' bounds. The producer writes no record past the bound, splitting
+fragments at it, and a producer whose indivisible part cannot fit (an
+exchange requester's HEAD fields) answers its own client with its binding's
+"too large" outcome rather than writing.
+
+An `ExchangeRequest` edge negotiates a second figure the same way: the
+request body bytes a HEAD carries inline (`inline_body_param` on the
+requester, the provider's `inline_body` fact), described in
+[exchange](exchange.md#credit).
+
+A port with neither is judged as before: `max_record` against each
+consumer's `accepts_record`. Rings are sized by `max_record` either way, so
+a negotiated bound narrows the records on an edge and never what its ring
+must hold.
+
 ### Ends
 
 Every channel has one producer and one consumer, bound by the kernel from

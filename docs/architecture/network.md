@@ -337,7 +337,9 @@ states the same figure in `module_facts!` (`records:`), which is what its
 code sizes its scratch and chunks its data by, and `fluxor modules pack`
 refuses a build whose manifest says otherwise. The composer refuses every
 wiring edge — each consumer of a fan separately — whose producer may write
-more than its consumer accepts. The transports write `net_out` records of
+more than its consumer accepts, or, for a producer whose bound is adaptive,
+whose consumer accepts less than its floor
+([record bounds](pipeline.md#record-bounds)). The transports write `net_out` records of
 at most 1483 bytes (a `MSG_DATA` of one 1460-byte MSS, an IPv4
 `MSG_DG_RX_FROM` of 1472); `ip.net_in` accepts 1603 on the RPs and 8195
 on aarch64, the host net provider's 49155.

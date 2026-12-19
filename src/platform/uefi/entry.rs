@@ -704,6 +704,8 @@ extern "C" fn uefi_main(info: *const BootInfo) -> ! {
         build_map(info);
         boot_mmu::enable(&[(image_start, image_end)]);
     }
+    // The crash record the last run left, once the MMU maps it.
+    crate::kernel::boot::record::take_crash();
     con.puts("[boot] stage=mmu t_us=");
     con.dec(clock.elapsed_us());
     con.puts("\n");
@@ -1190,7 +1192,16 @@ fn park() -> ! {
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo<'_>) -> ! {
+fn panic(info: &PanicInfo<'_>) -> ! {
+    use crate::kernel::boot::record::{write_crash_with, Cause, Crash};
+    let core = crate::arch::aarch64::cpu::current_core_id() as u32;
+    write_crash_with(|c| {
+        *c = Crash::new(Cause::Panic, core);
+        c.set_now();
+        if let Some(loc) = info.location() {
+            c.set_at(loc.file(), loc.line());
+        }
+    });
     park()
 }
 

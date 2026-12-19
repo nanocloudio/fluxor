@@ -53,9 +53,14 @@
 // maps its own metadata onto fields (HTTP's header lines), and may reserve
 // keys starting `:` for facts of its own that never leave as metadata.
 //
-// A HEAD carries the first body bytes inline, as many as fit the record; MORE
-// says further BODY records follow in that direction, and a HEAD or BODY
-// without it ends the direction. An exchange ends when its response direction
+// A HEAD carries the first body bytes inline; MORE says further BODY records
+// follow in that direction, and a HEAD or BODY without it ends the direction.
+// A request HEAD inlines no more than the provider takes before it has heard
+// of the request: the `inline_body` fact on the provider's `request_in`
+// (`PAYLOAD_MAX` when it declares none), which the composer writes into the
+// requester's `inline_body_param` as the smallest among the providers it
+// feeds. A requester inlines at most that, and sends the rest as BODY under
+// credit. An exchange ends when its response direction
 // ends, or on an ABORT from either side; nothing further is written for it.
 // A response that ends before the request does ends the exchange: the
 // provider stops reading the request body.
@@ -65,8 +70,22 @@
 // provider grants with CREDIT records; the provider sends response-body bytes
 // only up to `resp_credit` plus the requester's CREDIT grants. A side that
 // holds a body back stops granting, and the other stops sending that
-// exchange's body and nothing else's. The first request-body credit is also
-// the provider's consent to the body.
+// exchange's body and nothing else's. `inline_body` is the request
+// direction's mirror of `resp_credit`, granted once for every exchange by the
+// provider's declaration instead of per exchange in a record: inline bytes
+// count against no credit, so a provider consents to a request body twice,
+// to its inline bytes by declaring `inline_body` and to the rest by its first
+// CREDIT. A provider that declares `inline_body = 0` hears of every body
+// before a byte of it arrives.
+//
+// No record is larger than `RECORD_MAX`, or than the bound the composer
+// writes into a port's `record_limit_param`: the smallest any consumer of
+// the port accepts (`docs/architecture/pipeline.md`, record bounds). A
+// party under a written bound splits a body into BODY records at it. A
+// requester whose HEAD cannot fit the bound with no body inline (its fixed
+// part, target, meta and peer, `request_inline_room` answering `None`) sends
+// nothing and answers its own client with its binding's "too large" outcome:
+// HTTP 431 when the header fields are what did not fit.
 //
 // A response says how the exchange went with `outcome`, one of the classes in
 // `outcome`, which every requester can act on without knowing the provider.
@@ -831,9 +850,46 @@ pub fn parse_response<B: Binding>(b: &[u8]) -> Result<ResponseRecord<'_>, i32> {
     }))
 }
 
+/// The request body bytes a HEAD with `target_len`, `meta_len` and
+/// `peer_len` bytes of those fields can carry inline: no more than
+/// `inline_max` (the provider's `inline_body`), nor than what fits a record
+/// of `record_limit` bytes (`RECORD_MAX` at most). `None` when the fields
+/// alone do not fit the record, so no HEAD for them can be written.
+pub const fn request_inline_room(
+    target_len: usize,
+    meta_len: usize,
+    peer_len: usize,
+    record_limit: usize,
+    inline_max: usize,
+) -> Option<usize> {
+    let limit = if record_limit < RECORD_MAX {
+        record_limit
+    } else {
+        RECORD_MAX
+    };
+    let fields = (HDR + REQ_HEAD_FIXED)
+        .saturating_add(target_len)
+        .saturating_add(meta_len)
+        .saturating_add(peer_len);
+    if fields > limit {
+        return None;
+    }
+    let room = limit - fields;
+    Some(if room < inline_max { room } else { inline_max })
+}
+
 /// Encode a request HEAD as a party speaking binding `B`. `None` when it
-/// does not fit `out` or one record, or breaks a rule its decoder enforces.
-pub fn write_request_head<B: Binding>(h: &RequestHead<'_>, out: &mut [u8]) -> Option<usize> {
+/// does not fit `out` or one record, inlines more than `inline_max` body
+/// bytes (the provider's `inline_body`), or breaks a rule its decoder
+/// enforces. A writer under a record bound passes `out` cut to it.
+pub fn write_request_head<B: Binding>(
+    h: &RequestHead<'_>,
+    inline_max: usize,
+    out: &mut [u8],
+) -> Option<usize> {
+    if h.body.len() > inline_max {
+        return None;
+    }
     let end = HDR
         .checked_add(REQ_HEAD_FIXED)?
         .checked_add(h.target.len())?

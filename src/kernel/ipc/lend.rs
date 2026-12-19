@@ -230,7 +230,7 @@ pub fn open(session: i32, arg: &[u8], span: &mut UserSpan<'_>) -> i32 {
             return answer::EXISTS;
         }
         let Some(idx) = lends.iter().position(|l| !l.live) else {
-            crate::kernel::sys::resource_ledger::deny(POOL_LENDS);
+            crate::kernel::sys::resource_ledger::deny_said(POOL_LENDS, "every lend slot held");
             return answer::NO_SPACE;
         };
         let generation = lends[idx].generation.wrapping_add(1) & GEN_MASK;

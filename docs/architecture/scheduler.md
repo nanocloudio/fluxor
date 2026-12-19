@@ -69,6 +69,15 @@ resident-graph index on every target, and the pass walks that index.
 There is no flat order: each domain holds the composer's order projected
 onto it, appended to by an add and compacted by a free.
 
+The two differ in what a module that does not come up costs. A live add is
+all or nothing: one module refused rolls the whole add back. The node's
+graph leaves that module out, with every module the wiring makes depend on
+it (one reading an edge, or a lane's events, from a module left out), and
+publishes the rest; the boot record (`kernel::boot::record`) names each one
+and why, at boot and on every heartbeat (`[boot] left_out`). A module left
+out keeps its slot, empty under a new generation, so nothing that named it
+reaches it.
+
 A tick pass, in order:
 
 1. bumps the domain's pass count (`pass_count(domain)`, the domain's clock

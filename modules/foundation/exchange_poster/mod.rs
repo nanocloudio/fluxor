@@ -2,13 +2,17 @@
 //!
 //! Sits between the `otel` export engine and any provider of the exchange
 //! contract (`crates/fluxor-abi/src/contracts/exchange.rs`), as its requester: each
-//! framed body read from `payload` becomes one request HEAD, carrying the
-//! whole batch inline, on `request_out` (a CALL under the HTTP binding) or,
+//! framed body read from `payload` becomes one request, on `request_out` (a
+//! CALL under the HTTP binding) or,
 //! where the graph wires `publish_out` instead, a PUBLISH with verb 0 for a
 //! provider that keeps records; and the terminal response for it on
 //! `response_in` maps to one `otel.delivery` status byte. See
 //! `manifest.toml` for the ports and the mapping.
 //!
+//! A HEAD inlines as much of the batch as the provider takes inline
+//! (`inline_body`) and fits the record bound (`record_limit`), both written
+//! by the composer from the providers `request_out` feeds; the rest follows
+//! as BODY records, each within the bound, as the provider grants credit.
 //! One exchange is in flight at a time. A new payload arriving while one is
 //! in flight replaces it — the producer's resend has already decided the old
 //! batch's fate — and the superseded exchange is aborted, so the provider
@@ -21,6 +25,8 @@
 //! | 1   | path         | str  | `/v1/metrics` | Request target                     |
 //! | 2   | method       | u8   | 3 (POST)      | HTTP method (`exchange_http::method`); 0 for a call with no verb |
 //! | 3   | content_type | str  | (none)        | `content-type` meta of a request   |
+//! | 4   | inline_body  | u32  | 8192          | Request body bytes a HEAD carries inline; the composer writes the smallest its providers take |
+//! | 5   | record_limit | u32  | 8192          | Largest request record; the composer writes the smallest its providers accept |
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
@@ -52,10 +58,12 @@ const MAX_META: usize = ex::meta_field_len(ex::META_CONTENT_TYPE.len(), MAX_CONT
 /// response HEAD instead of leaving an exchange waiting on credit.
 const RESP_CREDIT: u32 = ex::BODY_MAX as u32;
 
-/// Inbound scratch, shared by payload reads and response reads — the two
-/// never overlap: a payload is copied into the request record as it is
-/// adopted, and a response record is consumed within the step that read it.
-const IN_BUF: usize = NET_FRAME_HDR + ex::PAYLOAD_MAX + ex::KEY_MAX;
+/// The framed payload being sent: read whole from `payload`, and kept until
+/// the last of its body has left.
+const PAYLOAD_BUF: usize = NET_FRAME_HDR + ex::PAYLOAD_MAX + ex::KEY_MAX;
+/// The smallest record bound the poster works with: a HEAD of the longest
+/// target and meta it holds, with no body inline (`record_floor`).
+const RECORD_FLOOR: usize = ex::HDR + ex::REQ_HEAD_FIXED + MAX_PATH + MAX_META;
 
 // ============================================================================
 // State
@@ -82,6 +90,10 @@ struct PosterState {
     /// A `path` or `content_type` longer than its field holds: the instance
     /// refuses to construct rather than send a clipped one.
     oversize: bool,
+    /// Request body bytes a HEAD carries inline (param 4).
+    inline_body: u32,
+    /// Largest request record (param 5), at most `RECORD_MAX`.
+    record_limit: u32,
 
     /// Counter the exchange in flight was named from; `0` = idle.
     corr: u64,
@@ -92,14 +104,23 @@ struct PosterState {
     /// read. Each is sent before any further request.
     aborts: [u64; 2],
 
-    /// The composed request HEAD, held while the channel has no room.
+    /// The composed request HEAD or BODY, held while the channel has no room.
     req_outbox: ExchangeOutbox,
     req_buf: [u8; ex::RECORD_MAX],
+    /// The batch in flight: `payload_buf[body_at..body_end]` is its body,
+    /// `body_sent` bytes of it already away.
+    payload_buf: [u8; PAYLOAD_BUF],
+    body_at: u16,
+    body_end: u16,
+    body_sent: u16,
+    /// Request-body credit the provider has granted and the poster not yet
+    /// spent.
+    credit: u32,
     /// The composed ABORT, held likewise.
     abort_outbox: ExchangeOutbox,
     abort_buf: [u8; ex::HDR + 1],
-    /// Inbound scratch.
-    in_buf: [u8; IN_BUF],
+    /// Response scratch: a record is consumed within the step that read it.
+    in_buf: [u8; ex::RECORD_MAX],
 }
 
 impl PosterState {
@@ -118,11 +139,36 @@ impl PosterState {
         self.meta = [0; MAX_META];
         self.meta_len = 0;
         self.oversize = false;
+        self.inline_body = ex::PAYLOAD_MAX as u32;
+        self.record_limit = ex::RECORD_MAX as u32;
         self.corr = 0;
         self.next_corr = 1;
         self.aborts = [0; 2];
         self.req_outbox = ExchangeOutbox::new();
         self.abort_outbox = ExchangeOutbox::new();
+        self.body_at = 0;
+        self.body_end = 0;
+        self.body_sent = 0;
+        self.credit = 0;
+    }
+
+    /// Body bytes of the batch in flight not yet sent.
+    fn body_left(&self) -> usize {
+        usize::from(self.body_end - self.body_at - self.body_sent)
+    }
+
+    /// The largest request record the poster writes.
+    fn record_limit(&self) -> usize {
+        (self.record_limit as usize).min(ex::RECORD_MAX)
+    }
+
+    /// Stop sending the batch in flight: its exchange is answered, aborted or
+    /// superseded.
+    fn drop_body(&mut self) {
+        self.body_at = 0;
+        self.body_end = 0;
+        self.body_sent = 0;
+        self.credit = 0;
     }
 
     /// Whether the request in flight has left: once it has, the provider
@@ -139,7 +185,7 @@ impl PosterState {
 mod params_def {
     use super::PosterState;
 
-    use super::{ex, p_u8, MAX_CONTENT_TYPE, MAX_PATH};
+    use super::{ex, p_u32, p_u8, MAX_CONTENT_TYPE, MAX_PATH};
 
     fluxor_rt::define_params! {
         PosterState;
@@ -172,6 +218,12 @@ mod params_def {
                     s.meta_len = m as u16;
                 }
             }
+        };
+        4, inline_body, u32, 8192 => |s, d, len| {
+            s.inline_body = p_u32(d, len, 0, ex::PAYLOAD_MAX as u32);
+        };
+        5, record_limit, u32, 8192 => |s, d, len| {
+            s.record_limit = p_u32(d, len, 0, ex::RECORD_MAX as u32);
         };
     }
 }
@@ -225,6 +277,7 @@ fn delivery_for_abort(reason: u8) -> u8 {
 /// Resolve the exchange in flight with `status`.
 unsafe fn resolve(s: &mut PosterState, status: u8) {
     s.corr = 0;
+    s.drop_body();
     send_delivery(s, status);
 }
 
@@ -254,7 +307,7 @@ unsafe fn step_responses(s: &mut PosterState) {
         if poll <= 0 || (poll as u32) & POLL_IN == 0 {
             return;
         }
-        let n = (sys.channel_read)(s.response_chan, s.in_buf.as_mut_ptr(), IN_BUF);
+        let n = (sys.channel_read)(s.response_chan, s.in_buf.as_mut_ptr(), ex::RECORD_MAX);
         if n <= 0 {
             return;
         }
@@ -277,6 +330,10 @@ unsafe fn step_responses(s: &mut PosterState) {
             ex::Record::Abort { id, reason } if open && id == live => {
                 (Some(delivery_for_abort(reason)), false)
             }
+            ex::Record::Credit { id, bytes } if open && id == live => {
+                s.credit = s.credit.saturating_add(bytes);
+                (None, false)
+            }
             _ => (None, false),
         };
         if streaming {
@@ -290,7 +347,8 @@ unsafe fn step_responses(s: &mut PosterState) {
     }
 }
 
-/// Place what is owed: every ABORT, then the request.
+/// Place what is owed: every ABORT, then the request, then as much of its
+/// body as the provider has granted credit for.
 unsafe fn step_send(s: &mut PosterState) {
     let sys = &*s.syscalls;
     loop {
@@ -306,7 +364,32 @@ unsafe fn step_send(s: &mut PosterState) {
             s.abort_outbox.send(sys, s.request_chan, &s.abort_buf, n);
         }
     }
-    s.req_outbox.flush(sys, s.request_chan, &s.req_buf);
+    if !s.req_outbox.flush(sys, s.request_chan, &s.req_buf) {
+        return;
+    }
+    while s.corr != 0 && s.body_left() > 0 && s.credit > 0 {
+        let left = s.body_left();
+        let n = left.min(s.credit as usize).min(s.record_limit() - ex::HDR);
+        let from = usize::from(s.body_at + s.body_sent);
+        let flags = if n < left { ex::flag::MORE } else { 0 };
+        let id = ex::ExchangeId::from_u64(s.corr);
+        let limit = s.record_limit();
+        let Some(len) = ex::write_body(
+            &id,
+            flags,
+            &s.payload_buf[from..from + n],
+            &mut s.req_buf[..limit],
+        ) else {
+            return;
+        };
+        // Spent once composed: a record the channel has no room for is held
+        // and placed by the next flush, never composed twice.
+        s.body_sent += n as u16;
+        s.credit -= n as u32;
+        if !s.req_outbox.send(sys, s.request_chan, &s.req_buf, len) {
+            return;
+        }
+    }
 }
 
 /// Adopt the next framed payload as a request, when nothing is waiting to
@@ -323,17 +406,31 @@ unsafe fn step_payload(s: &mut PosterState) {
     if poll <= 0 || (poll as u32) & POLL_IN == 0 {
         return;
     }
-    let (_msg, body_len) = net_read_frame(sys, s.payload_chan, s.in_buf.as_mut_ptr(), IN_BUF);
+    let (_msg, body_len) =
+        net_read_frame(sys, s.payload_chan, s.payload_buf.as_mut_ptr(), PAYLOAD_BUF);
     if body_len == 0 {
         return;
     }
+    // A batch in flight is superseded: no more of its body goes.
+    s.drop_body();
 
     let corr = s.next_corr;
     let plen = s.path_len as usize;
     let mlen = s.meta_len as usize;
+    let limit = s.record_limit();
+    // A batch is one encoded document, past `PAYLOAD_MAX` or with a HEAD that
+    // cannot fit the record bound it is refused, permanently and reported:
+    // the producer's encoding choice (compact protobuf, not JSON) is the fix,
+    // and a resend would not fit either.
+    let room = ex::request_inline_room(plen, mlen, 0, limit, s.inline_body as usize);
+    let Some(room) = room.filter(|_| body_len <= ex::PAYLOAD_MAX) else {
+        send_delivery(s, tlm::DELIVERY_DROP);
+        return;
+    };
+    let inline = body_len.min(room);
     let head = ex::RequestHead {
         id: ex::ExchangeId::from_u64(corr),
-        flags: 0,
+        flags: if inline < body_len { ex::flag::MORE } else { 0 },
         op: if s.publish != 0 {
             ex::op::PUBLISH
         } else {
@@ -344,17 +441,15 @@ unsafe fn step_payload(s: &mut PosterState) {
         meta: &s.meta[..mlen],
         peer: &[],
         resp_credit: RESP_CREDIT,
-        body: &s.in_buf[NET_FRAME_HDR..NET_FRAME_HDR + body_len],
+        body: &s.payload_buf[NET_FRAME_HDR..NET_FRAME_HDR + inline],
     };
-    // A batch is one encoded document and travels as one record. One that
-    // does not fit is refused, permanently and reported: the producer's
-    // encoding choice (compact protobuf, not JSON) is the fix, and a resend
-    // would not fit either. A `method` that is not a call's verb is refused
-    // the same way: no batch can be sent with it.
+    // A `method` that is not a call's verb is refused the same way: no batch
+    // can be sent with it.
+    let cap = s.inline_body as usize;
     let written = if s.publish != 0 {
-        ex::write_request_head::<ex::Plain>(&head, &mut s.req_buf)
+        ex::write_request_head::<ex::Plain>(&head, cap, &mut s.req_buf[..limit])
     } else {
-        ex::write_request_head::<Http>(&head, &mut s.req_buf)
+        ex::write_request_head::<Http>(&head, cap, &mut s.req_buf[..limit])
     };
     let Some(n) = written else {
         send_delivery(s, tlm::DELIVERY_DROP);
@@ -366,6 +461,10 @@ unsafe fn step_payload(s: &mut PosterState) {
         owe_abort(s, s.corr);
     }
     s.corr = corr;
+    // The rest of the body waits on the provider's credit.
+    s.body_at = (NET_FRAME_HDR + inline) as u16;
+    s.body_end = (NET_FRAME_HDR + body_len) as u16;
+    s.body_sent = 0;
     // Held rather than sent here: an owed ABORT goes first.
     s.req_outbox.hold(n);
     step_send(s);
@@ -424,6 +523,11 @@ pub unsafe extern "C" fn module_new(
             params_def::parse_tlv(s, params, params_len);
         } else {
             params_def::set_defaults(s);
+        }
+        if s.record_limit() < RECORD_FLOOR {
+            let why = b"[exchange_poster] refusing to construct: `record_limit` is below the HEAD of the longest `path` and `content_type`";
+            dev_log(sys, 1, why.as_ptr(), why.len());
+            return abi::answer::INVALID;
         }
         if s.oversize {
             let why = b"[exchange_poster] refusing to construct: `path` or `content_type` is longer than its field";

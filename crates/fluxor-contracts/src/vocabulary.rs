@@ -260,8 +260,16 @@ pub const CAPABILITY_FACTS: &[CapabilityFacts] = &[
         // it speaks. Undeclared is none (`UNDECLARED_IS_NONE`), so a
         // requester sending HTTP verbs is refused at build against a
         // provider that speaks no binding.
+        //
+        // `inline_body`, on a provider's `request_in`: the request body bytes
+        // it takes inline in a HEAD, before it has granted credit for any.
+        // Undeclared is `exchange::PAYLOAD_MAX`. The composer writes the
+        // smallest figure among a requester's providers into the requester's
+        // `inline_body_param`, and refuses a requester that has none when a
+        // provider takes less; a requester that declares the fact itself
+        // inlines no more than it says.
         "exchange.request",
-        &[("binding", &["http"])],
+        &[("binding", &["http"]), ("inline_body", FACT_NUMERIC)],
     ),
     (
         "stream.publish",
@@ -1048,6 +1056,7 @@ pub const NUMERIC_FACT_RULES: &[(&str, FactRule)] = &[
     ("width", FactRule::Ceiling),
     ("height", FactRule::Ceiling),
     ("max_nodes", FactRule::Ceiling),
+    ("inline_body", FactRule::Ceiling),
 ];
 
 /// The comparison rule for `fact`, given its admitted values: `Subset` for

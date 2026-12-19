@@ -887,6 +887,7 @@ mod scheduler_validation_tests {
             &m,
             Some(crate::test_host::host()),
             crate::test_host::host(),
+            None,
         )
         .expect_err("seal: owner in a node graph")
         .to_string();
@@ -4168,8 +4169,102 @@ access = "read"
             .expect("one writer per stack");
     }
 
+    /// `seal: hardware` over a wired store needs a board that holds a
+    /// device key. The catalog's boards declare none, so a Pi 5 or Pico 2 W
+    /// graph keeping sealed records is refused at `--check`, naming the
+    /// board fact; a board declaring `[device_key] provisioned = true` is
+    /// admitted, and so is `seal: none`, an unwired vault, or a process host,
+    /// whose key the host keeps. A board cannot claim a key its silicon has
+    /// nowhere to hold.
     #[test]
-    fn a_key_vault_is_held_to_its_target_seal_its_store_and_its_handles() {
+    fn a_sealed_vault_store_needs_a_board_that_holds_a_device_key() {
+        use crate::target::DeviceKey;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let key_of = |t: &str| crate::target::load_target(t, &root).unwrap().device_key;
+        assert_eq!(key_of("pi5"), DeviceKey::Unprovisioned);
+        assert_eq!(key_of("pico2w"), DeviceKey::Unprovisioned);
+        assert_eq!(key_of("pico"), DeviceKey::Absent);
+        assert_eq!(key_of(crate::test_host::host()), DeviceKey::Absent);
+
+        let mut m = HashMap::new();
+        m.insert(
+            "vault".to_string(),
+            Manifest {
+                provides: vec!["key_vault".to_string()],
+                ..Manifest::default()
+            },
+        );
+        let n = names(&["vault"]);
+        let graph = |seal: &str, wired: bool| {
+            let mut g = json!({"modules": [{"name": "vault", "seal": seal, "image": 16384}]});
+            if wired {
+                g["wiring"] = json!([{"from": "nvme.blocks", "to": "vault.blocks"}]);
+            } else {
+                g["modules"][0].as_object_mut().unwrap().remove("image");
+            }
+            g
+        };
+        for (rt, target) in [("bcm2712", "pi5"), ("rp2350", "pico2w")] {
+            let e = validate_key_vault(
+                &graph("hardware", true),
+                &n,
+                &m,
+                Some(rt),
+                target,
+                Some(key_of(target)),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                e.contains(&format!("board `{target}` does not declare a device key"))
+                    && e.contains("[device_key] provisioned = true")
+                    && e.contains("vault.blocks"),
+                "{e}"
+            );
+            validate_key_vault(
+                &graph("hardware", true),
+                &n,
+                &m,
+                Some(rt),
+                target,
+                Some(DeviceKey::Provisioned),
+            )
+            .expect("a provisioned board seals its store");
+            validate_key_vault(&graph("none", true), &n, &m, Some(rt), target, Some(key_of(target)))
+                .expect("seal: none needs no key");
+            validate_key_vault(
+                &graph("hardware", false),
+                &n,
+                &m,
+                Some(rt),
+                target,
+                Some(key_of(target)),
+            )
+            .expect("no store, nothing to refuse to keep");
+        }
+        let host = crate::test_host::host();
+        validate_key_vault(&graph("hardware", true), &n, &m, Some(host), host, Some(key_of(host)))
+            .expect("a process host keeps its sealing key itself");
+
+        // A board claiming a key on a part with nowhere to hold one.
+        let dir = tempfile::tempdir().unwrap();
+        let targets = dir.path().join("targets");
+        std::fs::create_dir_all(targets.join("boards")).unwrap();
+        std::fs::create_dir_all(targets.join("silicon")).unwrap();
+        std::fs::copy(root.join("targets/silicon/rp2040.toml"), targets.join("silicon/rp2040.toml"))
+            .unwrap();
+        let pico = std::fs::read_to_string(root.join("targets/boards/pico.toml")).unwrap();
+        std::fs::write(
+            targets.join("boards/pico.toml"),
+            format!("{pico}\n[device_key]\nprovisioned = true\n"),
+        )
+        .unwrap();
+        let e = crate::target::load_target("pico", dir.path()).unwrap_err().to_string();
+        assert!(e.contains("nowhere to hold"), "{e}");
+    }
+
+    #[test]
+    fn a_key_vault_is_held_to_its_target_seal_and_its_store() {
         let vault = Manifest {
             provides: vec!["key_vault".to_string()],
             ..Manifest::default()
@@ -4178,7 +4273,7 @@ access = "read"
         m.insert("vault".to_string(), vault);
         let n = names(&["vault"]);
         let check = |g: serde_json::Value, rt: &str, target: &str| {
-            validate_key_vault(&g, &n, &m, Some(rt), target)
+            validate_key_vault(&g, &n, &m, Some(rt), target, None)
         };
         // The default seal derives from the platform key: refused where
         // there is none, admitted where there is.
@@ -4249,18 +4344,6 @@ access = "read"
         let unwired = json!({"modules": [{"name": "vault", "image": 4096}]});
         let e = check(unwired, crate::test_host::host(), crate::test_host::host()).unwrap_err();
         assert!(e.to_string().contains("nothing is wired"), "{e}");
-
-        // Each key is a routed handle: an RP node reserves 16.
-        let many = json!({"modules": [{"name": "vault", "slots": 32}]});
-        let e = check(many.clone(), "rp2350", "pico2w").unwrap_err();
-        assert!(e.to_string().contains("handles: 32"), "{e}");
-        let raised = json!({
-            "modules": [{"name": "vault", "slots": 32}],
-            "capacity": {"handles": 32},
-        });
-        check(raised, "rp2350", "pico2w").expect("raised pool");
-        check(many, crate::test_host::host(), crate::test_host::host())
-            .expect("128 on the process host");
     }
 
     /// A workload-scoped layer (`owner_fs`) is no provider of a node module,
@@ -5209,6 +5292,9 @@ access = "read"
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            record_limit_param: None,
+            record_floor: 0,
+            inline_body_param: None,
             forwards: None,
         }
     }
@@ -5903,6 +5989,9 @@ mod rate_class_resolution_tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            record_limit_param: None,
+            record_floor: 0,
+            inline_body_param: None,
             forwards: None,
         }
     }
@@ -6399,6 +6488,47 @@ mod dynamic_capacity_tests {
         assert!(declared_demand(&demand[2..]).unwrap().is_empty());
     }
 
+    /// A module holding routed handles declares them; the composer sums
+    /// the graph's into the `handles` entry, which the kernel adds to its
+    /// route table, so a vault of 32 slots sizes the table for 32 keys
+    /// rather than meeting a fixed reserve.
+    #[test]
+    fn routed_handles_ride_the_demand_section() {
+        let vault = Manifest {
+            demand_from_params: vec![crate::manifest::DemandFromParams {
+                pool: "handles".into(),
+                tags: vec![1],
+                split: ",".into(),
+            }],
+            ..Manifest::default()
+        };
+        let mut fixed = Manifest::default();
+        fixed.capacities.insert("handles".into(), 3);
+        // `slots` (tag 1, u8) is 32 on the instance; the schema default 8
+        // when the graph leaves it unset.
+        let integers = [(1u8, 8u32)];
+        let wide = instance_demand(&json!({}), "vault", Some(&vault), &tlv_of(&[(1, &[32])]), &integers)
+            .unwrap();
+        assert_eq!(wide, vec![("handles", 32)]);
+        let plain = instance_demand(&json!({}), "vault", Some(&vault), &tlv_of(&[]), &integers)
+            .unwrap();
+        assert_eq!(plain, vec![("handles", 8)]);
+        let demand = vec![
+            InstanceDemand {
+                name: "vault".into(),
+                figures: wide,
+                heap_per_demand: None,
+            },
+            InstanceDemand {
+                name: "fs".into(),
+                figures: instance_demand(&json!({}), "fs", Some(&fixed), &[], &[]).unwrap(),
+                heap_per_demand: None,
+            },
+        ];
+        let id = crate::capacity::pool_id("handles").expect("a pool");
+        assert_eq!(declared_demand(&demand).unwrap(), vec![("handles", id, 35)]);
+    }
+
     /// A subscriber's `store_subscribers` demand counts against the events
     /// pool: each one is woken through an event it holds.
     #[test]
@@ -6483,6 +6613,118 @@ mod dynamic_capacity_tests {
         .unwrap_err()
         .to_string();
         assert!(e.contains("'channels'") && e.contains("store_subs"), "{e}");
+    }
+
+    /// A `heap_from_params` type with a `heap_when_wired` rule packs a
+    /// placeholder cap under the counting plan even when its params fit
+    /// `included`, so the plan has a tag to write the wired figure over;
+    /// the planned cap is the rule's base plus the wired bytes, and an
+    /// instance that does not wire the port keeps the type's own figure.
+    #[test]
+    fn heap_when_wired_beside_heap_from_params_leaves_a_placeholder() {
+        let m = Manifest {
+            heap_from_params: Some(crate::manifest::HeapFromParams {
+                tags: vec![2],
+                base: 1000,
+                included: 10,
+            }),
+            heap_when_wired: vec![crate::manifest::HeapWhenWired {
+                port: "ws_in".into(),
+                bytes: 500,
+                params: Vec::new(),
+            }],
+            ..Manifest::default()
+        };
+        let module = json!({"name": "http"});
+        let empty = tlv_of(&[]);
+        assert_eq!(
+            instance_heap_cap(
+                "http",
+                &module,
+                Some(&m),
+                &empty,
+                &HeapPlan::counting(),
+                &[]
+            )
+            .unwrap(),
+            Some(1000),
+            "the counting pass packs the type's figure as the placeholder"
+        );
+        let wired = ["ws_in".to_string()];
+        assert_eq!(
+            instance_heap_cap(
+                "http",
+                &module,
+                Some(&m),
+                &empty,
+                &HeapPlan::default(),
+                &wired
+            )
+            .unwrap(),
+            Some(1500)
+        );
+        assert_eq!(
+            instance_heap_cap("http", &module, Some(&m), &empty, &HeapPlan::default(), &[])
+                .unwrap(),
+            None,
+            "unwired, the type's own figure stands"
+        );
+    }
+
+    /// A type stating `heap_when_wired` with no figure for the wired bytes
+    /// to add to — no `heap_from_params`, no per-unit `base` — has no cap to
+    /// give. The composer refuses it under the counting plan and the final
+    /// one, wired or not and whatever its `heap_cap`, rather than pack no
+    /// placeholder, drop the wired bytes, or let the floor stand without
+    /// them. The manifest loader refuses the same type at its source.
+    #[test]
+    fn heap_when_wired_without_a_base_figure_is_refused() {
+        let mut m = Manifest {
+            heap_when_wired: vec![crate::manifest::HeapWhenWired {
+                port: "ws_in".into(),
+                bytes: 500,
+                params: Vec::new(),
+            }],
+            ..Manifest::default()
+        };
+        m.capacities
+            .insert(crate::manifest::HEAP_CAP_KEY.to_string(), 8192);
+        let module = json!({"name": "http"});
+        let wired = ["ws_in".to_string()];
+        for (plan, ports) in [
+            (HeapPlan::counting(), &wired[..]),
+            (HeapPlan::default(), &wired[..]),
+            (HeapPlan::default(), &[][..]),
+        ] {
+            let e = instance_heap_cap("http", &module, Some(&m), &tlv_of(&[]), &plan, ports)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("module 'http'") && e.contains("heap_when_wired") && e.contains("base"),
+                "{e}"
+            );
+        }
+        // With a base the wired bytes add to it.
+        m.capacities.clear();
+        m.heap_per_param = Some(crate::manifest::HeapPerParam {
+            base: Some(1000),
+            params: Vec::new(),
+        });
+        assert_eq!(
+            instance_heap_cap("http", &module, Some(&m), &tlv_of(&[]), &HeapPlan::default(), &wired)
+                .unwrap(),
+            Some(1500)
+        );
+        // The loader refuses the base-less type at its source.
+        let e = Manifest::from_toml_str_for_target(
+            "version = \"1.0.0\"\n[[ports]]\nname = \"ws_in\"\ndirection = \"input\"\n\
+             index = 0\ncontent_type = \"OctetStream\"\n[capacities]\nheap_cap = 8192\n\
+             heap_when_wired = [{ port = \"ws_in\", bytes = 500 }]\n",
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("which no rule states"), "{e}");
     }
 
     /// A store provider's manifest with a `heap_per_demand` rule.
@@ -7160,6 +7402,9 @@ mod port_capability_tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            record_limit_param: None,
+            record_floor: 0,
+            inline_body_param: None,
             forwards: None,
         }
     }
@@ -7751,6 +7996,7 @@ mod port_fact_tests {
             ("VideoDraw", "filter_reach"),
             ("VideoDraw", "filter_results"),
             ("AudioEncoded", "max_payload"),
+            ("ExchangeRequest", "inline_body"),
         ] {
             let e = edge_of(ct, &format!("{fact} = 2048"), &format!("{fact} = 1024"))
                 .expect_err(fact)
@@ -7791,6 +8037,7 @@ mod port_fact_tests {
             "filter_reach",
             "filter_results",
             "max_payload",
+            "inline_body",
             // Judged by the banding rule on an edge.
             "band_rows",
         ];
@@ -8914,6 +9161,9 @@ mod framed_edge_tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            record_limit_param: None,
+            record_floor: 0,
+            inline_body_param: None,
             forwards: None,
         }
     }
@@ -9522,6 +9772,33 @@ mod boot_plan_tests {
         }
     }
 
+    /// Declared handles past what the kernel can hold are refused at
+    /// `--check`: a static route table (wasm) holds what the graph declares,
+    /// and every table the handle index range.
+    #[test]
+    fn declared_handles_past_the_route_table_are_refused() {
+        check_boot_plan("wasm", &shape(2, 1), NONE, &figures(&[("handles", 128)]))
+            .expect("the static table holds 128");
+        let e = check_boot_plan("wasm", &shape(2, 1), NONE, &figures(&[("handles", 129)]))
+            .unwrap_err();
+        assert!(
+            e.contains("pool 'handles' to 129") && e.contains("static table of 128"),
+            "{e}"
+        );
+        let limit = fluxor_abi::registry::handle::INDEX_LIMIT as u64;
+        let e = check_boot_plan(
+            crate::test_host::host(),
+            &shape(1, 0),
+            NONE,
+            &figures(&[("handles", limit + 1)]),
+        )
+        .unwrap_err();
+        assert!(e.contains("pool 'handles'") && e.contains("handle index range"), "{e}");
+        // On a target that grows its table, the declaration is the table.
+        let plan = plan_pool("rp2350", "handles", &shape(2, 1), &figures(&[("handles", 40)]), NONE);
+        assert_eq!((plan.derived, plan.reserve), (40, 16));
+    }
+
     /// A static table (wasm) holds what an envelope asks of it, derived part
     /// included; without an entry the table keeps every slot it has.
     #[test]
@@ -10007,6 +10284,9 @@ mod record_limit_tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            record_limit_param: None,
+            record_floor: 0,
+            inline_body_param: None,
             forwards: None,
         }
     }
@@ -10196,6 +10476,257 @@ mod record_limit_tests {
         run(&["dns"]).unwrap();
         let e = run(&["dns", "app"]).unwrap_err().to_string();
         assert!(e.contains("tcp_send_pool: 0"), "{e}");
+    }
+}
+
+/// Negotiated record bounds and inline request bodies (`derive_edge_bounds`
+/// and `validate_record_limits`).
+#[cfg(test)]
+mod edge_bound_tests {
+    use super::*;
+    use crate::manifest::{Manifest, PortSpec};
+    use std::collections::HashMap;
+
+    fn content(name: &str) -> u8 {
+        crate::manifest::CONTENT_TYPES
+            .iter()
+            .position(|c| *c == name)
+            .unwrap() as u8
+    }
+
+    fn port(direction: u8, name: &str, ct: &str) -> PortSpec {
+        PortSpec {
+            direction,
+            content_type: content(ct),
+            flags: 0,
+            name: Some(name.to_string()),
+            index: 0,
+            buffer_size: 0,
+            max_record: 0,
+            rate_class_max: None,
+            rate_class_default: None,
+            requires_capability: None,
+            contract: None,
+            serves: None,
+            contract_optional: false,
+            facts: std::collections::BTreeMap::new(),
+            fact_params: std::collections::BTreeMap::new(),
+            gates_readiness: true,
+            accepts_record: 0,
+            retains_send: false,
+            datagram_only: false,
+            send_buffer_param: None,
+            send_pool_param: None,
+            send_pool_lanes_param: None,
+            record_limit_param: None,
+            record_floor: 0,
+            inline_body_param: None,
+            forwards: None,
+        }
+    }
+
+    /// A producer of `ct` records up to `max`, adaptive down to `floor` when
+    /// `floor` is set.
+    fn producer(ct: &str, max: u32, floor: Option<u32>) -> Manifest {
+        Manifest {
+            ports: vec![PortSpec {
+                max_record: max,
+                record_limit_param: floor.map(|_| "record_limit".to_string()),
+                record_floor: floor.unwrap_or(0),
+                ..port(1, "out", ct)
+            }],
+            ..Manifest::default()
+        }
+    }
+
+    fn reader(ct: &str, accepts: u32) -> Manifest {
+        Manifest {
+            ports: vec![PortSpec {
+                accepts_record: accepts,
+                ..port(0, "in", ct)
+            }],
+            ..Manifest::default()
+        }
+    }
+
+    /// A requester that learns the inline figure by param when `learns`.
+    fn requester(learns: bool) -> Manifest {
+        Manifest {
+            ports: vec![PortSpec {
+                max_record: 8192,
+                inline_body_param: learns.then(|| "inline_body".to_string()),
+                ..port(1, "out", "ExchangeRequest")
+            }],
+            ..Manifest::default()
+        }
+    }
+
+    /// A provider taking `inline` request-body bytes in a HEAD, or the
+    /// default when `None`.
+    fn provider(inline: Option<u32>) -> Manifest {
+        let mut p = port(0, "in", "ExchangeRequest");
+        if let Some(n) = inline {
+            p.facts.insert("inline_body".to_string(), vec![n.to_string()]);
+        }
+        Manifest {
+            ports: vec![p],
+            ..Manifest::default()
+        }
+    }
+
+    /// Compose module `src` (entry `entry`) fanned to `sinks`: the entry
+    /// after derivation, and what validation says of the raw graph.
+    fn compose(
+        src: Manifest,
+        entry: serde_json::Value,
+        sinks: Vec<Manifest>,
+    ) -> (serde_json::Value, Result<()>) {
+        let mut manifests = HashMap::new();
+        manifests.insert("src".to_string(), src);
+        let mut names = vec!["src".to_string()];
+        let (mut edges, mut from, mut to) = (Vec::new(), Vec::new(), Vec::new());
+        for (k, m) in sinks.into_iter().enumerate() {
+            let n = format!("s{k}");
+            manifests.insert(n.clone(), m);
+            names.push(n.clone());
+            edges.push((0u16, (k + 1) as u16, 0u8, 0u8, 0u8));
+            from.push("src.out".to_string());
+            to.push(format!("{n}.in"));
+        }
+        let mut modules = vec![entry.clone()];
+        derive_edge_bounds(&mut modules, &edges, &names, &manifests);
+        let config = serde_json::json!({"modules": [entry]});
+        let checked = validate_record_limits(&config, &edges, &names, &manifests, &from, &to);
+        (modules.remove(0), checked)
+    }
+
+    fn src() -> serde_json::Value {
+        serde_json::json!({"name": "src"})
+    }
+
+    #[test]
+    fn a_fan_takes_its_narrowest_consumers_bound() {
+        for ct in ["ExchangeRequest", "VideoEncoded", "AudioEncoded"] {
+            let (entry, checked) = compose(
+                producer(ct, 8192, Some(512)),
+                src(),
+                vec![reader(ct, 4096), reader(ct, 2048), reader(ct, 0)],
+            );
+            checked.unwrap();
+            assert_eq!(entry["record_limit"], 2048, "{ct}");
+        }
+        // No consumer bound: the producer's own maximum.
+        let (entry, _) = compose(
+            producer("VideoEncoded", 8192, Some(512)),
+            src(),
+            vec![reader("VideoEncoded", 0)],
+        );
+        assert_eq!(entry["record_limit"], 8192);
+    }
+
+    #[test]
+    fn a_consumer_below_the_producers_floor_is_refused() {
+        let (_, checked) = compose(
+            producer("VideoEncoded", 8192, Some(512)),
+            src(),
+            vec![reader("VideoEncoded", 4096), reader("VideoEncoded", 256)],
+        );
+        let e = checked.unwrap_err().to_string();
+        assert!(e.contains("256") && e.contains("record_floor"), "{e}");
+        // At the floor exactly is served.
+        compose(
+            producer("VideoEncoded", 8192, Some(512)),
+            src(),
+            vec![reader("VideoEncoded", 512)],
+        )
+        .1
+        .unwrap();
+    }
+
+    #[test]
+    fn a_bound_the_graph_sets_is_kept_and_held_to_the_edge() {
+        let set = |v: u64| serde_json::json!({"name": "src", "record_limit": v});
+        let (entry, checked) = compose(
+            producer("ExchangeRequest", 8192, Some(512)),
+            set(1024),
+            vec![reader("ExchangeRequest", 2048)],
+        );
+        checked.unwrap();
+        assert_eq!(entry["record_limit"], 1024);
+        for bad in [256, 4096] {
+            let e = compose(
+                producer("ExchangeRequest", 8192, Some(512)),
+                set(bad),
+                vec![reader("ExchangeRequest", 2048)],
+            )
+            .1
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("512..=2048"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_fixed_bound_producer_is_judged_as_before() {
+        let (entry, checked) = compose(
+            producer("VideoEncoded", 4096, None),
+            src(),
+            vec![reader("VideoEncoded", 4096)],
+        );
+        checked.unwrap();
+        assert_eq!(entry, src(), "nothing is written for a port with no adaptive bound");
+        let e = compose(
+            producer("VideoEncoded", 4096, None),
+            src(),
+            vec![reader("VideoEncoded", 2048)],
+        )
+        .1
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("max_record") && e.contains("2048"), "{e}");
+    }
+
+    #[test]
+    fn a_requester_learns_the_inline_body_its_providers_take() {
+        let (entry, checked) = compose(
+            requester(true),
+            src(),
+            vec![provider(Some(1024)), provider(None)],
+        );
+        checked.unwrap();
+        assert_eq!(entry["inline_body"], 1024);
+        let (entry, _) = compose(requester(true), src(), vec![provider(None)]);
+        assert_eq!(
+            entry["inline_body"],
+            fluxor_abi::contracts::exchange::PAYLOAD_MAX as u64
+        );
+    }
+
+    #[test]
+    fn a_requester_that_cannot_honour_a_providers_inline_body_is_refused() {
+        // A provider taking the default is served by any requester.
+        compose(requester(false), src(), vec![provider(None)]).1.unwrap();
+        let e = compose(requester(false), src(), vec![provider(Some(0))])
+            .1
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("inline_body_param"), "{e}");
+        // A figure the graph sets past the provider's.
+        let e = compose(
+            requester(true),
+            serde_json::json!({"name": "src", "inline_body": 2048}),
+            vec![provider(Some(1024))],
+        )
+        .1
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("2048") && e.contains("1024"), "{e}");
+        // A requester that states its own figure is held to it.
+        let mut fixed = requester(false);
+        fixed.ports[0]
+            .facts
+            .insert("inline_body".to_string(), vec!["512".to_string()]);
+        compose(fixed, src(), vec![provider(Some(1024))]).1.unwrap();
     }
 }
 

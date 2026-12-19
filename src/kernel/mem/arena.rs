@@ -800,7 +800,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
             return true;
         }
         if inner.grant_len >= inner.grants.len() {
-            ledger::deny(self.spec.grant_pool);
+            ledger::deny_said(self.spec.grant_pool, "grant table full");
             return false;
         }
         let i = inner.grant_len;
@@ -1031,12 +1031,26 @@ pub(crate) enum Note {
     Split,
 }
 
-/// Report `n` against `pool` with its figures, counting a refusal. One out of
+/// Report `n` against `pool` with its figures, counting a refusal and saying
+/// only the first of a run of them (`ledger::deny`). One out of
 /// line reporter for the arenas and the zone, so no allocation path carries a
 /// formatting frame and an image carries one copy of the text.
 #[cold]
 #[inline(never)]
 pub(crate) fn note(pool: u16, n: Note, a: usize, b: usize, c: usize) {
+    // A refusal is counted, and said once a run (`ledger::deny`).
+    let refusal = match n {
+        Note::Unplaced => Some("no memory placed for it"),
+        Note::Envelope => Some("exhausted (deployment envelope)"),
+        Note::Grants => Some("grant table full"),
+        Note::Capacity => Some("exhausted (platform capacity)"),
+        Note::Carved => Some("exhausted (taken by a table carve)"),
+        Note::FreeListFull => Some("free list full"),
+        _ => None,
+    };
+    if refusal.is_some_and(|cause| !ledger::deny(pool, cause)) {
+        return;
+    }
     let name = ledger::pool_name(pool);
     match n {
         Note::Unplaced => crate::error!("[arena] {name}: no memory placed for it (need={a})"),
@@ -1064,17 +1078,6 @@ pub(crate) fn note(pool: u16, n: Note, a: usize, b: usize, c: usize) {
             )
         }
         Note::Split => crate::info!("[zone] {c} B: tables {a} B, arenas {b} B"),
-    }
-    if matches!(
-        n,
-        Note::Unplaced
-            | Note::Envelope
-            | Note::Grants
-            | Note::Capacity
-            | Note::Carved
-            | Note::FreeListFull
-    ) {
-        ledger::deny(pool);
     }
 }
 

@@ -401,24 +401,29 @@ fn cmd_test(args: TestArgs) -> Result<()> {
     let outcome = execute_plan(&plan, &profile, &options)?;
     match outcome.record.verdict {
         Verdict::Passed => Ok(()),
-        Verdict::Failed | Verdict::TimedOut | Verdict::Aborted | Verdict::Planned => {
-            Err(Error::Config(format!(
-                "rig test: {}{} — see {}",
-                match outcome.record.verdict {
-                    Verdict::Failed => "FAIL",
-                    Verdict::TimedOut => "TIMEOUT",
-                    Verdict::Aborted => "ABORTED",
-                    _ => "INCOMPLETE",
-                },
-                outcome
-                    .record
-                    .reason
-                    .as_deref()
-                    .map(|r| format!(" ({r})"))
-                    .unwrap_or_default(),
-                outcome.run_dir.display()
-            )))
-        }
+        Verdict::Failed
+        | Verdict::TimedOut
+        | Verdict::Dark
+        | Verdict::NoConsole
+        | Verdict::Aborted
+        | Verdict::Planned => Err(Error::Config(format!(
+            "rig test: {}{} — see {}",
+            match outcome.record.verdict {
+                Verdict::Failed => "FAIL",
+                Verdict::TimedOut => "TIMEOUT",
+                Verdict::Dark => "DARK",
+                Verdict::NoConsole => "NO CONSOLE",
+                Verdict::Aborted => "ABORTED",
+                _ => "INCOMPLETE",
+            },
+            outcome
+                .record
+                .reason
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default(),
+            outcome.run_dir.display()
+        ))),
     }
 }
 

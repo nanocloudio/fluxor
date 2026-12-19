@@ -387,7 +387,7 @@ impl OwnerTable {
             use crate::kernel::sys::resource_ledger as ledger;
             let live = self.active_workload_count() as u32;
             if !ledger::enforced_allows(POOL_OWNERS, live + 1) {
-                ledger::deny(POOL_OWNERS);
+                ledger::deny_said(POOL_OWNERS, "at its enforced limit");
                 return None;
             }
         }
@@ -412,7 +412,10 @@ impl OwnerTable {
                 });
             }
         }
-        crate::kernel::sys::resource_ledger::deny(crate::abi::contracts::resource::POOL_OWNERS);
+        crate::kernel::sys::resource_ledger::deny_said(
+            crate::abi::contracts::resource::POOL_OWNERS,
+            "every workload slot held",
+        );
         None
     }
 

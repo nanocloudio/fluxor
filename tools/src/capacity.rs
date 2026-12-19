@@ -841,8 +841,13 @@ pub fn encode_entry(id: u16, n: u64) -> Option<u32> {
 /// - `store_subscriptions` — store subscriptions (one per watched prefix);
 /// - `store_subscribers` — kernel events: a subscriber is woken through an
 ///   event it creates (`storage.namespace` SUBSCRIBE takes one), so each
-///   subscribing instance declares the events it holds for that.
+///   subscribing instance declares the events it holds for that;
+/// - `handles` — routed handles: what an instance holds open at once of the
+///   handles a module provider mints (a vault's open keys, a file system's
+///   open files). The kernel's route table is the platform's own provider
+///   slots, plus what the graph declares, plus the reserve.
 pub const DECLARED_DEMAND: &[(&str, &str)] = &[
     ("store_subscriptions", "store_subs"),
     ("store_subscribers", "events"),
+    ("handles", "handles"),
 ];

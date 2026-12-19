@@ -251,7 +251,7 @@ fn claim(owner: ModuleId, ringer: ModuleId) -> i32 {
     use crate::abi::contracts::resource::POOL_EVENTS;
     use crate::kernel::sys::resource_ledger as ledger;
     if !ledger::enforced_allows(POOL_EVENTS, in_use_count() as u32 + 1) {
-        ledger::deny(POOL_EVENTS);
+        ledger::deny_said(POOL_EVENTS, "at its enforced limit");
         return answer::NO_SPACE;
     }
     for (i, slot) in slots().iter().enumerate() {
@@ -269,7 +269,7 @@ fn claim(owner: ModuleId, ringer: ModuleId) -> i32 {
             return crate::abi::kernel_abi::handle::encode(EVENT, generation, i as u32);
         }
     }
-    ledger::deny(POOL_EVENTS);
+    ledger::deny_said(POOL_EVENTS, "every event slot held");
     answer::NO_SPACE
 }
 

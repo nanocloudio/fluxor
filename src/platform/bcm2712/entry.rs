@@ -350,6 +350,8 @@ pub extern "C" fn main(dtb_phys: u64) -> ! {
         crate::platform::bcm2712::memmap::install();
         rp1_pcie_disable_aspm();
     }
+    // The crash record the last run left, once the MMU maps it.
+    crate::kernel::boot::record::take_crash();
 
     // SAFETY: uart_init configures the PL011 MMIO pre-driver; single-threaded boot.
     unsafe { uart_init() };
@@ -913,6 +915,17 @@ fn panic(info: &PanicInfo<'_>) -> ! {
         PANIC_FILE_LEN.store(loc.file().len() as u32, Ordering::Relaxed);
     }
     PANIC_CORE.store(current_core_id() as u32, Ordering::Relaxed);
+    {
+        use crate::kernel::boot::record::{write_crash_with, Cause, Crash};
+        let core = current_core_id() as u32;
+        write_crash_with(|c| {
+            *c = Crash::new(Cause::Panic, core);
+            c.set_now();
+            if let Some(loc) = info.location() {
+                c.set_at(loc.file(), loc.line());
+            }
+        });
+    }
     // Emergency sink: platform-owned, separate from the normal
     // DebugTx drain. Writes directly to the UART hardware because
     // the scheduler is dead and the debug drain won't run again.

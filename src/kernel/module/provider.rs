@@ -2132,13 +2132,14 @@ fn mint(m: Mint) -> i32 {
         route.event = doorbell;
     }
     let Some((idx, generation)) = routes_mut().claim(route) else {
-        crate::error!(
-            "[provider] pool 'handles' at its ceiling of {} routes; handle of contract \
-             {:#x} refused",
-            routes().capacity(),
-            m.contract
-        );
-        crate::kernel::sys::resource_ledger::deny(POOL_HANDLES);
+        if crate::kernel::sys::resource_ledger::deny(POOL_HANDLES, "route table at its ceiling") {
+            crate::error!(
+                "[provider] pool 'handles' at its ceiling of {} routes; handle of contract \
+                 {:#x} refused",
+                routes().capacity(),
+                m.contract
+            );
+        }
         if route.event >= 0 {
             crate::kernel::ipc::event::doorbell_release(route.event);
         }

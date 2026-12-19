@@ -492,3 +492,10 @@ icache = "node"
 # `pio` is not the platform's: the `pio_rp` module answers it (cyw43's
 # gSPI commands and PIO program streams alike).
 platform = ["gpio", "platform_dma", "platform_dma_handle"]
+
+# Where the part holds a device-unique key: the OTP seal page
+# (`src/platform/rp/otp_seal.rs`) a provisioning image writes once. A board
+# holds one only once provisioned; its board file says so with
+# `[device_key] provisioned = true`.
+[device_key]
+store = "otp"

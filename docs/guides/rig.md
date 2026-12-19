@@ -229,3 +229,21 @@ Only output after the run's own power step counts. What the board was
 printing before — the previous image, still running while the new one
 is staged — is captured but never matched, so a stale pass line cannot
 pass a run.
+
+## Verdicts
+
+A run ends with one verdict, written to the run record (`verdict` in
+`manifest.json`) and named in the `fluxor rig test` summary:
+
+| Verdict | Summary | Meaning |
+|---------|---------|---------|
+| `passed` | — | Every `[[pass]]` matched (and stood `settle_s`). |
+| `failed` | `FAIL` | A `[[fail]]` matched or an `[[expect]]` was missed; the reason names the rule. |
+| `timed_out` | `TIMEOUT` | The target spoke, but the pass set never completed before the timeout: slow or wrong, not silent. |
+| `dark` | `DARK` | Deployed (or fetched) and powered, then no output at all on any transport the run observed within the window. The reason names the transports and the image fetch, if the deploy watch saw one. |
+| `no_console` | `NO CONSOLE` | A console a rule reads from could not be opened — its backend exited before saying it was ready, typically because the device is absent. The run ends before staging or power, and the reason names the device and what the backend said. |
+| `aborted` | `ABORTED` | A signal, a failed stage or power step, or an orchestrator error. |
+
+A console that no rule reads (the log capture a scenario gets when it
+names none) does not end the run when it cannot be opened; its close is
+only logged.

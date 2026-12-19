@@ -134,7 +134,7 @@ fn admit(arg: &[u8], by: OwnerHandle, provider: usize) -> Result<OwnerHandle, i3
             return Err(answer::NO_MEMORY);
         };
         if !ledger::enforced_allows(POOL_SANDBOXES, (held() + 1) as u64) {
-            ledger::deny(POOL_SANDBOXES);
+            ledger::deny_said(POOL_SANDBOXES, "at its enforced limit");
             return Err(answer::NO_MEMORY);
         }
         table()[slot] = Some(Admitted {
@@ -148,7 +148,7 @@ fn admit(arg: &[u8], by: OwnerHandle, provider: usize) -> Result<OwnerHandle, i3
         return Ok(owner);
     }
     if !ledger::enforced_allows(POOL_SANDBOXES, (held() + 1) as u64) {
-        ledger::deny(POOL_SANDBOXES);
+        ledger::deny_said(POOL_SANDBOXES, "at its enforced limit");
         return Err(answer::NO_MEMORY);
     }
     let Some(slot) = table().iter().position(Option::is_none) else {

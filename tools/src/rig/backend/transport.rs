@@ -56,6 +56,8 @@ impl Default for AttachOptions {
 /// (SIGTERM → grace → SIGKILL to the process group) and joins the readers.
 pub struct TransportHandle {
     backend: BackendRef,
+    /// The capability this transport speaks for.
+    source: Capability,
     child: Option<Child>,
     /// One message from each reader thread when it finishes.
     readers_done: Receiver<()>,
@@ -65,12 +67,44 @@ pub struct TransportHandle {
     /// when its stdout closes — a backend that is gone is not still
     /// getting ready.
     ready: Arc<AtomicBool>,
+    /// Set only when the backend sends `ready`.
+    opened: Arc<AtomicBool>,
+    /// Set when the backend's stdout closes.
+    closed: Arc<AtomicBool>,
     grace: Duration,
+    stderr_log: Option<PathBuf>,
 }
 
 impl TransportHandle {
     pub fn backend(&self) -> &BackendRef {
         &self.backend
+    }
+
+    pub fn source(&self) -> Capability {
+        self.source
+    }
+
+    /// Whether the backend went away without ever saying its observation
+    /// was live: it could not open what it observes (a serial device that
+    /// is not there, a port it may not read).
+    pub fn closed_unopened(&self) -> bool {
+        self.closed.load(Ordering::Acquire) && !self.opened.load(Ordering::Acquire)
+    }
+
+    /// The last lines the backend wrote on stderr, waiting up to `wait` for
+    /// the copy to catch up with a backend that has just exited.
+    pub fn stderr_tail(&self, wait: Duration) -> Option<String> {
+        let path = self.stderr_log.as_ref()?;
+        let deadline = Instant::now() + wait;
+        loop {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            if !text.trim().is_empty() || Instant::now() >= deadline {
+                let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+                let tail = lines[lines.len().saturating_sub(3)..].join(" | ");
+                return (!tail.is_empty()).then_some(tail);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Whether the backend has said its observation is live, or exited.
@@ -187,18 +221,25 @@ pub fn attach_with(
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let ready = Arc::new(AtomicBool::new(false));
+    let opened = Arc::new(AtomicBool::new(false));
+    let closed = Arc::new(AtomicBool::new(false));
     let (done_tx, readers_done) = mpsc::channel();
 
     let spawned = spawn_reader(format!("fluxor-rig/{}", backend.slug()), done_tx.clone(), {
-        let (shutdown, ready, slug) = (shutdown.clone(), ready.clone(), backend.slug());
-        move || run_reader_loop(stdout, events, source, shutdown, ready, slug)
+        let flags = ReaderFlags {
+            shutdown: shutdown.clone(),
+            ready: ready.clone(),
+            opened: opened.clone(),
+            closed: closed.clone(),
+        };
+        let slug = backend.slug();
+        move || run_reader_loop(stdout, events, source, flags, slug)
     })
     .and_then(|()| {
-        spawn_reader(
-            format!("fluxor-rig/{}/stderr", backend.slug()),
-            done_tx,
-            move || copy_stderr(stderr, stderr_log),
-        )
+        spawn_reader(format!("fluxor-rig/{}/stderr", backend.slug()), done_tx, {
+            let stderr_log = stderr_log.clone();
+            move || copy_stderr(stderr, stderr_log)
+        })
     });
     if let Err(e) = spawned {
         terminate_group(&mut child, options.grace);
@@ -207,12 +248,16 @@ pub fn attach_with(
 
     Ok(TransportHandle {
         backend,
+        source,
         child: Some(child),
         readers_done,
         readers: 2,
         shutdown,
         ready,
+        opened,
+        closed,
         grace: options.grace,
+        stderr_log,
     })
 }
 
@@ -255,17 +300,24 @@ fn copy_stderr(mut stderr: impl Read, log_path: Option<PathBuf>) {
     }
 }
 
+/// What the stdout reader shares with its handle.
+struct ReaderFlags {
+    shutdown: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    opened: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+}
+
 fn run_reader_loop(
     stdout: ChildStdout,
     events: Sender<RunEvent>,
     source: Capability,
-    shutdown: Arc<AtomicBool>,
-    ready: Arc<AtomicBool>,
+    flags: ReaderFlags,
     slug: String,
 ) {
     let reader = BufReader::new(stdout);
     for line in reader.lines() {
-        if shutdown.load(Ordering::Relaxed) {
+        if flags.shutdown.load(Ordering::Relaxed) {
             break;
         }
         let line = match line {
@@ -294,11 +346,15 @@ fn run_reader_loop(
             }
         }
         if is_ready {
-            ready.store(true, Ordering::Release);
+            flags.opened.store(true, Ordering::Release);
+            flags.ready.store(true, Ordering::Release);
         }
     }
 
-    ready.store(true, Ordering::Release);
+    // `closed` before `ready`: whoever sees the handle ready after a close
+    // also sees why.
+    flags.closed.store(true, Ordering::Release);
+    flags.ready.store(true, Ordering::Release);
     let _ = events.send(RunEvent::TransportClosed {
         source,
         reason: "transport backend exited".into(),

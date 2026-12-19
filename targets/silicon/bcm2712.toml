@@ -174,3 +174,10 @@ icache = "core"
 # (`owner_fs`).
 platform = ["metal_device", "pcie_device", "platform_nic_ring", "workload"]
 workload = []
+
+# Where the part holds a device-unique key: the customer OTP rows the
+# firmware's device-private-key mailbox reads (`bcm_read_device_seal_key`).
+# A board holds one only once provisioned; its board file says so with
+# `[device_key] provisioned = true`.
+[device_key]
+store = "otp"

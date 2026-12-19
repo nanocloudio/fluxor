@@ -673,6 +673,9 @@ mod tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            record_limit_param: None,
+            record_floor: 0,
+            inline_body_param: None,
             forwards: None,
         }
     }

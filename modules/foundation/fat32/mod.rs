@@ -461,6 +461,11 @@ struct OpenFile {
     /// chain created by OPEN_CREATE.
     allocated_clusters: u32,
     allocation_tail: u32,
+    /// Where a seek past the end of the file put the cursor, while the
+    /// cursor itself waits at `size`: the next write fills
+    /// `[offset, gap_end)` with zeros before taking its own bytes. 0 when no
+    /// seek went past the end.
+    gap_end: u32,
     /// Last-write time of the entry as Unix seconds when the handle was
     /// opened, reported by `FS_STAT`; 0 when the entry carries no stamp.
     mtime: u32,
@@ -602,6 +607,7 @@ impl OpenFile {
             _pad_fixed: 0,
             allocated_clusters: 0,
             allocation_tail: 0,
+            gap_end: 0,
             mtime: 0,
             name: [b' '; 11],
             _pad_name: 0,
@@ -4209,6 +4215,7 @@ unsafe fn fs_op_open(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32 
     of.scratch_dirty = 0;
     of.writable = 0;
     of.dirty = 0;
+    of.gap_end = 0;
     of.dir_lba = 0;
     of.dir_off = 0;
     // The bare slot: the kernel wraps it in a handle and hands it back on
@@ -4393,8 +4400,13 @@ unsafe fn fs_step_read_ahead(s: &mut Fat32State) {
 /// FS_SEEK: walk the cluster chain to the target cluster — from the
 /// cursor's own cluster when a read-only cursor moves forward, from the
 /// chain head otherwise. Answers 0, or `RETRY` with the cursor where it was
-/// while a FAT sector of the walk is still on its way. A target past the end
-/// of the file leaves the cursor at the end.
+/// while a FAT sector of the walk is still on its way.
+///
+/// A target past the end of the file is a position, as the fs contract
+/// defines it: reads there answer 0 (end of file), and the next write fills
+/// the bytes from the end to the target with zeros before its own
+/// (`gap_end`). FAT32 holds no sparse files, so the cursor waits at the end
+/// and the zeros are written, not implied.
 unsafe fn fs_op_seek(s: &mut Fat32State, handle: i32, arg: *const u8, arg_len: usize) -> i32 {
     if arg.is_null() || arg_len != abi::contracts::storage::fs::seek::ARG_LEN {
         return answer::INVALID;
@@ -4418,6 +4430,17 @@ unsafe fn fs_op_seek(s: &mut Fat32State, handle: i32, arg: *const u8, arg_len: u
         return answer::INVALID;
     }
     let target = raw as u32;
+    let size = s.open_files[slot_idx].size;
+    let rc = fs_seek_to(s, slot_idx, target.min(size));
+    if rc == 0 {
+        s.open_files[slot_idx].gap_end = if target > size { target } else { 0 };
+    }
+    rc
+}
+
+/// Move the cursor of open file `slot_idx` to `target`, at most its size.
+/// Answers 0, `RETRY` with the cursor unmoved, or a failure.
+unsafe fn fs_seek_to(s: &mut Fat32State, slot_idx: usize, target: u32) -> i32 {
     // A seek to the CURRENT offset is a positional no-op — the common WAL
     // "FS_SEEK to s.cursor before every append" pattern — so the pending run
     // stays intact and coalescing survives.
@@ -4519,10 +4542,15 @@ unsafe fn fs_op_seek(s: &mut Fat32State, handle: i32, arg: *const u8, arg_len: u
             Err(rc) => return fs_rc_answer(rc),
         };
         if next >= FAT32_EOC {
-            // Seeking past EOF — clamp the offset to the file size.
-            // POSIX lseek allows seeking past end, but the FS dispatch
-            // contract caps reads at `size`, so this stays consistent.
+            // The chain ends where the file does: only the end itself, on a
+            // cluster boundary, lies past the last cluster. The cursor takes
+            // the lazy append convention there. A target short of the size
+            // with no cluster to hold it is a chain shorter than the size
+            // its entry records; the cursor stays where it was.
             let size = s.open_files[slot_idx].size;
+            if target != size {
+                return abi::answer::IO_FAILED;
+            }
             let of = &mut s.open_files[slot_idx];
             of.offset = size;
             of.scratch_avail = 0;
@@ -8353,6 +8381,10 @@ unsafe fn fs_prealloc_advance(s: &mut Fat32State, i: usize) {
 /// the scratch does not hold starts that sector's read and ends the call
 /// short; the next call finds it. The directory-entry size is written at
 /// `FSYNC` / the async fence / after close.
+///
+/// After a seek past the end (`gap_end`), the zeros up to the seek's target
+/// are written first; until they all are, the call answers `RETRY` with
+/// none of `data` taken.
 unsafe fn fs_op_write(s: &mut Fat32State, handle: i32, data: *const u8, data_len: usize) -> i32 {
     if data.is_null() {
         return answer::INVALID;
@@ -8375,6 +8407,25 @@ unsafe fn fs_op_write(s: &mut Fat32State, handle: i32, data: *const u8, data_len
         s.open_files[slot].io_err = 0;
         return fs_rc_answer(err);
     }
+    while s.open_files[slot].gap_end > s.open_files[slot].offset {
+        let left = (s.open_files[slot].gap_end - s.open_files[slot].offset) as usize;
+        let n = left.min(s.zero_buf.len());
+        let zeros = s.zero_buf.as_ptr();
+        let rc = fs_write_bytes(s, slot, zeros, n);
+        if rc < 0 {
+            return rc;
+        }
+        if rc == 0 || (rc as usize) < n {
+            return answer::RETRY;
+        }
+    }
+    s.open_files[slot].gap_end = 0;
+    fs_write_bytes(s, slot, data, data_len)
+}
+
+/// The write loop of [`fs_op_write`] over `data_len` bytes of `data` at the
+/// cursor of open, writable file `slot`.
+unsafe fn fs_write_bytes(s: &mut Fat32State, slot: usize, data: *const u8, data_len: usize) -> i32 {
     s.io_rc = 0;
     let bps = s.bytes_per_sector as u32;
     let spc = s.sectors_per_cluster as u32;

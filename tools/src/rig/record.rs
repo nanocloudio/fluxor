@@ -142,8 +142,16 @@ pub enum Verdict {
     Planned,
     Passed,
     Failed,
-    /// Terminated without reaching a pass or fail rule.
+    /// Output arrived, but no pass or fail rule completed before the
+    /// timeout.
     TimedOut,
+    /// No output at all within the window after the deploy and power
+    /// steps: the target never spoke on any transport the run observed.
+    Dark,
+    /// A console a scenario rule reads from could not be opened (its
+    /// device is absent, or the backend may not read it). The run ends
+    /// before the deploy and power steps.
+    NoConsole,
     /// Ended before a verdict: a signal, a failed stage or power step, an
     /// error inside the orchestrator.
     Aborted,

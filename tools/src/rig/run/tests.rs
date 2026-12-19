@@ -469,7 +469,7 @@ fn diagnose_runs_only_on_failure_and_unsupported_is_tolerated() {
     .unwrap();
     *table = no_feed.power.unwrap();
     let outcome = execute_plan(&plan, &profile, &RunOptions::default()).unwrap();
-    assert_eq!(outcome.record.verdict, Verdict::TimedOut);
+    assert_eq!(outcome.record.verdict, Verdict::Dark);
     let t = manifest(&outcome.run_dir).teardown.unwrap();
     assert_eq!(t.diagnose.outcome, "ok");
     assert_eq!(t.diagnose.detail.unwrap()["registers"], "x0=0");
@@ -492,7 +492,7 @@ fn diagnose_runs_only_on_failure_and_unsupported_is_tolerated() {
     .power
     .unwrap();
     let outcome2 = execute_plan(&plan2, &profile2, &RunOptions::default()).unwrap();
-    assert_eq!(outcome2.record.verdict, Verdict::TimedOut);
+    assert_eq!(outcome2.record.verdict, Verdict::Dark);
     let t2 = manifest(&outcome2.run_dir).teardown.unwrap();
     assert_eq!(t2.diagnose.outcome, "unsupported");
     assert!(t2.clean);
@@ -795,4 +795,89 @@ fn a_run_ended_by_a_signal_is_not_held() {
     let log = bench.recorded();
     assert!(!log.iter().any(|l| l.starts_with("hold")), "{log:?}");
     assert!(log.iter().any(|l| l == "off teardown"), "{log:?}");
+}
+
+/// The fresh image is silent: the stage ran and the board was powered, and
+/// nothing came back on any transport. That is `Dark`, recorded as such,
+/// with a reason that says what was heard (nothing) and for how long.
+#[test]
+fn a_target_that_never_speaks_is_dark_not_timed_out() {
+    let bench = Bench::new("dark");
+    let (plan, mut profile) = bench.plan("", "", "");
+    // `cycle` without a feed: the reset writes no fresh output.
+    *profile.power.as_mut().unwrap() = parse_profile_str(
+        &format!(
+            "[rig]\nid = \"rig-a\"\nboard = \"stub\"\n[power]\nbackend = \"recorder\"\nlog = \"{}\"\n",
+            bench.log.display()
+        ),
+        Path::new("/tmp/x.toml"),
+    )
+    .unwrap()
+    .power
+    .unwrap();
+    let outcome = execute_plan(&plan, &profile, &RunOptions::default()).unwrap();
+    assert_eq!(outcome.record.verdict, Verdict::Dark);
+    let reason = outcome.record.reason.clone().unwrap();
+    assert!(reason.contains("no output on"), "{reason}");
+    assert!(reason.contains("console.serial"), "{reason}");
+    let m = manifest(&outcome.run_dir);
+    assert_eq!(m.verdict, Verdict::Dark);
+    assert!(
+        m.to_json().contains("\"verdict\": \"dark\""),
+        "{}",
+        m.to_json()
+    );
+}
+
+/// The fresh image talks, but a pass rule never matches: output arrived,
+/// so the target is slow or wrong, not dark.
+#[test]
+fn output_that_never_completes_the_pass_set_is_timed_out() {
+    let bench = Bench::new("slow");
+    let (plan, profile) = bench.plan(
+        "",
+        "",
+        "[[pass]]\nsource = \"console.serial\"\nregex = \"never says this\"\n",
+    );
+    let outcome = execute_plan(&plan, &profile, &RunOptions::default()).unwrap();
+    assert_eq!(
+        outcome.record.verdict,
+        Verdict::TimedOut,
+        "{:?}",
+        outcome.record.reason
+    );
+}
+
+/// A console the scenario's rules read from whose device is absent: the
+/// backend exits before `ready`. The run ends at once with `NoConsole`,
+/// naming the device, and never stages or powers the board.
+#[test]
+fn a_console_that_cannot_open_fails_fast_naming_the_device() {
+    let bench = Bench::new("no-console");
+    let (plan, mut profile) = bench.plan("", "", "");
+    let cap = Capability::parse("console.serial").unwrap();
+    *profile.console.get_mut(&cap).unwrap() = parse_profile_str(
+        "[rig]\nid = \"rig-a\"\nboard = \"stub\"\n[console.serial]\n\
+         device = \"/dev/ttyUSB-absent\"\nfail_open = true\n",
+        Path::new("/tmp/x.toml"),
+    )
+    .unwrap()
+    .console
+    .remove(&cap)
+    .unwrap();
+    let started = Instant::now();
+    let outcome = execute_plan(&plan, &profile, &RunOptions::default()).unwrap();
+    assert_eq!(outcome.record.verdict, Verdict::NoConsole);
+    let reason = outcome.record.reason.clone().unwrap();
+    assert!(reason.contains("/dev/ttyUSB-absent"), "{reason}");
+    assert!(reason.contains("could not be opened"), "{reason}");
+    assert!(
+        started.elapsed() < Duration::from_secs(u64::from(plan.effective_timeout_s)),
+        "a missing console must not wait out the timeout"
+    );
+    let log = bench.recorded();
+    assert!(!log.iter().any(|l| l == "stage run"), "{log:?}");
+    assert!(!log.iter().any(|l| l == "cycle run"), "{log:?}");
+    assert!(log.iter().any(|l| l == "off teardown"), "{log:?}");
+    assert_eq!(manifest(&outcome.run_dir).verdict, Verdict::NoConsole);
 }

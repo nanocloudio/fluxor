@@ -304,6 +304,42 @@ the GEM's SA1 register. On silicon without DTB plumbing the syscall
 returns `NO_DEVICE`, and drivers fall back to a locally-administered
 default.
 
+### The boot record
+
+Source: `src/kernel/boot/record.rs`
+
+Every boot says what it runs and what ended the run before it, once the
+node's graph is published and again on every heartbeat (domain 0, every
+30 s), so a collector that joins late, or a telemetry link that comes up
+after the log ring dropped the boot burst, still hears it:
+
+```text
+[boot] facts image_epoch=7 image_digest=840951f87002e651 provision_keys=2 left_out=0
+[boot] last_run ended=fault core=0 pc=0x10004a2c lr=0x10004a01 status=0x8200 addr=0x20081000 mod=3 up_ms=412233
+[boot] left_out slot=3 type=tls why="provisioned param has no value"
+```
+
+`facts` names the booted image (its epoch and the first eight bytes of its
+payload digest), how many keys the node's provisioning record holds, and how many modules boot left out of the node's
+graph; `left_out` names the first few of those and why ([Scheduler](scheduler.md)).
+
+`last_run` is the crash record. A panic or a kernel fault writes it into a
+block of RAM the startup code does not zero (the `.uninit` section), behind
+a marker and a CRC-32 the next boot checks before it believes the block; it
+is taken once, early in boot, and cleared, so it is reported for the boot
+after the crash and not again. `ended=panic` carries the panic's core,
+source file and line; `ended=fault` the faulting PC, LR, syndrome (CFSR on
+Cortex-M, ESR on aarch64), fault address and the module stepping.
+`ended=clean` means a platform that keeps a record found none.
+
+| Platform | Crash record | Kept across |
+|----------|--------------|-------------|
+| RP2040, RP2350 | `.uninit` in SRAM | a watchdog, software or debugger reset; not a power cycle |
+| bcm2712 (Pi 5) | `.uninit` past the kernel image, cleaned to DRAM as written | a reset that leaves DRAM as it was; the firmware may reuse it, and the CRC then refuses what it left |
+| uefi | `.uninit` in the span the loader reserves | a warm reset whose firmware does not reuse that span before the loader runs; otherwise refused by the CRC |
+| Process host | none: `ended=unrecorded` | the run ends with its process; the exit status is its supervisor's |
+| wasm | none: `ended=unrecorded`, no heartbeat | the run ends with its page |
+
 ## Syscall Table
 
 Source: `crates/fluxor-abi/src/kernel_abi.rs`

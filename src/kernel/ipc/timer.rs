@@ -87,7 +87,7 @@ pub fn timer_create() -> i32 {
     use crate::abi::contracts::resource::POOL_TIMERS;
     use crate::kernel::sys::resource_ledger as ledger;
     if !ledger::enforced_allows(POOL_TIMERS, timer_in_use_count() as u32 + 1) {
-        ledger::deny(POOL_TIMERS);
+        ledger::deny_said(POOL_TIMERS, "at its enforced limit");
         return answer::NO_SPACE;
     }
     let owner = crate::kernel::exec::scheduler::current_module_id();
@@ -107,7 +107,10 @@ pub fn timer_create() -> i32 {
             return crate::abi::kernel_abi::handle::encode(TIMER, generation, i as u32);
         }
     }
-    crate::kernel::sys::resource_ledger::deny(crate::abi::contracts::resource::POOL_TIMERS);
+    crate::kernel::sys::resource_ledger::deny_said(
+        crate::abi::contracts::resource::POOL_TIMERS,
+        "every timer slot held",
+    );
     answer::NO_SPACE
 }
 

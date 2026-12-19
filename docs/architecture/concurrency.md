@@ -283,7 +283,7 @@ restarts or terminates it with the other cores parked
 (`scheduler/fault.rs`). A kernel fault or a panic on core 1 is the node's:
 core 1 gives up the lock between the cores, leaves what happened for core 0
 and waits in RAM; core 0 logs it, keeps it as the crash record the next boot
-reports, and resets the whole node through the bootrom. Whenever core 0
+reports ([the boot record](hal_architecture.md#the-boot-record)), and resets the whole node through the bootrom. Whenever core 0
 itself stops running the graph (its own fault report, a halted graph, a
 reset) it first returns core 1 to the bootrom, so nothing runs beside it.
 

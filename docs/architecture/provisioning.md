@@ -39,7 +39,9 @@ board whose record lacks the key:
 ```
 
 A param written `${provision:<key>}` has none: its key is **required**. An
-object takes `provision` and `default` and nothing else. A `trust` or
+object takes `provision` and `default` and nothing else, and is one param
+value wherever it is written: on the module entry, as here, or under its
+`params:`. A `trust` or
 `cert_file` param has no default, and neither has a `u16_array`.
 
 Keys are `[a-z0-9._-]{1,48}`. They are names, never module indexes, so a
@@ -105,19 +107,35 @@ A reader reads at most the declared bound there. The kernel never writes the
 record. It is the node's: read once at boot, it answers the node graph it boots and
 every graph an update or reconfigure installs after it.
 
-Before any module is constructed, the kernel checks every reference of the
-node's graph against the record. A required key the record lacks, or a value
-the param cannot take (not a number of its width, outside the param's
-bounds, a string or blob past its bound, more than 127 list items, no PEM
-certificate), refuses the graph. The kernel logs each,
+Before each module of the node's graph is constructed, the kernel checks
+every reference its params carry against the record. A required key the
+record lacks, or a value the param cannot take (not a number of its width,
+outside the param's bounds, a string or blob past its bound, more than 127
+list items, no PEM certificate), leaves that module out of the node's graph,
+with every module the wiring makes depend on it: one that reads an edge, or
+a lane's events, from a module left out. The rest of the graph boots, the
+network and its telemetry among it, so the node comes up and says what it
+lacks. The kernel logs each key,
 
 ```text
 [provision] missing mqtt.ca for tls_mqtt.trust
 [provision] malformed dns.upstream_port for resolver.upstream_port
 ```
 
-and runs none of it: no module is half constructed. A record that fails any
-check, its CRC included, is absent, so every required key is missing.
+and the boot record names each module left out and why, at boot and again
+on every heartbeat:
+
+```text
+[boot] left_out slot=3 type=tls why="provisioned param has no value"
+[boot] left_out slot=4 type=mqtt why="depends on a module left out" behind=3
+```
+
+No module is half constructed. A record that fails any check, its CRC
+included, is absent, so every required key is missing. The node's graph
+treats every other module that does not come up the same way (one that
+refuses to construct, whose resolved params exceed the merge buffer, whose
+load does not complete or whose lane is refused); a live add stays all or
+nothing ([Scheduler](scheduler.md)).
 
 The references are then resolved as each module's params are merged,
 immediately before it is constructed, on the path the RP parameter store's

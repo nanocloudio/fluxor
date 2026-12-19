@@ -92,6 +92,10 @@ heap_per_param = { base = 256, params = [
 # where the core signs whole; the Cortex-M bench holds both figures to the
 # SDK's.
 min_caller_deadline_us = { default = 0, thumbv6m = 1997, thumbv8m = 1960 }
+# Each slot (tag 1) is a key a caller may hold open: a handle the kernel
+# routes to the vault. The graph declares them, so the node's route table
+# holds every one.
+demand_from_params = [{ pool = "handles", tags = [1] }]
 
 [observability]
 exempt = "a key custodian: its '[key_vault]' construct, store and custody lines are the observable; key material is never logged"

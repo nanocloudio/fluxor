@@ -4,3 +4,4 @@ pub mod config;
 pub mod dtb;
 pub mod node_image;
 pub mod provision;
+pub mod record;

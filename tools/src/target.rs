@@ -34,12 +34,49 @@ struct TomlSiliconFile {
     providers: Option<TomlProviders>,
     counters: Option<TomlCounters>,
     smp: Option<TomlSmp>,
+    /// `[device_key] store`: where the part can hold a device-unique key.
+    device_key: Option<TomlSiliconDeviceKey>,
     /// Platform stack defaults — used by host descriptors (e.g.
     /// `[platform.net] provider = "host"`); silicon files omit it. Values are
     /// `toml::Value` so structured sections (e.g. `[platform.pcie] aliases`,
     /// consumed by `build.rs`) parse; only string entries flow to stack facts.
     platform:
         Option<std::collections::HashMap<String, std::collections::HashMap<String, toml::Value>>>,
+}
+
+/// A silicon's `[device_key]`: where the part can hold a device-unique key.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TomlSiliconDeviceKey {
+    /// `"otp"`: one-time-programmable fuses a provisioning step writes.
+    store: String,
+}
+
+/// A board's `[device_key]`: whether this board holds one.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TomlBoardDeviceKey {
+    /// The board's store holds a provisioned device key.
+    provisioned: bool,
+}
+
+/// Whether a target holds a device-unique key — the key a `seal: hardware`
+/// key vault derives its record key from on bare metal (`SEAL_KEY_DERIVE`
+/// answers `UNKNOWN_OP` without one, and the vault then refuses to
+/// construct over a store). A part's OTP holds one only once a provisioning
+/// step writes it, so a board model that does not say its boards are
+/// provisioned is taken to hold none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeviceKey {
+    /// The part has nowhere to hold one (no `[device_key]` in its silicon
+    /// file), or the target is not bare metal.
+    #[default]
+    Absent,
+    /// The part's OTP can hold one; the board does not declare it does.
+    Unprovisioned,
+    /// The board declares its OTP holds a provisioned key
+    /// (`[device_key] provisioned = true`).
+    Provisioned,
 }
 
 #[derive(Deserialize, Default)]
@@ -524,6 +561,8 @@ struct TomlBoardFile {
     /// silicon's do: an emulated machine has no performance monitors a
     /// guest kernel may program. Present, it is the board's whole answer.
     counters: Option<TomlCounters>,
+    /// `[device_key] provisioned`: this board holds a device-unique key.
+    device_key: Option<TomlBoardDeviceKey>,
     /// Platform stack defaults (e.g. [platform.net] phy="wifi", nic="cyw43").
     /// `toml::Value` values so structured sections parse (see SiliconToml).
     platform:
@@ -883,6 +922,8 @@ pub struct TargetDescriptor {
     pub counters: CounterFacts,
     /// Which core runs each execution domain (`[smp]`).
     pub smp: SmpFacts,
+    /// Whether the target holds a device-unique key (`[device_key]`).
+    pub device_key: DeviceKey,
 }
 
 /// The contracts a target's platform answers (`[providers]`), named as a
@@ -1355,6 +1396,17 @@ fn load_silicon_target(path: &Path, kind: TargetKind) -> Result<TargetDescriptor
             .unwrap_or(0),
     });
 
+    let device_key = match silicon.device_key.as_ref().map(|k| k.store.as_str()) {
+        None => DeviceKey::Absent,
+        Some("otp") => DeviceKey::Unprovisioned,
+        Some(other) => {
+            return Err(Error::Config(format!(
+                "{}: [device_key] store = {other:?}: a part holds a device key in `otp`",
+                path.display()
+            )))
+        }
+    };
+
     let p = &silicon.peripherals;
     let isolation = IsolationFacts::from_toml(silicon.isolation.as_ref(), &silicon.target.id)?;
     let providers = PlatformProviders::from_toml(silicon.providers.as_ref(), path)?;
@@ -1466,6 +1518,7 @@ fn load_silicon_target(path: &Path, kind: TargetKind) -> Result<TargetDescriptor
         providers,
         counters,
         smp,
+        device_key,
     })
 }
 
@@ -1529,6 +1582,19 @@ fn load_board_target(board_path: &Path, targets_dir: &Path) -> Result<TargetDesc
     // keeps whatever the silicon declared (typically none).
     if board.counters.is_some() {
         desc.counters = CounterFacts::from_toml(board.counters.as_ref(), board_path)?;
+    }
+    if let Some(k) = &board.device_key {
+        desc.device_key = match (desc.device_key, k.provisioned) {
+            (DeviceKey::Absent, true) => {
+                return Err(Error::Config(format!(
+                    "{}: [device_key] provisioned = true, and its silicon has nowhere to hold \
+                     a device key (no [device_key] store)",
+                    board_path.display()
+                )))
+            }
+            (_, true) => DeviceKey::Provisioned,
+            (held, false) => held,
+        };
     }
     if let Some(m) = board.memory {
         let reserve = desc.memory.as_ref().map_or(0, |m| m.kernel_flash_reserve);

@@ -65,8 +65,8 @@
 //! bytes, a list's elements. A value outside them, or one its kind cannot
 //! hold, is [`Unresolved::Malformed`]; a required key the record lacks, or
 //! no record, is [`Unresolved::Missing`]. [`check`] reaches the same verdict
-//! without writing, so a node refuses a graph before it constructs any of
-//! it.
+//! without writing, so a node leaves a module out of its graph before it
+//! constructs any of that module.
 
 use crate::checksum::crc32;
 use crate::graph::env_bind::{self, KIND_STR, KIND_STR_CHUNKED, KIND_U16, KIND_U32, KIND_U8};

@@ -182,6 +182,10 @@ pub struct FlashLayout {
     /// The most bytes the node's provisioning record may take, as the
     /// image header states it; 0 when the graph takes none.
     pub record_bound: u32,
+    /// The image's epoch, as its header states it.
+    pub epoch: u64,
+    /// The image's payload digest, as its header states it.
+    pub digest: [u8; 32],
 }
 
 impl FlashLayout {
@@ -194,6 +198,8 @@ impl FlashLayout {
             config_size: header.config_size,
             record_addr: header.record_addr,
             record_bound: header.record_bound,
+            epoch: header.epoch,
+            digest: header.digest,
         }
     }
 }
@@ -338,6 +344,9 @@ pub fn read_layout() -> Option<FlashLayout> {
         return unsafe { *core::ptr::addr_of!(LAYOUT) };
     }
     let layout = choose_layout();
+    if let Some(l) = &layout {
+        super::record::set_image(l.epoch, &l.digest);
+    }
     // SAFETY: the first read of the layout is boot's, on core 0 before any
     // other core or module runs, so nothing reads or writes this concurrently.
     unsafe { *core::ptr::addr_of_mut!(LAYOUT) = layout };

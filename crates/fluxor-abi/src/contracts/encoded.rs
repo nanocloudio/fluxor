@@ -53,12 +53,37 @@
 // `__aeabi_uldivmod`, and every consumer wants the stream's own clock anyway —
 // an RTP timestamp is ticks at the payload clock, and a decoder counts samples.
 //
-// READING. Both content types are `Streamed`: a write is all-or-nothing, but a
-// read may return any split of the byte stream. A consumer keeps a carry buffer,
-// appends what it reads, and calls `parse` until it answers `NeedMore`, then
-// compacts — the shape `gpu_pump` uses for `GpuCommand`. Records are never
-// interleaved from two producers: the composer refuses fan-in onto an encoded
-// input port.
+// WRITING AND READING. A producer writes each record whole: in one write, or
+// as a header and then its payload back to back with nothing between them
+// (`write_unit_header`), and never abandons one partway. Both content types
+// are `Streamed`: a write is all-or-nothing, but a read may return any split
+// of the byte stream. A consumer may read a record whole: it keeps a carry
+// buffer, appends what it reads, and calls `parse` until it answers
+// `NeedMore`, then compacts, the shape `gpu_pump` uses for `GpuCommand`. Or
+// it may read piecewise, with no record-sized buffer: `parse_header` decodes
+// a record's fixed header (at most `UNIT_HEADER` bytes, which is all a
+// consumer holds while a header is incomplete) and says how many payload
+// bytes follow, which the consumer then takes as they arrive, straight to
+// wherever they go. `Sequence::admit_header` applies the record-order rules
+// from the header alone, since they read nothing else. A `STREAM` read
+// piecewise is checked with `stream_is_valid` once its configuration is in.
+// Records are never interleaved from two producers: the composer refuses
+// fan-in onto an encoded input port.
+//
+// RECOVERY. A fault whose record boundary is intact (`BadFlags`, `Oversize`,
+// `BadStream`, `Sequence`) need not end the reader: it may skip that record
+// by `record_len`, call `Sequence::resync`, and discard every record until
+// the next `STREAM`, which the sequence then admits as a new stream. While
+// `Sequence::is_discarding`, a reader skips each record by `record_len`
+// without reading its payload or counting it. A reader may refuse a skip it
+// judges too long (an `Oversize` record declares up to 4 GiB), and then
+// treats the boundary as lost. `UnknownKind` loses the boundary: no length
+// can be read, and the stream is over for that reader.
+//
+// RECORD BOUND. A producer whose output declares `record_limit_param` writes
+// no record larger than the figure the composer writes there, the smallest
+// any consumer of the port accepts (`docs/architecture/pipeline.md`, record
+// bounds). It splits a unit into fragments to stay inside it.
 //
 // Geometry and sample rate are not in the record. They are properties of the
 // bitstream (SPS, VP8 keyframe header, AudioSpecificConfig) and a decoder
@@ -191,9 +216,10 @@ pub enum Record<'a> {
     End,
 }
 
-/// Why a stream cannot be read further. Every fault is terminal: the reader
-/// has lost the record boundary or been sent something no consumer can
-/// honour, and the producer must start a new stream.
+/// Why a record cannot be read. `UnknownKind` loses the record boundary and
+/// ends the stream for the reader. After any other the boundary is intact:
+/// the reader may skip the record by [`record_len`] and discard to the next
+/// `STREAM` ([`Sequence::resync`]), or end the stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
     /// A kind byte outside `KIND_*`.
@@ -272,9 +298,7 @@ pub fn parse(buf: &[u8], capacity: usize) -> Parse<'_> {
                 return Parse::NeedMore;
             }
             let flags = buf[1];
-            if flags & !FLAGS_KNOWN != 0
-                || flags & FLAG_TRUNCATED != 0 && flags & FLAG_CONTINUES != 0
-            {
+            if !flags_valid(flags) {
                 return Parse::Fault(Fault::BadFlags);
             }
             let len = le::read_u32(buf, 2) as usize;
@@ -306,6 +330,168 @@ pub fn parse(buf: &[u8], capacity: usize) -> Parse<'_> {
         },
         _ => Parse::Fault(Fault::UnknownKind),
     }
+}
+
+/// A record's fixed header, decoded without its payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Header {
+    /// A `STREAM`'s fixed fields; `config_len` configuration bytes follow.
+    Stream {
+        codec: u8,
+        packing: u8,
+        channels: u8,
+        clock_rate: u32,
+        config_len: u32,
+    },
+    /// A `UNIT`'s fixed fields; `len` payload bytes follow.
+    Unit {
+        flags: u8,
+        len: u32,
+        pts: i64,
+        pts_minus_dts: i32,
+    },
+    End,
+}
+
+impl Header {
+    /// The record's kind byte.
+    pub const fn kind(&self) -> u8 {
+        match self {
+            Header::Stream { .. } => KIND_STREAM,
+            Header::Unit { .. } => KIND_UNIT,
+            Header::End => KIND_END,
+        }
+    }
+
+    /// Bytes of the fixed header.
+    pub const fn header_len(&self) -> usize {
+        match self {
+            Header::Stream { .. } => STREAM_HEADER,
+            Header::Unit { .. } => UNIT_HEADER,
+            Header::End => END_LEN,
+        }
+    }
+
+    /// Bytes that follow the header: the configuration or the payload.
+    pub const fn body_len(&self) -> u32 {
+        match self {
+            Header::Stream { config_len, .. } => *config_len,
+            Header::Unit { len, .. } => *len,
+            Header::End => 0,
+        }
+    }
+
+    /// The header of a record already parsed whole.
+    pub const fn of(record: &Record<'_>) -> Self {
+        match record {
+            Record::Stream(s) => Header::Stream {
+                codec: s.codec,
+                packing: s.packing,
+                channels: s.channels,
+                clock_rate: s.clock_rate,
+                config_len: s.config.len() as u32,
+            },
+            Record::Unit(u) => Header::Unit {
+                flags: u.flags,
+                len: u.payload.len() as u32,
+                pts: u.pts,
+                pts_minus_dts: u.pts_minus_dts,
+            },
+            Record::End => Header::End,
+        }
+    }
+}
+
+/// The outcome of `parse_header`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderParse {
+    /// A whole header; its payload starts `header.header_len()` bytes in.
+    Header(Header),
+    /// The buffer ends inside the header; read more and call again.
+    NeedMore,
+    Fault(Fault),
+}
+
+/// Decode the header of the record at the front of `buf`, for a consumer
+/// that takes the payload piecewise.
+///
+/// The faults are `parse`'s, judged on the same bytes: `UnknownKind`,
+/// `BadFlags`, and `Oversize` for a record larger than `capacity`, the
+/// largest record the consumer accepts. A `STREAM`'s description is not
+/// judged here, since `stream_is_valid` reads its configuration: a consumer
+/// checks it once the `config_len` bytes are in, and refuses it as
+/// `BadStream`.
+pub fn parse_header(buf: &[u8], capacity: usize) -> HeaderParse {
+    let Some(&kind) = buf.first() else {
+        return HeaderParse::NeedMore;
+    };
+    let (header, body) = match kind {
+        KIND_STREAM => {
+            if buf.len() < STREAM_HEADER {
+                return HeaderParse::NeedMore;
+            }
+            let config_len = le::read_u32(buf, 8);
+            (
+                Header::Stream {
+                    codec: buf[1],
+                    packing: buf[2],
+                    channels: buf[3],
+                    clock_rate: le::read_u32(buf, 4),
+                    config_len,
+                },
+                config_len,
+            )
+        }
+        KIND_UNIT => {
+            if buf.len() < UNIT_HEADER {
+                return HeaderParse::NeedMore;
+            }
+            let flags = buf[1];
+            if !flags_valid(flags) {
+                return HeaderParse::Fault(Fault::BadFlags);
+            }
+            let len = le::read_u32(buf, 2);
+            let mut pts = [0u8; 8];
+            pts.copy_from_slice(&buf[6..14]);
+            (
+                Header::Unit {
+                    flags,
+                    len,
+                    pts: i64::from_le_bytes(pts),
+                    pts_minus_dts: le::read_u32(buf, 14) as i32,
+                },
+                len,
+            )
+        }
+        KIND_END => return HeaderParse::Header(Header::End),
+        _ => return HeaderParse::Fault(Fault::UnknownKind),
+    };
+    match header.header_len().checked_add(body as usize) {
+        Some(total) if total <= capacity => HeaderParse::Header(header),
+        _ => HeaderParse::Fault(Fault::Oversize),
+    }
+}
+
+/// The length of the record at the front of `buf`, header and declared body,
+/// read from the header bytes alone, whether or not the record is one a
+/// reader admits. `None` for an unknown kind or a header not yet whole. A
+/// reader skips a refused record by it (RECOVERY above).
+pub fn record_len(buf: &[u8]) -> Option<u64> {
+    match *buf.first()? {
+        KIND_STREAM if buf.len() >= STREAM_HEADER => {
+            Some(STREAM_HEADER as u64 + u64::from(le::read_u32(buf, 8)))
+        }
+        KIND_UNIT if buf.len() >= UNIT_HEADER => {
+            Some(UNIT_HEADER as u64 + u64::from(le::read_u32(buf, 2)))
+        }
+        KIND_END => Some(END_LEN as u64),
+        _ => None,
+    }
+}
+
+/// Whether `flags` are ones a `UNIT` may carry.
+const fn flags_valid(flags: u8) -> bool {
+    flags & !FLAGS_KNOWN == 0 && !(flags & FLAG_TRUNCATED != 0 && flags & FLAG_CONTINUES != 0)
 }
 
 /// Write a `STREAM` record. `None` when `out` is too small or the description
@@ -346,10 +532,7 @@ pub fn write_unit_header(
     pts: i64,
     pts_minus_dts: i32,
 ) -> Option<usize> {
-    if flags & !FLAGS_KNOWN != 0 || flags & FLAG_TRUNCATED != 0 && flags & FLAG_CONTINUES != 0 {
-        return None;
-    }
-    if out.len() < UNIT_HEADER {
+    if !flags_valid(flags) || out.len() < UNIT_HEADER {
         return None;
     }
     out[0] = KIND_UNIT;
@@ -393,10 +576,13 @@ enum Position {
     BetweenUnits,
     /// Inside a fragmented unit with this `pts` and `pts_minus_dts`.
     InUnit { pts: i64, pts_minus_dts: i32 },
+    /// After a fault: every record until the next `STREAM` is discarded.
+    Discarding,
 }
 
 /// The record-order rules, enforced. A consumer admits every parsed record
-/// through one of these; a `Fault` ends the stream.
+/// through one of these; after a `Fault` it either ends the stream or
+/// [`Sequence::resync`]s to the next `STREAM`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sequence {
     at: Position,
@@ -417,36 +603,74 @@ impl Sequence {
 
     /// Whether a stream is open.
     pub const fn is_open(&self) -> bool {
-        !matches!(self.at, Position::Closed)
+        !matches!(self.at, Position::Closed | Position::Discarding)
+    }
+
+    /// Discard to the next `STREAM`, after a fault whose record boundary is
+    /// intact: until one arrives, `admit_header` refuses every other record
+    /// as `Fault::Sequence`.
+    pub fn resync(&mut self) {
+        self.at = Position::Discarding;
+    }
+
+    /// Whether the sequence is discarding to the next `STREAM`: a reader
+    /// skips each record by [`record_len`] meanwhile.
+    pub const fn is_discarding(&self) -> bool {
+        matches!(self.at, Position::Discarding)
     }
 
     /// Admit `record`, or refuse it as out of order.
     pub fn admit(&mut self, record: &Record<'_>) -> Result<(), Fault> {
-        self.at = match (self.at, record) {
-            (Position::InUnit { .. }, Record::Stream(_) | Record::End) => {
+        self.admit_header(&Header::of(record))
+    }
+
+    /// Admit the record `header` begins, or refuse it as out of order. The
+    /// rules read only header fields, so a consumer reading piecewise admits
+    /// a record as soon as its header is in.
+    pub fn admit_header(&mut self, header: &Header) -> Result<(), Fault> {
+        self.at = match (self.at, *header) {
+            (Position::Discarding, Header::Stream { .. }) => Position::BetweenUnits,
+            (Position::Discarding, _) => return Err(Fault::Sequence),
+            (Position::InUnit { .. }, Header::Stream { .. } | Header::End) => {
                 return Err(Fault::Sequence)
             }
-            (_, Record::Stream(_)) => Position::BetweenUnits,
-            (Position::Closed, Record::Unit(_)) => return Err(Fault::Sequence),
-            (_, Record::End) => Position::Closed,
-            (Position::BetweenUnits, Record::Unit(u)) => {
-                if u.is_last() {
+            (_, Header::Stream { .. }) => Position::BetweenUnits,
+            (Position::Closed, Header::Unit { .. }) => return Err(Fault::Sequence),
+            (_, Header::End) => Position::Closed,
+            (
+                Position::BetweenUnits,
+                Header::Unit {
+                    flags,
+                    pts,
+                    pts_minus_dts,
+                    ..
+                },
+            ) => {
+                if flags & FLAG_CONTINUES == 0 {
                     Position::BetweenUnits
                 } else {
-                    Position::InUnit {
-                        pts: u.pts,
-                        pts_minus_dts: u.pts_minus_dts,
-                    }
+                    Position::InUnit { pts, pts_minus_dts }
                 }
             }
-            (Position::InUnit { pts, pts_minus_dts }, Record::Unit(u)) => {
-                if u.flags & !FLAGS_LATER_FRAGMENT != 0
-                    || u.pts != pts
-                    || u.pts_minus_dts != pts_minus_dts
+            (
+                Position::InUnit {
+                    pts: unit_pts,
+                    pts_minus_dts: unit_offset,
+                },
+                Header::Unit {
+                    flags,
+                    pts,
+                    pts_minus_dts,
+                    ..
+                },
+            ) => {
+                if flags & !FLAGS_LATER_FRAGMENT != 0
+                    || pts != unit_pts
+                    || pts_minus_dts != unit_offset
                 {
                     return Err(Fault::Sequence);
                 }
-                if u.is_last() {
+                if flags & FLAG_CONTINUES == 0 {
                     Position::BetweenUnits
                 } else {
                     self.at
