@@ -87,6 +87,8 @@ mod profile_process {
     /// Capacity of the in-memory log ring (`kernel::sys::log_ring`). Sized
     /// for moderate trace volume.
     pub const LOG_RING_CAPACITY: usize = 65536;
+    /// Boot-log hold bytes carved per module instance at boot (`log_ring::size_hold`).
+    pub const LOG_HOLD_PER_MODULE: usize = 1024;
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
@@ -178,6 +180,8 @@ mod profile_soc {
     /// in one burst, so the ring is no larger than a collector's socket
     /// buffer takes in one burst: 64 KiB.
     pub const LOG_RING_CAPACITY: usize = 65536;
+    /// Boot-log hold bytes carved per module instance at boot (`log_ring::size_hold`).
+    pub const LOG_HOLD_PER_MODULE: usize = 1024;
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
@@ -256,6 +260,8 @@ mod profile_server {
     pub const MAX_MODULE_CODE_SIZE: usize = 1024 * 1024;
     /// Early-boot log ring (see the soc profile).
     pub const LOG_RING_CAPACITY: usize = 65536;
+    /// Boot-log hold bytes carved per module instance at boot (`log_ring::size_hold`).
+    pub const LOG_HOLD_PER_MODULE: usize = 1024;
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
@@ -322,6 +328,8 @@ mod profile_static {
     pub const MAX_BRIDGES: usize = 16;
     /// Early-boot log ring.
     pub const LOG_RING_CAPACITY: usize = 16384;
+    /// Boot-log hold bytes carved per module instance at boot (`log_ring::size_hold`).
+    pub const LOG_HOLD_PER_MODULE: usize = 0;
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
@@ -422,6 +430,8 @@ mod profile_mcu {
     /// Early-boot log ring, from `[kernel] log_ring_kb`. Must be a power of
     /// two.
     pub const LOG_RING_CAPACITY: usize = crate::platform::chip::LOG_RING_CAPACITY;
+    /// Boot-log hold bytes carved per module instance at boot (`log_ring::size_hold`).
+    pub const LOG_HOLD_PER_MODULE: usize = 0;
     /// The telemetry ring, from `[kernel] telemetry_ring_kb`. Must be a power
     /// of two and hold one PSTATUS round.
     pub const TELEMETRY_RING_CAPACITY: usize = crate::platform::chip::TELEMETRY_RING_CAPACITY;
@@ -488,9 +498,11 @@ mod profile_mcu {
     use crate::abi::contracts::resource as res;
 }
 
-/// The boot log's hold (`kernel::sys::log_ring`): the first bytes the
+/// The boot log's static hold (`kernel::sys::log_ring`): the first bytes the
 /// kernel logs, kept whole for a consumer that attaches after the ring has
-/// wrapped past them. A quarter of the ring on every profile.
+/// wrapped past them. A quarter of the ring on every profile; where
+/// `LOG_HOLD_PER_MODULE` is not zero the boot plan extends it by that much per
+/// module instance, so the hold covers boot to its end.
 pub const LOG_BOOT_HOLD: usize = LOG_RING_CAPACITY / 4;
 
 const _: () = assert!(

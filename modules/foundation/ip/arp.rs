@@ -45,6 +45,10 @@ pub const ARP_CHANGE_COOLDOWN_MS: u32 = 120_000;
 /// How long an ordinary mapping stays without being confirmed or refreshed.
 pub const ARP_ENTRY_TTL_MS: u32 = 300_000;
 
+/// How long before an ordinary mapping in use would lapse that it is asked
+/// again, still in use while the answer comes.
+pub const ARP_REFRESH_AHEAD_MS: u32 = 30_000;
+
 /// How long a permanent pin may go unconfirmed before it is probed at its
 /// own MAC. Permanent pins are exempt from ordinary expiry, so without an
 /// explicit revalidation term a pin taken once at lease time would stay
@@ -218,6 +222,14 @@ pub fn lookup(table: &[ArpEntry], ip: u32) -> Option<[u8; 6]> {
         }
     }
     None
+}
+
+/// [`lookup`], with when the mapping was last confirmed (`seen_ms`).
+pub fn lookup_seen(table: &[ArpEntry], ip: u32) -> Option<([u8; 6], u32)> {
+    table
+        .iter()
+        .find(|e| e.valid && e.ip == ip)
+        .map(|e| (e.mac, e.seen_ms))
 }
 
 /// Refresh an existing mapping whose MAC is unchanged.

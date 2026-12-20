@@ -15,7 +15,7 @@
 //!   destination, and a spare; each claimed by a module and filtered by
 //!   signal type at drain time.
 
-use super::ring::{DropUnit, Pushed, Ring, WhenIdle};
+use super::ring::{DropUnit, Pushed, Ring, WhenBehind, WhenIdle};
 use crate::abi::contracts::telemetry as tlm;
 use crate::arch::atomic::{AtomicU32, Ordering};
 
@@ -31,7 +31,8 @@ const CAPACITY: usize = crate::kernel::config::TELEMETRY_RING_CAPACITY;
 /// Header bytes every record starts with; a shorter emit is refused.
 const MIN_RECORD: usize = 12;
 
-static RING: Ring<CAPACITY, CONSUMERS> = Ring::new(WhenIdle::Discard, DropUnit::Records);
+static RING: Ring<CAPACITY, CONSUMERS> =
+    Ring::new(WhenIdle::Discard, WhenBehind::DropNew, DropUnit::Records);
 
 /// Each slot's filter word (`tlm::FILTER_*`).
 static FILTERS: [AtomicU32; CONSUMERS] = [const { AtomicU32::new(0) }; CONSUMERS];

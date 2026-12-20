@@ -149,6 +149,9 @@ pub struct TcpConn {
     /// uses `MSG_DG_RX_FROM` framing (opcodes 0x40..0x43). Always false
     /// for TCP conns.
     pub is_datagram: bool,
+    /// A datagram endpoint bound with `BIND_FLAG_WAIT_SENDABLE`: its sends
+    /// wait on the channel while they cannot leave yet (`dg_send_waits`).
+    pub dg_wait: bool,
     /// Counted in the half-open gauge (`SynReceived`); cleared when it
     /// completes or is released, so the gauge never drifts.
     pub half_open_counted: bool,
@@ -338,6 +341,7 @@ impl TcpConn {
             local_slot: LOCAL_SLOT_ANY,
             owner_tag: 0,
             is_datagram: false,
+            dg_wait: false,
             half_open_counted: false,
             consumer_closed: false,
             chal_epoch: 0,

@@ -36,8 +36,8 @@ content_type = "NetProto"
 required = true
 rate_class_default = "control"
 buffer_size = { default = 2048, aarch64 = 8192 }
-# One CMD_DG_SEND_TO of a 512-byte log chunk, header included.
-max_record = 523
+# One CMD_DG_SEND_TO of a 1024-byte log chunk, header included.
+max_record = 1035
 
 # Module-scope observability — exempt.
 [observability]

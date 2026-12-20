@@ -19,6 +19,16 @@
 //! | 2   | dst_port  | u16  | 6666         | UDP destination port            |
 //! | 3   | bind_port | u16  | 6667         | Local UDP source port           |
 //!
+//! # Delivery
+//!
+//! Each datagram carries whole log lines, so a datagram lost in transit
+//! loses whole lines. Lines the kernel ring could not keep for this consumer
+//! are reported as one `[log] <n> lines lost` line at the head of the next
+//! datagram, where the gap is. The module sends as many datagrams per step
+//! as the network takes, up to [`DATAGRAMS_PER_STEP`]; the network holds a
+//! datagram it cannot send yet on the channel, so back-pressure, not a
+//! stride, paces a backlog.
+//!
 //! # Host-side capture
 //!
 //!   nc -ul 6666
@@ -50,8 +60,15 @@ const NET_BUF_SIZE: usize = if NET_IN_ACCEPTS_RECORD > NET_OUT_MAX_RECORD {
     NET_OUT_MAX_RECORD
 };
 
-/// Per-datagram log payload budget.
-const CHUNK_SIZE: usize = 512;
+/// Per-datagram log payload budget: whole lines, a lost-lines marker at its
+/// head when there is one.
+const CHUNK_SIZE: usize = 1024;
+
+/// Room reserved at the head of a datagram for the lost-lines marker.
+const MARK_MAX: usize = 32;
+
+/// Datagrams sent at most per step while a backlog drains.
+const DATAGRAMS_PER_STEP: usize = 4;
 
 /// LOG_RING_DRAIN (diag) opcode. Kept local to avoid bumping the SDK
 /// include surface for a single constant.
@@ -98,10 +115,6 @@ struct LogNetState {
     net_buf: [u8; NET_BUF_SIZE],
     /// Scratch for log ring drain chunks.
     chunk: [u8; CHUNK_SIZE],
-    /// Steps between datagrams; see the `send_stride` param.
-    send_stride: u16,
-    /// Steps since the last datagram left.
-    since_send: u16,
 }
 
 impl LogNetState {
@@ -114,9 +127,11 @@ impl LogNetState {
         self.dst_ip = 0;
         self.dst_port = 6666;
         self.bind_port = 6667;
-        self.endpoint = DatagramEndpoint::new();
-        self.send_stride = 8;
-        self.since_send = 0;
+        // Its datagrams wait while they cannot leave yet (the collector's
+        // address resolving) rather than vanish: back-pressure holds the
+        // module, and the ring keeps the lines.
+        self.endpoint =
+            DatagramEndpoint::with_flags(abi::contracts::net::datagram::BIND_FLAG_WAIT_SENDABLE);
         self.disabled_warned = 0;
         self.pending_len = 0;
         self.next_status_ms = 0;
@@ -147,20 +162,6 @@ mod params_def {
         3, bind_port, u16, 6667
             => |s, d, len| { s.bind_port = p_u16(d, len, 0, 6667); };
 
-        // Steps between datagrams. One datagram per step is a flood the
-        // moment there is a backlog to clear: the ring hands over its
-        // whole retained span when this module first attaches, which is
-        // tens of datagrams back to back, into an outbound queue of
-        // `NET_OUT_QUEUE_SLOTS`. A full queue drops the oldest of that
-        // burst, which is the boot window — the reason the replay exists
-        // — so delivery of exactly the records that matter becomes a
-        // matter of chance. Measured on the Pi 5 rig.
-        //
-        // Steady-state logging is nowhere near one datagram per step, so
-        // a stride costs live output nothing and paces only the
-        // catch-up. 0 disables it.
-        4, send_stride, u16, 8
-            => |s, d, len| { s.send_stride = p_u16(d, len, 0, 8); };
     }
 }
 
@@ -373,95 +374,94 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // and a reader that stops draining stops the fan for every reader.
         discard_net_in(s);
 
-        // If a previous chunk couldn't be sent (channel full), retry
-        // it now before draining new bytes from the ring — otherwise
-        // the ring tail advances and we leak log data on the floor.
-        if s.pending_len > 0 {
+        // Send while the network takes datagrams: a chunk a full channel
+        // refused first, then fresh whole lines from the ring.
+        let mut sent = 0usize;
+        while sent < DATAGRAMS_PER_STEP {
+            if s.pending_len == 0 && !fill_chunk(s) {
+                return StepReturn::Continue;
+            }
             let len = s.pending_len as usize;
-            if emit_datagram(s, s.chunk.as_ptr(), len) {
-                s.pending_len = 0;
-            } else {
-                // Still can't write. Wait for the downstream channel
-                // to drain. New ring bytes accumulate in-place and
-                // are handled by the ring's own drop-new policy.
-                // Blocked on downstream capacity → Waiting: do NOT heat
-                // the pacer (a channel-drain event wakes us); the held
-                // data is best-effort telemetry. Forwarding itself
-                // returns Burst below, so the
-                // hot path is already covered.
+            if !emit_datagram(s, s.chunk.as_ptr(), len) {
+                // The channel is full: the network is holding datagrams it
+                // cannot send yet. The chunk is kept, lines and marker
+                // together, and is offered again on the module's next step.
                 dev_report_step_effect(&*s.syscalls, step_effect::WAITING);
                 return StepReturn::Continue;
             }
+            s.pending_len = 0;
+            sent += 1;
         }
-
-        // Pace. A step that is not due emits nothing and leaves the
-        // ring alone, so the backlog stays in the ring rather than
-        // being staged here and lost to a full outbound queue.
-        if s.send_stride > 0 {
-            if s.since_send < s.send_stride {
-                s.since_send += 1;
-                return StepReturn::Continue;
-            }
-            s.since_send = 0;
-        }
-
-        // Drain up to CHUNK_SIZE bytes from the ring.
-        let sys_ptr = s.syscalls;
-        let chunk_ptr = s.chunk.as_mut_ptr();
-        let ret = ((*sys_ptr).provider_call)(
-            -1,
-            LOG_RING_DRAIN,
-            core::ptr::null_mut(),
-            0,
-            chunk_ptr,
-            CHUNK_SIZE,
-        );
-        if ret <= 0 {
-            return StepReturn::Continue;
-        }
-        let len = (ret as u32) & 0xFFFF;
-        let dropped = ((ret as u32) >> 16) & 0xFFFF;
-
-        // If drops happened, emit a marker datagram so viewers know
-        // there is a gap. Hex (4-bit shift) encoding avoids runtime
-        // division, which RP2350 PIC modules cannot link. Marker is
-        // fire-and-forget — if the channel is full, the marker is
-        // dropped and the main chunk still goes into pending_len.
-        if dropped > 0 {
-            let mut mark = [0u8; 40];
-            let prefix = b"[log_net: dropped 0x";
-            let mut pos = 0usize;
-            while pos < prefix.len() {
-                mark[pos] = prefix[pos];
-                pos += 1;
-            }
-            let mut shift: i32 = 12;
-            while shift >= 0 {
-                mark[pos] = hex::digit(((dropped >> shift as u32) & 0xF) as u8);
-                pos += 1;
-                shift -= 4;
-            }
-            let suffix = b" bytes]\n";
-            let mut k = 0usize;
-            while k < suffix.len() && pos < mark.len() {
-                mark[pos] = suffix[k];
-                pos += 1;
-                k += 1;
-            }
-            emit_datagram(s, mark.as_ptr(), pos);
-        }
-
-        if len > 0 {
-            if !emit_datagram(s, chunk_ptr, len as usize) {
-                // Hold the chunk across ticks until the channel
-                // accepts it. No data is lost.
-                s.pending_len = len as u16;
-            }
-            return StepReturn::Burst;
-        }
-
-        StepReturn::Continue
+        StepReturn::Burst
     }
+}
+
+/// Write `[log] <n> lines lost\r\n` into `out`: the bytes written. Decimal
+/// by repeated subtraction, since RP PIC modules cannot link runtime division.
+fn lost_marker(out: &mut [u8; MARK_MAX], lost: u32) -> usize {
+    const HEAD: &[u8] = b"[log] ";
+    const TAIL: &[u8] = b" lines lost\r\n";
+    let mut pos = 0usize;
+    for &c in HEAD {
+        out[pos] = c;
+        pos += 1;
+    }
+    let mut v = lost;
+    let mut started = false;
+    for p in [10_000u32, 1_000, 100, 10, 1] {
+        let mut d = 0u8;
+        while v >= p {
+            v -= p;
+            d += 1;
+        }
+        if d > 0 || started || p == 1 {
+            out[pos] = b'0' + d;
+            pos += 1;
+            started = true;
+        }
+    }
+    for &c in TAIL {
+        out[pos] = c;
+        pos += 1;
+    }
+    pos
+}
+
+/// Drain the next whole lines into `chunk`, headed by a lost-lines marker
+/// when the ring lost lines for this consumer since the last drain. Returns
+/// whether there is a datagram to send.
+unsafe fn fill_chunk(s: &mut LogNetState) -> bool {
+    let sys_ptr = s.syscalls;
+    let body = s.chunk.as_mut_ptr().add(MARK_MAX);
+    let ret = ((*sys_ptr).provider_call)(
+        -1,
+        LOG_RING_DRAIN,
+        core::ptr::null_mut(),
+        0,
+        body,
+        CHUNK_SIZE - MARK_MAX,
+    );
+    if ret <= 0 {
+        return false;
+    }
+    let len = ((ret as u32) & 0xFFFF) as usize;
+    let lost = ((ret as u32) >> 16) & 0x7FFF;
+    if len == 0 && lost == 0 {
+        return false;
+    }
+    // The marker, then the lines, contiguous at the chunk's head.
+    let mut mark = [0u8; MARK_MAX];
+    let pos = if lost > 0 {
+        lost_marker(&mut mark, lost)
+    } else {
+        0
+    };
+    let chunk = s.chunk.as_mut_ptr();
+    // Move the lines down to sit right after the marker.
+    core::ptr::copy(body, chunk.add(pos), len);
+    core::ptr::copy_nonoverlapping(mark.as_ptr(), chunk, pos);
+    s.pending_len = (pos + len) as u16;
+    true
 }
 
 // Wasm entry-point wrappers — no-op on non-wasm targets. See

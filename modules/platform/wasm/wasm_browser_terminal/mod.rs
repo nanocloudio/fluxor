@@ -89,8 +89,18 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if n <= 0 {
             break;
         }
-        // SAFETY: a host import reading the `n` bytes it is given.
-        unsafe { host_terminal_emit(st.buf.as_ptr(), n as usize) };
+        // Low 16 bits: the whole lines drained; the next 15: lines lost
+        // since the last drain, said as one line where the gap is.
+        let len = (n as u32 & 0xFFFF) as usize;
+        if (n as u32) >> 16 != 0 {
+            let mark = b"[log] lines lost here\r\n";
+            // SAFETY: a host import reading the bytes it is given.
+            unsafe { host_terminal_emit(mark.as_ptr(), mark.len()) };
+        }
+        if len > 0 {
+            // SAFETY: a host import reading the `len` bytes it is given.
+            unsafe { host_terminal_emit(st.buf.as_ptr(), len) };
+        }
     }
     StepReturn::Continue
 }

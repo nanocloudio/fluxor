@@ -534,6 +534,9 @@ struct LaneState {
     /// (`update_rcv_wnd`).
     rx_prev: u16,
     rx_epoch_ms: u32,
+    /// When the datagram send at the channel's head began waiting
+    /// (`dg_send_waits`), low bit set; 0 when none is waiting.
+    dg_wait_ms: u32,
     rx_seen: [u64; 4],
 }
 
@@ -2143,6 +2146,9 @@ struct IpState {
     /// Commands left on a lane's channel because the connection's send
     /// block could not take them, one per step held.
     tcp_send_held: u32,
+    /// Datagram sends left on a lane's channel because they could not leave
+    /// yet (the link busy, the next hop resolving), one per step held.
+    dg_send_held: u32,
     /// SYN-ACKs answered from cookie mode, spending no connection slot.
     /// `> 0` is the operator's signal that the deployment crossed the
     /// watermark at all — the distinction between "sized correctly" and
@@ -2971,6 +2977,7 @@ unsafe fn heap_lane_states(s: &IpState, n: usize) -> *mut LaneState {
         e.rx_prev = 0;
         e.rx_epoch_ms = 0;
         e.rx_seen = [0; 4];
+        e.dg_wait_ms = 0;
         i += 1;
     }
     p
@@ -6018,6 +6025,8 @@ unsafe fn emit_report_line(s: &mut IpState) {
             pos += fmt_u32_dec(s.tcp_fin_wait_expired, buf.add(pos));
             emit(b" held=", &mut pos);
             pos += fmt_u32_dec(s.tcp_send_held, buf.add(pos));
+            emit(b" dgheld=", &mut pos);
+            num(s.dg_send_held, &mut pos);
             dev_log(sys, 3, buf, pos);
             s.adv_rx_frames = 0;
             s.pend_rx_steps = 0;
@@ -9554,6 +9563,7 @@ unsafe fn dg_route(s: &mut IpState, ep: usize, dst_ip: u32, dst_port: u16) -> Re
         src_port: port,
         dst_ip,
         dst_port,
+        waited: (*s.tcp_conns.ptr(ep)).dg_wait,
     };
     let svc = service::lookup(s, POLICY_PROTO_UDP, dst_ip, dst_port);
     let workload = lane_is_workload(s, lane);
@@ -9692,6 +9702,10 @@ struct UdpTo {
     src_port: u16,
     dst_ip: u32,
     dst_port: u16,
+    /// The sender waited for this datagram to become sendable
+    /// (`BIND_FLAG_WAIT_SENDABLE`): a next hop still unresolved is answered,
+    /// not dropped silently.
+    waited: bool,
 }
 
 /// Send a UDP datagram. Used for CMD_SEND on Listen-state (bound) conns where
@@ -9708,12 +9722,78 @@ struct UdpTo {
 /// must report to the consumer. The size bound is enforced BEFORE any copy:
 /// the command buffer is larger than `tx_frame` on aarch64, so a late check
 /// would already have run past the end of the frame buffer.
+/// Whether a `CMD_DG_SEND_TO` (its payload `p`) must wait on the channel:
+/// the last frame is still waiting for the link (any sender), or, for an
+/// endpoint bound `BIND_FLAG_WAIT_SENDABLE`, the datagram's next hop is being
+/// resolved (asked now if it was not). It waits at most one resolution
+/// deadline, then goes on and is answered `UNREACHABLE` if its next hop
+/// never answered. Only a literal IPv4 destination waits on resolution; a
+/// name has its own lookup, and the rest is judged when the datagram is
+/// taken.
+unsafe fn dg_send_waits(s: &mut IpState, p: &[u8]) -> bool {
+    let waits = dg_send_blocked(s, p);
+    let now = dev_millis(&*s.syscalls) as u32;
+    let Some(st) = lane_state(s, s.cur_lane) else {
+        return false;
+    };
+    if !waits {
+        st.dg_wait_ms = 0;
+        return false;
+    }
+    // One datagram waits at most one resolution deadline: a next hop that
+    // never answers must not hold the lane's other commands behind it.
+    if st.dg_wait_ms == 0 {
+        st.dg_wait_ms = now | 1;
+        return true;
+    }
+    if now.wrapping_sub(st.dg_wait_ms) > ARP_PENDING_TIMEOUT_MS {
+        st.dg_wait_ms = 0;
+        return false;
+    }
+    true
+}
+
+/// Whether the datagram send `p` cannot leave this step (see
+/// [`dg_send_waits`]).
+unsafe fn dg_send_blocked(s: &mut IpState, p: &[u8]) -> bool {
+    if s.pending_tx_len > 0 {
+        return true;
+    }
+    if p.len() < 1 + DG_V4_DEST_LEN || p[1] != DG_AF_INET {
+        return false;
+    }
+    let ep = p[0] as usize;
+    if ep >= MAX_DG_ENDPOINTS || !(*s.tcp_conns.ptr(ep)).dg_wait {
+        return false;
+    }
+    let dst_ip = u32::from_be_bytes([p[2], p[3], p[4], p[5]]);
+    if !can_reach(s, dst_ip)
+        || local_delivery_slot(s, dst_ip).is_some()
+        || !wire_destination(dst_ip, true)
+        || v6t::is_peer(dst_ip)
+    {
+        return false;
+    }
+    let Some(nh) = next_hop(s, dst_ip) else {
+        return false;
+    };
+    if nh == 0xFFFF_FFFF || arp::lookup(arp_tab(s), nh).is_some() {
+        return false;
+    }
+    let now = dev_millis(&*s.syscalls) as u32;
+    if !arp::pending_live(arp_pending(s), nh, now) {
+        let _ = resolve_next_hop(s, nh, s.local_ip);
+    }
+    arp::pending_live(arp_pending(s), nh, now)
+}
+
 unsafe fn send_udp_data(s: &mut IpState, to: &UdpTo, payload: *const u8, payload_len: usize) -> i8 {
     let UdpTo {
         src_slot,
         src_port,
         dst_ip,
         dst_port,
+        waited,
     } = *to;
     let max = if v6t::is_peer(dst_ip) {
         v6t::V6T_UDP_MAX
@@ -9725,11 +9805,14 @@ unsafe fn send_udp_data(s: &mut IpState, to: &UdpTo, payload: *const u8, payload
         return answer::MESSAGE_TOO_LONG as i8;
     }
 
-    if !can_reach(s, dst_ip) || payload_len == 0 {
-        if payload_len == 0 {
-            s.drops.udp_empty = s.drops.udp_empty.wrapping_add(1);
-        }
+    if payload_len == 0 {
+        s.drops.udp_empty = s.drops.udp_empty.wrapping_add(1);
         return 0;
+    }
+    if !can_reach(s, dst_ip) {
+        // No address to send from: a sender that waits for sendability is
+        // told; any other loses this datagram.
+        return if waited { answer::UNREACHABLE as i8 } else { 0 };
     }
 
     // The source: the endpoint's own address when it is bound to one (a
@@ -9777,8 +9860,11 @@ unsafe fn send_udp_data(s: &mut IpState, to: &UdpTo, payload: *const u8, payload
     let dst_mac = match dst_mac {
         Some(m) => m,
         None => {
+            // Resolution started. A sender that waited for it was held a
+            // whole resolution deadline (`dg_send_waits`) and is told; any
+            // other loses this datagram, as datagram delivery allows.
             s.drops.udp_noresolve = s.drops.udp_noresolve.wrapping_add(1);
-            return 0;
+            return if waited { answer::UNREACHABLE as i8 } else { 0 };
         }
     };
 
@@ -10024,8 +10110,18 @@ unsafe fn resolve_next_hop(s: &mut IpState, target_ip: u32, src: u32) -> Option<
         return v6t::resolve(s, target_ip, src);
     }
 
-    // Check ARP table
-    if let Some(mac) = arp::lookup(arp_tab(s), target_ip) {
+    // Check ARP table. A mapping in use near the end of its life is asked
+    // again while it is still used, so a peer that never sends to this node
+    // (a log collector) never lapses between two datagrams.
+    if let Some((mac, seen_ms)) = arp::lookup_seen(arp_tab(s), target_ip) {
+        let now = dev_millis(&*s.syscalls) as u32;
+        if now.wrapping_sub(seen_ms) > arp::ARP_ENTRY_TTL_MS - arp::ARP_REFRESH_AHEAD_MS
+            && s.mac_valid
+            && s.local_ip != 0
+            && !arp::pending_live(arp_pending(s), target_ip, now)
+        {
+            arp_ask(s, target_ip, Some(mac));
+        }
         return Some(mac);
     }
 
@@ -12110,6 +12206,7 @@ unsafe fn lane_opened(s: &mut IpState, lane: u8) {
     if let Some(st) = lane_state(s, lane) {
         st.bytes_read = 0;
         st.head_done = 0;
+        st.dg_wait_ms = 0;
     }
 }
 
@@ -12453,6 +12550,14 @@ unsafe fn service_net_channel(s: &mut IpState) {
                 }
             }
         }
+        // A datagram that cannot leave yet stays on the channel, peeked and
+        // not taken, so its sender is held rather than its datagram lost:
+        // while the last frame waits for the link, or while its next hop is
+        // being resolved. One that can never leave is taken and answered.
+        if msg_type == DG_CMD_SEND_TO && dg_send_waits(s, &buf[..plen]) {
+            s.dg_send_held = s.dg_send_held.wrapping_add(1);
+            break;
+        }
         net_discard_frame(sys, s.net_in_chan, plen);
         let done = match lane_state(s, s.cur_lane) {
             Some(st) => {
@@ -12723,7 +12828,7 @@ unsafe fn service_net_channel(s: &mut IpState) {
                 // tag. The endpoint is
                 // bound as the owner the kernel attests for the channel
                 // being served (`cmd_owner`), as a stream bind is.
-                if let Some((req_port, _flags, tag)) =
+                if let Some((req_port, flags, tag)) =
                     abi::contracts::net::datagram::bind_parts(&buf[..plen])
                 {
                     // A lane binds as its own owner (`lane_bind_target`), at
@@ -12804,6 +12909,8 @@ unsafe fn service_net_channel(s: &mut IpState) {
                             conn.state = tcp::TcpState::Listen;
                             conn.local_port = port;
                             conn.is_datagram = true;
+                            conn.dg_wait =
+                                flags & abi::contracts::net::datagram::BIND_FLAG_WAIT_SENDABLE != 0;
                             // Wildcard (host) or the owner's own slot; the
                             // wildcard endpoint is not served on owned
                             // secondaries (see `process_udp_packet`).
@@ -13428,6 +13535,7 @@ unsafe fn resolver_send(s: &mut IpState, slot: usize) -> i8 {
         src_port: s.resolver_port,
         dst_ip: e.srv_ip,
         dst_port: e.srv_port,
+        waited: false,
     };
     send_udp_data(s, &to, pkt.as_ptr(), n)
 }

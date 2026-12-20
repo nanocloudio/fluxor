@@ -144,9 +144,8 @@ pub fn maybe_emit_alive(tick: u64, domain_id: Option<usize>) {
             crate::warn!("[sched] alive t={tick} elapsed_ms={ms} DOWN={n} first={first_down}")
         }
     }
-    // The boot record on the same cadence: what boot said before the
-    // network came up may have left the log ring unsent, and a collector
-    // that joins later hears it here.
+    // The boot record on the same cadence: a collector that joins after
+    // boot hears it here.
     if di == 0 {
         crate::kernel::boot::record::report();
         crate::kernel::sys::resource_ledger::flush_refusals();

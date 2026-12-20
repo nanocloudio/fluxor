@@ -34,6 +34,10 @@ unsafe fn size_tables(config: &Config) -> Result<(), crate::kernel::sys::resourc
     use crate::abi::contracts::resource as res;
     use crate::kernel::sys::resource_ledger as ledger;
     ledger::plan(config);
+    // The boot log's hold covers boot to its end: its extension is sized from
+    // the module instances boot will log.
+    // SAFETY: graph preparation, as the caller's contract.
+    unsafe { crate::kernel::sys::log_ring::size_hold(config.modules.iter().flatten().count()) };
     let refused = ledger::refuse_table;
     for pool in 1..=res::KERNEL_POOL_COUNT as u16 {
         ledger::check_static(pool)?;
@@ -458,6 +462,8 @@ pub fn instantiate_graph(
         why.code()
     })?;
     crate::kernel::boot::record::report();
+    // Boot is complete: what it said once is in the hold.
+    crate::kernel::sys::log_ring::close_hold();
     Ok(n)
 }
 

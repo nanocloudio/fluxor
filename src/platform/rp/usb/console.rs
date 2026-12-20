@@ -35,7 +35,7 @@ impl crate::platform::debug::DebugTx for RpUsbSink {
     }
 }
 
-static mut DEBUG_DRAIN: crate::platform::debug::DebugDrain<256> =
+static mut DEBUG_DRAIN: crate::platform::debug::DebugDrain<320> =
     crate::platform::debug::DebugDrain::new();
 static mut DEBUG_SINK: RpUsbSink = RpUsbSink;
 

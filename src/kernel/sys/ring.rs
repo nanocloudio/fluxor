@@ -19,12 +19,22 @@
 //!
 //! # Overflow
 //!
-//! Drop-new: a record that would overrun any active consumer is dropped whole,
-//! and each overrun consumer's dropped counter bumps by the record's
-//! [`DropUnit`] (its length in bytes, or one record). An inactive consumer is
-//! never overrun: the producer is not held back by a reader that is not there.
-//! With no consumer active, [`WhenIdle`] decides whether the record still
-//! enters the ring's history.
+//! [`WhenBehind`] decides what a record that would overrun an active consumer
+//! does:
+//!
+//! - **Drop new:** the record is dropped whole, and each overrun consumer's
+//!   dropped counter bumps by the record's [`DropUnit`] (its length in bytes,
+//!   or one record). A slow consumer holds back every consumer.
+//! - **Lap:** the record is written. A consumer it overruns is lapped: it
+//!   finds out itself when it next drains, under the lock
+//!   ([`Ring::drain_bytes_held`] with [`Ring::lapped`]), and resumes where its
+//!   owner says. The producer never moves a tail, so a consumer reading
+//!   without the lock never sees its tail move under it. A slow consumer loses
+//!   its own oldest bytes and no other consumer's.
+//!
+//! An inactive consumer is never overrun: the producer is not held back by a
+//! reader that is not there. With no consumer active, [`WhenIdle`] decides
+//! whether the record still enters the ring's history.
 
 use crate::arch::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -36,6 +46,15 @@ pub enum WhenIdle {
     Retain,
     /// Drop it: nothing would read it.
     Discard,
+}
+
+/// What a record that would overrun an active consumer does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WhenBehind {
+    /// It is dropped, and counted against each consumer it would overrun.
+    DropNew,
+    /// It is written, and the consumers it overruns are lapped.
+    Lap,
 }
 
 /// What a dropped record adds to an overrun consumer's dropped counter.
@@ -71,6 +90,7 @@ pub struct Ring<const CAP: usize, const N: usize> {
     active: [AtomicBool; N],
     lock: AtomicBool,
     when_idle: WhenIdle,
+    when_behind: WhenBehind,
     drop_unit: DropUnit,
 }
 
@@ -102,7 +122,7 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
     const POWER_OF_TWO: () = assert!(CAP.is_power_of_two() && CAP <= 1 << 31);
 
     /// An empty ring with every consumer inactive.
-    pub const fn new(when_idle: WhenIdle, drop_unit: DropUnit) -> Self {
+    pub const fn new(when_idle: WhenIdle, when_behind: WhenBehind, drop_unit: DropUnit) -> Self {
         let () = Self::POWER_OF_TWO;
         Self {
             buf: core::cell::UnsafeCell::new([0; CAP]),
@@ -112,6 +132,7 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
             active: [const { AtomicBool::new(false) }; N],
             lock: AtomicBool::new(false),
             when_idle,
+            when_behind,
             drop_unit,
         }
     }
@@ -185,7 +206,7 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
         if !any_active && self.when_idle == WhenIdle::Discard {
             return Pushed::NoConsumer;
         }
-        if overrun.contains(&true) {
+        if self.when_behind == WhenBehind::DropNew && overrun.contains(&true) {
             let unit = self.unit(len);
             for (slot, _) in overrun.iter().enumerate().filter(|(_, o)| **o) {
                 self.dropped[slot].fetch_add(unit, Ordering::Relaxed);
@@ -198,8 +219,8 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
     }
 
     /// [`push`](Self::push) with room held back: the record is published
-    /// only if every active consumer still has `reserve` bytes of room after
-    /// it. Refused, it is written nowhere and counted, like a drop, against
+    /// only if every active consumer (on a ring that laps, any one) still has
+    /// `reserve` bytes of room after it. Refused, it is written nowhere and counted, like a drop, against
     /// each consumer it would have crowded (`Dropped`). With no consumer
     /// active it is kept as history when [`WhenIdle::Retain`] (`Unread`) and
     /// discarded otherwise (`NoConsumer`).
@@ -228,10 +249,27 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
                 *s = self.lag(slot, head) + len + reserve > CAP;
             }
         }
-        if short.contains(&true) {
+        // On a ring that laps, room is judged against the consumer furthest
+        // ahead: a slow consumer is lapped rather than refusing records the
+        // others can carry. Refused, the record is lost to every consumer.
+        let refuse = match self.when_behind {
+            WhenBehind::DropNew => short.contains(&true),
+            WhenBehind::Lap => {
+                any_active
+                    && (0..N).all(|slot| !self.active[slot].load(Ordering::Acquire) || short[slot])
+            }
+        };
+        if refuse {
             let unit = self.unit(len);
-            for (slot, _) in short.iter().enumerate().filter(|(_, s)| **s) {
-                self.dropped[slot].fetch_add(unit, Ordering::Relaxed);
+            for ((dropped, active), short) in self.dropped.iter().zip(self.active.iter()).zip(short)
+            {
+                let counts = match self.when_behind {
+                    WhenBehind::DropNew => short,
+                    WhenBehind::Lap => active.load(Ordering::Acquire),
+                };
+                if counts {
+                    dropped.fetch_add(unit, Ordering::Relaxed);
+                }
             }
             return Pushed::Dropped;
         }
@@ -301,12 +339,22 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
         }
     }
 
-    /// Copy from `slot`'s tail up to the head into `out` and advance the tail
-    /// past what was copied. Returns the bytes copied.
-    pub fn drain_bytes(&self, slot: usize, out: &mut [u8]) -> usize {
+    /// Copy from `slot`'s tail toward the head into `out` under the caller's
+    /// hold of the lock, and advance the tail past what was copied: at most
+    /// `limit(tail, n)` bytes, where `n` is what `out` and the ring allow. A
+    /// ring that laps its consumers is drained this way, so no record is
+    /// overwritten while it is copied.
+    pub fn drain_bytes_held(
+        &self,
+        _held: &Guard<'_>,
+        slot: usize,
+        out: &mut [u8],
+        limit: impl FnOnce(u32, usize) -> usize,
+    ) -> usize {
         let tail = self.tails[slot].load(Ordering::Relaxed);
-        let head = self.head();
-        let n = core::cmp::min(head.wrapping_sub(tail) as usize, out.len());
+        let head = self.head.load(Ordering::Relaxed);
+        let avail = core::cmp::min(head.wrapping_sub(tail) as usize, out.len());
+        let n = core::cmp::min(limit(tail, avail), avail);
         for (i, o) in out[..n].iter_mut().enumerate() {
             *o = self.byte_at(tail.wrapping_add(i as u32));
         }
@@ -314,6 +362,14 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
             self.tails[slot].store(tail.wrapping_add(n as u32), Ordering::Release);
         }
         n
+    }
+
+    /// Whether `slot` has been lapped: its tail is more than the ring's size
+    /// behind the head, so bytes it had not read were overwritten. Meaningful
+    /// under the lock, on a ring that laps.
+    #[inline]
+    pub fn lapped(&self, _held: &Guard<'_>, slot: usize) -> bool {
+        self.lag(slot, self.head.load(Ordering::Relaxed)) > CAP
     }
 
     /// `slot`'s tail.
@@ -358,13 +414,6 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
     #[inline]
     pub fn take_dropped(&self, slot: usize) -> u32 {
         self.dropped[slot].swap(0, Ordering::Relaxed)
-    }
-
-    /// Add `n` to `slot`'s dropped counter: bytes its consumer will never be
-    /// given, counted where it can see them.
-    #[inline]
-    pub fn count_dropped(&self, slot: usize, n: u32) {
-        self.dropped[slot].fetch_add(n, Ordering::Relaxed);
     }
 
     /// `slot`'s dropped counter, left as it is.

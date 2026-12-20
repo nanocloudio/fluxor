@@ -127,6 +127,8 @@ pub struct DatagramEndpoint {
     pub want_port: u16,
     pub bind_attempts: u16,
     pub backoff_until_micros: u64,
+    /// `CMD_DG_BIND` flags the bind asks for (`BIND_FLAG_*`).
+    pub bind_flags: u8,
 }
 
 impl Default for DatagramEndpoint {
@@ -144,7 +146,17 @@ impl DatagramEndpoint {
             want_port: 0,
             bind_attempts: 0,
             backoff_until_micros: 0,
+            bind_flags: 0,
         }
+    }
+
+    /// An endpoint whose bind asks for `flags` (`BIND_FLAG_*`): for one,
+    /// `BIND_FLAG_WAIT_SENDABLE`, so its sends wait rather than drop while
+    /// they cannot leave yet.
+    pub const fn with_flags(flags: u8) -> Self {
+        let mut e = Self::new();
+        e.bind_flags = flags;
+        e
     }
 
     /// `dst_ip` was unset / broadcast — the endpoint will never bind. Only the
@@ -202,7 +214,7 @@ impl DatagramEndpoint {
             }
             self.tag = dev_requester_tag(sys);
             self.want_port = bind_port;
-            let payload = abi::contracts::net::datagram::bind(bind_port, 0, self.tag);
+            let payload = abi::contracts::net::datagram::bind(bind_port, self.bind_flags, self.tag);
             let payload_len = payload.len();
             let wrote = net_write_frame(
                 sys,

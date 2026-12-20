@@ -1943,13 +1943,12 @@ fn handle_diag_op(opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>) -> i32 {
             if out.is_empty() {
                 return answer::INVALID;
             }
-            // Low 16 bits = payload length, next 15 bits = dropped count
-            // (saturating). Top bit is kept clear so the return is always
-            // a non-negative `i32`.
-            let n = crate::kernel::sys::log_ring::drain_net(out);
-            let dropped = crate::kernel::sys::log_ring::take_dropped_net();
-            let dropped_sat = if dropped > 0x7FFF { 0x7FFF } else { dropped };
-            ((dropped_sat << 16) | (n as u32 & 0xFFFF)) as i32
+            // Low 16 bits = payload length (whole lines), next 15 bits =
+            // lines lost since the last drain (saturating). Top bit is kept
+            // clear so the return is always a non-negative `i32`.
+            let (n, lost) = crate::kernel::sys::log_ring::drain_net(out);
+            let lost_sat = if lost > 0x7FFF { 0x7FFF } else { lost };
+            ((lost_sat << 16) | (n as u32 & 0xFFFF)) as i32
         }
         // `arg` = `[count u32]` in, `[min_us u32][max_us u32]` out; the
         // samples into `data`, one a byte. Never credited to the pool.

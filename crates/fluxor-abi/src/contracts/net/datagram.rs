@@ -58,6 +58,17 @@ pub const AF_NAME: u8 = 1;
 /// providers may ignore. Reserved for future admission policy use.
 pub const BIND_FLAG_RX_ONLY: u8 = 0x01;
 
+/// CMD_DG_BIND flag: a send that cannot leave yet waits rather than being
+/// dropped. While the provider's link is busy, or the destination's next hop
+/// is being resolved, the provider leaves the `CMD_DG_SEND_TO` on the
+/// channel, so the sender is held by back-pressure; after one resolution
+/// deadline it is answered `MSG_DG_ERROR` `UNREACHABLE` if the next hop never
+/// answered. For a sender that prefers waiting to loss (a log forwarder, a
+/// first datagram that must arrive). Without it a datagram that cannot leave
+/// is dropped, as datagram delivery allows; a sender to many peers keeps
+/// one unreachable peer from holding the rest.
+pub const BIND_FLAG_WAIT_SENDABLE: u8 = 0x02;
+
 // ─── Upstream: consumer → provider ─────────────────────────────────
 
 /// Bind a new datagram endpoint to a local port.

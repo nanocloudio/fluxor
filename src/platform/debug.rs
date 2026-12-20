@@ -29,15 +29,15 @@
 //! 2. If there is no pending tail (either none existed, or step 1
 //!    cleared it), drain at most one fresh chunk from `log_ring` and
 //!    call `write()` once on it. Any short-write is staged as the new
-//!    pending tail. When the ring dropped records for this consumer since
-//!    the last chunk, the chunk opens with a gap marker
-//!    (`[log] dropped <n> bytes`), so a reader sees where its log has a hole,
-//!    and carries the ring's next bytes after it.
+//!    pending tail. When this consumer lost lines since the last chunk
+//!    (it was lapped, or a record was refused), the chunk opens with a gap
+//!    marker (`[log] <n> lines lost`), so a reader sees where its log has a
+//!    hole, and carries the ring's next lines after it.
 //!
 //! There is no inner retry loop, no wall-time spin budget, and the
-//! producer is never blocked. If the sink stays stalled, the drain's
-//! staging buffer fills first, after which new bytes are lost only
-//! through the existing `log_ring` drop-new overflow behavior.
+//! producer is never blocked. If the sink stays stalled, the ring laps this
+//! consumer: it loses its own oldest lines, counted, and no other
+//! consumer's.
 //!
 //! # Staging buffer sizing
 //!
@@ -45,7 +45,7 @@
 //! pick a size matched to its transport's natural chunk:
 //!
 //! - **bcm2712**: `DebugDrain<1024>` — UART FIFO + tight tick cadence.
-//! - **rp2350**: `DebugDrain<256>`  — USB CDC 64-byte MTU, tighter SRAM.
+//! - **rp**: `DebugDrain<320>` — a marker and one whole line; tighter SRAM.
 //!
 //! The staging buffer sits entirely inside the drain struct; place the
 //! static in `.bss` via `static mut` or a suitable lock pattern on the
@@ -85,7 +85,10 @@ pub struct DebugDrain<const N: usize> {
 impl<const N: usize> DebugDrain<N> {
     pub const fn new() -> Self {
         const {
-            assert!(N > 0 && N <= u16::MAX as usize, "staging size out of range");
+            assert!(
+                N > MARK_MAX + log_ring::LINE_MAX && N <= u16::MAX as usize,
+                "staging size out of range: a marker and a whole line must fit"
+            );
         }
         Self {
             staging: [0; N],
@@ -115,16 +118,18 @@ impl<const N: usize> DebugDrain<N> {
         // that drops on every poll (a writer retrying a refused record)
         // would otherwise get markers and never a byte of its log, and the
         // refusals would never end.
-        let dropped = log_ring::take_dropped_local();
-        let mark = if dropped > 0 {
-            gap_marker(&mut self.staging, dropped)
+        let (got, lost) = log_ring::drain_local(&mut self.staging[MARK_MAX..]);
+        if got == 0 && lost == 0 {
+            return;
+        }
+        let mark = if lost > 0 {
+            gap_marker(&mut self.staging[..MARK_MAX], lost)
         } else {
             0
         };
-        let n = mark + log_ring::drain_local(&mut self.staging[mark..]);
-        if n == 0 {
-            return;
-        }
+        // The marker goes immediately before the lines it precedes.
+        self.staging.copy_within(MARK_MAX..MARK_MAX + got, mark);
+        let n = mark + got;
         let written = sink.write(&self.staging[..n]);
         if written < n {
             self.pending_len = n as u16;
@@ -147,8 +152,11 @@ impl<const N: usize> DebugDrain<N> {
         self.pending_off = 0;
     }
 }
-/// Write `[log] dropped <n> bytes\r\n` into `out` (truncated to it): the
-/// bytes written.
+/// Room the gap marker takes at the head of a chunk.
+const MARK_MAX: usize = 32;
+
+/// Write `[log] <n> lines lost\r\n` into `out` (truncated to it): the bytes
+/// written.
 fn gap_marker(out: &mut [u8], dropped: u32) -> usize {
     let mut digits = [0u8; 10];
     let mut k = digits.len();
@@ -161,7 +169,7 @@ fn gap_marker(out: &mut [u8], dropped: u32) -> usize {
             break;
         }
     }
-    let parts: [&[u8]; 3] = [b"[log] dropped ", &digits[k..], b" bytes\r\n"];
+    let parts: [&[u8]; 3] = [b"[log] ", &digits[k..], b" lines lost\r\n"];
     let mut n = 0;
     for part in parts {
         for &b in part {

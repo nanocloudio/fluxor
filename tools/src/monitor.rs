@@ -189,6 +189,10 @@ pub fn cmd_monitor(port: &str, _baud: u32, refresh_ms: u64) -> Result<()> {
     Ok(())
 }
 
+/// Receive buffer a UDP log listener asks for.
+#[cfg(unix)]
+const RECV_BUFFER_BYTES: libc::c_int = 4 << 20;
+
 /// Bind a UDP listener for kernel-side `log_net` datagrams.
 ///
 /// `bind_spec` accepts either a `host:port` string or a leading-colon
@@ -208,6 +212,24 @@ pub fn bind_udp_listener(
     };
     let sock = UdpSocket::bind(&normalized)
         .map_err(|e| Error::Config(format!("bind {normalized}: {e}")))?;
+    // A device replays its boot log in a burst when its forwarder attaches;
+    // a default-sized receive buffer drops the oldest datagrams of it, which
+    // are the lines the replay exists for. Ask for room; the host OS caps it.
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let want: libc::c_int = RECV_BUFFER_BYTES;
+        // SAFETY: a valid socket descriptor and a c_int option value.
+        unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const want).cast(),
+                core::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
     if let Some(t) = read_timeout {
         sock.set_read_timeout(Some(t)).ok();
     }

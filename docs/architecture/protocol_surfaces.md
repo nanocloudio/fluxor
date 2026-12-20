@@ -102,7 +102,7 @@ Addresses are big-endian, ports little-endian.
 
 | Opcode | Name | Payload |
 |--------|------|---------|
-| `0x20` | `CMD_DG_BIND` | `[port: u16 LE][flags: u8][requester_tag: u16 LE]` — `BIND_FLAG_RX_ONLY` (0x01) is advisory |
+| `0x20` | `CMD_DG_BIND` | `[port: u16 LE][flags: u8][requester_tag: u16 LE]` — `BIND_FLAG_RX_ONLY` (0x01) is advisory; `BIND_FLAG_WAIT_SENDABLE` (0x02): a send that cannot leave yet (link busy, next hop resolving) stays on the channel up to one resolution deadline, then is answered `MSG_DG_ERROR` `UNREACHABLE` |
 | `0x21` | `CMD_DG_SEND_TO` | `[ep_id: u8][af: u8][addr: 4\|16 BE][port: u16 LE][data…]` |
 | `0x22` | `CMD_DG_CLOSE` | `[ep_id: u8]` |
 | `0x40` | `MSG_DG_BOUND` | `[ep_id: u8][local_port: u16 LE][requester_tag: u16 LE]` — the bind's tag echoed |
