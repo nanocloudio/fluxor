@@ -2345,7 +2345,36 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
     service_ctl(s);
     pump(s);
+    // A workload's request passes down through this layer, so whatever
+    // cleared beneath may clear what its callers were told to re-ask.
+    // SAFETY: the kernel's table.
+    unsafe { dev_notify_waiters(s.sys()) };
+    // A job stopped on its request budget, not on the layer beneath, goes on
+    // next step; one parked on a `RETRY` beneath is woken when that clears.
+    if jobs_active(s) && !jobs_parked(s) {
+        // SAFETY: the kernel's table.
+        unsafe { dev_wake_self(s.sys()) };
+    }
     StepReturn::Continue
+}
+
+/// A job has work: a root being made or removed, or the start sweep.
+fn jobs_active(s: &State) -> bool {
+    s.scan.stage != ScanStage::Idle
+        || s.remove.stage != RmStage::Idle
+        || roots(s)
+            .iter()
+            .any(|r| matches!(r.phase, Phase::Setup | Phase::Removing))
+}
+
+/// Every active job waits on a request the layer beneath answered `RETRY`.
+fn jobs_parked(s: &State) -> bool {
+    let scan_ok = s.scan.stage == ScanStage::Idle || s.scan.req.live;
+    let rm_ok = s.remove.stage == RmStage::Idle || s.remove.req.live;
+    let queued = (s.scan.stage == ScanStage::Idle
+        && roots(s).iter().any(|r| r.phase == Phase::Setup))
+        || (s.remove.stage == RmStage::Idle && roots(s).iter().any(|r| r.phase == Phase::Removing));
+    scan_ok && rm_ok && !queued
 }
 
 /// # Safety
@@ -2389,11 +2418,19 @@ pub unsafe extern "C" fn module_provider_dispatch(
     if s.syscalls.is_null() {
         return answer::INVALID;
     }
-    if opcode == abi::internal::reconfigure::OWNER_RELEASED {
+    let rc = if opcode == abi::internal::reconfigure::OWNER_RELEASED {
         owner_released(s, a);
-        return 0;
+        0
+    } else {
+        dispatch(s, handle, opcode, a, d)
+    };
+    // A job queued or advanced here is carried on by `module_step`, which
+    // re-asks anything parked so its wait is this module's own.
+    if jobs_active(s) {
+        // SAFETY: the kernel's table.
+        unsafe { dev_wake_self(s.sys()) };
     }
-    dispatch(s, handle, opcode, a, d)
+    rc
 }
 
 /// Apply one `ctl` record directly, as draining the port does.

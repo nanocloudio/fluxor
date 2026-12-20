@@ -35,6 +35,7 @@ Source: `tools/src/runtime_abi.rs` (the table),
 | `esp32` | `0x80` | `xtensa-lx6` | target validation only |
 | `uefi` | `0x100` | `aarch64`, `x86_64` | built on aarch64 |
 
+<!-- vocabulary-exempt-begin: names the uefi runtime's firmware sources, files and boot stages -->
 `uefi` is bare metal on a machine its firmware describes — a cloud
 instance, or QEMU with UEFI firmware. The fluxor loader
 (`crates/fluxor-uefi-loader`), a firmware application on the boot disk,
@@ -59,6 +60,7 @@ domain loop per core, domain d on core d (see
 summary every 10 s for as long as it runs, because a cloud console can
 connect after the boot has finished. A graph carries no machine behaviour:
 the composer refuses a top-level `boot:` key.
+<!-- vocabulary-exempt-end -->
 
 ## Module ABIs
 

@@ -141,7 +141,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the syscall table the kernel handed `module_new`.
     let sys = unsafe { &*s.syscalls };
     if s.done {
-        return StepReturn::Continue;
+        return StepReturn::Done;
     }
     if !s.asked {
         s.asked = true;
@@ -172,7 +172,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         s.job = rc;
         if rc < 0 {
             s.done = true;
+            return StepReturn::Done;
         }
+        // The first read is the next pass's.
+        // SAFETY: the syscall table the kernel handed `module_new`.
+        unsafe { dev_wake_self(sys) };
         return StepReturn::Continue;
     }
     let mut buf = [0u8; 256];
@@ -198,6 +202,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     );
     if n > 0 {
         s.total += n as u32;
+        // SAFETY: the syscall table the kernel handed `module_new`.
+        unsafe { dev_wake_self(sys) };
         return StepReturn::Continue;
     }
     s.done = true;
@@ -213,7 +219,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             0,
         )
     };
-    StepReturn::Continue
+    StepReturn::Done
 }
 
 fluxor_rt::wasm_entry!();

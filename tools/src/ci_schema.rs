@@ -79,7 +79,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("ci.templates", &["dir", "vars", "template"]),
     ("ci.templates.template", &["file", "vars"]),
     ("ci.setup", &["scripts"]),
-    ("ci.test", &["scripts"]),
+    ("ci.test", &["parallel", "scripts"]),
 ];
 
 /// Tables under `[ci]` whose *contents* are free-form values rather
@@ -837,7 +837,10 @@ mod tests {
         );
         let e = f.err();
         assert!(e.contains("unknown key `[ci.test] script`"), "{e}");
-        assert!(e.contains("keys under `[ci.test]`: scripts"), "{e}");
+        assert!(
+            e.contains("keys under `[ci.test]`: parallel, scripts"),
+            "{e}"
+        );
         assert!(!e.contains("SELF_ID"), "{e}");
     }
 

@@ -13,6 +13,9 @@ pub use fluxor_abi as abi;
 /// Unconditional so that `arch::nvic`'s arithmetic is compiled — and its
 /// tests run — on host builds too. The asm-bearing half is ARM-gated inside.
 pub mod arch;
+/// The crate's atomics, the path the kernel names them by: the core
+/// library's where the processor has them, a shim for the widths it lacks.
+pub use arch::atomic;
 pub mod kernel;
 pub mod platform;
 

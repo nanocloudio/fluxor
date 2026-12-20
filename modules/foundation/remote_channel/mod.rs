@@ -2881,6 +2881,14 @@ unsafe fn net_input(s: &mut State) {
             _ => {}
         }
     }
+    // The budget is spent, not the input: what is left is read at the
+    // next step.
+    if (s.n_closes as usize) < CLOSES_OWED {
+        let p = (sys.channel_poll)(s.transport_in, POLL_IN);
+        if p > 0 && (p as u32 & POLL_IN) != 0 {
+            dev_wake_self(sys);
+        }
+    }
 }
 
 /// `mux`: the one transport session, `links[0]`, serving peer slot 0.
@@ -3042,6 +3050,14 @@ unsafe fn mux_input(s: &mut State) {
                 end_link(s, 0, false, b"[remote_channel] session closed");
             }
             _ => {}
+        }
+    }
+    // The budget is spent, not the input: what is left is read at the
+    // next step.
+    if (s.n_closes as usize) < CLOSES_OWED {
+        let p = (sys.channel_poll)(s.transport_in, POLL_IN);
+        if p > 0 && (p as u32 & POLL_IN) != 0 {
+            dev_wake_self(sys);
         }
     }
 }
@@ -3852,6 +3868,8 @@ unsafe fn ingest(s: &mut State, i: usize) {
             }
         }
     }
+    // The budget is spent with the input still to read.
+    dev_wake_self(sys);
 }
 
 /// `resume`: put out the next fragment of channel `i`'s records retained
@@ -3962,6 +3980,10 @@ unsafe fn send_records(s: &mut State) {
         } else {
             idle_rounds += 1;
         }
+    }
+    if frames >= FRAMES_PER_STEP {
+        // The budget is spent with records still to send.
+        dev_wake_self(&*s.syscalls);
     }
     s.prr = if (s.prr as usize) + 1 < s.n_peers as usize {
         s.prr + 1
@@ -4252,6 +4274,8 @@ unsafe fn far_take(s: &mut State) {
         }
         begin_staged(s, r, n as u64, mask);
     }
+    // The budget is spent with the provider's answers still to take.
+    dev_wake_self(sys);
 }
 
 /// The far side, each step: ABORT to the provider what ended sessions left
@@ -4344,6 +4368,8 @@ unsafe fn near_discard(s: &mut State) {
         }
         s.x_discarded = s.x_discarded.wrapping_add(1);
     }
+    // The budget is spent with the requester's input still to purge.
+    dev_wake_self(sys);
 }
 
 /// The near side, each step after delivery: tell the requester a lost
@@ -4719,8 +4745,55 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         send_records(s);
     }
     report_session(s);
+    arm(s, now);
     StepReturn::Continue
 }
+
+/// Arm the step's wake at the earliest clock this module tests: the next
+/// dial or bind, each link's setup deadline and keepalive, and the expiry
+/// of a peer with no session. Input, drain after a refused write, and a
+/// budget cut short ([`dev_wake_self`] where the cut happens) wake it
+/// besides.
+unsafe fn arm(s: &State, now: u32) {
+    let mut wait = u32::MAX;
+    let mut until = |at: u32| {
+        let d = at.wrapping_sub(now);
+        let d = if d < 0x8000_0000 { d } else { 0 };
+        wait = wait.min(d.max(1));
+    };
+    if s.transport == TRANSPORT_NET
+        && s.tx_len == 0
+        && (s.phase == PH_IDLE || s.phase == PH_DIALING)
+    {
+        until(s.retry_at_ms);
+    }
+    for l in 0..s.n_links as usize {
+        let lk = &s.links[l];
+        if lk.phase == PH_ATTACHING || lk.phase == PH_HELLO {
+            until(lk.setup_deadline_ms);
+        }
+        if s.keepalive_ms != 0 && lk.phase == PH_OPEN {
+            let k = s.keepalive_ms.min(i32::MAX as u32 / 4);
+            until(lk.last_tx_ms.wrapping_add(k));
+            until(lk.last_rx_ms.wrapping_add(3 * k));
+        }
+    }
+    if s.table.resume && s.n_peers >= 2 && s.retain_ms != 0 {
+        let keep = s.retain_ms.min(i32::MAX as u32);
+        for p in 0..s.n_peers as usize {
+            let e = &s.peers[p];
+            if e.used && e.link == NO_LINK {
+                until(e.gone_ms.wrapping_add(keep));
+            }
+        }
+    }
+    if wait != u32::MAX {
+        dev_wake_in(&*s.syscalls, wait.min(WAIT_MAX_MS) * 1000);
+    }
+}
+
+/// Longest wait armed at once (ms); a later deadline is re-armed on waking.
+const WAIT_MAX_MS: u32 = 60_000;
 
 /// Keep an idle session's link proven, and give up on one that has gone
 /// silent.

@@ -12,6 +12,9 @@ grants = ["telemetry"]
 # the boot config has admitted it. `interval_ms` is the PSTATUS cadence it
 # asks of the kernel.
 timer_class = "wall_clock"
+# Stepped once per PSTATUS round, on its own `interval_ms`; a full batch
+# steps again until the ring answers short.
+cadence_param = "interval_ms"
 
 [observability]
 exempt = "owner-plan probe fixture; its '[plan]' line is the observable"

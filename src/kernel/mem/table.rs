@@ -118,7 +118,7 @@ macro_rules! boot_table {
 #[cfg(fluxor_planned_tables)]
 mod imp {
     use super::{segments, TableError};
-    use crate::arch::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+    use crate::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
     use core::marker::PhantomData;
 
     /// `Raw::state`: no reservation yet; any value from 2 up is sized, under
@@ -130,11 +130,11 @@ mod imp {
     /// plan reads as stale and is forgotten before it is used.
     #[inline(always)]
     fn sized() -> u32 {
-        #[cfg(feature = "rp")]
+        #[cfg(feature = "pool-zone")]
         {
             crate::kernel::mem::zone::sized_tag()
         }
-        #[cfg(not(feature = "rp"))]
+        #[cfg(not(feature = "pool-zone"))]
         {
             2
         }
@@ -142,7 +142,7 @@ mod imp {
 
     /// A block of `bytes` at `align` from the host's allocator on a process
     /// host.
-    #[cfg(fluxor_process)]
+    #[cfg(feature = "process-host")]
     fn alloc_block(bytes: usize, align: usize) -> Result<*mut u8, TableError> {
         let layout =
             std::alloc::Layout::from_size_align(bytes, align).map_err(|_| TableError::NoMemory)?;
@@ -161,7 +161,7 @@ mod imp {
     ///
     /// # Safety
     /// `ptr` is that block, and nothing can still read or write it.
-    #[cfg(fluxor_process)]
+    #[cfg(feature = "process-host")]
     unsafe fn free_block(ptr: *mut u8, bytes: usize, align: usize) {
         if let Ok(layout) = std::alloc::Layout::from_size_align(bytes, align) {
             // SAFETY: the caller's contract; `ptr` was allocated with this
@@ -172,7 +172,7 @@ mod imp {
 
     /// A block of `bytes` at `align`: a zeroed carve — from the DRAM zone on
     /// aarch64, from the static pool on RP.
-    #[cfg(any(feature = "aarch64-metal", feature = "rp"))]
+    #[cfg(any(feature = "boot-zone", feature = "pool-zone"))]
     fn alloc_block(bytes: usize, align: usize) -> Result<*mut u8, TableError> {
         crate::kernel::mem::zone::carve(bytes, align).ok_or(TableError::NoMemory)
     }
@@ -181,20 +181,20 @@ mod imp {
     /// restore. A compiler fence on each side keeps the move's accesses
     /// inside the masked window. `None` before the platform has installed
     /// its HAL, when no handler is bound yet.
-    #[cfg(feature = "aarch64-metal")]
+    #[cfg(feature = "boot-zone")]
     fn mask_interrupts() -> Option<u32> {
         if !crate::kernel::sys::hal::is_initialised() {
             return None;
         }
         let state = crate::kernel::sys::hal::disable_interrupts();
-        crate::arch::atomic::compiler_fence(Ordering::SeqCst);
+        crate::atomic::compiler_fence(Ordering::SeqCst);
         Some(state)
     }
 
     /// Restore what [`mask_interrupts`] saved.
-    #[cfg(feature = "aarch64-metal")]
+    #[cfg(feature = "boot-zone")]
     fn restore_interrupts(state: u32) {
-        crate::arch::atomic::compiler_fence(Ordering::SeqCst);
+        crate::atomic::compiler_fence(Ordering::SeqCst);
         crate::kernel::sys::hal::restore_interrupts(state);
     }
 
@@ -223,7 +223,7 @@ mod imp {
         align: usize,
         /// RP: the aligned non-null pointer a forgotten table's empty slice
         /// reads from.
-        #[cfg(feature = "rp")]
+        #[cfg(feature = "pool-zone")]
         dangling: *mut u8,
     }
 
@@ -268,7 +268,7 @@ mod imp {
         /// table it re-reserves.
         #[inline]
         fn revalidate(&self) {
-            #[cfg(feature = "rp")]
+            #[cfg(feature = "pool-zone")]
             if self.state.load(Ordering::Acquire) != sized() {
                 self.forget_stale();
             }
@@ -276,7 +276,7 @@ mod imp {
 
         /// The slow half of [`Raw::revalidate`]: forget a table sized under
         /// an older tag; an unsized one is left as it is.
-        #[cfg(feature = "rp")]
+        #[cfg(feature = "pool-zone")]
         #[cold]
         #[inline(never)]
         fn forget_stale(&self) {
@@ -312,7 +312,7 @@ mod imp {
                 // runs on (an event signal) can neither write a slot of the
                 // old block after it is copied, a write the move would lose,
                 // nor observe the old block once it is retired.
-                #[cfg(feature = "aarch64-metal")]
+                #[cfg(feature = "boot-zone")]
                 let masked = if reserved > 0 {
                     mask_interrupts()
                 } else {
@@ -331,7 +331,7 @@ mod imp {
                 // The old block is freed: to the carve zone on aarch64, to the
                 // host's allocator on a process host. Its values moved to `fresh`
                 // bitwise and are not dropped there.
-                #[cfg(feature = "aarch64-metal")]
+                #[cfg(feature = "boot-zone")]
                 if reserved > 0 {
                     // SAFETY: `old` is the block `alloc_block` carved for
                     // `reserved` slots, and `reserve`'s contract holds: no
@@ -342,11 +342,11 @@ mod imp {
                     // `Table::reserve`).
                     unsafe { crate::kernel::mem::zone::retire(old, reserved * self.size) };
                 }
-                #[cfg(feature = "aarch64-metal")]
+                #[cfg(feature = "boot-zone")]
                 if let Some(state) = masked {
                     restore_interrupts(state);
                 }
-                #[cfg(fluxor_process)]
+                #[cfg(feature = "process-host")]
                 if reserved > 0 {
                     // SAFETY: `old` is the block `alloc_block` allocated for
                     // `reserved` slots, and `reserve`'s contract holds: no
@@ -358,7 +358,7 @@ mod imp {
             self.ceiling.store(ceiling, Ordering::Relaxed);
             // aarch64 and RP: the whole ceiling is committed now, so `grow` is
             // a bounds check and no slot is initialised on a live add.
-            #[cfg(any(feature = "aarch64-metal", feature = "rp"))]
+            #[cfg(any(feature = "boot-zone", feature = "pool-zone"))]
             self.grow(ceiling)?;
             Ok(())
         }
@@ -415,7 +415,7 @@ mod imp {
                     fill: fill_impl::<T, N>,
                     size: core::mem::size_of::<T>(),
                     align: core::mem::align_of::<T>(),
-                    #[cfg(feature = "rp")]
+                    #[cfg(feature = "pool-zone")]
                     dangling,
                 },
                 init,
@@ -460,8 +460,8 @@ mod imp {
         ///   to the retire. Those are the handlers that reach a table from
         ///   interrupt context: every event binding and the PCIe MSI
         ///   multiplexer are bound to core 0 (`gic::irq_bind` routes an
-        ///   event binding there and refuses one on an SGI or PPI, which
-        ///   would be taken on whichever core raised it), and an event
+        ///   event binding there and refuses one on a core-local line,
+        ///   which would be taken on whichever core raised it), and an event
         ///   signal writes its slot. A handler that runs before the copy or
         ///   after the restore finds the table whole.
         /// - A `timer` or `irq` handler, which may run on another core (a
@@ -546,7 +546,7 @@ mod imp {
         }
     }
 
-    #[cfg(fluxor_process)]
+    #[cfg(feature = "process-host")]
     impl<T, const N: usize> Drop for Table<T, N> {
         fn drop(&mut self) {
             let reserved = *self.raw.reserved.get_mut();
@@ -662,13 +662,13 @@ impl<T, const N: usize> AsMut<[T]> for Table<T, N> {
 /// edges. Writing slot `i` makes the list at least `i + 1` long (up to the
 /// format's ceiling `N`); reading past the end reads the empty value. On the
 /// static platforms it is an array of `N`.
-#[cfg(fluxor_process)]
+#[cfg(feature = "process-host")]
 pub struct ParseTable<T: Copy, const N: usize> {
     items: std::vec::Vec<T>,
     empty: T,
 }
 
-#[cfg(fluxor_process)]
+#[cfg(feature = "process-host")]
 impl<T: Copy, const N: usize> ParseTable<T, N> {
     /// An empty list whose unwritten slots read as `empty`.
     pub const fn new(empty: T) -> Self {
@@ -697,7 +697,7 @@ impl<T: Copy, const N: usize> ParseTable<T, N> {
     }
 }
 
-#[cfg(fluxor_process)]
+#[cfg(feature = "process-host")]
 impl<T: Copy, const N: usize> Index<usize> for ParseTable<T, N> {
     type Output = T;
     #[inline]
@@ -706,7 +706,7 @@ impl<T: Copy, const N: usize> Index<usize> for ParseTable<T, N> {
     }
 }
 
-#[cfg(fluxor_process)]
+#[cfg(feature = "process-host")]
 impl<T: Copy, const N: usize> IndexMut<usize> for ParseTable<T, N> {
     fn index_mut(&mut self, i: usize) -> &mut T {
         assert!(i < N, "parse table index {i} past its format ceiling {N}");
@@ -720,7 +720,7 @@ impl<T: Copy, const N: usize> IndexMut<usize> for ParseTable<T, N> {
 /// Range indexing as an array's: over the entries written.
 macro_rules! parse_table_ranges {
     ($($r:ty),*) => {$(
-        #[cfg(fluxor_process)]
+        #[cfg(feature = "process-host")]
         impl<T: Copy, const N: usize> Index<$r> for ParseTable<T, N> {
             type Output = [T];
             #[inline]
@@ -728,7 +728,7 @@ macro_rules! parse_table_ranges {
                 &self.items[r]
             }
         }
-        #[cfg(fluxor_process)]
+        #[cfg(feature = "process-host")]
         impl<T: Copy, const N: usize> IndexMut<$r> for ParseTable<T, N> {
             #[inline]
             fn index_mut(&mut self, r: $r) -> &mut [T] {
@@ -746,7 +746,7 @@ parse_table_ranges!(
     core::ops::RangeToInclusive<usize>
 );
 
-#[cfg(fluxor_process)]
+#[cfg(feature = "process-host")]
 impl<T: Copy, const N: usize> Deref for ParseTable<T, N> {
     type Target = [T];
     #[inline]
@@ -755,7 +755,7 @@ impl<T: Copy, const N: usize> Deref for ParseTable<T, N> {
     }
 }
 
-#[cfg(fluxor_process)]
+#[cfg(feature = "process-host")]
 impl<T: Copy, const N: usize> DerefMut for ParseTable<T, N> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [T] {
@@ -763,7 +763,7 @@ impl<T: Copy, const N: usize> DerefMut for ParseTable<T, N> {
     }
 }
 
-#[cfg(fluxor_process)]
+#[cfg(feature = "process-host")]
 impl<T: Copy, const N: usize> Clone for ParseTable<T, N> {
     fn clone(&self) -> Self {
         Self {
@@ -777,7 +777,7 @@ impl<T: Copy, const N: usize> Clone for ParseTable<T, N> {
 
 /// A transient block of `n` slots of `T` from the carve allocator, or a null
 /// block when `n` is 0 or the zone is exhausted.
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 fn take_slots<T>(n: usize) -> (*mut T, usize) {
     let size = core::mem::size_of::<T>();
     if n == 0 || size == 0 {
@@ -804,7 +804,7 @@ fn take_slots<T>(n: usize) -> (*mut T, usize) {
 ///
 /// # Safety
 /// `(ptr, cap)` is what `take_slots` returned and nothing references it.
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 unsafe fn give_slots<T>(ptr: *mut T, cap: usize) {
     let size = core::mem::size_of::<T>();
     if size == 0 || cap == 0 {
@@ -817,7 +817,7 @@ unsafe fn give_slots<T>(ptr: *mut T, cap: usize) {
 /// The aarch64 parse list: a growable list in a transient carve block,
 /// handed back for reuse when the list is dropped (the parser resets its
 /// config by assigning an empty one, which drops the old).
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 pub struct ParseTable<T: Copy, const N: usize> {
     ptr: *mut T,
     len: usize,
@@ -828,10 +828,10 @@ pub struct ParseTable<T: Copy, const N: usize> {
 }
 
 // SAFETY: the list owns its block exclusively; moving it moves that ownership.
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 unsafe impl<T: Copy + Send, const N: usize> Send for ParseTable<T, N> {}
 
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 impl<T: Copy, const N: usize> ParseTable<T, N> {
     /// An empty list whose unwritten slots read as `empty`.
     pub const fn new(empty: T) -> Self {
@@ -888,7 +888,7 @@ impl<T: Copy, const N: usize> ParseTable<T, N> {
     }
 }
 
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 impl<T: Copy, const N: usize> Drop for ParseTable<T, N> {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
@@ -898,7 +898,7 @@ impl<T: Copy, const N: usize> Drop for ParseTable<T, N> {
     }
 }
 
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 impl<T: Copy, const N: usize> Index<usize> for ParseTable<T, N> {
     type Output = T;
     #[inline]
@@ -907,7 +907,7 @@ impl<T: Copy, const N: usize> Index<usize> for ParseTable<T, N> {
     }
 }
 
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 impl<T: Copy, const N: usize> IndexMut<usize> for ParseTable<T, N> {
     fn index_mut(&mut self, i: usize) -> &mut T {
         if i >= N {
@@ -933,7 +933,7 @@ impl<T: Copy, const N: usize> IndexMut<usize> for ParseTable<T, N> {
     }
 }
 
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 macro_rules! parse_table_ranges_bcm {
     ($($r:ty),*) => {$(
         impl<T: Copy, const N: usize> Index<$r> for ParseTable<T, N> {
@@ -951,7 +951,7 @@ macro_rules! parse_table_ranges_bcm {
         }
     )*};
 }
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 parse_table_ranges_bcm!(
     core::ops::Range<usize>,
     core::ops::RangeTo<usize>,
@@ -961,7 +961,7 @@ parse_table_ranges_bcm!(
     core::ops::RangeToInclusive<usize>
 );
 
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 impl<T: Copy, const N: usize> Deref for ParseTable<T, N> {
     type Target = [T];
     #[inline]
@@ -974,7 +974,7 @@ impl<T: Copy, const N: usize> Deref for ParseTable<T, N> {
     }
 }
 
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 impl<T: Copy, const N: usize> DerefMut for ParseTable<T, N> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [T] {
@@ -986,7 +986,7 @@ impl<T: Copy, const N: usize> DerefMut for ParseTable<T, N> {
     }
 }
 
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 impl<T: Copy, const N: usize> Clone for ParseTable<T, N> {
     fn clone(&self) -> Self {
         let mut out = Self::new(self.empty);
@@ -1002,14 +1002,14 @@ impl<T: Copy, const N: usize> Clone for ParseTable<T, N> {
 
 /// Build-time scratch on aarch64 (see [`scratch!`]): `n` slots in a transient
 /// carve block, handed back when it is dropped.
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 pub struct Scratch<T: Clone> {
     ptr: *mut T,
     len: usize,
     cap: usize,
 }
 
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 impl<T: Clone> Scratch<T> {
     /// `n` slots of `init`. Empty when the zone cannot hold it (logged).
     pub fn new(init: T, n: usize) -> Self {
@@ -1023,7 +1023,7 @@ impl<T: Clone> Scratch<T> {
     }
 }
 
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 impl<T: Clone> Drop for Scratch<T> {
     fn drop(&mut self) {
         // SAFETY: `[0, len)` is initialised and owned by the scratch.
@@ -1034,7 +1034,7 @@ impl<T: Clone> Drop for Scratch<T> {
     }
 }
 
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 impl<T: Clone> Deref for Scratch<T> {
     type Target = [T];
     #[inline]
@@ -1045,7 +1045,7 @@ impl<T: Clone> Deref for Scratch<T> {
     }
 }
 
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 impl<T: Clone> DerefMut for Scratch<T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [T] {
@@ -1055,13 +1055,13 @@ impl<T: Clone> DerefMut for Scratch<T> {
 }
 
 /// The static platforms' parse table: the array of `N`.
-#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
+#[cfg(not(any(feature = "process-host", feature = "boot-zone")))]
 #[derive(Clone, Copy)]
 pub struct ParseTable<T: Copy, const N: usize> {
     items: [T; N],
 }
 
-#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
+#[cfg(not(any(feature = "process-host", feature = "boot-zone")))]
 impl<T: Copy, const N: usize> ParseTable<T, N> {
     /// `N` slots of `empty`.
     pub const fn new(empty: T) -> Self {
@@ -1077,7 +1077,7 @@ impl<T: Copy, const N: usize> ParseTable<T, N> {
     }
 }
 
-#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
+#[cfg(not(any(feature = "process-host", feature = "boot-zone")))]
 impl<T: Copy, const N: usize> Index<usize> for ParseTable<T, N> {
     type Output = T;
     #[inline]
@@ -1086,7 +1086,7 @@ impl<T: Copy, const N: usize> Index<usize> for ParseTable<T, N> {
     }
 }
 
-#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
+#[cfg(not(any(feature = "process-host", feature = "boot-zone")))]
 impl<T: Copy, const N: usize> IndexMut<usize> for ParseTable<T, N> {
     #[inline]
     fn index_mut(&mut self, i: usize) -> &mut T {
@@ -1094,7 +1094,7 @@ impl<T: Copy, const N: usize> IndexMut<usize> for ParseTable<T, N> {
     }
 }
 
-#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
+#[cfg(not(any(feature = "process-host", feature = "boot-zone")))]
 impl<T: Copy, const N: usize> Deref for ParseTable<T, N> {
     type Target = [T];
     #[inline]
@@ -1103,7 +1103,7 @@ impl<T: Copy, const N: usize> Deref for ParseTable<T, N> {
     }
 }
 
-#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
+#[cfg(not(any(feature = "process-host", feature = "boot-zone")))]
 impl<T: Copy, const N: usize> DerefMut for ParseTable<T, N> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [T] {
@@ -1120,17 +1120,17 @@ impl<T: Copy, const N: usize> DerefMut for ParseTable<T, N> {
 #[macro_export]
 macro_rules! scratch {
     ($init:expr; $cap:expr, $n:expr) => {{
-        #[cfg(fluxor_process)]
+        #[cfg(feature = "process-host")]
         {
             let _ = $cap;
             ::std::vec![$init; $n]
         }
-        #[cfg(feature = "aarch64-metal")]
+        #[cfg(feature = "boot-zone")]
         {
             let _ = $cap;
             $crate::kernel::mem::table::Scratch::new($init, $n)
         }
-        #[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
+        #[cfg(not(any(feature = "process-host", feature = "boot-zone")))]
         {
             let _ = $n;
             [$init; $cap]

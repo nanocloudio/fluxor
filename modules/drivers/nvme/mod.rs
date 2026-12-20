@@ -489,11 +489,18 @@ struct NvmeState {
     /// step holds it answers `RETRY`, and a step arriving while a call
     /// holds it yields. Accessed as an `AtomicU8`.
     io_owner: u8,
+    /// 1 when a call was answered `RETRY` because the step held the queue:
+    /// the step wakes its callers once it lets the queue go.
+    call_refused: u8,
 }
 
 const RESCAN_INTERVAL_MS: u64 = 5_000;
 const HEARTBEAT_INTERVAL_MS: u64 = 30_000;
 const NVME_TLM_INTERVAL_MS: u64 = 5_000;
+/// How often a bind that found no device is tried again.
+const BIND_RETRY_MS: u64 = 100;
+/// How soon a failed DMA page allocation is tried again.
+const PAGE_RETRY_MS: u64 = 10;
 
 // ============================================================================
 // Parameters
@@ -2500,7 +2507,18 @@ unsafe fn step_ready(s: &mut NvmeState) -> StepReturn {
 
     if s.returned_ready == 0 {
         s.returned_ready = 1;
+        // Callers told RETRY while the controller came up may proceed.
+        dev_notify_waiters(&*s.syscalls);
         return StepReturn::Ready; // signal scheduler we've reached the steady state
+    }
+
+    // Settle v1 completions here so a consumer waiting on `REAP` is woken
+    // as soon as one lands.
+    if v1_in_flight(s) {
+        v1_harvest(s);
+        if v1_any_done(s) {
+            dev_notify_waiters(&*s.syscalls);
+        }
     }
 
     // One-shot PCIe capability walk for observability — the heartbeat
@@ -2707,6 +2725,7 @@ pub unsafe extern "C" fn module_provider_dispatch(
         return blocks_op(s, handle, op, arg, data, data_len);
     }
     if !io_claim(s, IO_PROVIDER) {
+        write_volatile(core::ptr::addr_of_mut!(s.call_refused), 1);
         return answer::RETRY;
     }
     let rc = blocks_op(
@@ -2746,7 +2765,12 @@ unsafe fn blocks_op(
             let Some(r) = Req::decode(arg) else {
                 return answer::INVALID;
             };
-            v1_submit(s, handle, &r)
+            let rc = v1_submit(s, handle, &r);
+            if rc == 0 {
+                // The step harvests its completion.
+                dev_wake_self(&*s.syscalls);
+            }
+            rc
         }
         SB::REAP => v1_reap(s, handle, arg),
         SB::EXEC => v1_exec(s, arg, data, data_len),
@@ -2761,6 +2785,8 @@ unsafe fn blocks_op(
             s.pending_batch_nlb = clamp_nlb(r.nblocks.min(u32::from(MAX_NLB)) as u16);
             s.pending_batch_valid = 1;
             s.stream_restart = 1;
+            // The step submits the read.
+            dev_wake_self(&*s.syscalls);
             0
         }
         _ => answer::UNKNOWN_OP,
@@ -3320,7 +3346,44 @@ unsafe fn v1_reap(s: &mut NvmeState, handle: i32, arg: &mut [u8]) -> i32 {
         c.encode(arg);
         return 1;
     }
-    0
+    // Requests still in flight: the caller waits for the step to see one
+    // finish.
+    if v1_in_flight(s) {
+        answer::RETRY
+    } else {
+        0
+    }
+}
+
+/// Whether any v1 request is in flight or parked behind its preflush.
+fn v1_in_flight(s: &NvmeState) -> bool {
+    let mut i = 0usize;
+    while i < V1_SLOTS {
+        let st = s.v1[i].state;
+        if st == V1_INFLIGHT || st == V1_PARKED {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether any v1 request has finished and waits to be reaped.
+fn v1_any_done(s: &NvmeState) -> bool {
+    let mut i = 0usize;
+    while i < V1_SLOTS {
+        if s.v1[i].state == V1_DONE {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether the controller holds a command of ours: a v1 request, the
+/// streamed read, or a pipelined write.
+unsafe fn commands_in_flight(s: &NvmeState) -> bool {
+    v1_in_flight(s) || s.blk_phase == BLK_PHASE_READING || total_inflight(s) > 0
 }
 
 /// `EXEC`: run the request in `arg` to completion over `data` and write its
@@ -3472,10 +3535,17 @@ pub unsafe extern "C" fn module_new(
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut NvmeState);
     if !io_claim(s, IO_STEP) {
-        return StepReturn::Continue; // a request holds the queue; next step
+        // A request holds the queue; next pass.
+        dev_wake_self(&*s.syscalls);
+        return StepReturn::Continue;
     }
     let rc = step_body(state);
-    io_release(&mut *(state as *mut NvmeState));
+    let s = &mut *(state as *mut NvmeState);
+    io_release(s);
+    if read_volatile(core::ptr::addr_of!(s.call_refused)) != 0 {
+        write_volatile(core::ptr::addr_of_mut!(s.call_refused), 0);
+        dev_notify_waiters(&*s.syscalls);
+    }
     rc
 }
 
@@ -3543,23 +3613,63 @@ unsafe fn step_body(state: *mut c_void) -> StepReturn {
     let sys = &*s.syscalls;
     let scratch_ptr = s.tlm_scratch.as_mut_ptr();
     let scratch_len = s.tlm_scratch.len();
-    if step_now_ms.wrapping_sub(s.last_tlm_ms) >= NVME_TLM_INTERVAL_MS {
+    if dev_tlm_maybe_emit(
+        sys,
+        b"[nvme]",
+        &mut s.tlm,
+        NVME_TLM_INTERVAL_MS as u32,
+        scratch_ptr,
+        scratch_len,
+    ) > 0
+    {
         s.last_tlm_ms = step_now_ms;
-        // This wall-clock gate is the sole emission trigger; `step_count` is
-        // only the reported activity denominator. Passing period=0 disables the
-        // helper's own step-cadence gate.
-        dev_tlm_maybe_emit(
-            sys,
-            b"[nvme]",
-            &mut s.tlm,
-            s.step_count,
-            0,
-            scratch_ptr,
-            scratch_len,
-        );
     }
 
+    arm_wake(s, now_ms(s));
     rc
+}
+
+/// Milliseconds from `now` until `anchor + interval` (0 when due).
+fn due_in(now: u64, anchor: u64, interval: u64) -> u64 {
+    interval.saturating_sub(now.wrapping_sub(anchor))
+}
+
+/// Arm what steps this module next: the next pass while bring-up or (with
+/// no MSI-X) a command is in flight, else the earliest of its deadlines —
+/// heartbeat, telemetry, a bind or rescan retry, a command budget.
+unsafe fn arm_wake(s: &mut NvmeState, now: u64) {
+    let sys = &*s.syscalls;
+    let mut next = due_in(now, s.last_heartbeat_ms, HEARTBEAT_INTERVAL_MS).min(due_in(
+        now,
+        s.last_tlm_ms,
+        NVME_TLM_INTERVAL_MS,
+    ));
+    match s.state {
+        S_READY => {
+            if s.returned_ready == 0 {
+                next = next.min(PAGE_RETRY_MS);
+            } else if commands_in_flight(s) {
+                if s.msix_enabled != 0 && s.msix_vec_handle >= 0 {
+                    // The vector wakes this module on a completion; the
+                    // budget catches a command that never completes.
+                    next = next.min(IO_READ_BUDGET_MS);
+                } else {
+                    // Polled completion queue.
+                    dev_wake_self(sys);
+                }
+            }
+        }
+        S_BIND => next = next.min(BIND_RETRY_MS),
+        S_FAULT => {
+            if s.fault_code == 1 {
+                next = next.min(due_in(now, s.last_rescan_ms, RESCAN_INTERVAL_MS));
+            }
+        }
+        // Bring-up: each stage polls the controller or moves on at once.
+        _ => dev_wake_self(sys),
+    }
+    let us = next.saturating_mul(1000).min(u32::MAX as u64) as u32;
+    dev_wake_in(sys, us.max(1));
 }
 
 // Wasm entry-point wrappers — no-op on non-wasm targets. See

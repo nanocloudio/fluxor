@@ -57,6 +57,9 @@ const DEFAULT_MULTI_CLICK_MS: u16 = 500;
 // and leaves clean headroom for natural taps.
 const DEFAULT_LONG_PRESS_MS: u16 = 1000;
 
+/// Heartbeat period, milliseconds.
+const HB_MS: u32 = 5_000;
+
 // ============================================================================
 // State
 // ============================================================================
@@ -94,8 +97,9 @@ struct GestureState {
     map_triple: u32,
     map_long_press: u32,
 
-    // Diagnostics — heartbeat counters surfaced every 5000 ticks
-    tick_count: u32,
+    // Diagnostics — heartbeat counters surfaced every `HB_MS`
+    /// When the heartbeat last went out (low 32 bits of the ms clock).
+    hb_at_ms: u32,
     total_bytes_seen: u32,
     total_emits: u16,
     _pad: [u8; 2],
@@ -232,140 +236,167 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if s.syscalls.is_null() || s.in_chan < 0 || s.out_chan < 0 {
             return StepReturn::Continue;
         }
-
-        let sys = &*s.syscalls;
-        let now = dev_millis(sys) as u32;
-
-        // Periodic heartbeat — surface in/out chans + counters so we
-        // can tell whether bytes are reaching gesture at all.
-        s.tick_count = s.tick_count.wrapping_add(1);
-        if s.tick_count.is_multiple_of(5000) {
-            let mut buf = [0u8; 96];
-            let p = buf.as_mut_ptr();
-            let pfx = b"[gesture] hb in=";
-            let mut q = 0usize;
-            let mut t = 0;
-            while t < pfx.len() {
-                *p.add(q) = pfx[t];
-                q += 1;
-                t += 1;
-            }
-            q += fmt_u32_raw(p.add(q), s.in_chan as u32);
-            let oc = b" out=";
-            let mut t = 0;
-            while t < oc.len() {
-                *p.add(q) = oc[t];
-                q += 1;
-                t += 1;
-            }
-            q += fmt_u32_raw(p.add(q), s.out_chan as u32);
-            let by = b" bytes_in=";
-            let mut t = 0;
-            while t < by.len() {
-                *p.add(q) = by[t];
-                q += 1;
-                t += 1;
-            }
-            q += fmt_u32_raw(p.add(q), s.total_bytes_seen);
-            let em = b" emits=";
-            let mut t = 0;
-            while t < em.len() {
-                *p.add(q) = em[t];
-                q += 1;
-                t += 1;
-            }
-            q += fmt_u32_raw(p.add(q), s.total_emits as u32);
-            let dt = b" detect=";
-            let mut t = 0;
-            while t < dt.len() {
-                *p.add(q) = dt[t];
-                q += 1;
-                t += 1;
-            }
-            q += fmt_u32_raw(p.add(q), s.detect as u32);
-            let cc = b" cc=";
-            let mut t = 0;
-            while t < cc.len() {
-                *p.add(q) = cc[t];
-                q += 1;
-                t += 1;
-            }
-            q += fmt_u32_raw(p.add(q), s.click_count as u32);
-            dev_log(sys, 3, p, q);
-        }
-
-        // Read raw byte transitions from input
-        let poll = (sys.channel_poll)(s.in_chan, POLL_IN);
-        if poll > 0 && (poll as u32 & POLL_IN) != 0 {
-            let mut byte = [0u8; 1];
-            let n = (sys.channel_read)(s.in_chan, byte.as_mut_ptr(), 1);
-            if n == 1 {
-                s.total_bytes_seen = s.total_bytes_seen.saturating_add(1);
-                let pressed = byte[0] != 0;
-
-                // Direct mode: immediate on/off
-                if s.mode == 1 {
-                    if pressed {
-                        emit_mapped(sys, s.out_chan, MSG_ON);
-                    } else {
-                        emit_mapped(sys, s.out_chan, MSG_OFF);
-                    }
-                    return StepReturn::Continue;
-                }
-
-                // Gesture mode: track transitions
-                if pressed {
-                    s.press_time = now;
-                    s.long_press_emitted = 0;
-                    if s.detect == DetectState::Idle || s.detect == DetectState::WaitingForClick {
-                        s.detect = DetectState::Pressed;
-                    }
-                } else if s.detect == DetectState::Pressed {
-                    if s.long_press_emitted != 0 {
-                        // Long press already fired — suppress click
-                        s.detect = DetectState::Idle;
-                        s.click_count = 0;
-                    } else {
-                        s.click_count = s.click_count.wrapping_add(1);
-                        s.release_time = now;
-                        s.detect = DetectState::WaitingForClick;
-                    }
-                }
-            }
-        }
-
-        // Skip timing checks in direct mode
-        if s.mode == 1 {
-            return StepReturn::Continue;
-        }
-
-        // Long press detection while held
-        if s.detect == DetectState::Pressed && s.long_press_emitted == 0 {
-            let duration = now.wrapping_sub(s.press_time);
-            if duration >= s.long_press_ms as u32 {
-                emit_mapped(sys, s.out_chan, s.map_long_press);
-                s.long_press_emitted = 1;
-            }
-        }
-
-        // Multi-click timeout — emit mapped command
-        if s.detect == DetectState::WaitingForClick {
-            let elapsed = now.wrapping_sub(s.release_time);
-            if elapsed >= s.multi_click_ms as u32 {
-                let out_type = match s.click_count {
-                    2 => s.map_double,
-                    3 => s.map_triple,
-                    _ => s.map_click,
-                };
-                emit_mapped(sys, s.out_chan, out_type);
-                s.total_emits = s.total_emits.saturating_add(1);
-                s.detect = DetectState::Idle;
-                s.click_count = 0;
-            }
-        }
-
-        StepReturn::Continue
+        let r = step_body(s);
+        arm_wake(s);
+        r
     }
+}
+
+/// Milliseconds from `now` until `since + span` (0 when due).
+fn left_ms(now: u32, since: u32, span: u32) -> u32 {
+    span.saturating_sub(now.wrapping_sub(since))
+}
+
+/// Arm the earliest pending deadline: the long-press threshold while held,
+/// the multi-click window after a release, and the heartbeat.
+unsafe fn arm_wake(s: &GestureState) {
+    let sys = &*s.syscalls;
+    let now = dev_millis(sys) as u32;
+    let mut next = left_ms(now, s.hb_at_ms, HB_MS);
+    if s.mode != 1 {
+        if s.detect == DetectState::Pressed && s.long_press_emitted == 0 {
+            next = next.min(left_ms(now, s.press_time, s.long_press_ms as u32));
+        }
+        if s.detect == DetectState::WaitingForClick {
+            next = next.min(left_ms(now, s.release_time, s.multi_click_ms as u32));
+        }
+    }
+    dev_wake_in(sys, next.max(1) * 1000);
+}
+
+unsafe fn step_body(s: &mut GestureState) -> StepReturn {
+    let sys = &*s.syscalls;
+    let now = dev_millis(sys) as u32;
+
+    // Periodic heartbeat — surface in/out chans + counters so we
+    // can tell whether bytes are reaching gesture at all.
+    if now.wrapping_sub(s.hb_at_ms) >= HB_MS {
+        s.hb_at_ms = now;
+        let mut buf = [0u8; 96];
+        let p = buf.as_mut_ptr();
+        let pfx = b"[gesture] hb in=";
+        let mut q = 0usize;
+        let mut t = 0;
+        while t < pfx.len() {
+            *p.add(q) = pfx[t];
+            q += 1;
+            t += 1;
+        }
+        q += fmt_u32_raw(p.add(q), s.in_chan as u32);
+        let oc = b" out=";
+        let mut t = 0;
+        while t < oc.len() {
+            *p.add(q) = oc[t];
+            q += 1;
+            t += 1;
+        }
+        q += fmt_u32_raw(p.add(q), s.out_chan as u32);
+        let by = b" bytes_in=";
+        let mut t = 0;
+        while t < by.len() {
+            *p.add(q) = by[t];
+            q += 1;
+            t += 1;
+        }
+        q += fmt_u32_raw(p.add(q), s.total_bytes_seen);
+        let em = b" emits=";
+        let mut t = 0;
+        while t < em.len() {
+            *p.add(q) = em[t];
+            q += 1;
+            t += 1;
+        }
+        q += fmt_u32_raw(p.add(q), s.total_emits as u32);
+        let dt = b" detect=";
+        let mut t = 0;
+        while t < dt.len() {
+            *p.add(q) = dt[t];
+            q += 1;
+            t += 1;
+        }
+        q += fmt_u32_raw(p.add(q), s.detect as u32);
+        let cc = b" cc=";
+        let mut t = 0;
+        while t < cc.len() {
+            *p.add(q) = cc[t];
+            q += 1;
+            t += 1;
+        }
+        q += fmt_u32_raw(p.add(q), s.click_count as u32);
+        dev_log(sys, 3, p, q);
+    }
+
+    // Read raw byte transitions from input
+    let poll = (sys.channel_poll)(s.in_chan, POLL_IN);
+    if poll > 0 && (poll as u32 & POLL_IN) != 0 {
+        let mut byte = [0u8; 1];
+        let n = (sys.channel_read)(s.in_chan, byte.as_mut_ptr(), 1);
+        if n == 1 {
+            s.total_bytes_seen = s.total_bytes_seen.saturating_add(1);
+            let pressed = byte[0] != 0;
+
+            // Direct mode: immediate on/off
+            if s.mode == 1 {
+                if pressed {
+                    emit_mapped(sys, s.out_chan, MSG_ON);
+                } else {
+                    emit_mapped(sys, s.out_chan, MSG_OFF);
+                }
+                return StepReturn::Continue;
+            }
+
+            // Gesture mode: track transitions
+            if pressed {
+                s.press_time = now;
+                s.long_press_emitted = 0;
+                if s.detect == DetectState::Idle || s.detect == DetectState::WaitingForClick {
+                    s.detect = DetectState::Pressed;
+                }
+            } else if s.detect == DetectState::Pressed {
+                if s.long_press_emitted != 0 {
+                    // Long press already fired — suppress click
+                    s.detect = DetectState::Idle;
+                    s.click_count = 0;
+                } else {
+                    s.click_count = s.click_count.wrapping_add(1);
+                    s.release_time = now;
+                    s.detect = DetectState::WaitingForClick;
+                }
+            }
+        }
+    }
+
+    // Skip timing checks in direct mode
+    if s.mode == 1 {
+        return StepReturn::Continue;
+    }
+
+    // Long press detection while held
+    if s.detect == DetectState::Pressed && s.long_press_emitted == 0 {
+        let duration = now.wrapping_sub(s.press_time);
+        if duration >= s.long_press_ms as u32 {
+            emit_mapped(sys, s.out_chan, s.map_long_press);
+            s.long_press_emitted = 1;
+        }
+    }
+
+    // Multi-click timeout — emit mapped command
+    if s.detect == DetectState::WaitingForClick {
+        let elapsed = now.wrapping_sub(s.release_time);
+        if elapsed >= s.multi_click_ms as u32 {
+            let out_type = match s.click_count {
+                2 => s.map_double,
+                3 => s.map_triple,
+                _ => s.map_click,
+            };
+            emit_mapped(sys, s.out_chan, out_type);
+            s.total_emits = s.total_emits.saturating_add(1);
+            s.detect = DetectState::Idle;
+            s.click_count = 0;
+        }
+    }
+
+    StepReturn::Continue
 }
 
 // ============================================================================

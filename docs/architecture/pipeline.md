@@ -133,9 +133,9 @@ Further capabilities are manifest facts or optional entry points:
 
 | Value | Meaning |
 |-------|--------|
-| `0` | Continue — yield, more work possible later |
+| `0` | Continue — waiting; stepped again only on one of its wakes ([scheduler.md](scheduler.md#when-a-module-is-stepped)) |
 | `1` | Done — module reached terminal completion |
-| `2` | Burst — re-step immediately, more work this tick |
+| `2` | Burst — re-step immediately, more work this pass |
 | `3` | Ready — initialisation complete, downstream may run |
 | `<0` | Error (answer-style negative codes) |
 
@@ -144,7 +144,7 @@ scheduler re-steps a bursting module under a burst deadline: either the
 module's manifest-declared burst deadline, or the per-step deadline
 multiplied by a fixed burst multiplier. Between burst iterations the
 scheduler also checks the domain budget, so a single bursting module
-cannot consume the whole tick. `MAX_BURST_STEPS` (16384) in
+cannot consume the whole budget window. `MAX_BURST_STEPS` (16384) in
 `src/kernel/exec/scheduler/pass.rs` bounds the iteration count as a
 final safety valve.
 
@@ -192,23 +192,22 @@ Source: `src/kernel/exec/scheduler/pass.rs`, `src/platform/rp.rs`,
 Every target's loop drives the one pass engine; [scheduler.md](scheduler.md#passes)
 describes the passes and [events.md](events.md#scheduler-wake-integration)
 the loop around them. A loop over every domain of its core (RP core 0,
-the process host, wasm) runs a tick pass over each, then a wake pass for what the tick
-latched, then
-sleeps until the pass's deadline or a wake, then runs a wake pass again; a
-domain loop on its own core (bcm2712, uefi) does the same for its one
+the process host, wasm) runs a pass over each, stepping the modules that
+are due, then sleeps until the soonest deadline or a wake; a domain loop
+on its own core (bcm2712, uefi, RP2350 core 1) does the same for its one
 domain.
 
-The sleep differs by target:
-
-| Target | Sleep mechanism |
-|--------|----------------|
-| RP2040, RP2350 | Deadline alarm against the scheduler wake (WFE, woken by SEV) via `wait_for_wake` |
-| BCM2712, UEFI | Each domain loop arms its core's timer at the pass's deadline and waits in WFI for it or another interrupt |
+Every loop sleeps the same way: the kernel states the core's quiet
+statement (the deadline window, the wakes it needs, the latency it can
+afford) and selects a state from the target's power ladder; the platform
+enters that state and returns the reason it woke
+([power.md](power.md#5-the-quiet-statement)). The states themselves are the
+target file's `[power]` data, not kernel code.
 
 In every case an event signal from an ISR or another module wakes the
-loop early: the sleep is bounded above by the deadline the tick pass
-returned (the graphs' pacers, bounded by the domain's armed timers) but
-returns at once when there is work to do.
+loop early: the sleep is bounded above by the deadline the pass returned
+(the busy graphs' pacers, the domain's windows and armed timers; none when
+nothing is due) but returns at once when there is work to do.
 
 ## Channel-Based IPC
 
@@ -679,7 +678,7 @@ workloads:
 
 These rules apply to kernel HAL code and to PIC modules alike, whatever
 the underlying wait mechanism. They are the contract that makes the
-single-tick execution model work.
+cooperative execution model work.
 
 ## Loader
 
@@ -704,7 +703,7 @@ loader fast.
 - [module_architecture.md](module_architecture.md) — module step contract, principles, ABI
 - [abi_layers.md](abi_layers.md) — ABI layers, contract inventory, provider dispatch
 - [hal_architecture.md](hal_architecture.md) — bus primitives, syscall table, per-silicon HAL
-- [events.md](events.md) — event signals, IRQ binding, intra-tick wake
+- [events.md](events.md) — event signals, IRQ binding, wakes
 - [heap.md](heap.md) — per-module heap allocation
 - [reconfigure.md](reconfigure.md) — live graph reconfigure phases and drain protocol
 - [timing.md](timing.md) — stream clock vs wall clock, StreamTime, producer scheduling

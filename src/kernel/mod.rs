@@ -8,6 +8,7 @@ pub mod exec; // scheduler run loop, interrupt modes, step guard
 pub mod ipc; // channels, ring buffers, buffer pool, events, handle
 pub mod mem; // heap, arenas
 pub mod module; // loader, provider, syscalls, el0 gateway
+pub mod power; // quiet statements, sleep states, wake reasons
 pub mod security; // crypto + key vault
 pub mod sys; // HAL seam, guard, answer, log ring
 pub mod workload; // owners, plans, metal 0x1A backend, bitmask, ext bridge

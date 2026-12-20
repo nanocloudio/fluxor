@@ -357,6 +357,9 @@ pub unsafe extern "C" fn module_provider_dispatch(
             s.selected = idx as u8;
             s.pending_len = 0;
             s.pending_pos = 0;
+            // The provider's next pass opens it.
+            // SAFETY: `module_new` stored the kernel's syscall table.
+            unsafe { dev_wake_self(s.sys()) };
             0
         }
         _ => answer::INVALID,

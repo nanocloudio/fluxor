@@ -40,6 +40,8 @@ use abi::contracts::storage::object::{write_answer, WriteAnswer};
 /// The contract's one key bound: a key this seeds is one every store holds.
 const MAX_KEY: usize = abi::contracts::storage::handle::STORAGE_KEY_MAX;
 const MAX_VALUE: usize = 1024;
+/// Milliseconds between heartbeats.
+const BEAT_MS: u32 = 1000;
 /// A `PUT` of a key of `MAX_KEY` bytes and nothing else: the record and the
 /// fence trailer.
 const PUT_ARG_MAX: usize = abi::contracts::storage::object::put::arg_len(MAX_KEY, 0, 0, 0);
@@ -58,7 +60,9 @@ struct State {
     /// come (the next chunk), or `NO_NIBBLE`.
     hex_pending: u8,
     written: u32,
-    ticks: u32,
+    /// Heartbeats said, and the clock in ms at the last one.
+    beats: u32,
+    beat_ms: u32,
     /// Write no earlier than this, in ms since boot (`after_ms`).
     after_ms: u32,
     rc: i32,
@@ -170,7 +174,8 @@ pub unsafe extern "C" fn module_new(
         s.hex_pending = NO_NIBBLE;
         s.too_long = 0;
         s.written = 0;
-        s.ticks = 0;
+        s.beats = 0;
+        s.beat_ms = 0;
         s.after_ms = 0;
         s.rc = 0;
         params_def::set_defaults(s);
@@ -188,120 +193,132 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::Continue;
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut State);
         if s.syscalls.is_null() {
-            return StepReturn::Continue;
+            return StepReturn::error(abi::answer::FAILED);
         }
+        let sys = &*s.syscalls;
+        let now = dev_millis(sys);
         // Unconditional heartbeat, ahead of every other check: "did this module
         // step at all" and "did it do its work" are different questions, and
         // answering only the second leaves silence meaning both.
-        s.ticks = s.ticks.wrapping_add(1);
-        if s.ticks % 1000 == 1 {
+        let beat = s.beats == 0 || (now as u32).wrapping_sub(s.beat_ms) >= BEAT_MS;
+        if beat {
+            s.beats = s.beats.wrapping_add(1);
+            s.beat_ms = now as u32;
             let m = b"[seed] alive";
-            dev_log(&*s.syscalls, 3, m.as_ptr(), m.len());
+            dev_log(sys, 3, m.as_ptr(), m.len());
         }
-        if s.written != 0 {
-            return StepReturn::Continue;
+        let mut wait_ms = BEAT_MS - (now as u32).wrapping_sub(s.beat_ms).min(BEAT_MS);
+        if s.written == 0 && s.after_ms != 0 && now < u64::from(s.after_ms) {
+            wait_ms = wait_ms.min((u64::from(s.after_ms) - now) as u32);
+        } else if s.written == 0 {
+            seed(s, beat);
         }
-        if s.after_ms != 0 && dev_millis(&*s.syscalls) < u64::from(s.after_ms) {
-            return StepReturn::Continue;
-        }
-        if s.too_long != 0 {
-            s.written = 1;
-            let m = b"[seed] PARAM TOO LONG - key or value refused, nothing written";
-            dev_log(&*s.syscalls, 3, m.as_ptr(), m.len());
-            return StepReturn::Continue;
-        }
-        // An EMPTY key is reported, not skipped. Returning quietly here is how
-        // a params mistake becomes a graph that boots, looks healthy and seeds
-        // nothing — the failure mode is indistinguishable from a store that
-        // dropped the write, and it costs a rig cycle to tell them apart.
-        if s.key_len == 0 {
-            s.written = 1;
-            // Level 3, like the success line: a diagnostic that only appears
-            // at a level the transport filters is a diagnostic that does not
-            // exist. This one exists precisely for the case where something
-            // upstream went wrong, so it must not be the quiet one.
-            let m = b"[seed] NO KEY - params did not reach the module";
-            dev_log(&*s.syscalls, 3, m.as_ptr(), m.len());
-            return StepReturn::Continue;
-        }
-        let sys = &*s.syscalls;
-        let key = &s.key[..s.key_len as usize];
-        let val = &s.value[..s.value_len as usize];
-
-        // The record names the key alone (no content type, precondition ANY,
-        // nothing kept); the body travels in `data`.
-        let mut arg = [0u8; PUT_ARG_MAX];
-        let req = abi::contracts::storage::object::put::Request {
-            key,
-            content_type: &[],
-            precondition: abi::contracts::storage::object::precondition::ANY,
-            etag: &[],
-            kept: abi::contracts::storage::object::Kept::none(),
-        };
-        let Some(p) = abi::contracts::storage::object::put::encode(&mut arg, &req) else {
-            s.written = 1;
-            return StepReturn::Continue;
-        };
-        s.rc = match write_answer((sys.provider_call)(
-            -1,
-            OBJ_PUT,
-            arg.as_mut_ptr(),
-            p,
-            val.as_ptr() as *mut u8,
-            val.len(),
-        )) {
-            // Not decided yet: asked again next step, with the same request.
-            WriteAnswer::Pending => return StepReturn::Continue,
-            // Not ready yet (a disk-backed store mounting its volume): ask
-            // again, saying so on the heartbeat's cadence.
-            WriteAnswer::Decided(rc) if rc == abi::kernel_abi::answer::RETRY => {
-                if s.ticks % 1000 == 1 {
-                    let m = b"[seed] store not ready (RETRY), retrying";
-                    dev_log(sys, 3, m.as_ptr(), m.len());
-                }
-                return StepReturn::Continue;
-            }
-            WriteAnswer::Decided(rc) => rc,
-        };
-        s.written = 1;
-
-        let mut buf = [0u8; 96];
-        let pb = buf.as_mut_ptr();
-        let pre = b"[seed] rc=";
-        core::ptr::copy_nonoverlapping(pre.as_ptr(), pb, pre.len());
-        let mut pos = pre.len();
-        if s.rc < 0 {
-            *pb.add(pos) = b'-';
-            pos += 1;
-        }
-        let v = s.rc.unsigned_abs();
-        let mut tmp = [0u8; 10];
-        let mut n = 0usize;
-        let mut x = v;
-        if x == 0 {
-            tmp[0] = b'0';
-            n = 1;
-        }
-        while x > 0 {
-            tmp[n] = b'0' + (x % 10) as u8;
-            x /= 10;
-            n += 1;
-        }
-        for i in 0..n {
-            *pb.add(pos + i) = tmp[n - 1 - i];
-        }
-        pos += n;
-        let k = b" key=";
-        core::ptr::copy_nonoverlapping(k.as_ptr(), pb.add(pos), k.len());
-        pos += k.len();
-        let kn = key.len().min(48);
-        core::ptr::copy_nonoverlapping(key.as_ptr(), pb.add(pos), kn);
-        pos += kn;
-        dev_log(sys, 3, pb, pos);
+        // A write the store has not decided wakes it when it has; the window
+        // is the heartbeat, or the hold before the write.
+        dev_wake_in(sys, wait_ms.max(1) * 1000);
         StepReturn::Continue
     }
+}
+
+/// Write the object once: a decided answer is final, logged with its key.
+unsafe fn seed(s: &mut State, beat: bool) {
+    if s.too_long != 0 {
+        s.written = 1;
+        let m = b"[seed] PARAM TOO LONG - key or value refused, nothing written";
+        dev_log(&*s.syscalls, 3, m.as_ptr(), m.len());
+        return;
+    }
+    // An EMPTY key is reported, not skipped. Returning quietly here is how
+    // a params mistake becomes a graph that boots, looks healthy and seeds
+    // nothing — the failure mode is indistinguishable from a store that
+    // dropped the write, and it costs a rig cycle to tell them apart.
+    if s.key_len == 0 {
+        s.written = 1;
+        // Level 3, like the success line: a diagnostic that only appears
+        // at a level the transport filters is a diagnostic that does not
+        // exist. This one exists precisely for the case where something
+        // upstream went wrong, so it must not be the quiet one.
+        let m = b"[seed] NO KEY - params did not reach the module";
+        dev_log(&*s.syscalls, 3, m.as_ptr(), m.len());
+        return;
+    }
+    let sys = &*s.syscalls;
+    let key = &s.key[..s.key_len as usize];
+    let val = &s.value[..s.value_len as usize];
+
+    // The record names the key alone (no content type, precondition ANY,
+    // nothing kept); the body travels in `data`.
+    let mut arg = [0u8; PUT_ARG_MAX];
+    let req = abi::contracts::storage::object::put::Request {
+        key,
+        content_type: &[],
+        precondition: abi::contracts::storage::object::precondition::ANY,
+        etag: &[],
+        kept: abi::contracts::storage::object::Kept::none(),
+    };
+    let Some(p) = abi::contracts::storage::object::put::encode(&mut arg, &req) else {
+        s.written = 1;
+        return;
+    };
+    s.rc = match write_answer((sys.provider_call)(
+        -1,
+        OBJ_PUT,
+        arg.as_mut_ptr(),
+        p,
+        val.as_ptr() as *mut u8,
+        val.len(),
+    )) {
+        // Not decided yet: asked again next step, with the same request.
+        WriteAnswer::Pending => return,
+        // Not ready yet (a disk-backed store mounting its volume): ask
+        // again, saying so on the heartbeat's cadence; the store wakes it
+        // when it is ready.
+        WriteAnswer::Decided(rc) if rc == abi::kernel_abi::answer::RETRY => {
+            if beat {
+                let m = b"[seed] store not ready (RETRY), retrying";
+                dev_log(sys, 3, m.as_ptr(), m.len());
+            }
+            return;
+        }
+        WriteAnswer::Decided(rc) => rc,
+    };
+    s.written = 1;
+
+    let mut buf = [0u8; 96];
+    let pb = buf.as_mut_ptr();
+    let pre = b"[seed] rc=";
+    core::ptr::copy_nonoverlapping(pre.as_ptr(), pb, pre.len());
+    let mut pos = pre.len();
+    if s.rc < 0 {
+        *pb.add(pos) = b'-';
+        pos += 1;
+    }
+    let v = s.rc.unsigned_abs();
+    let mut tmp = [0u8; 10];
+    let mut n = 0usize;
+    let mut x = v;
+    if x == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    }
+    while x > 0 {
+        tmp[n] = b'0' + (x % 10) as u8;
+        x /= 10;
+        n += 1;
+    }
+    for i in 0..n {
+        *pb.add(pos + i) = tmp[n - 1 - i];
+    }
+    pos += n;
+    let k = b" key=";
+    core::ptr::copy_nonoverlapping(k.as_ptr(), pb.add(pos), k.len());
+    pos += k.len();
+    let kn = key.len().min(48);
+    core::ptr::copy_nonoverlapping(key.as_ptr(), pb.add(pos), kn);
+    pos += kn;
+    dev_log(sys, 3, pb, pos);
 }

@@ -36,7 +36,7 @@
 //! reader that is not there. With no consumer active, [`WhenIdle`] decides
 //! whether the record still enters the ring's history.
 
-use crate::arch::atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// What a push does when no consumer is active.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,7 +111,7 @@ impl Drop for Guard<'_> {
     fn drop(&mut self) {
         self.lock.store(false, Ordering::Release);
         if let Some(state) = self.masked {
-            crate::arch::atomic::compiler_fence(Ordering::SeqCst);
+            crate::atomic::compiler_fence(Ordering::SeqCst);
             crate::kernel::sys::hal::restore_interrupts(state);
         }
     }
@@ -148,7 +148,7 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
     pub fn lock(&self) -> Guard<'_> {
         let masked = if crate::kernel::sys::hal::is_initialised() {
             let state = crate::kernel::sys::hal::disable_interrupts();
-            crate::arch::atomic::compiler_fence(Ordering::SeqCst);
+            crate::atomic::compiler_fence(Ordering::SeqCst);
             Some(state)
         } else {
             None

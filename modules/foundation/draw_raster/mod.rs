@@ -954,6 +954,8 @@ unsafe fn load(s: &mut State) -> Result<bool, i32> {
             continue;
         }
         if budget == 0 {
+            // This step's slice is read: the next follows next pass.
+            dev_wake_self(sys);
             return Ok(false);
         }
         let room = (s.pack_bytes - s.pack_used) as usize;

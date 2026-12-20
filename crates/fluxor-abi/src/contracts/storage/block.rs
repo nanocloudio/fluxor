@@ -49,6 +49,17 @@
 // A source that cannot queue reports no [`describe::F_ASYNC`] and answers
 // `SUBMIT` with `UNKNOWN_OP`.
 //
+// ## Waiting on completions
+//
+// `REAP` answering `RETRY` makes the caller a waiter on the source, and the
+// source wakes its waiters (`NOTIFY_WAITERS`) when a completion becomes
+// reapable. An accepted `SUBMIT` (0) records no waiter, so a consumer that
+// submitted ends its step with one more `REAP`: answered `RETRY`, it is
+// stepped when a completion lands; answered 1, it has a completion to take
+// and work for its next step; answered 0, it has nothing to wait for. A
+// `SUBMIT` refused `RETRY` (queue full) clears as the consumer reaps, so
+// the same last `REAP` covers it.
+//
 // `tag` is the consumer's request identity. The source echoes it in the
 // completion and never interprets it. Tags need only be unique among a
 // consumer's requests in flight.
@@ -125,7 +136,8 @@
 //   when the queue is full, or a negative answer when the request is refused
 //   before it is queued.
 // - `REAP`: `arg` out one [`cpl`] record. Returns 1 when a completion was
-//   written and 0 when none is ready.
+//   written, `RETRY` while requests are in flight and none has finished,
+//   and 0 when nothing is in flight.
 // - `EXEC`: `arg` inout one [`req`] record followed by one [`cpl`] record,
 //   which the source writes ([`exec`]); `data` the buffer. Returns the
 //   completion's status.

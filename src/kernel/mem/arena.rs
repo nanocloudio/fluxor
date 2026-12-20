@@ -36,7 +36,7 @@
 //!
 //! **Zeroing.** The state arena hands out zeroed memory, and how it knows
 //! memory is zero is the platform's: on a process host a freed region is
-//! returned to zero when it is freed (`platform::process::release_to_zero`,
+//! returned to zero when it is freed (`hal::release_to_zero`,
 //! which hands its whole pages back to the host) and so is everything below
 //! the clean mark at a reset; on aarch64 the DRAM is dirty, so the arena keeps a **zeroed
 //! frontier** ahead of the memory it has handed out, advanced in the
@@ -47,7 +47,7 @@
 //! bytes to the caller, which writes all of them.
 
 use crate::abi::contracts::resource as res;
-use crate::arch::atomic::{AtomicBool, AtomicUsize, Ordering};
+use crate::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::kernel::exec::scheduler::ModuleId;
 use crate::kernel::mem::extents::{Extent, FreeExtents};
 use crate::kernel::mem::table::Table;
@@ -217,9 +217,9 @@ struct Inner<const F: usize, const G: usize> {
     free: FreeExtents<Table<Extent, F>>,
     /// aarch64: freed regions waiting to be returned to zero, on neither
     /// list until a domain with slack has zeroed them.
-    #[cfg(feature = "aarch64-metal")]
+    #[cfg(feature = "boot-zone")]
     zeroing: Table<Extent, F>,
-    #[cfg(feature = "aarch64-metal")]
+    #[cfg(feature = "boot-zone")]
     zeroing_len: usize,
     grants: Table<Grant, G>,
     grant_len: usize,
@@ -237,11 +237,11 @@ pub struct Arena<const F: usize, const G: usize> {
     high: AtomicUsize,
     lock: SpinLock,
     /// aarch64, the state arena: `[mark, frontier)` is zero.
-    #[cfg(feature = "aarch64-metal")]
+    #[cfg(feature = "boot-zone")]
     frontier: AtomicUsize,
     /// aarch64, the state arena: the one zeroing claim in flight.
-    #[cfg(feature = "aarch64-metal")]
-    claim: crate::arch::atomic::AtomicU8,
+    #[cfg(feature = "boot-zone")]
+    claim: crate::atomic::AtomicU8,
     inner: core::cell::UnsafeCell<Inner<F, G>>,
 }
 
@@ -249,11 +249,11 @@ pub struct Arena<const F: usize, const G: usize> {
 unsafe impl<const F: usize, const G: usize> Sync for Arena<F, G> {}
 
 /// No claim, a frontier claim, an in-zeroing claim.
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 const CLAIM_NONE: u8 = 0;
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 const CLAIM_FRONTIER: u8 = 1;
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 const CLAIM_ZEROING: u8 = 2;
 
 /// Whether any arena of this kernel keeps grant rows: elastic grants, a code
@@ -267,7 +267,7 @@ const GRANTS: bool = crate::kernel::config::ELASTIC_REGION_SIZE != 0
 /// A freed region is returned to zero before it is reused (when it is freed
 /// on a process host, in a domain's slack on aarch64), so nothing on the free list is
 /// dirty and no allocation from it zeroes.
-const ZERO_ON_FREE: bool = cfg!(any(fluxor_process, feature = "aarch64-metal"));
+const ZERO_ON_FREE: bool = cfg!(any(feature = "process-host", feature = "boot-zone"));
 
 /// `bytes` rounded up to `align` (a power of two); `None` when that wraps.
 pub const fn footprint(bytes: usize, align: usize) -> Option<usize> {
@@ -286,18 +286,18 @@ impl<const F: usize, const G: usize> Arena<F, G> {
             cap: AtomicUsize::new(0),
             high: AtomicUsize::new(0),
             lock: SpinLock::new(),
-            #[cfg(feature = "aarch64-metal")]
+            #[cfg(feature = "boot-zone")]
             frontier: AtomicUsize::new(0),
-            #[cfg(feature = "aarch64-metal")]
-            claim: crate::arch::atomic::AtomicU8::new(CLAIM_NONE),
+            #[cfg(feature = "boot-zone")]
+            claim: crate::atomic::AtomicU8::new(CLAIM_NONE),
             inner: core::cell::UnsafeCell::new(Inner {
                 mark: 0,
                 clean: 0,
                 live: 0,
                 free: FreeExtents::over(free),
-                #[cfg(feature = "aarch64-metal")]
+                #[cfg(feature = "boot-zone")]
                 zeroing: Table::new(|_| Extent::EMPTY),
-                #[cfg(feature = "aarch64-metal")]
+                #[cfg(feature = "boot-zone")]
                 zeroing_len: 0,
                 grants,
                 grant_len: 0,
@@ -379,7 +379,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
             let table = inner.free.slots();
             table.reserve(free)?;
             table.grow(free)?;
-            #[cfg(feature = "aarch64-metal")]
+            #[cfg(feature = "boot-zone")]
             {
                 inner.zeroing.reserve(free)?;
                 inner.zeroing.grow(free)?;
@@ -401,7 +401,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
         inner.live = 0;
         inner.free.clear();
         inner.grant_len = 0;
-        #[cfg(feature = "aarch64-metal")]
+        #[cfg(feature = "boot-zone")]
         {
             inner.zeroing_len = 0;
             self.frontier.store(0, Ordering::SeqCst);
@@ -453,13 +453,13 @@ impl<const F: usize, const G: usize> Arena<F, G> {
     /// unless a frontier claim, which holds memory past it, is in flight.
     /// Under the lock.
     fn settle_high(&self, inner: &Inner<F, G>) {
-        #[cfg(feature = "aarch64-metal")]
+        #[cfg(feature = "boot-zone")]
         let held = if self.claim.load(Ordering::Acquire) == CLAIM_FRONTIER {
             return;
         } else {
             inner.mark.max(self.frontier.load(Ordering::Acquire))
         };
-        #[cfg(not(feature = "aarch64-metal"))]
+        #[cfg(not(feature = "boot-zone"))]
         let held = inner.mark;
         self.high.store(held, Ordering::SeqCst);
     }
@@ -507,7 +507,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
                 // for this caller alone.
                 unsafe { core::ptr::write_bytes(ptr.add(start), 0, len) };
                 crate::kernel::mem::heap::note_zeroed(len);
-                #[cfg(feature = "aarch64-metal")]
+                #[cfg(feature = "boot-zone")]
                 SYNC_ZEROED.fetch_add(len as u64, Ordering::Relaxed);
             }
         }
@@ -564,7 +564,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
                     note(pool, Note::Carved, need, inner.mark, cap);
                     return None;
                 }
-                #[cfg(feature = "aarch64-metal")]
+                #[cfg(feature = "boot-zone")]
                 if self.spec.zero == Zero::State && next > self.frontier.load(Ordering::Acquire) {
                     self.wait_frontier_claim();
                 }
@@ -572,9 +572,9 @@ impl<const F: usize, const G: usize> Arena<F, G> {
                 let mark = inner.mark;
                 inner.mark = next;
                 // `[mark, frontier)` is zero; what lies above it is not.
-                #[cfg(feature = "aarch64-metal")]
+                #[cfg(feature = "boot-zone")]
                 let f = self.frontier.load(Ordering::Acquire);
-                #[cfg(feature = "aarch64-metal")]
+                #[cfg(feature = "boot-zone")]
                 let dirty = {
                     if next > f {
                         self.frontier.store(next, Ordering::Release);
@@ -582,7 +582,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
                     let clean = f.saturating_sub(start).min(need);
                     (clean, need - clean)
                 };
-                #[cfg(not(feature = "aarch64-metal"))]
+                #[cfg(not(feature = "boot-zone"))]
                 let dirty = if ZERO_ON_FREE {
                     (0, 0)
                 } else {
@@ -594,14 +594,14 @@ impl<const F: usize, const G: usize> Arena<F, G> {
                     // it waits on the in-zeroing list like a freed region;
                     // one the full list cannot take stays out of reach until
                     // the arena is reset.
-                    #[cfg(feature = "aarch64-metal")]
+                    #[cfg(feature = "boot-zone")]
                     let clean_pad = self.spec.zero != Zero::State || f >= start;
-                    #[cfg(not(feature = "aarch64-metal"))]
+                    #[cfg(not(feature = "boot-zone"))]
                     let clean_pad = true;
                     if clean_pad {
                         self.give_back(inner, base + mark, pad);
                     } else {
-                        #[cfg(feature = "aarch64-metal")]
+                        #[cfg(feature = "boot-zone")]
                         let _ = self.queue_zeroing(inner, base + mark, pad);
                     }
                 }
@@ -709,19 +709,19 @@ impl<const F: usize, const G: usize> Arena<F, G> {
             // aarch64: the region waits on the in-zeroing list for a domain
             // with slack to zero it. Only when that list is full is it zeroed
             // here.
-            #[cfg(feature = "aarch64-metal")]
+            #[cfg(feature = "boot-zone")]
             if self.spec.zero == Zero::State && self.queue_zeroing(inner, at, need) {
                 return;
             }
         }
         if self.spec.zero == Zero::State {
-            #[cfg(fluxor_process)]
+            #[cfg(feature = "process-host")]
             // SAFETY: the caller's region of the zone, referenced by nothing
             // any more.
             unsafe {
-                crate::platform::process::release_to_zero(at as *mut u8, need)
+                crate::kernel::sys::hal::release_to_zero(at as *mut u8, need)
             };
-            #[cfg(feature = "aarch64-metal")]
+            #[cfg(feature = "boot-zone")]
             {
                 // SAFETY: as above.
                 unsafe { core::ptr::write_bytes(at as *mut u8, 0, need) };
@@ -847,7 +847,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
         // Everything below the clean mark is returned to zero at once
         // (a process host), so the next graph's allocations need none: outside the
         // lock, before the bookkeeping lets any of it go.
-        #[cfg(fluxor_process)]
+        #[cfg(feature = "process-host")]
         if self.spec.zero == Zero::State {
             let clean = {
                 let mut g = self.lock.lock();
@@ -858,12 +858,12 @@ impl<const F: usize, const G: usize> Arena<F, G> {
                 // SAFETY: the arena's own memory; at a rebuild nothing
                 // references any of it, and it stays allocated until the
                 // reset below.
-                unsafe { crate::platform::process::release_to_zero(base as *mut u8, clean) };
+                unsafe { crate::kernel::sys::hal::release_to_zero(base as *mut u8, clean) };
             }
         }
-        #[cfg(feature = "aarch64-metal")]
+        #[cfg(feature = "boot-zone")]
         let mut g = self.lock_with_no_claim();
-        #[cfg(not(feature = "aarch64-metal"))]
+        #[cfg(not(feature = "boot-zone"))]
         let mut g = self.lock.lock();
         let inner = self.inner(&mut g);
         // Nothing is handed out, so a carve may take the arena's top again.
@@ -874,7 +874,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
         inner.grant_len = 0;
         // aarch64: everything the old graph held is dirty again; the frontier
         // restarts at the bottom and the in-zeroing list is moot.
-        #[cfg(feature = "aarch64-metal")]
+        #[cfg(feature = "boot-zone")]
         {
             self.frontier.store(0, Ordering::Release);
             inner.zeroing_len = 0;
@@ -899,7 +899,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
 
     /// Put `[at, at + bytes)` on the in-zeroing list, under the lock: `false`
     /// when the list is full.
-    #[cfg(feature = "aarch64-metal")]
+    #[cfg(feature = "boot-zone")]
     fn queue_zeroing(&self, inner: &mut Inner<F, G>, at: usize, bytes: usize) -> bool {
         if inner.zeroing_len >= inner.zeroing.len() {
             return false;
@@ -915,7 +915,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
 
     /// Wait for a frontier claim to complete. Its completion takes no lock,
     /// so this may be called with the lock held.
-    #[cfg(feature = "aarch64-metal")]
+    #[cfg(feature = "boot-zone")]
     fn wait_frontier_claim(&self) {
         while self.claim.load(Ordering::Acquire) == CLAIM_FRONTIER {
             core::hint::spin_loop();
@@ -925,7 +925,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
     /// Wait for any claim to complete, then take the lock with none in
     /// flight. An in-zeroing claim completes under the lock, so the wait is
     /// outside it.
-    #[cfg(feature = "aarch64-metal")]
+    #[cfg(feature = "boot-zone")]
     fn lock_with_no_claim(&self) -> SpinGuard<'_> {
         loop {
             while self.claim.load(Ordering::Acquire) != CLAIM_NONE {
@@ -943,7 +943,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
     /// `ZERO_AHEAD_BYTES` ahead of the mark. `None` when there is nothing to
     /// do, another domain holds the claim or the lock is busy — a domain
     /// never waits to donate its slack. Returns `(kind, address, len)`.
-    #[cfg(feature = "aarch64-metal")]
+    #[cfg(feature = "boot-zone")]
     fn claim_chunk(&self) -> Option<(u8, usize, usize)> {
         use Ordering::{AcqRel, Acquire, Release};
         let chunk = crate::kernel::config::ZERO_CHUNK_BYTES;
@@ -988,7 +988,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
     }
 
     /// Complete a claim [`Self::claim_chunk`] made, once its bytes are zero.
-    #[cfg(feature = "aarch64-metal")]
+    #[cfg(feature = "boot-zone")]
     fn complete_claim(&self, kind: u8, at: usize, len: usize) {
         if kind == CLAIM_FRONTIER {
             let off = at - self.base.load(Ordering::Acquire);
@@ -1204,18 +1204,18 @@ pub const fn dma_arena(grain: usize) -> Arena<0, 0> {
 // ── The state arena's slack zeroing (aarch64) ─────────────────────────────
 
 /// Bytes the domains' slack has zeroed, and slack passes run.
-#[cfg(feature = "aarch64-metal")]
-static SLACK_ZEROED: crate::arch::atomic::AtomicU64 = crate::arch::atomic::AtomicU64::new(0);
-#[cfg(feature = "aarch64-metal")]
-static SLACK_PASSES: crate::arch::atomic::AtomicU32 = crate::arch::atomic::AtomicU32::new(0);
+#[cfg(feature = "boot-zone")]
+static SLACK_ZEROED: crate::atomic::AtomicU64 = crate::atomic::AtomicU64::new(0);
+#[cfg(feature = "boot-zone")]
+static SLACK_PASSES: crate::atomic::AtomicU32 = crate::atomic::AtomicU32::new(0);
 /// Bytes zeroed synchronously because nothing zeroed fitted, anywhere (on a
 /// step or not): what slack did not keep up with.
-#[cfg(feature = "aarch64-metal")]
-static SYNC_ZEROED: crate::arch::atomic::AtomicU64 = crate::arch::atomic::AtomicU64::new(0);
+#[cfg(feature = "boot-zone")]
+static SYNC_ZEROED: crate::atomic::AtomicU64 = crate::atomic::AtomicU64::new(0);
 
 /// Smallest slack worth a pass: below it, checking the clock costs about
 /// what zeroing would save.
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 const MIN_SLACK_US: u64 = 20;
 
 /// Zero the state arena in this domain's slack: `slack_us` is what is left
@@ -1225,7 +1225,7 @@ const MIN_SLACK_US: u64 = 20;
 /// arenas start zeroed and are returned to zero on free.
 #[inline]
 pub fn zero_in_slack(slack_us: u64) {
-    #[cfg(feature = "aarch64-metal")]
+    #[cfg(feature = "boot-zone")]
     {
         if slack_us < MIN_SLACK_US || STATE.cap.load(Ordering::Acquire) == 0 {
             return;
@@ -1259,11 +1259,10 @@ pub fn zero_in_slack(slack_us: u64) {
             );
             // The memory map beside it, for an observer that attached after
             // boot.
-            #[cfg(feature = "chip-bcm2712")]
-            crate::platform::bcm2712::memmap::report();
+            crate::kernel::sys::hal::report_memory_map();
         }
     }
-    #[cfg(not(feature = "aarch64-metal"))]
+    #[cfg(not(feature = "boot-zone"))]
     let _ = slack_us;
 }
 
@@ -1274,7 +1273,7 @@ pub fn zero_in_slack(slack_us: u64) {
 /// plus what was freed — so the first heap growth finds zeroed memory before
 /// any domain has had slack. A no-op off aarch64.
 pub fn prime_frontier() {
-    #[cfg(feature = "aarch64-metal")]
+    #[cfg(feature = "boot-zone")]
     while let Some((kind, at, len)) = STATE.claim_chunk() {
         // SAFETY: as in `zero_in_slack`: the claim makes the range ours.
         unsafe { core::ptr::write_bytes(at as *mut u8, 0, len) };
@@ -1287,7 +1286,7 @@ pub fn prime_frontier() {
 pub fn zero_state() -> (usize, usize, usize) {
     let mut g = STATE.lock.lock();
     let inner = STATE.inner(&mut g);
-    #[cfg(feature = "aarch64-metal")]
+    #[cfg(feature = "boot-zone")]
     {
         (
             STATE.frontier.load(Ordering::Relaxed),
@@ -1295,7 +1294,7 @@ pub fn zero_state() -> (usize, usize, usize) {
             inner.zeroing_len,
         )
     }
-    #[cfg(not(feature = "aarch64-metal"))]
+    #[cfg(not(feature = "boot-zone"))]
     {
         (inner.mark, inner.mark, 0)
     }

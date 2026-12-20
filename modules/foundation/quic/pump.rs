@@ -6244,6 +6244,98 @@ pub(crate) unsafe fn quic_pto_check(s: &mut QuicState, idx: usize) {
         s.conns[idx].path_challenge_tx_pending = true;
     }
 }
+
+/// When a space's loss or probe timer next fires (`dev_millis`), `u64::MAX`
+/// when none is armed: the instants [`one_rtt_timeouts`] and
+/// [`hs_timeouts`] test against, one millisecond past each since both
+/// compare strictly. `quiet_since` is the client's unanswered Handshake
+/// send, timed with nothing in flight (0 when it does not apply).
+fn space_timer_due(space: &PnSpace, loss_after: u64, backoff: u64, quiet_since: u64) -> u64 {
+    let mut due = u64::MAX;
+    let mut newest_sent: u64 = 0;
+    let mut any = false;
+    let mut ix = 0;
+    while ix < SENT_PACKET_RING {
+        let p = space.sent_packets[ix];
+        ix += 1;
+        if !p.live {
+            continue;
+        }
+        any = true;
+        newest_sent = newest_sent.max(p.sent_ms);
+        if space.peer_acked_seen && p.pn < space.peer_acked_largest && loss_after > 0 {
+            due = due.min(p.sent_ms.saturating_add(loss_after + 1));
+        }
+    }
+    let since = if any { newest_sent } else { quiet_since };
+    if since != 0 {
+        due = due.min(since.saturating_add(backoff));
+    }
+    due
+}
+
+/// The earliest instant (`dev_millis`) one of a live connection's timers
+/// fires: loss and probe in every space, the path challenge's probe, the
+/// path validation's limit, the idle timeout, and a stalled sender's
+/// limit. `u64::MAX` when none is armed. Mirrors the conditions
+/// [`quic_pto_check`] and the step's idle sweep test.
+pub(crate) fn conn_timer_due(conn: &QuicConnection) -> u64 {
+    let pto_app = u64::from(conn.pto_app());
+    let pto_hs = u64::from(conn.rtt.pto(0));
+    let rtt_max = conn.rtt.smoothed_rtt.max(conn.rtt.latest_rtt) as u64;
+    let loss_after = rtt_max + (rtt_max >> 3);
+    let shift = conn.pto_count.min(PTO_BACKOFF_MAX);
+    let mut due = u64::MAX;
+    if conn.one_rtt.keys_set && !conn.cont_emission_held && conn.one_rtt.tracked != 0 {
+        due = due.min(space_timer_due(
+            &conn.one_rtt,
+            loss_after,
+            pto_app << shift,
+            0,
+        ));
+    }
+    for level in [EncLevel::Initial, EncLevel::Handshake] {
+        if !conn.space_usable(level) {
+            continue;
+        }
+        let space = match level {
+            EncLevel::Initial => &conn.initial,
+            _ => &conn.handshake,
+        };
+        if space.tracked == 0 {
+            continue;
+        }
+        let unanswered_client = !conn.is_server
+            && !conn.handshake_confirmed
+            && !conn.handshake.peer_acked_seen
+            && (matches!(level, EncLevel::Handshake) || !conn.space_usable(EncLevel::Handshake));
+        let quiet = if unanswered_client {
+            space.last_emitted_ms
+        } else {
+            0
+        };
+        due = due.min(space_timer_due(space, loss_after, pto_hs << shift, quiet));
+    }
+    if conn.path_validating && conn.path_challenge_tx_ms > 0 && !conn.path_challenge_tx_pending {
+        due = due.min(conn.path_challenge_tx_ms.saturating_add(pto_app));
+    }
+    if (conn.path_validating || conn.old_path_validating) && conn.path_validate_ms > 0 {
+        due = due.min(
+            conn.path_validate_ms
+                .saturating_add(PATH_VALIDATE_TIMEOUT_MS + 1),
+        );
+    }
+    let limit = conn.idle_timeout_in_force();
+    if conn.idle_first_deadline_ms != 0 {
+        due = due.min(conn.idle_first_deadline_ms);
+    } else if conn.last_activity_ms > 0 && limit > 0 {
+        due = due.min(conn.last_activity_ms.saturating_add(limit + 1));
+    }
+    if conn.app_held && limit > 0 {
+        due = due.min(conn.app_held_since_ms.saturating_add(limit + 1));
+    }
+    due
+}
 #[inline(never)]
 unsafe fn pump_send_client_finished(s: &mut QuicState, idx: usize) -> bool {
     let driver = &mut s.conns[idx].driver;

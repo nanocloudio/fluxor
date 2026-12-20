@@ -394,12 +394,13 @@ pub use super::super::super::registry::host_process::PROC_READ;
 /// with every slot in use. The command is its spawner's owner's, and is
 /// killed when that owner is released.
 pub use super::super::super::registry::host_process::PROC_SPAWN;
-/// Whether the command has finished, through its handle: 1 while it runs
-/// or output is still to be read, 0 once it has exited and every byte was
-/// read. On 0, `arg` out `[code:i32]` ([`PROC_STATUS_ARG_LEN`]) receives its
-/// exit code (i32 LE): `128 + signal` when a signal ended it, -1 when it
-/// could not be read. A command past the configured timeout is killed and
-/// reported so.
+/// Whether the command has finished, through its handle: `IN_PROGRESS`
+/// while it runs or output is still to be read (the caller is woken at the
+/// command's next output, its output's end or its exit), 0 once it has
+/// exited and every byte was read. On 0, `arg` out `[code:i32]`
+/// ([`PROC_STATUS_ARG_LEN`]) receives its exit code (i32 LE): `128 +
+/// signal` when a signal ended it, -1 when it could not be read. A command
+/// past the configured timeout is killed and reported so.
 pub use super::super::super::registry::host_process::PROC_STATUS;
 
 /// Most bytes one [`PROC_READ`] answers (its `arg` bound).

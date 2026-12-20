@@ -60,6 +60,7 @@ pub fn configure(machine: &acpi::Machine) {
 /// PCI I/O coherent with the caches), and no scan-before-bind PCI table.
 pub static METAL_DEVICE: crate::kernel::module::metal_device::MetalDeviceOps =
     crate::kernel::module::metal_device::MetalDeviceOps {
+        maintain: crate::arch::aarch64::cache::maintain,
         aperture: pci::aperture,
         dma_alloc,
         pci: None,

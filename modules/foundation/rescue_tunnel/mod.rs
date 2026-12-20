@@ -81,9 +81,10 @@ const HDR: usize = 3;
 pub const FRAME_MAX: usize = 1600;
 const ANCHORS: usize = 16;
 const PER_STEP: usize = 32;
-/// Steps after an unanswered bind before it is sent again.
-const BIND_RETRY_STEPS: u32 = 256;
-const LOG_PERIOD: u32 = 4096;
+/// Milliseconds after an unanswered bind before it is sent again.
+const BIND_RETRY_MS: u32 = 250;
+/// Milliseconds between heartbeat lines, at least.
+const LOG_PERIOD_MS: u32 = 4_000;
 
 const MSG_PKT_FORWARD: u8 = 0x65;
 const DISP_TUNNEL: u8 = 3;
@@ -155,11 +156,12 @@ pub struct RtState {
     ep_id: u8,
     bound: bool,
     bind_sent: bool,
-    /// The step the bind went out on.
-    bind_step: u32,
+    /// When the bind went out (`dev_millis`).
+    bind_ms: u32,
     seq: u64,
     windows: RtWindows,
-    step_count: u32,
+    /// When the last heartbeat line went out (`dev_millis`).
+    beat_ms: u32,
     logged: [u32; 6],
     pub stats: RtStats,
     rx: [u8; DG_RECORD],
@@ -617,7 +619,8 @@ unsafe fn write_frame(
 
 /// Bind the tunnel's port on `ip`'s datagram surface, once.
 unsafe fn bind(s: &mut RtState) {
-    if s.bind_sent && !s.bound && s.step_count.wrapping_sub(s.bind_step) >= BIND_RETRY_STEPS {
+    let now = dev_millis(&*s.syscalls) as u32;
+    if s.bind_sent && !s.bound && now.wrapping_sub(s.bind_ms) >= BIND_RETRY_MS {
         // Unanswered: `ip` was not up to take it, or the answer was lost.
         s.bind_sent = false;
     }
@@ -635,7 +638,7 @@ unsafe fn bind(s: &mut RtState) {
         &mut f,
     ) {
         s.bind_sent = true;
-        s.bind_step = s.step_count;
+        s.bind_ms = now;
     }
 }
 
@@ -760,6 +763,8 @@ unsafe fn ingress(s: &mut RtState) {
         }
         (sys.channel_discard)(s.fwd_in, total);
     }
+    // The step's budget is spent with records possibly still queued.
+    dev_wake_self(sys);
 }
 
 /// Anchor: datagrams → opened → injected frames. Also takes the bind's
@@ -879,9 +884,13 @@ unsafe fn anchor(s: &mut RtState) {
         }
         (sys.channel_discard)(s.dg_in, total);
     }
+    // The step's budget is spent with datagrams possibly still queued.
+    dev_wake_self(sys);
 }
 
-unsafe fn heartbeat(s: &mut RtState) {
+/// A line when the counts moved, at most once per `LOG_PERIOD_MS`; the
+/// wait (µs) until one falls due, when the counts moved too soon.
+unsafe fn heartbeat(s: &mut RtState) -> Option<u32> {
     let st = s.stats;
     let now = [
         st.sent,
@@ -892,8 +901,14 @@ unsafe fn heartbeat(s: &mut RtState) {
         st.mss_clamped,
     ];
     if now == s.logged {
-        return;
+        return None;
     }
+    let clock = dev_millis(&*s.syscalls) as u32;
+    let since = clock.wrapping_sub(s.beat_ms);
+    if since < LOG_PERIOD_MS {
+        return Some((LOG_PERIOD_MS - since).saturating_mul(1000));
+    }
+    s.beat_ms = clock;
     s.logged = now;
     let mut line = [0u8; 192];
     let mut at = 0;
@@ -915,6 +930,7 @@ unsafe fn heartbeat(s: &mut RtState) {
         at += k;
     }
     dev_log(&*s.syscalls, 3, line.as_ptr(), at);
+    None
 }
 
 fluxor_rt::module_facts! {
@@ -1005,17 +1021,28 @@ pub unsafe extern "C" fn module_new(
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut RtState);
-    s.step_count = s.step_count.wrapping_add(1);
     match cell_key_step(s) {
         Ok(true) => {}
         Ok(false) => return StepReturn::Continue,
         Err(rc) => return StepReturn::error(rc),
     }
     bind(s);
+    let sent = s.bind_sent;
     anchor(s);
     ingress(s);
-    if s.step_count.is_multiple_of(LOG_PERIOD) {
-        heartbeat(s);
+    let sys = &*s.syscalls;
+    if sent && !s.bind_sent && !s.bound {
+        // Our bind was refused: it goes out again on the next step.
+        dev_wake_self(sys);
+    }
+    // The earliest of an unanswered bind's retry and a heartbeat due.
+    let mut wait = heartbeat(s).unwrap_or(u32::MAX);
+    if s.bind_sent && !s.bound {
+        let since = (dev_millis(sys) as u32).wrapping_sub(s.bind_ms);
+        wait = wait.min(BIND_RETRY_MS.saturating_sub(since).saturating_mul(1000));
+    }
+    if wait != u32::MAX {
+        dev_wake_in(sys, wait.max(1));
     }
     StepReturn::Continue
 }

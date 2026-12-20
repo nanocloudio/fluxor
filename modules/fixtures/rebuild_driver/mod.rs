@@ -1,8 +1,8 @@
 //! rebuild_driver — asks for a live rebuild after a number of its own steps.
 //!
-//! Each step counts one; at `after_ticks` it issues
-//! `reconfigure::TRIGGER_REBUILD` with an empty configuration (rebuild from
-//! the boot configuration) and logs the answer once. The kernel serves the
+//! It steps once a millisecond and each step counts one; at `after_ticks` it
+//! issues `reconfigure::TRIGGER_REBUILD` with an empty configuration (rebuild
+//! from the boot configuration) and logs the answer once. The kernel serves the
 //! request between passes and instantiates the graph again, this module
 //! with it, so the count starts over.
 
@@ -15,6 +15,11 @@ use abi::SyscallTable;
 use fluxor_abi as abi;
 
 use fluxor_rt::*;
+
+/// One counted step a millisecond.
+const TICK_US: u32 = 1000;
+/// The wait after the request, until the rebuild instantiates it afresh.
+const FIRED_WAIT_US: u32 = 1_000_000;
 
 #[repr(C)]
 pub struct State {
@@ -105,15 +110,19 @@ pub unsafe extern "C" fn module_new(
 #[cfg_attr(not(feature = "host-test"), link_section = ".text.module_step")]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut State);
+    let sys = &*s.syscalls;
     if s.fired != 0 {
+        // The rebuild is the kernel's to serve between passes; the window
+        // only keeps the module waiting until it does.
+        dev_wake_in(sys, FIRED_WAIT_US);
         return StepReturn::Continue;
     }
     s.ticks = s.ticks.saturating_add(1);
     if s.ticks < s.after_ticks {
+        dev_wake_in(sys, TICK_US);
         return StepReturn::Continue;
     }
     s.fired = 1;
-    let sys = &*s.syscalls;
     let rc = (sys.provider_call)(
         -1,
         TRIGGER_REBUILD,
@@ -129,6 +138,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     put(&mut line, &mut n, b" rc=");
     put_dec(&mut line, &mut n, i64::from(rc));
     dev_log(sys, 3, line.as_ptr(), n);
+    dev_wake_in(sys, FIRED_WAIT_US);
     StepReturn::Continue
 }
 

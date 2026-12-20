@@ -515,13 +515,15 @@ pub unsafe fn dev_mon_session_class(
 // moved AND it wasn't a back-pressure step. The two counters are
 // therefore mutually exclusive, so every step lands in exactly one of
 // {data-moved, idle, back-pressured} buckets and the three add up to
-// `dt`. Every `period_steps` ticks `dev_tlm_maybe_emit` formats a
-// single line and resets the deltas:
+// the steps taken. Once `period_ms` has passed on the clock since the last
+// line, `dev_tlm_maybe_emit` formats a single line and resets the deltas:
 //
-//     [<mod>] tlm dt=<step_delta> rx=<bytes> tx=<bytes> idle=<steps> bp=<steps>
+//     [<mod>] tlm dt=<ms> rx=<bytes> tx=<bytes> idle=<steps> bp=<steps>
 //
-// The host-side rig parser converts to bytes/sec by dividing by
-// `dt * tick_us / 1_000_000`. Deltas (not cumulative totals) avoid u32
+// A reader converts to bytes/sec by dividing by `dt / 1000`. The helper
+// reads the clock when it is called; a caller arms a wake for the time the
+// next line is due (`dev_wake_in`, or a cadence), since a module is not
+// stepped for the clock alone. Deltas (not cumulative totals) avoid u32
 // wraparound at sustained gigabit rates and make rate computation a single
 // subtraction-free divide.
 //
@@ -533,15 +535,15 @@ pub unsafe fn dev_mon_session_class(
 pub const TLM_LINE_BUF_SIZE: usize = 128;
 
 /// Per-module hot-path counters. Modules embed this in state and bump
-/// individual fields at data-flow points. `last_emit_step` tracks the
-/// step count at which the previous line was emitted so the helper can
-/// compute the delta. Initialise with `TlmCounters::new()`.
+/// individual fields at data-flow points. `last_emit_ms` is the clock
+/// reading (ms, wrapping) at which the previous line was emitted.
+/// Initialise with `TlmCounters::new()`.
 pub struct TlmCounters {
     pub bytes_in: u32,
     pub bytes_out: u32,
     pub idle_steps: u32,
     pub bp_steps: u32,
-    pub last_emit_step: u32,
+    pub last_emit_ms: u32,
 }
 
 impl TlmCounters {
@@ -551,7 +553,7 @@ impl TlmCounters {
             bytes_out: 0,
             idle_steps: 0,
             bp_steps: 0,
-            last_emit_step: 0,
+            last_emit_ms: 0,
         }
     }
 }
@@ -576,31 +578,29 @@ pub fn tlm_idle_if_unchanged(tlm: &mut TlmCounters, rx_pre: u32, tx_pre: u32, bp
     }
 }
 
-/// If at least `period_steps` ticks have elapsed since the last emit,
-/// format and emit a `[<prefix>] tlm dt=… rx=… tx=… idle=… bp=…` line
-/// and reset the deltas. Returns the number of bytes written, or 0 if
-/// nothing was emitted (cadence not yet reached) or the scratch buffer
-/// was too small.
+/// If at least `period_ms` milliseconds have passed on the clock since the
+/// last emit, format and emit a `[<prefix>] tlm dt=… rx=… tx=… idle=… bp=…`
+/// line and reset the deltas. Returns the number of bytes written, or 0 if
+/// nothing was emitted (not yet due) or the scratch buffer was too small.
 ///
 /// `prefix` is the bracketed module tag without trailing space, e.g.
-/// `b"[ip]"` or `b"[nvme]"`. `step_count` is the module's own per-step
-/// monotonic counter (any module that already increments one for
-/// existing periodic logs can reuse it). `scratch` must point to at
-/// least `TLM_LINE_BUF_SIZE` writable bytes.
+/// `b"[ip]"` or `b"[nvme]"`. `scratch` must point to at least
+/// `TLM_LINE_BUF_SIZE` writable bytes. The caller arms a wake for the next
+/// line ([`tlm_due_in_ms`] says when).
 pub unsafe fn dev_tlm_maybe_emit(
     sys: &SyscallTable,
     prefix: &[u8],
     tlm: &mut TlmCounters,
-    step_count: u32,
-    period_steps: u32,
+    period_ms: u32,
     scratch: *mut u8,
     scratch_max: usize,
 ) -> usize {
     if scratch_max < TLM_LINE_BUF_SIZE {
         return 0;
     }
-    let dt = step_count.wrapping_sub(tlm.last_emit_step);
-    if dt < period_steps {
+    let now_ms = dev_millis(sys) as u32;
+    let dt = now_ms.wrapping_sub(tlm.last_emit_ms);
+    if dt < period_ms {
         return 0;
     }
 
@@ -632,6 +632,14 @@ pub unsafe fn dev_tlm_maybe_emit(
     tlm.bytes_out = 0;
     tlm.idle_steps = 0;
     tlm.bp_steps = 0;
-    tlm.last_emit_step = step_count;
+    tlm.last_emit_ms = now_ms;
     pos
+}
+
+/// Milliseconds until [`dev_tlm_maybe_emit`] with `period_ms` is next due at
+/// clock reading `now_ms` (0 when it is due now): what a caller arms its
+/// wake with.
+#[inline(always)]
+pub fn tlm_due_in_ms(tlm: &TlmCounters, now_ms: u32, period_ms: u32) -> u32 {
+    period_ms.saturating_sub(now_ms.wrapping_sub(tlm.last_emit_ms))
 }

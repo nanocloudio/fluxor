@@ -2,6 +2,13 @@ version = "1.0.0"
 hardware_targets = ["rp2040", "rp2350"]
 deferred_ready = true
 
+# Stepped every pass: the CYW43439 says it has a frame or an event only in
+# its gSPI interrupt status, read over the bus. Its WL_HOST_WAKE line is the
+# shared gSPI data pin, which no GPIO watch can observe while the bus is in
+# use, so the chip is polled; bring-up's power-on and clock waits are
+# timed against the clock on the same passes.
+steps = "every_pass"
+
 [[ports]]
 name = "frames_tx"
 direction = "input"

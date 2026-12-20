@@ -161,8 +161,16 @@ pub struct State {
     anchor_count: u16,
     // ── The walks in flight ──
     n_jobs: u8,
+    /// A VERIFY was answered `RETRY` and is owed a notice
+    /// (`WAITERS_OWED`), due at the next step (`WAITERS_MOVED`).
+    waiters: u8,
     jobs: *mut Job,
 }
+
+/// `waiters`: a `RETRY` is owed a notice when what it waits on moves.
+const WAITERS_OWED: u8 = 1;
+/// `waiters`: the notice is due at the next step.
+const WAITERS_MOVED: u8 = 2;
 
 impl State {
     fn sys(&self) -> &SyscallTable {
@@ -378,7 +386,9 @@ fn give_up_on(s: &mut State, why: &[u8]) {
 }
 
 /// Spend this step's share of the bundle read.
-fn load_step(s: &mut State) {
+/// True when the slice was spent with the read still under way (the next
+/// step reads on); false when the read ended or waits on the `fs` provider.
+fn load_step(s: &mut State) -> bool {
     let mut pumps = 0;
     while s.phase == phase::LOADING && pumps < PUMPS_PER_STEP {
         pumps += 1;
@@ -386,7 +396,9 @@ fn load_step(s: &mut State) {
         // SAFETY: `store` holds `store_cap` heap bytes; the kernel's table.
         let rc = unsafe { s.file.pump(&*s.syscalls, s.store, s.store_cap, raw_max) };
         match rc {
-            CF_PENDING => {}
+            // The `fs` provider answered "not yet": it wakes this module.
+            CF_PENDING => return false,
+            CF_SLICE => {}
             CF_DONE => {
                 s.store_len = s.file.len;
                 if index(s) > 0 {
@@ -399,6 +411,7 @@ fn load_step(s: &mut State) {
             _ => give_up_on(s, b"unreadable"),
         }
     }
+    s.phase == phase::LOADING
 }
 
 // ── VERIFY ──────────────────────────────────────────────────────────────
@@ -500,9 +513,15 @@ fn dispatch(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], data: &[u8]
     };
     let walk = walk_for(store, anchors, &chain[..n], request.unix_seconds);
     let Some(verdict) = judge(&walk, job, expected) else {
+        // The walk advanced this call: its repeat advances it again.
+        s.waiters = WAITERS_MOVED;
         return RETRY;
     };
     job.live = 0;
+    // A request refused for want of a walk entry may now take this one.
+    if s.waiters != 0 {
+        s.waiters = WAITERS_MOVED;
+    }
     match verdict {
         Ok(()) => answer(
             out,
@@ -609,8 +628,28 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
     // SAFETY: the kernel passes the block `module_new` initialised.
     let s = unsafe { &mut *(state as *mut State) };
+    // SAFETY: set at construction to the kernel's table; not a borrow of `s`.
+    let sys: &SyscallTable = unsafe { &*s.syscalls };
     if s.phase == phase::LOADING {
-        load_step(s);
+        if load_step(s) {
+            // SAFETY: the kernel's table.
+            unsafe { dev_wake_self(sys) };
+        }
+        if s.phase != phase::LOADING && s.waiters != 0 {
+            // The bundle is settled: VERIFY answers now.
+            s.waiters = WAITERS_MOVED;
+        }
+    }
+    if s.waiters == WAITERS_MOVED {
+        s.waiters = 0;
+        // SAFETY: the kernel's table.
+        unsafe { dev_notify_waiters(sys) };
+    } else if s.waiters == WAITERS_OWED && s.phase != phase::LOADING {
+        // Every walk entry was busy: one left idle is free after
+        // `JOB_IDLE_MS`, when the request is told to ask again.
+        s.waiters = WAITERS_MOVED;
+        // SAFETY: the kernel's table.
+        unsafe { dev_wake_in(sys, (JOB_IDLE_MS as u32).saturating_mul(1000)) };
     }
     StepReturn::Continue
 }
@@ -652,5 +691,14 @@ pub unsafe extern "C" fn trust_store_dispatch(
         // from `arg`, for the call.
         unsafe { core::slice::from_raw_parts(data, data_len) }
     };
-    dispatch(s, handle, opcode, a, d)
+    let rc = dispatch(s, handle, opcode, a, d);
+    if rc == RETRY && s.waiters == 0 {
+        s.waiters = WAITERS_OWED;
+    }
+    if s.waiters == WAITERS_MOVED || (s.waiters == WAITERS_OWED && s.phase != phase::LOADING) {
+        // The notice (or the idle wait behind it) is this store's own step.
+        // SAFETY: the kernel's table.
+        unsafe { dev_wake_self(s.sys()) };
+    }
+    rc
 }

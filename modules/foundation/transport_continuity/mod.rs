@@ -107,7 +107,6 @@ struct State {
     anchor_id: [u8; 8],
     /// The `flows` param: the flow table's length.
     flows: u16,
-    step_count: u32,
     queue_full: u32,
     rx: [Rx; PORTS],
     q: [Q; PORTS],
@@ -193,11 +192,19 @@ unsafe fn flush(s: &mut State) {
     }
 }
 
-/// Read what input `k` has and hand each whole frame on.
-unsafe fn pump(s: &mut State, k: usize, now: u64) {
+/// [`pump`] read everything input `k` had.
+const PUMP_IDLE: u8 = 0;
+/// [`pump`] spent its budget with frames still to read.
+const PUMP_BUDGET: u8 = 1;
+/// [`pump`] left a whole frame waiting for room on the port it becomes.
+const PUMP_ROOM: u8 = 2;
+
+/// Read what input `k` has and hand each whole frame on, up to a step's
+/// budget: `PUMP_IDLE`, `PUMP_BUDGET` or `PUMP_ROOM`.
+unsafe fn pump(s: &mut State, k: usize, now: u64) -> u8 {
     let ch = s.ins[k];
     if ch < 0 {
-        return;
+        return PUMP_IDLE;
     }
     let sys = &*s.syscalls;
     let mut budget = 32;
@@ -207,7 +214,7 @@ unsafe fn pump(s: &mut State, k: usize, now: u64) {
         if rx.skip > 0 {
             let n = (sys.channel_read)(ch, rx.buf.as_mut_ptr(), rx.skip.min(RX_MAX));
             if n <= 0 {
-                return;
+                return PUMP_IDLE;
             }
             rx.skip -= n as usize;
             continue;
@@ -220,7 +227,7 @@ unsafe fn pump(s: &mut State, k: usize, now: u64) {
         }
         let rx = &s.rx[k];
         if rx.len < TCS_HDR {
-            return;
+            return PUMP_IDLE;
         }
         let total = TCS_HDR + usize::from(u16::from_le_bytes([rx.buf[1], rx.buf[2]]));
         if total > RX_MAX {
@@ -250,7 +257,7 @@ unsafe fn pump(s: &mut State, k: usize, now: u64) {
             continue;
         }
         if rx.len < total {
-            return;
+            return PUMP_IDLE;
         }
         if k == P_IP || k == P_TLS {
             // A crash-continuous half's frame waits on its port while what
@@ -271,7 +278,7 @@ unsafe fn pump(s: &mut State, k: usize, now: u64) {
                 full: queue_full,
             };
             if !core.layer_room(port, &rx[k].buf[..total], &out) {
-                return;
+                return PUMP_ROOM;
             }
         }
         let rx = &s.rx[k];
@@ -301,6 +308,7 @@ unsafe fn pump(s: &mut State, k: usize, now: u64) {
             _ => core.verdict_in(f, now, &mut out),
         }
     }
+    PUMP_BUDGET
 }
 
 mod params_def {
@@ -403,15 +411,15 @@ pub unsafe extern "C" fn module_new(
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut State);
-    s.step_count = s.step_count.wrapping_add(1);
-    let now = dev_millis(&*s.syscalls);
+    let sys = &*s.syscalls;
+    let now = dev_millis(sys);
+    let full_before = s.queue_full;
     // The modules' replies first, so an operation they finish this step
     // makes room for the anchor's next.
-    pump(s, P_IP, now);
-    pump(s, P_TLS, now);
-    pump(s, P_KEY, now);
-    pump(s, P_AUTH, now);
-    pump(s, P_CTL, now);
+    let mut left = 0u8;
+    for k in [P_IP, P_TLS, P_KEY, P_AUTH, P_CTL] {
+        left |= pump(s, k, now);
+    }
     {
         let State {
             outs,
@@ -428,7 +436,29 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         core.poll(now, &mut out);
     }
     flush(s);
+    arm(s, sys, now, left, full_before);
     StepReturn::Continue
+}
+
+/// Longest wait armed at once; a later deadline is re-armed on waking.
+const WAIT_MAX_MS: u64 = 60_000;
+
+/// Arm the step's wake. Frames left past a budget are read at the next
+/// step. A frame or acknowledgement refused room in a queue this step
+/// emptied is retried at the next step too; while a queue still holds
+/// bytes, its channel's drain wakes the module instead. Otherwise the
+/// earliest reply deadline is the only wake the inputs do not give.
+unsafe fn arm(s: &State, sys: &SyscallTable, now: u64, left: u8, full_before: u32) {
+    let queued = s.q.iter().any(|q| q.end != q.start);
+    let refused = left & PUMP_ROOM != 0 || s.queue_full != full_before;
+    if left & PUMP_BUDGET != 0 || (refused && !queued) {
+        dev_wake_self(sys);
+        return;
+    }
+    if let Some(due) = s.core.next_deadline() {
+        let wait_ms = due.saturating_sub(now).min(WAIT_MAX_MS);
+        dev_wake_in(sys, (wait_ms as u32).saturating_mul(1000).max(1));
+    }
 }
 
 /// One line per operation refused, as its STATUS leaves: the operation,

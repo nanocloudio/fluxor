@@ -82,7 +82,8 @@ struct State {
     /// is lost in the log ring before log_net's UDP stream drains
     /// (same pattern as the codec heartbeat's last_err replay).
     last_rc: i32,
-    tick: u32,
+    /// When the last heartbeat went out, ms on the clock.
+    beat_ms: u32,
     phase: u8,
     _pad: [u8; 3],
     /// Chunk staging buffer — the payload lives in .rodata; copy each
@@ -129,7 +130,7 @@ pub extern "C" fn module_new(
         s.file_idx = 0;
         s.off = 0;
         s.last_rc = 0;
-        s.tick = 0;
+        s.beat_ms = 0;
         s.phase = PHASE_OPEN;
     }
     0
@@ -148,7 +149,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
         let sys = &*s.syscalls;
 
-        // Phase heartbeat every ~5000 ticks, INCLUDING the terminal
+        // Phase heartbeat every BEAT_MS, INCLUDING the terminal
         // states. With Burst the whole write can finish within the
         // first seconds of boot — before DHCP binds and log_net's UDP
         // stream starts draining — so every one-shot line (including
@@ -156,8 +157,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // DONE heartbeat replays the staged message sticky-style so
         // the rig's pass rule matches no matter when telemetry
         // attaches; same pattern as codec's last_err replay.
-        s.tick = s.tick.wrapping_add(1);
-        if s.tick.is_multiple_of(5000) {
+        let now = dev_millis(sys) as u32;
+        if s.beat_ms == 0 {
+            s.beat_ms = now;
+        }
+        if now.wrapping_sub(s.beat_ms) >= BEAT_MS {
+            s.beat_ms = now;
             let msg: &[u8] = match s.phase {
                 PHASE_OPEN => b"[gallery] hb phase=open",
                 PHASE_WRITE => b"[gallery] hb phase=write",
@@ -203,7 +208,31 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 dev_log(sys, 3, buf.as_ptr(), len);
             }
         }
+        let beat_left = BEAT_MS - now.wrapping_sub(s.beat_ms).min(BEAT_MS);
+        let out = stage_step(s, sys);
+        if out == StepReturn::Continue
+            && s.phase == PHASE_OPEN
+            && s.last_rc != 0
+            && s.last_rc != answer::RETRY
+        {
+            // A refusal that is not a call-again (the provider not
+            // registered yet): asked again after a short wait.
+            dev_wake_in(sys, OPEN_RETRY_MS * 1000);
+        } else {
+            dev_wake_in(sys, beat_left.max(1) * 1000);
+        }
+        out
+    }
+}
 
+/// Milliseconds between heartbeats.
+const BEAT_MS: u32 = 5000;
+/// Milliseconds before an OPEN refused outright is asked again.
+const OPEN_RETRY_MS: u32 = 10;
+
+/// One request of the current phase.
+unsafe fn stage_step(s: &mut State, sys: &SyscallTable) -> StepReturn {
+    {
         match s.phase {
             PHASE_OPEN => {
                 // Stack path buffer, NUL-free length-delimited like the

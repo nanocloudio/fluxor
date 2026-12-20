@@ -30,10 +30,10 @@ reach = "kernel"
 doc = "Write raw bytes to the board's serial port (`SERIAL_WRITE`)."
 
 [[grant]]
-name = "kernel.signal_core"
+name = "kernel.ring_core"
 bit = 1
 reach = "kernel"
-doc = "Signal another core (`SIGNAL_CORE`)."
+doc = "Ring another core's doorbell line (`RING_CORE`)."
 
 [[grant]]
 name = "timer.discipline"
@@ -455,10 +455,25 @@ route = "class"
   op = 0x50
   gate = { handle = "global", arg = "in", max = 4 }
 
+  # Arm the caller's one dynamic wake window: `arg` = earliest_us u32 |
+  # latest_us u32, relative to now. Replaces any armed window; 0, 0 cancels.
   [[contract.op]]
-  name = "REPORT_STEP_EFFECT"
-  op = 0x45
-  gate = { handle = "global", arg = "in", max = 1 }
+  name = "WAKE_AT"
+  op = 0x47
+  gate = { handle = "global", arg = "in", max = 8 }
+
+  # Step the caller again in the next pass.
+  [[contract.op]]
+  name = "WAKE_SELF"
+  op = 0x48
+  gate = { handle = "global", arg = "none", max = 0 }
+
+  # A provider's callers answered RETRY, BUSY or IN_PROGRESS may proceed:
+  # step every module waiting on it.
+  [[contract.op]]
+  name = "NOTIFY_WAITERS"
+  op = 0x49
+  gate = { handle = "global", arg = "none", max = 0 }
 
   [[contract.op]]
   name = "ARENA_GET"
@@ -573,8 +588,8 @@ route = "class"
   op = 0x0e
 
   [[contract.op]]
-  name = "SIGNAL_CORE"
-  grant = "kernel.signal_core"
+  name = "RING_CORE"
+  grant = "kernel.ring_core"
   op = 0x52
 
   # `provider_open(contract, BIND, arg)`: a handle bound to one provider of

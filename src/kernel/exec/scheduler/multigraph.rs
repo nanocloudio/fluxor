@@ -25,30 +25,15 @@ use super::*;
 /// One resident `(graph, domain)` the domain loop multiplexes. `mask` is the cached
 /// set of module slots this graph owns *in this domain* (built at finalize so
 /// `take_wake_in_mask` is an `EVENT_WAKE ∩ mask` intersection, never a scan).
-/// `primed` forces the first pass after (re)build to step the graph at least
-/// once so the steady-state runnable predicate has prior-pass signals to read.
 #[derive(Clone, Copy)]
 pub(crate) struct ResidentGraph {
     pub(crate) slot: u16,
     pub(crate) generation: u32,
     pub(crate) domain: u8,
     pub(crate) mask: ModuleMask,
-    pub(crate) primed: bool,
     /// The graph's `MON_GRAPH_PACER` line: its last idle/busy state and the
     /// rate limit on reporting it.
     pacer_line: PacerLine,
-    /// Modules with `step_period > 1`, each on its own wall-clock schedule
-    /// (`SchedulerState::module_next_due_us`): a due one makes the graph
-    /// runnable, and the soonest bounds the domain's sleep.
-    pub(crate) periodic_mask: ModuleMask,
-    /// True iff EVERY owned module is idle-safe attested — the precondition for
-    /// fully parking the graph when idle. When false the graph is
-    /// fail-closed: never parked, only relaxed to the `tick_max` backstop.
-    pub(crate) idle_safe: bool,
-    /// Absolute wall-clock deadline (µs) for the next backstop liveness step of a
-    /// NON-idle-safe graph (advanced by `tick_max` each backstop step). Unused
-    /// when `idle_safe` (the graph may park outright).
-    pub(crate) backstop_next_due_us: u64,
 }
 
 impl ResidentGraph {
@@ -57,11 +42,7 @@ impl ResidentGraph {
         generation: 0,
         domain: 0,
         mask: ModuleMask::EMPTY,
-        primed: false,
         pacer_line: PacerLine::NEW,
-        periodic_mask: ModuleMask::EMPTY,
-        idle_safe: false,
-        backstop_next_due_us: 0,
     };
 }
 
@@ -102,7 +83,7 @@ pub(crate) fn slot_resident(sched: &SchedulerState, idx: usize) -> bool {
 
 /// Rebuild the resident-graph index from the resident module set. Runs when
 /// a graph is prepared, admitted or freed (a reused slot is a new
-/// generation, so its pacer starts fresh and its `primed` flag re-arms);
+/// generation, so its pacer starts fresh);
 /// with every other domain parked on a multicore target. One bounded pass
 /// over module slots, never on the hot path.
 pub fn rebuild_resident_graph_index() {
@@ -143,8 +124,6 @@ pub fn rebuild_resident_graph_index() {
                     slot: owner.slot,
                     generation: owner.generation,
                     domain,
-                    // Idle-safe until a module without the attestation joins.
-                    idle_safe: true,
                     ..ResidentGraph::EMPTY
                 };
                 count += 1;
@@ -152,12 +131,6 @@ pub fn rebuild_resident_graph_index() {
             }
         };
         table[i].mask.set(idx);
-        if sched.step_period[idx] > 1 {
-            table[i].periodic_mask.set(idx);
-        }
-        if !sched.module_idle_safe[idx] {
-            table[i].idle_safe = false;
-        }
     }
     // A pacer whose key no longer appears belongs to a freed or rebuilt
     // graph; release it so a reused slot starts fresh.
@@ -183,17 +156,6 @@ pub(crate) fn resident_graph(gi: usize) -> Option<ResidentGraph> {
         return None;
     }
     table.get(gi).copied()
-}
-
-/// Record that the pass stepped graph `gi`: it is primed, and its next
-/// backstop liveness step is due at `backstop_us`.
-pub(crate) fn mark_graph_stepped(gi: usize, backstop_us: u64) {
-    // SAFETY: this domain's loop writes its own entry.
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(RESIDENT_GRAPHS) };
-    if let Some(e) = table.get_mut(gi) {
-        e.primed = true;
-        e.backstop_next_due_us = backstop_us;
-    }
 }
 
 /// Boot path: admit every resident workload the config declares (its `WKLD`
@@ -251,10 +213,6 @@ pub fn admit_resident_workloads_from_config() {
                     failed = true;
                     break;
                 }
-                // The workload's idle-safe attestation goes on its
-                // modules; the index is rebuilt from them below. Unattested
-                // workloads stay fail-closed (backstop cadence).
-                set_owner_idle_safe(handle, workload.idle_safe);
             }
             Err(rc) => {
                 crate::error!("[multigraph] resident workload admit failed rc={rc}; rolling back");
@@ -305,65 +263,6 @@ pub(crate) fn owner_graph_paused(sched: &SchedulerState, slot: u16, generation: 
             e.generation == generation
                 && matches!(e.state, crate::kernel::workload::owner::OwnerState::Paused)
         })
-}
-
-/// Readable-channel term: does any edge whose CONSUMER belongs to
-/// this graph — and whose PRODUCER does not — hold readable bytes? Without
-/// this term, data written into a skipped graph's inbound channel (a
-/// cross-owner the splice edge, or a node graph producer) waits for the
-/// graph's backstop cadence: under demand-driven idle that is
-/// `tick_max_us` per hop — the multi-workload latency term this domain loop
-/// exists to remove. The check adds a wake REASON evaluated at the
-/// domain loop's existing cadence — not a wake source — so there is no storm
-/// surface and no ordering change.
-///
-/// Cost: O(edges) per otherwise-idle graph per pass, one lock-guarded
-/// `channel_poll` per cross-graph edge (POLL_IN covers both FIFO fill and
-/// mailbox READY). Callers short-circuit it behind every cheaper runnable
-/// term. If graph counts ever make the scan measurable, the refinement is
-/// a per-graph dirty bit set inside `channel_write` — decide
-/// from density-scenario profiling, not up front.
-///
-/// Intra-graph edges are deliberately excluded: data on them can only have
-/// been produced by this graph's own modules, whose step already reported
-/// work/burst to the pacer — including them would keep a graph busy on
-/// bytes it is itself draining at its own pace.
-///
-/// Fills `out` with the CONSUMER modules that have readable inbound data;
-/// the domain loop adds them to the woken set so they step with
-/// `event_wake = true` (bypassing step-period gating) — cross-graph
-/// channel data thereby carries exactly the semantics of a targeted
-/// `event_signal`, which is what mechanism (a) means by a "channel
-/// write" wake. Returns `true` if any were found.
-pub(crate) fn graph_inbound_readable(
-    sched: &SchedulerState,
-    mask: &ModuleMask,
-    out: &mut ModuleMask,
-) -> bool {
-    let mut any = false;
-    for e in sched.edges.iter().take(sched.edge_count) {
-        if !mask.test(e.to_module) || mask.test(e.from_module) {
-            continue;
-        }
-        // Consumer-side handle: the bridged override when present (the
-        // consumer can only read what the pump already delivered), else
-        // the shared channel.
-        let ch = if e.consumer_channel >= 0 {
-            e.consumer_channel
-        } else {
-            e.channel
-        };
-        if ch < 0 {
-            continue;
-        }
-        let ready =
-            crate::kernel::ipc::channel::channel_poll(ch, crate::kernel::ipc::channel::POLL_IN);
-        if ready > 0 && (ready as u32 & crate::kernel::ipc::channel::POLL_IN) != 0 {
-            out.set(e.to_module);
-            any = true;
-        }
-    }
-    any
 }
 
 /// The least time between two `MON_GRAPH_PACER` lines of one graph (µs).
@@ -734,7 +633,7 @@ pub fn query_module_state(module_idx: usize, out: &mut [u8]) -> i32 {
         | (if s.ready { f::READY } else { 0 })
         | (if s.finished { f::FINISHED } else { 0 });
     buf[o::FAULT_STATE] = s.fault_state as u8;
-    buf[o::STEP_PERIOD] = s.step_period;
+    buf[o::WAKE_FLAGS] = s.wake_flags;
     buf[o::GRANTS..o::GRANTS + 8].copy_from_slice(&s.grants[0].to_le_bytes());
     buf[o::GRANTS + 8..o::GRANTS + 16].copy_from_slice(&s.grants[1].to_le_bytes());
     buf[o::DOMAIN_ID] = s.domain_id;
@@ -810,9 +709,9 @@ pub struct ModuleStateSnapshot {
     pub grants: [u64; 2],
     /// Per-module fault state machine state.
     pub fault_state: FaultState,
-    /// Step-period gate in scheduler ticks (0 = every tick, N = every
-    /// N ticks). Wall-clock period is `step_period * domain_tick_us`.
-    pub step_period: u8,
+    /// How the module is stepped besides its wakes: bit 0 every pass, bit 1
+    /// a static cadence (`module_state_off::WAKE_FLAGS`).
+    pub wake_flags: u8,
     /// Restart count to date.
     pub restart_count: u16,
     /// Domain the module is assigned to (0 = default).
@@ -848,7 +747,7 @@ pub fn module_state_snapshot(module_idx: usize) -> ModuleStateSnapshot {
             finished: false,
             grants: [0; 2],
             fault_state: FaultState::Running,
-            step_period: 0,
+            wake_flags: 0,
             restart_count: 0,
             domain_id: 0,
             isr_budget_cycles: 0,
@@ -870,7 +769,8 @@ pub fn module_state_snapshot(module_idx: usize) -> ModuleStateSnapshot {
         finished: sched.finished[module_idx],
         grants: sched.grants[module_idx],
         fault_state: sched.fault_info[module_idx].state,
-        step_period: sched.step_period[module_idx],
+        wake_flags: u8::from(sched.every_pass[module_idx])
+            | (u8::from(sched.cadence_latest_us[module_idx] != 0) << 1),
         restart_count: sched.fault_info[module_idx].restart_count,
         domain_id: sched.domain_id[module_idx],
         isr_budget_cycles: resolved_isr_budget_cycles(module_idx),

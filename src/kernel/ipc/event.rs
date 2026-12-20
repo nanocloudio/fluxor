@@ -16,7 +16,7 @@
 //! The scheduler checks `EVENT_WAKE_PENDING` and steps only the affected
 //! modules via a wake pass (`pass::run`), providing intra-tick wake response.
 
-use crate::arch::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use crate::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 
@@ -112,6 +112,208 @@ fn slots() -> &'static [EventSlot] {
 static EVENT_WAKE_PENDING: [AtomicU64; MODULE_MASK_WORDS] =
     [const { AtomicU64::new(0) }; MODULE_MASK_WORDS];
 
+/// Modules that asked to be stepped again in their domain's next pass
+/// (`WAKE_SELF`, or a burst cut short). Released into
+/// `EVENT_WAKE_PENDING` when the pass that set them ends, so a self-wake
+/// never re-runs within the pass that asked for it.
+static NEXT_PASS_WAKES: [AtomicU64; MODULE_MASK_WORDS] =
+    [const { AtomicU64::new(0) }; MODULE_MASK_WORDS];
+
+/// Ask for `module_idx` to be stepped in its domain's next pass.
+pub fn wake_next_pass(module_idx: usize) {
+    if module_idx < crate::kernel::exec::scheduler::committed_module_slots() {
+        NEXT_PASS_WAKES[module_idx / 64].fetch_or(1u64 << (module_idx % 64), Ordering::Release);
+    }
+}
+
+/// Whether `module_idx` has a wake owed: latched, for its next pass, or
+/// by latency.
+pub fn wake_owed(module_idx: usize) -> bool {
+    if module_idx >= MAX_MODULES {
+        return false;
+    }
+    let (w, bit) = (module_idx / 64, 1u64 << (module_idx % 64));
+    EVENT_WAKE_PENDING[w].load(Ordering::Acquire) & bit != 0
+        || NEXT_PASS_WAKES[w].load(Ordering::Acquire) & bit != 0
+        || latency_due(module_idx) != 0
+}
+
+/// Move the next-pass wakes of the modules in `mask` into their wake bits
+/// (honouring owner pause). Returns whether any moved.
+pub fn release_next_pass(mask: &ModuleMask) -> bool {
+    let mut any = false;
+    for (w, m) in mask.as_words().iter().enumerate() {
+        if *m == 0 {
+            continue;
+        }
+        let taken = NEXT_PASS_WAKES[w].fetch_and(!*m, Ordering::AcqRel) & *m;
+        let mut bits = taken;
+        while bits != 0 {
+            let b = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            any |= latch_module_wake(w * 64 + b);
+        }
+    }
+    any
+}
+
+// ── Waiting on a provider ────────────────────────────────────────────
+//
+// A provider that answers a module's call with "call again" (`RETRY`,
+// `BUSY`, `IN_PROGRESS`) records the caller as its waiter. The waiters are
+// latched when the provider signals completion (`NOTIFY_WAITERS`), when
+// any call into it is answered with anything else, or when it faults or
+// ends. A caller waits on at most `WAITS_PER_MODULE` providers at once; a
+// wait past that is a next-pass wake instead, so no wait is lost.
+
+/// Providers one module may wait on at once.
+pub const WAITS_PER_MODULE: usize = 2;
+
+const MAX_MODULES: usize = crate::kernel::exec::scheduler::MAX_MODULES;
+
+/// Per caller, the providers it waits on (`NO_MODULE` = free).
+static WAITING_ON: [[AtomicU16; WAITS_PER_MODULE]; MAX_MODULES] =
+    [const { [const { AtomicU16::new(NO_MODULE) }; WAITS_PER_MODULE] }; MAX_MODULES];
+
+/// Providers some module waits on.
+static HAS_WAITERS: [AtomicU64; MODULE_MASK_WORDS] =
+    [const { AtomicU64::new(0) }; MODULE_MASK_WORDS];
+
+/// Whether `answer` tells the caller to call again later.
+#[inline]
+pub fn is_call_again(answer: i32) -> bool {
+    answer == answer::RETRY || answer == answer::BUSY || answer == answer::IN_PROGRESS
+}
+
+/// Record that provider `provider` told `caller` to call again.
+pub fn wait_on(caller: usize, provider: usize) {
+    let slots = crate::kernel::exec::scheduler::committed_module_slots();
+    if caller >= slots || provider >= slots || caller == provider {
+        return;
+    }
+    let p = provider as ModuleId;
+    let row = &WAITING_ON[caller];
+    let placed = row.iter().any(|w| w.load(Ordering::Acquire) == p)
+        || row.iter().any(|w| {
+            w.compare_exchange(NO_MODULE, p, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        });
+    if placed {
+        HAS_WAITERS[provider / 64].fetch_or(1u64 << (provider % 64), Ordering::Release);
+    } else {
+        wake_next_pass(caller);
+    }
+}
+
+/// Latch every module waiting on `provider`, and forget their waits on it.
+pub fn notify_waiters(provider: usize) {
+    if provider >= MAX_MODULES {
+        return;
+    }
+    let bit = 1u64 << (provider % 64);
+    let word = &HAS_WAITERS[provider / 64];
+    if word.load(Ordering::Relaxed) & bit == 0 || word.fetch_and(!bit, Ordering::AcqRel) & bit == 0
+    {
+        return;
+    }
+    let p = provider as ModuleId;
+    let mut rang = false;
+    let slots = crate::kernel::exec::scheduler::committed_module_slots();
+    for (caller, row) in WAITING_ON.iter().enumerate().take(slots) {
+        let mut waited = false;
+        for w in row {
+            if w.compare_exchange(p, NO_MODULE, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                waited = true;
+            }
+        }
+        if waited {
+            rang |= latch_module_wake(caller);
+        }
+    }
+    if rang {
+        hal::wake_scheduler();
+    }
+}
+
+/// Forget every wake `module_idx` is owed and every wait it holds, and
+/// wake its own waiters: it is gone or starting afresh.
+pub fn clear_waits(module_idx: usize) {
+    if module_idx >= MAX_MODULES {
+        return;
+    }
+    for w in &WAITING_ON[module_idx] {
+        w.store(NO_MODULE, Ordering::Release);
+    }
+    let (w, bit) = (module_idx / 64, 1u64 << (module_idx % 64));
+    NEXT_PASS_WAKES[w].fetch_and(!bit, Ordering::AcqRel);
+    EVENT_WAKE_PENDING[w].fetch_and(!bit, Ordering::AcqRel);
+    WAKE_UNDERTAKEN[w].fetch_and(!bit, Ordering::AcqRel);
+    LATENCY_DUE[module_idx].store(0, Ordering::Release);
+    notify_waiters(module_idx);
+}
+
+/// Forget every module's owed wakes and waits: the graph is rebuilt, and
+/// its slots will hold other modules.
+pub fn reset_wakes() {
+    for words in [
+        &EVENT_WAKE_PENDING,
+        &NEXT_PASS_WAKES,
+        &HAS_WAITERS,
+        &WAKE_UNDERTAKEN,
+    ] {
+        for w in words.iter() {
+            w.store(0, Ordering::Release);
+        }
+    }
+    for row in WAITING_ON.iter() {
+        for w in row {
+            w.store(NO_MODULE, Ordering::Release);
+        }
+    }
+    for d in LATENCY_DUE.iter() {
+        d.store(0, Ordering::Release);
+    }
+}
+
+/// Whether `module_idx` waits on a provider.
+pub fn waits_on_any(module_idx: usize) -> bool {
+    module_idx < MAX_MODULES
+        && WAITING_ON[module_idx]
+            .iter()
+            .any(|w| w.load(Ordering::Acquire) != NO_MODULE)
+}
+
+// ── A kernel provider wakes its own caller ───────────────────────────
+//
+// A kernel provider that answers "call again" and knows when the work
+// completes (a host process exits, a flush lands) undertakes to wake the
+// caller itself on that completion, and says so for the call it is
+// answering. The provider call path then owes the caller no retry pass.
+
+/// Callers whose current kernel-provider call carries that undertaking.
+static WAKE_UNDERTAKEN: [AtomicU64; MODULE_MASK_WORDS] =
+    [const { AtomicU64::new(0) }; MODULE_MASK_WORDS];
+
+/// The kernel provider answering `caller` will wake it on completion: the
+/// call path arms no retry pass for this call.
+pub fn undertake_wake(caller: usize) {
+    if caller < MAX_MODULES {
+        WAKE_UNDERTAKEN[caller / 64].fetch_or(1u64 << (caller % 64), Ordering::Release);
+    }
+}
+
+/// Take the undertaking a kernel provider gave for `caller`'s call, if any.
+#[inline]
+pub fn take_wake_undertaken(caller: usize) -> bool {
+    let Some(word) = WAKE_UNDERTAKEN.get(caller / 64) else {
+        return false;
+    };
+    let bit = 1u64 << (caller % 64);
+    word.load(Ordering::Relaxed) & bit != 0 && word.fetch_and(!bit, Ordering::AcqRel) & bit != 0
+}
+
 // ── Owner pause wake masking ─────────────────────────────────────────
 //
 // While an owner is paused its modules' wake sources are MASKED, not
@@ -140,8 +342,7 @@ static PAUSED_MODULES: [AtomicU64; MODULE_MASK_WORDS] =
 static PAUSED_DEFERRED_WAKES: [AtomicU64; MODULE_MASK_WORDS] =
     [const { AtomicU64::new(0) }; MODULE_MASK_WORDS];
 /// Number of currently paused owners — the default-off guard.
-static PAUSED_OWNER_COUNT: crate::arch::atomic::AtomicUsize =
-    crate::arch::atomic::AtomicUsize::new(0);
+static PAUSED_OWNER_COUNT: crate::atomic::AtomicUsize = crate::atomic::AtomicUsize::new(0);
 
 /// Default-off guard: true iff at least one owner is paused. One relaxed
 /// load; every pause-aware check short-circuits on it.
@@ -467,7 +668,7 @@ pub fn wake_pending_in_mask(mask: &ModuleMask) -> bool {
 /// Latch a module's wake bit WITHOUT ringing the scheduler doorbell —
 /// the bare latch half of `event_signal`. Two callers, with opposite
 /// doorbell needs:
-/// - wake-on-write (`channel::wake_consumer_if_flagged`) latches here and
+/// - wake-on-write (`channel::wake_consumer`) latches here and
 ///   rings `wake_scheduler()` itself, so a flagged write cuts an idle
 ///   sleep short;
 /// - the woken-step budget bound restores a
@@ -521,6 +722,89 @@ pub fn take_wake_in_mask(mask: &ModuleMask) -> ModuleMask {
     ModuleMask::from_words(out)
 }
 
+/// Latch `module_idx`'s wake bit, as [`latch_module_wake`], and say whether
+/// it was newly set: a writer streaming to a consumer that has not stepped
+/// yet rings the scheduler once, not once per write.
+#[inline]
+pub fn latch_module_wake_new(module_idx: usize) -> bool {
+    if module_idx >= crate::kernel::exec::scheduler::committed_module_slots() {
+        return false;
+    }
+    if paused_owners_present() && module_wake_masked(module_idx) {
+        defer_masked_wake(module_idx);
+        return false;
+    }
+    let word = &EVENT_WAKE_PENDING[module_idx / 64];
+    let bit = 1u64 << (module_idx % 64);
+    if word.load(Ordering::Relaxed) & bit != 0 {
+        return false;
+    }
+    word.fetch_or(bit, Ordering::AcqRel) & bit == 0
+}
+
+/// Per module, when it is owed a pass at the latest (µs, absolute): input
+/// below its wake threshold waits no longer than its edge's latency. 0 =
+/// none owed.
+static LATENCY_DUE: [AtomicU64; MAX_MODULES] = [const { AtomicU64::new(0) }; MAX_MODULES];
+
+/// Owe `module_idx` a pass within `latency_us` from now, keeping a sooner
+/// one owed.
+pub fn owe_pass_within(module_idx: usize, latency_us: u32) {
+    let Some(due) = LATENCY_DUE.get(module_idx) else {
+        return;
+    };
+    let at = hal::now_micros().wrapping_add(u64::from(latency_us)).max(1);
+    let mut cur = due.load(Ordering::Relaxed);
+    while cur == 0 || cur > at {
+        match due.compare_exchange_weak(cur, at, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => {
+                hal::wake_scheduler();
+                return;
+            }
+            Err(seen) => cur = seen,
+        }
+    }
+}
+
+/// When `module_idx` is owed a pass by latency (µs, absolute), 0 for none.
+#[inline]
+pub fn latency_due(module_idx: usize) -> u64 {
+    LATENCY_DUE
+        .get(module_idx)
+        .map_or(0, |d| d.load(Ordering::Relaxed))
+}
+
+/// Settle `module_idx`'s latency debt: it is stepping now.
+#[inline]
+pub fn clear_latency_due(module_idx: usize) {
+    if let Some(d) = LATENCY_DUE.get(module_idx) {
+        if d.load(Ordering::Relaxed) != 0 {
+            d.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// Take `module_idx`'s wake bit if it is latched: a plain load first, so a
+/// module with no wake costs no read-modify-write.
+#[inline]
+pub fn take_module_wake(module_idx: usize) -> bool {
+    let Some(word) = EVENT_WAKE_PENDING.get(module_idx / 64) else {
+        return false;
+    };
+    let bit = 1u64 << (module_idx % 64);
+    if word.load(Ordering::Relaxed) & bit == 0 {
+        return false;
+    }
+    word.fetch_and(!bit, Ordering::AcqRel) & bit != 0
+}
+
+/// Whether `module_idx` owns an event: a signal on it wakes the module.
+pub fn owns_any(module_idx: ModuleId) -> bool {
+    slots().iter().any(|slot| {
+        slot.allocated.load(Ordering::Acquire) && slot.owner.load(Ordering::Acquire) == module_idx
+    })
+}
+
 /// Release all events owned by a specific module. Called on module finish.
 /// Note: Device providers (GPIO etc.) clean up their own bindings via
 /// their own release_owned_by — this only frees event slots.
@@ -558,8 +842,6 @@ pub fn reset_all() {
             slot.free();
         }
     }
-    for w in EVENT_WAKE_PENDING.iter() {
-        w.store(0, Ordering::Release);
-    }
+    reset_wakes();
     reset_pause_masking();
 }

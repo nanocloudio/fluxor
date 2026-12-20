@@ -347,6 +347,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the kernel's table.
     let now = unsafe { dev_millis(sys) };
     if now < s.due {
+        // SAFETY: the kernel's table.
+        unsafe { wake_after(sys, s.due - now) };
         return StepReturn::Continue;
     }
     let path_len = usize::from(s.path_len);
@@ -419,7 +421,23 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             s.pending = 0;
         }
     }
+    // The next poll is a period away; a held message waits on the channel
+    // draining first.
+    // SAFETY: the kernel's table.
+    unsafe { wake_after(sys, u64::from(s.period_ms)) };
     StepReturn::Continue
+}
+
+/// Step again `ms` from now.
+unsafe fn wake_after(sys: &SyscallTable, ms: u64) {
+    let ms = if ms == 0 {
+        1
+    } else if ms > 60_000 {
+        60_000
+    } else {
+        ms as u32
+    };
+    dev_wake_in(sys, ms * 1000);
 }
 
 fluxor_rt::wasm_entry!();

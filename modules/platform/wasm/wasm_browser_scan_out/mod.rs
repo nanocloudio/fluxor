@@ -69,7 +69,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the state `module_new` built, the step's alone for its duration.
     let st = unsafe { &mut *(state as *mut State) };
     if st.in_chan < 0 {
-        return StepReturn::Continue;
+        return StepReturn::Done;
     }
     // SAFETY: the syscall table the kernel handed `module_new`.
     let sys = unsafe { &*st.syscalls };

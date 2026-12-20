@@ -194,6 +194,10 @@ struct FlashState {
 const ERASE_FIRST: u8 = 0xFF;
 /// Pages a step programs.
 const PAGES_PER_STEP: u8 = 4;
+
+/// BOOTSEL sample window in microseconds: the QSPI CS sideband raises no
+/// interrupt, so the level is sampled on this period while `raw` is wired.
+const BOOTSEL_SAMPLE_US: u32 = 10_000;
 /// The device the data store's `LocalDurable` fences name ("flashdat").
 const DATA_STORE_ID: u64 = 0x6661_6c73_6864_6174;
 
@@ -444,14 +448,19 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             if s.store_offset != 0 {
                 init_free_offset(s);
             }
+            // Callers told RETRY while the partition was unknown may proceed.
+            dev_notify_waiters(sys);
         }
 
         // ---- Data store: the write in progress, a few pages a step ----
-        store_pump(s);
+        store_service(s);
 
         // ---- Signal ready (once) — gates downstream modules ----
         if s.signaled_ready == 0 {
             s.signaled_ready = 1;
+            if s.out_chan >= 0 {
+                dev_wake_in(sys, BOOTSEL_SAMPLE_US);
+            }
             return StepReturn::Ready; // StepOutcome::Ready
         }
 
@@ -499,6 +508,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 p += fmt_u32_raw(bp.add(p), s.error_count);
                 dev_log(sys, 1, bp, p);
             }
+            if s.out_chan >= 0 {
+                dev_wake_in(sys, BOOTSEL_SAMPLE_US);
+            }
             return StepReturn::Continue;
         }
 
@@ -506,6 +518,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         // ---- Debounce ----
 
+        // Microseconds until the next sample: the debounce window's close
+        // when a level is settling, else the sample period.
+        let mut next_us = BOOTSEL_SAMPLE_US;
         if raw_state != s.last_raw {
             s.last_raw = raw_state;
             s.state_change_time = now;
@@ -514,6 +529,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             if elapsed >= s.debounce_ms as u32 {
                 s.current_state = raw_state;
                 s.state_processed = 0;
+            } else {
+                let left_us = (s.debounce_ms as u32 - elapsed) * 1000;
+                if left_us < next_us {
+                    next_us = left_us;
+                }
             }
         }
 
@@ -533,8 +553,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     s.state_processed = 1;
                 }
             }
-            // If the channel was full, leave state_processed=0 so we
-            // retry next tick — never drop a transition.
+            // If the channel was full, leave state_processed=0: its drain
+            // steps this module again — never drop a transition.
+        }
+        if s.out_chan >= 0 {
+            dev_wake_in(sys, next_us);
         }
 
         // ---- Blob serving on out[1] ----
@@ -548,7 +571,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     // Check if output channel is ready for writing
                     let poll = (sys.channel_poll)(s.stream_chan, POLL_OUT);
                     if poll <= 0 || ((poll as u32) & POLL_OUT) == 0 {
-                        return StepReturn::Continue; // Backpressure — try next tick
+                        return StepReturn::Continue; // Backpressure — the drain wakes
                     }
 
                     let idx = s.current_blob as usize;
@@ -1255,6 +1278,21 @@ unsafe fn store_pump(s: &mut FlashState) {
     }
 }
 
+/// [`store_pump`] plus its wakes: the next pass while the write runs, and
+/// the consumer once its completion is reapable.
+unsafe fn store_service(s: &mut FlashState) {
+    if s.store_busy == 0 {
+        return;
+    }
+    store_pump(s);
+    let sys = &*s.syscalls;
+    if s.store_busy != 0 {
+        dev_wake_self(sys);
+    } else {
+        dev_notify_waiters(sys);
+    }
+}
+
 /// `storage.block` on `store` (out[2]); `handle` is this module's port
 /// reference on that edge.
 unsafe fn store_op(s: &mut FlashState, handle: i32, op: u32, arg: &mut [u8]) -> i32 {
@@ -1304,6 +1342,8 @@ unsafe fn store_op(s: &mut FlashState, handle: i32, op: u32, arg: &mut [u8]) -> 
                     s.store_src = buf as usize;
                     s.store_busy = 1;
                     s.store_page = ERASE_FIRST;
+                    // The erase and program run in the next steps.
+                    dev_wake_self(&*s.syscalls);
                 }
                 // Nothing is cached: a flush has nothing to wait for.
                 _ => store_finish(s, 0),
@@ -1312,7 +1352,8 @@ unsafe fn store_op(s: &mut FlashState, handle: i32, op: u32, arg: &mut [u8]) -> 
         }
         SB::REAP => {
             if s.store_done == 0 {
-                return 0;
+                // A write still running: the caller waits for its completion.
+                return if s.store_busy != 0 { answer::RETRY } else { 0 };
             }
             s.store_done = 0;
             if s.store_cpl.encode(arg) {

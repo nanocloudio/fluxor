@@ -239,3 +239,7 @@ pub fn disarm() {
         write32(SCRATCH0, 0);
     }
 }
+
+// The domain loop feeds the watchdog each time it wakes: its longest sleep
+// leaves half the timeout spare.
+const _: () = assert!(crate::kernel::config::LONGEST_SLEEP_US <= TIMEOUT_US / 2);

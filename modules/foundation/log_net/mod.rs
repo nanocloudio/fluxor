@@ -239,6 +239,25 @@ unsafe fn report_status(s: &mut LogNetState, sys: &SyscallTable, ready: bool) {
     dev_log(sys, 3, p, i);
 }
 
+/// Arm the window an unbound forwarder waits on: the next status repeat,
+/// or the end of a bind backoff when that comes first.
+unsafe fn arm_unbound_window(s: &LogNetState, sys: &SyscallTable) {
+    let now_us = dev_micros(sys);
+    let status_left_ms = s.next_status_ms.wrapping_sub(dev_millis(sys) as u32);
+    let mut wait_us = if status_left_ms < 0x8000_0000 {
+        status_left_ms.saturating_mul(1000)
+    } else {
+        0
+    };
+    if s.endpoint.phase == BindPhase::Backoff {
+        let left = s.endpoint.backoff_until_micros.saturating_sub(now_us) as u32;
+        if left < wait_us {
+            wait_us = left;
+        }
+    }
+    dev_wake_in(sys, wait_us.max(1));
+}
+
 /// Frames drained from `net_in` per step. This port is one reader of a
 /// fanned `ip.net_out`, so every frame ip hands its other consumer lands
 /// here too and the fan stalls the moment this ring is full: the drain
@@ -365,7 +384,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         report_status(s, sys, ready);
 
         if !ready {
-            // The endpoint's own poll reads through net_in while it binds.
+            // The endpoint's own poll reads through net_in while it binds;
+            // the status repeat and a bind backoff are the clocks it waits on.
+            arm_unbound_window(s, sys);
             return StepReturn::Continue;
         }
 
@@ -385,8 +406,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             if !emit_datagram(s, s.chunk.as_ptr(), len) {
                 // The channel is full: the network is holding datagrams it
                 // cannot send yet. The chunk is kept, lines and marker
-                // together, and is offered again on the module's next step.
-                dev_report_step_effect(&*s.syscalls, step_effect::WAITING);
+                // together, and is offered again once the channel drains.
                 return StepReturn::Continue;
             }
             s.pending_len = 0;

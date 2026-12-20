@@ -54,12 +54,18 @@ pub const INDIRECT: &[IndirectSite] = &[
         ],
     },
     IndirectSite {
-        function: "fluxor::kernel::ipc::event::raise",
-        what: "HAL `wake_scheduler`",
+        function: "fluxor::kernel::exec::interrupt::measured",
+        what: "HAL `isr_frame` and `read_cycle_count`",
         targets: &[
-            "fluxor::platform::bcm2712::hal::bcm_wake_scheduler",
-            "fluxor::platform::uefi::hal::wake_scheduler",
+            "fluxor::arch::fp_frame::call_isr_entry",
+            "fluxor::platform::bcm2712::hal::bcm_read_cycle_count",
+            "fluxor::platform::uefi::hal::read_cycle_count",
         ],
+    },
+    IndirectSite {
+        function: "fluxor::kernel::power::wake",
+        what: "HAL `power.ring`",
+        targets: &["fluxor::arch::aarch64::power::ring"],
     },
 ];
 

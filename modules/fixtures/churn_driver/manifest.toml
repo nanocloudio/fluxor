@@ -1,6 +1,10 @@
 version = "1.0.0"
 hardware_targets = ["bcm2712", "process"]
 grants = ["workload.create"]
+# Scheduler measurement: `gapmax_ms` is the worst gap between its own steps
+# while workloads are created and destroyed around it, which is a reading
+# only when the driver is stepped every pass.
+steps = "every_pass"
 
 # Workload-churn driver: admits and reaps a small workload `cycles` times
 # through the metal `workload` backend (0x1A), the way a node agent does, then

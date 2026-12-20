@@ -76,3 +76,7 @@ PROVIDE(__flash_end__ = ORIGIN(FLASH) + LENGTH(FLASH));
  * is a static, so all static RAM must lie inside it. */
 ASSERT(__sdata >= 0x20000000 && __stack_limit <= 0x20082000,
        "static RAM lies outside the SRAM the exclusive monitor covers");
+
+/* The Cortex-M33 MPU (PMSAv8) draws the kernel's read-only RAM
+ * (`link-rp.x`) as one region of any length on a 32-byte granule: the
+ * block's only bound is the RAM it leaves the rest of the kernel. */

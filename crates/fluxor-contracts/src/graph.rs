@@ -8,11 +8,12 @@
 //! order   u16 × module_count | zero pad to 4
 //! module  entry_len u32 | flags u8 | domain u8 | fault_policy u8 | 0 u8
 //!         | name_hash u32 | step_deadline_us u32 | burst_us u32
-//!         | params [entry_len - 20] | zero pad to 4
+//!         | cadence_earliest_ms u32 | cadence_latest_ms u32
+//!         | params [entry_len - 28] | zero pad to 4
 //! edge    from_kind u8 | from_port u8 | from_idx u16
 //!         | to_kind u8 | to_port u8 | to_idx u16
 //!         | class u8 | buffer_group u8 | rate_class u8 | flags u8 | buffer_bytes u32
-//!         | lane_target u32
+//!         | lane_target u32 | wake_bytes u32 | latency_us u32
 //! ```
 //!
 //! Every field is little-endian. A module's index is its position among the
@@ -21,6 +22,13 @@
 //! [`TEE_NAME_HASH`] or [`MERGE_NAME_HASH`]; its joining edges are ordinary
 //! edges. `entry_len` is a module record's unpadded length; the next record
 //! starts at the next 4-aligned offset.
+//!
+//! A module is stepped when something it waits on changes. Its record may
+//! add a static window, `cadence_earliest_ms..=cadence_latest_ms` after its
+//! last due time (0/0: none), or [`MODULE_FLAG_EVERY_PASS`], never both. An
+//! edge wakes its consumer when the unread bytes reach `wake_bytes` (at
+//! least 1); with `latency_us` above 0, a remainder below the threshold
+//! wakes the consumer that long after its oldest byte arrived.
 //!
 //! An edge end is one of [`Endpoint`]'s kinds. A tap is named by its
 //! producer end alone (kind 2), so no edge flag repeats it. A lane end
@@ -53,9 +61,9 @@ pub const MAGIC: u32 = u32::from_le_bytes(*b"FLXG");
 /// Bytes of the header.
 pub const HEADER_LEN: usize = 36;
 /// Bytes of a module record before its params.
-pub const MODULE_HEAD_LEN: usize = 20;
+pub const MODULE_HEAD_LEN: usize = 28;
 /// Bytes of one edge record.
-pub const EDGE_LEN: usize = 20;
+pub const EDGE_LEN: usize = 28;
 /// Every module record and the edge table start on this boundary.
 pub const RECORD_ALIGN: usize = 4;
 
@@ -69,15 +77,18 @@ pub const MODULE_FLAG_PRE_PASS: u8 = 0x01;
 /// record in its params says (`crate::host_provider`), not code the kernel
 /// loads.
 pub const MODULE_FLAG_HOST_PROVIDER: u8 = 0x02;
-const MODULE_FLAGS_KNOWN: u8 = MODULE_FLAG_PRE_PASS | MODULE_FLAG_HOST_PROVIDER;
+/// Module flag: the module is stepped in every pass of its domain, whatever
+/// it waits on (a scheduler measurement fixture, hardware with no
+/// interrupt).
+pub const MODULE_FLAG_EVERY_PASS: u8 = 0x04;
+const MODULE_FLAGS_KNOWN: u8 =
+    MODULE_FLAG_PRE_PASS | MODULE_FLAG_HOST_PROVIDER | MODULE_FLAG_EVERY_PASS;
 
-/// Edge flag: a write on the edge wakes its consumer.
-pub const EDGE_FLAG_WAKE_ON_WRITE: u8 = 0x01;
 /// Edge flag: the consumer port keeps its own copy of what it sends.
 pub const EDGE_FLAG_RETAINS_SEND: u8 = 0x02;
 /// Edge flag: the edge ends on the consumer's control input.
 pub const EDGE_FLAG_TO_CTRL: u8 = 0x04;
-const EDGE_FLAGS_KNOWN: u8 = EDGE_FLAG_WAKE_ON_WRITE | EDGE_FLAG_RETAINS_SEND | EDGE_FLAG_TO_CTRL;
+const EDGE_FLAGS_KNOWN: u8 = EDGE_FLAG_RETAINS_SEND | EDGE_FLAG_TO_CTRL;
 
 /// The largest port index an edge names.
 pub const MAX_PORT_INDEX: u8 = 15;
@@ -147,6 +158,12 @@ pub struct ModuleRecord<'a> {
     pub step_deadline_us: u32,
     /// The declared burst deadline; 0 takes the deadline's multiple.
     pub burst_us: u32,
+    /// The module's static window: due `cadence_earliest_ms` after its last
+    /// due time, stepped by `cadence_latest_ms`. Both 0: no window.
+    pub cadence_earliest_ms: u32,
+    pub cadence_latest_ms: u32,
+    /// Stepped in every pass ([`MODULE_FLAG_EVERY_PASS`]).
+    pub every_pass: bool,
     pub fault_policy: FaultPolicy,
     /// The module's params TLV, borrowed from wherever the record lives.
     pub params: &'a [u8],
@@ -239,7 +256,7 @@ impl Endpoint {
 }
 
 /// One edge of the graph.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EdgeRecord {
     pub from: Endpoint,
     /// Producer port index, 0..=15.
@@ -255,10 +272,34 @@ pub struct EdgeRecord {
     pub buffer_group: u8,
     /// Rate class (contracts `RateClass`).
     pub rate_class: u8,
-    pub wake_on_write: bool,
     pub retains_send: bool,
     /// Requested ring bytes; 0 defers to the ports' capacities.
     pub buffer_bytes: u32,
+    /// Unread bytes that wake the consumer; at least 1.
+    pub wake_bytes: u32,
+    /// How long a remainder below `wake_bytes` may wait before it wakes the
+    /// consumer; 0 waits for the producer's next write.
+    pub latency_us: u32,
+}
+
+impl Default for EdgeRecord {
+    /// An edge whose every write wakes its consumer.
+    fn default() -> Self {
+        Self {
+            from: Endpoint::default(),
+            from_port: 0,
+            to: Endpoint::default(),
+            to_port: 0,
+            to_ctrl: false,
+            class: EdgeClass::default(),
+            buffer_group: 0,
+            rate_class: 0,
+            retains_send: false,
+            buffer_bytes: 0,
+            wake_bytes: 1,
+            latency_us: 0,
+        }
+    }
 }
 
 // ── Errors ──────────────────────────────────────────────────────────────────
@@ -494,6 +535,9 @@ impl<'a> Iterator for Modules<'a> {
             host_provider: r[4] & MODULE_FLAG_HOST_PROVIDER != 0,
             step_deadline_us: le::read_u32(r, 12),
             burst_us: le::read_u32(r, 16),
+            cadence_earliest_ms: le::read_u32(r, 20),
+            cadence_latest_ms: le::read_u32(r, 24),
+            every_pass: r[4] & MODULE_FLAG_EVERY_PASS != 0,
             // `decode` refused every byte that names no policy.
             fault_policy: FaultPolicy::from_u8(r[6]).unwrap_or_default(),
             params: &r[MODULE_HEAD_LEN..],
@@ -525,9 +569,10 @@ fn read_edge(r: &[u8]) -> EdgeRecord {
         },
         buffer_group: r[9],
         rate_class: r[10],
-        wake_on_write: flags & EDGE_FLAG_WAKE_ON_WRITE != 0,
         retains_send: flags & EDGE_FLAG_RETAINS_SEND != 0,
         buffer_bytes: le::read_u32(r, 12),
+        wake_bytes: le::read_u32(r, 20),
+        latency_us: le::read_u32(r, 24),
     }
 }
 
@@ -610,6 +655,12 @@ pub fn decode(bytes: &[u8]) -> Result<ComposedGraph<'_>, DecodeError> {
                 what: "unknown fault policy",
             });
         }
+        check_wake(
+            bytes[off + 4] & MODULE_FLAG_EVERY_PASS != 0,
+            le::read_u32(bytes, off + 20),
+            le::read_u32(bytes, off + 24),
+        )
+        .map_err(|what| DecodeError::Module { index, what })?;
         zeros(bytes, off + 7, off + 8)?;
         zeros(bytes, off + len, off + aligned(len))?;
         off += aligned(len);
@@ -671,6 +722,32 @@ fn check_edge(r: &[u8], n: usize) -> Result<(), &'static str> {
     }
     if r[11] & !EDGE_FLAGS_KNOWN != 0 {
         return Err("unknown edge flag");
+    }
+    check_threshold(le::read_u32(r, 20))
+}
+
+/// A module's wake declaration: a window whose earliest is past its latest,
+/// or a window on a module stepped every pass, is refused.
+const fn check_wake(
+    every_pass: bool,
+    earliest_ms: u32,
+    latest_ms: u32,
+) -> Result<(), &'static str> {
+    if earliest_ms > latest_ms {
+        return Err("cadence earliest past its latest");
+    }
+    if every_pass && latest_ms != 0 {
+        return Err("a cadence on a module stepped every pass");
+    }
+    Ok(())
+}
+
+/// An edge's wake threshold: at least one byte. The ring is sized from the
+/// ports as well as `buffer_bytes`, so the kernel caps a threshold at the
+/// ring it builds.
+const fn check_threshold(wake_bytes: u32) -> Result<(), &'static str> {
+    if wake_bytes == 0 {
+        return Err("a wake threshold of zero bytes");
     }
     Ok(())
 }
@@ -740,6 +817,7 @@ fn check_spec(spec: &GraphSpec<'_>) -> Result<(u16, u16), EncodeError> {
         if u32::try_from(MODULE_HEAD_LEN + m.params.len()).is_err() {
             return Err(field("module params"));
         }
+        check_wake(m.every_pass, m.cadence_earliest_ms, m.cadence_latest_ms).map_err(field)?;
     }
     for edge in spec.edges {
         for end in [edge.from, edge.to] {
@@ -762,6 +840,7 @@ fn check_spec(spec: &GraphSpec<'_>) -> Result<(u16, u16), EncodeError> {
         if edge.rate_class > MAX_RATE_CLASS {
             return Err(field("edge rate class"));
         }
+        check_threshold(edge.wake_bytes).map_err(field)?;
     }
     Ok((n, e))
 }
@@ -811,6 +890,11 @@ pub fn encode_into(spec: &GraphSpec<'_>, out: &mut [u8]) -> Result<usize, Encode
                 MODULE_FLAG_HOST_PROVIDER
             } else {
                 0
+            }
+            | if m.every_pass {
+                MODULE_FLAG_EVERY_PASS
+            } else {
+                0
             };
         out[off + 5] = m.domain;
         out[off + 6] = m.fault_policy as u8;
@@ -818,6 +902,8 @@ pub fn encode_into(spec: &GraphSpec<'_>, out: &mut [u8]) -> Result<usize, Encode
         put32(out, off + 8, m.name_hash);
         put32(out, off + 12, m.step_deadline_us);
         put32(out, off + 16, m.burst_us);
+        put32(out, off + 20, m.cadence_earliest_ms);
+        put32(out, off + 24, m.cadence_latest_ms);
         out[off + MODULE_HEAD_LEN..off + len].copy_from_slice(m.params);
         off += aligned(len);
     }
@@ -833,8 +919,7 @@ pub fn encode_into(spec: &GraphSpec<'_>, out: &mut [u8]) -> Result<usize, Encode
         out[off + 8] = edge.class as u8;
         out[off + 9] = edge.buffer_group;
         out[off + 10] = edge.rate_class;
-        out[off + 11] = (u8::from(edge.wake_on_write) * EDGE_FLAG_WAKE_ON_WRITE)
-            | (u8::from(edge.retains_send) * EDGE_FLAG_RETAINS_SEND)
+        out[off + 11] = (u8::from(edge.retains_send) * EDGE_FLAG_RETAINS_SEND)
             | (u8::from(edge.to_ctrl) * EDGE_FLAG_TO_CTRL);
         put32(out, off + 12, edge.buffer_bytes);
         put32(
@@ -845,6 +930,8 @@ pub fn encode_into(spec: &GraphSpec<'_>, out: &mut [u8]) -> Result<usize, Encode
                 .or(edge.to.lane_target())
                 .unwrap_or(0),
         );
+        put32(out, off + 20, edge.wake_bytes);
+        put32(out, off + 24, edge.latency_us);
         off += EDGE_LEN;
     }
     Ok(need)

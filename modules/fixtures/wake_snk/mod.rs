@@ -1,14 +1,11 @@
-//! Wake-latency probe SINK (wake-on-write silicon AC, RFC
-//! idle_skip_wake).
+//! Wake-latency probe SINK (wake-on-write silicon AC).
 //!
-//! Period-gated (manifest `step_period_ticks = 200`). Each step reads
-//! one probe from `in` (writes wake it once per probe, so one read per
-//! step keeps pace); on a valid probe (`[magic u32][dev_millis u64]`
-//! from wake_src) it logs `[wksnk] dt_ms=<n> fast=<0|1>` where
-//! `fast = dt < 50 ms`. With `wake: true` on the edge, every delivery
-//! is `fast=1` (the wake bypasses the period gate and the probe is
-//! consumed on the next pass); without it, delivery waits for the next
-//! 200-tick period slot (`fast=0`, dt up to ~800 ms at tick_us=4000).
+//! Stepped only when a probe arrives: a write to `in` wakes it, and each
+//! step reads one probe (writes wake it once per probe, so one read per
+//! step keeps pace). On a valid probe (`[magic u32][dev_millis u64]` from
+//! wake_src) it logs `[wksnk] dt_ms=<n> fast=<0|1> empty=<n>` where
+//! `fast = dt < 50 ms`: the probe is consumed on the next pass of its
+//! domain, so every delivery is `fast=1`.
 
 #![no_std]
 
@@ -26,7 +23,11 @@ const FAST_MS: u64 = 50;
 struct State {
     syscalls: *const SyscallTable,
     in_chan: i32,
+    /// Steps taken: the first needs no wake.
     steps: u32,
+    /// Steps after the first that found no whole probe: a step without a
+    /// wake, which the wake contract never makes.
+    empty: u32,
 }
 
 fluxor_rt::module_facts! { state: State }
@@ -54,6 +55,7 @@ pub extern "C" fn module_new(
         s.syscalls = syscalls as *const SyscallTable;
         s.in_chan = in_chan;
         s.steps = 0;
+        s.empty = 0;
     }
     0
 }
@@ -70,18 +72,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::Continue;
         }
         let sys = &*s.syscalls;
-        // Step-rate diagnostic: if the 200-tick period gate binds, this
-        // fires roughly every 250×200 ticks; if the module is being
-        // stepped every pass, it fires every 250 passes (~1 s at
-        // tick_us=4000) — separates "gated but woken" from "never
-        // gated" without kernel instrumentation.
-        s.steps = s.steps.wrapping_add(1);
-        if s.steps.is_multiple_of(250) {
-            dev_log(sys, 3, b"[wksnk] hb250".as_ptr(), 13);
-        }
         let mut buf = [0u8; 12];
         let n = (sys.channel_read)(s.in_chan, buf.as_mut_ptr(), buf.len());
+        s.steps = s.steps.saturating_add(1);
         if n < 12 {
+            if s.steps > 1 {
+                s.empty = s.empty.saturating_add(1);
+            }
             return StepReturn::Continue;
         }
         let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
@@ -101,34 +98,45 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
         let dt = now.saturating_sub(sent);
 
-        // "[wksnk] dt_ms=<n> fast=<0|1>" — hand-rolled digits (no fmt in
-        // no_std PIC). 20 digit slots cover the full u64 range.
-        let mut msg = [0u8; 48];
+        // "[wksnk] dt_ms=<n> fast=<0|1> empty=<n>" — hand-rolled digits
+        // (no fmt in no_std PIC).
+        let mut msg = [0u8; 72];
         let prefix = b"[wksnk] dt_ms=";
         msg[..prefix.len()].copy_from_slice(prefix);
         let mut len = prefix.len();
-        let mut digits = [0u8; 20];
-        let mut d = 0usize;
-        let mut v = dt;
-        loop {
-            digits[d] = b'0' + (v % 10) as u8;
-            d += 1;
-            v /= 10;
-            if v == 0 || d >= digits.len() {
-                break;
-            }
-        }
-        while d > 0 {
-            d -= 1;
-            msg[len] = digits[d];
-            len += 1;
-        }
+        len = put_u64(&mut msg, len, dt);
         let tail: &[u8] = if dt < FAST_MS { b" fast=1" } else { b" fast=0" };
         msg[len..len + tail.len()].copy_from_slice(tail);
         len += tail.len();
+        let label = b" empty=";
+        msg[len..len + label.len()].copy_from_slice(label);
+        len += label.len();
+        len = put_u64(&mut msg, len, u64::from(s.empty));
         dev_log(sys, 3, msg.as_ptr(), len);
         StepReturn::Continue
     }
+}
+
+/// Write `v` in decimal into `msg` at `at`; the length after it. 20 digit
+/// slots cover the full u64 range; `msg` has room for them.
+fn put_u64(msg: &mut [u8; 72], mut at: usize, v: u64) -> usize {
+    let mut digits = [0u8; 20];
+    let mut d = 0usize;
+    let mut v = v;
+    loop {
+        digits[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 || d >= digits.len() {
+            break;
+        }
+    }
+    while d > 0 && at < msg.len() {
+        d -= 1;
+        msg[at] = digits[d];
+        at += 1;
+    }
+    at
 }
 
 fluxor_rt::wasm_entry!();

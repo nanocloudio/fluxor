@@ -72,14 +72,6 @@ impl ModuleMask {
         self.words.iter().map(|w| w.count_ones()).sum()
     }
 
-    /// `self |= other`.
-    #[inline]
-    pub fn or_assign(&mut self, other: &ModuleMask) {
-        for (a, b) in self.words.iter_mut().zip(other.words.iter()) {
-            *a |= *b;
-        }
-    }
-
     /// `self &= other`.
     #[inline]
     pub fn and_assign(&mut self, other: &ModuleMask) {

@@ -5,7 +5,7 @@
 //! the consumer's raster input 0 across the whole surface, then a
 //! translucent rounded panel and three menu rows. `surface` carries the
 //! picture that input shows: a checkerboard with a bar that moves a step
-//! each frame, a frame every `FRAME_STEPS` steps.
+//! each frame, a frame every `FRAME_MS` milliseconds.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
@@ -24,8 +24,8 @@ const HEIGHT: u16 = 192;
 /// Rows in a band of the picture.
 const BAND_ROWS: u16 = 8;
 const ROW_BYTES: usize = WIDTH as usize * 2;
-/// Steps between the picture's frames.
-const FRAME_STEPS: u32 = 32;
+/// Milliseconds between the picture's frames.
+const FRAME_MS: u32 = 32;
 /// The draw stream, with room to spare.
 const STREAM_BYTES: usize = 384;
 
@@ -42,8 +42,9 @@ pub struct State {
     stream: [u8; STREAM_BYTES],
     len: usize,
     sent: usize,
-    /// Steps since the picture's last frame began, and frames begun.
-    steps: u32,
+    /// When the picture's last frame began, ms on the clock, and frames
+    /// begun.
+    frame_ms: u32,
     frames: u32,
     /// The frame being sent.
     painting: bool,
@@ -261,15 +262,21 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         s.sent += n;
     }
     if s.surface >= 0 {
-        s.steps = s.steps.wrapping_add(1);
-        if !s.painting && s.steps >= FRAME_STEPS {
-            s.steps = 0;
+        let now = dev_millis(sys) as u32;
+        if !s.painting && now.wrapping_sub(s.frame_ms) >= FRAME_MS {
+            s.frame_ms = now;
             s.painting = true;
             s.band = 0;
             s.row = 0;
             s.header_sent = false;
         }
         send_frame(s, sys);
+        if !s.painting {
+            // The next frame's time; a frame still being sent waits on the
+            // surface channel's room.
+            let gone = now.wrapping_sub(s.frame_ms).min(FRAME_MS);
+            dev_wake_in(sys, (FRAME_MS - gone).max(1) * 1000);
+        }
     }
     StepReturn::Continue
 }

@@ -300,19 +300,28 @@ used by surface modules: each is a module the graph places, whose own
 The kernel exports its entry points:
 
 ```text
-kernel_init() -> i32      // 0, or a negative answer
-kernel_step() -> u32      // one tick pass and its wakes; the sleep, µs
+kernel_init() -> i32                 // 0, or a negative answer
+kernel_step() -> u32                 // one pass; the sleep, µs
+kernel_host_event(module_index: u32) // the host has something for a module
+kernel_current_module() -> u32       // whom a host call is made for
 ```
+
+and imports `host_wake_scheduler()`, which a wake latched inside the kernel
+calls to end the host's wait.
 
 `kernel_step` runs one pass of the pass engine, the same one RP and
 the process host run ([scheduler.md](scheduler.md#passes)), so step outcomes, fault
-transitions and step-period gating behave identically. It returns how
+transitions and cadence windows behave identically. It returns how
 long the host may wait before the next call, in µs: 0 while work is
 pending (a module still bursting, a wake latched), else the pass engine's
-merged deadline. On a domain with adaptive idle (`adaptive_flags` bit 0)
-an idle graph's deadline relaxes to the domain's `tick_max_us`, so an idle
-page sleeps; without it the deadline is the domain's tick. The host ends a
-wait early when it hands the kernel something (input). The browser host
+merged deadline: a module is stepped only when something it waits on
+changes, so an idle page sleeps until the next window falls due, and
+`u32::MAX` means nothing is due at all: the host sets no timer and waits
+for a wake. Work the host does for a module (a fetch, a socket, a decode, a
+GPU completion, a frame, input) ends with `kernel_host_event` naming the
+module, which latches its wake, and then the host ends its own wait. The
+host learns whom to name from `kernel_current_module` when the module's call
+starts the work. The browser host
 runs it in bounded synchronous bursts on the page or in a Web Worker
 ([wasm_browser_host.md](wasm_browser_host.md#worker-mode)).
 

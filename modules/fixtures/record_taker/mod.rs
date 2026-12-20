@@ -55,18 +55,23 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut State);
         let sys = &*s.syscalls;
-        if s.pending[1] == 0 {
-            let mut rec = [0u8; 200];
-            let n = (sys.channel_read)(s.in_chan, rec.as_mut_ptr(), rec.len());
-            if n <= 0 {
+        // Report each record taken until the input is empty or the report
+        // is refused: either is a wake (a write in, room out), so the step
+        // waits on it.
+        loop {
+            if s.pending[1] == 0 {
+                let mut rec = [0u8; 200];
+                let n = (sys.channel_read)(s.in_chan, rec.as_mut_ptr(), rec.len());
+                if n <= 0 {
+                    return StepReturn::Continue;
+                }
+                s.pending = [rec[0], n as u8];
+            }
+            if (sys.channel_write)(s.out_chan, s.pending.as_ptr(), 2) != 2 {
                 return StepReturn::Continue;
             }
-            s.pending = [rec[0], n as u8];
-        }
-        if (sys.channel_write)(s.out_chan, s.pending.as_ptr(), 2) == 2 {
             s.pending = [0; 2];
         }
-        StepReturn::Continue
     }
 }
 

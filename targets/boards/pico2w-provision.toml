@@ -80,3 +80,8 @@ sink = "i2s"
 # The image provisions the OTP seal page.
 [seal]
 provision_otp = true
+
+# Islands the board attaches, after the silicon's (docs/architecture/power.md):
+# the CYW43 radio's supply, which its driver holds while the radio is in use.
+[power]
+islands_add = ["cyw43"]

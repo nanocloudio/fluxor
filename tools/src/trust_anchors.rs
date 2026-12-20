@@ -718,6 +718,9 @@ mod tests {
             host_provider: false,
             step_deadline_us: 1500,
             burst_us: 9000,
+            cadence_earliest_ms: 100,
+            cadence_latest_ms: 112,
+            every_pass: false,
             fault_policy: graph::FaultPolicy::Tolerate,
             params: &e.params,
         }
@@ -731,6 +734,9 @@ mod tests {
         host_provider: false,
         step_deadline_us: 1500,
         burst_us: 9000,
+        cadence_earliest_ms: 0,
+        cadence_latest_ms: 0,
+        every_pass: true,
         fault_policy: graph::FaultPolicy::Tolerate,
         params: &[],
     };
@@ -744,9 +750,10 @@ mod tests {
         class: graph::EdgeClass::CrossCore,
         buffer_group: 4,
         rate_class: 1,
-        wake_on_write: false,
         retains_send: true,
         buffer_bytes: 4096,
+        wake_bytes: 2048,
+        latency_us: 1000,
     }];
     const DOMAINS: [boot_config::DomainRecord; 2] = [
         boot_config::DomainRecord {
@@ -782,7 +789,6 @@ mod tests {
             .collect();
         let order = order(modules.len());
         let workloads = [boot_config::WorkloadRecord {
-            idle_safe: true,
             endpoints: &[],
             blob: &WORKLOAD,
         }];
@@ -826,7 +832,6 @@ mod tests {
         assert_eq!(
             w,
             [boot_config::WorkloadRecord {
-                idle_safe: true,
                 endpoints: &[],
                 blob: &WORKLOAD
             }]

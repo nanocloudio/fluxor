@@ -18,7 +18,7 @@
 //! Two quiesces exist ([`STRUCTURAL`], [`STEP`]); they differ only in where
 //! a core looks for the request.
 
-use crate::arch::atomic::{AtomicU32, Ordering};
+use crate::atomic::{AtomicU32, Ordering};
 
 /// Cores a quiesce covers: the scheduler's `MAX_DOMAINS`, since no target
 /// runs more domain loops than domains.

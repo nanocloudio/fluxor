@@ -514,6 +514,44 @@ pub fn age_entries(table: &mut [ArpEntry], now_ms: u32) -> u32 {
     revalidations
 }
 
+/// The earliest instant (`dev_millis`, low 32 bits) the maintenance pass
+/// has something to act on: an unanswered request's deadline, a mapping's
+/// expiry, a permanent pin's revalidation, a probe's next try
+/// (`probe_wait_ms` after the last). `None` with nothing pending.
+pub fn next_due(
+    table: &[ArpEntry],
+    pending: &[ArpPending],
+    now_ms: u32,
+    probe_wait_ms: u32,
+) -> Option<u32> {
+    // Compared as offsets from `now_ms`, so the wrap of the clock does not
+    // reorder them; one already past counts as due now.
+    let mut best: Option<u32> = None;
+    let mut take = |at: u32| {
+        let d = at.wrapping_sub(now_ms);
+        let d = if d < 0x8000_0000 { d } else { 0 };
+        best = Some(best.map_or(d, |b| b.min(d)));
+    };
+    for p in pending {
+        if p.ip != 0 {
+            take(p.deadline_ms);
+        }
+    }
+    for e in table {
+        if !e.valid {
+            continue;
+        }
+        if e.probe {
+            take(e.probe_ms.wrapping_add(probe_wait_ms));
+        } else if e.pin_count == 255 {
+            take(e.seen_ms.wrapping_add(ARP_PIN_REVALIDATE_MS + 1));
+        } else {
+            take(e.seen_ms.wrapping_add(ARP_ENTRY_TTL_MS + 1));
+        }
+    }
+    best.map(|d| now_ms.wrapping_add(d))
+}
+
 /// How many table slots hold a live mapping. What a unicast send resolves
 /// against comes from this table and nowhere else, so its occupancy is the
 /// one number that separates "nothing has been learned" from "the wrong

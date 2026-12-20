@@ -5,7 +5,7 @@
 //! allocation-free builder the loader fills the memory map with.
 //!
 //! The loader runs while the firmware's boot services exist: it gathers what
-//! only they can answer — the memory map, the ACPI root, the console UART,
+//! only they can answer — the memory map, the firmware tables' root, the console UART,
 //! entropy, the wall clock — loads the kernel image at the address the image
 //! asks for, leaves boot services, and jumps to the image with
 //! x0 = `&BootInfo`. After that the kernel uses no firmware service and knows
@@ -58,9 +58,10 @@ pub enum MemKind {
     Usable = 1,
     /// Firmware runtime code and data, and anything the firmware reserved.
     Reserved = 2,
-    /// ACPI tables; usable once the kernel has read them.
+    /// The firmware tables that describe the machine; usable once the kernel
+    /// has read them.
     AcpiReclaim = 3,
-    /// ACPI non-volatile storage; never usable.
+    /// Firmware non-volatile storage; never usable.
     AcpiNvs = 4,
     /// Memory-mapped I/O the firmware described.
     Mmio = 5,
@@ -97,7 +98,8 @@ impl Range {
 
 /// `BootInfo::console_type` when the firmware described no console UART.
 pub const CONSOLE_NONE: u32 = u32::MAX;
-/// ACPI SPCR interface types the kernel's earliest console writes to.
+/// Console interface types, as the firmware's serial-console table numbers
+/// them, that the kernel's earliest console writes to.
 pub const CONSOLE_16550: u32 = 0x0000;
 pub const CONSOLE_PL011: u32 = 0x0003;
 pub const CONSOLE_SBSA: u32 = 0x000E;
@@ -113,7 +115,8 @@ pub struct BootInfo {
     /// disjoint, with no two adjacent regions of one kind (a [`RegionList`]).
     pub regions: u64,
     pub region_count: u64,
-    /// The ACPI 2.0 RSDP's physical address; `0` if the firmware has none.
+    /// The physical address of the firmware tables' root pointer; `0` if the
+    /// firmware has none.
     pub rsdp: u64,
     /// The image file as loaded (the kernel finds its payload through the
     /// image's own trailer).
@@ -130,9 +133,9 @@ pub struct BootInfo {
     pub unix_millis_at_handoff: u64,
     /// The boot core's MPIDR.
     pub boot_cpu_id: u64,
-    /// The console UART as the firmware's ACPI SPCR table describes it, so
-    /// the kernel can print from its first instruction, before it has read
-    /// any ACPI of its own: the SPCR interface type (`CONSOLE_*`), the
+    /// The console UART as the firmware's serial-console table describes it,
+    /// so the kernel can print from its first instruction, before it has read
+    /// the firmware tables itself: the interface type (`CONSOLE_*`), the
     /// register access width in bytes (`0` unspecified), the register
     /// block's physical address.
     pub console_type: u32,

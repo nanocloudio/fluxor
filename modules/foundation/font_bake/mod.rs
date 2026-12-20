@@ -607,6 +607,7 @@ fn step_read(s: &mut State, path: &[u8], r: &mut FileRead, what: &[u8]) -> Resul
             room(s);
             return Err(());
         }
+        unsafe { dev_wake_self(sys) };
         return Ok(false);
     }
     if r.len + READ_CHUNK > r.cap {
@@ -631,6 +632,7 @@ fn step_read(s: &mut State, path: &[u8], r: &mut FileRead, what: &[u8]) -> Resul
     };
     if n > 0 {
         r.len += n as usize;
+        unsafe { dev_wake_self(sys) };
         return Ok(false);
     }
     if n < 0 && n != abi::answer::RETRY {
@@ -1314,6 +1316,17 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     }
     let s = &mut *(state as *mut State);
     let sys = &*s.syscalls;
+    let phase = s.phase;
+    let r = step_phase(s, sys);
+    // A phase that moved on goes on next step; one that did not waits on
+    // the file system's `RETRY` or a refused write to an output.
+    if s.phase != phase && s.phase != PH_DONE {
+        dev_wake_self(sys);
+    }
+    r
+}
+
+unsafe fn step_phase(s: &mut State, sys: &SyscallTable) -> StepReturn {
     match s.phase {
         PH_READ => {
             step_read_font(s);

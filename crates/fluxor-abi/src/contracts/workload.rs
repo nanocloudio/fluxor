@@ -436,6 +436,10 @@ pub mod owners {
     pub const FAULT_MPU: u8 = 4;
     /// `FAULT_KIND`: a module did not drain within its deadline.
     pub const FAULT_DRAIN_TIMEOUT: u8 = 5;
+    /// `FAULT_KIND`: a module returned `Continue` with nothing that could
+    /// wake it: no input, owned event or timer, armed window, provider wait
+    /// or provider role.
+    pub const FAULT_STRANDED: u8 = 6;
 
     /// `DRAIN`: not drained.
     pub const DRAIN_NONE: u8 = 0;

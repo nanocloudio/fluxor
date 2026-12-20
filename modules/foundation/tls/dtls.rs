@@ -1948,6 +1948,48 @@ unsafe fn dgram_step(s: &mut TlsState, did_work: &mut bool) {
     }
 }
 
+/// The earliest clock (`dev_millis`) `dgram_step` acts on: a flight's
+/// retransmission, a Ready session's idle release, the client's redial, or
+/// the endpoint's bind backoff (`now_us` is `dev_micros`). `None` when no
+/// datagram timer runs.
+fn dgram_next_wake(s: &TlsState, now_ms: u64, now_us: u64) -> Option<u64> {
+    let mut due = u64::MAX;
+    let mut any_live = false;
+    for sess in s.sessions.iter() {
+        let st = sess.state;
+        if st == SessionState::Idle {
+            continue;
+        }
+        any_live = true;
+        let d: &Dgram = &sess.dgram;
+        if (st == SessionState::Handshaking || st == SessionState::Ready)
+            && d.flight_outstanding()
+            && d.retx_at_ms != 0
+        {
+            due = due.min(d.retx_at_ms);
+        }
+        if st == SessionState::Ready {
+            due = due.min(d.last_rx_ms.saturating_add(u64::from(s.dtls_idle_ms)));
+        }
+    }
+    if s.mode == MODE_CLIENT && s.dgram_ep.is_ready() && !any_live {
+        due = due.min(if s.dgram_redial_at_ms == u64::MAX {
+            now_ms
+        } else {
+            s.dgram_redial_at_ms
+        });
+    }
+    if s.dgram_ep.phase == BindPhase::Backoff {
+        let left_us = s.dgram_ep.backoff_until_micros.saturating_sub(now_us) as u32;
+        due = due.min(now_ms + u64::from(left_us / 1000) + 1);
+    }
+    if due == u64::MAX {
+        None
+    } else {
+        Some(due)
+    }
+}
+
 /// The acknowledgement owed for the peer's current flight, as one ACK
 /// record under the current write epoch (RFC 9147 §7).
 unsafe fn dgram_send_ack(s: &mut TlsState, idx: usize) {

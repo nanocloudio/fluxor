@@ -3,9 +3,9 @@
 //! have succeeded.
 //!
 //! The probe sits on the clear side of a client-mode `tls` instance, so
-//! its `CMD_CONNECT_TO` completes only once the handshake has, and the
-//! steps it counts between the two are the handshake's cost at the graph's
-//! tick. The peer is `authority` (`host[:port]`, port 8443 when omitted):
+//! its `CMD_CONNECT_TO` completes only once the handshake has: the time
+//! between the two is the handshake's cost, reported with the steps the
+//! probe took while it waited. The peer is `authority` (`host[:port]`, port 8443 when omitted):
 //! a name the network provider resolves, or a literal. Each success is one
 //! `[probe] tls ok` line; the run ends with `[probe] done`. A failed
 //! attempt is logged and retried after a backoff, so a board whose network
@@ -413,7 +413,7 @@ pub unsafe extern "C" fn module_new(
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut ProbeState);
     if s.phase == PH_DONE {
-        return StepReturn::Continue;
+        return StepReturn::Done;
     }
     let now = dev_millis(&*s.syscalls) as u32;
     if s.phase == PH_DIALING {
@@ -435,5 +435,12 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         }
         _ => {}
     }
+    if s.phase == PH_DONE {
+        return StepReturn::Done;
+    }
+    // Replies wake it; the clock owes the dial or the give-up at `at_ms`.
+    let left = s.at_ms.wrapping_sub(now);
+    let left = if left >= 0x8000_0000 { 1 } else { left.max(1) };
+    dev_wake_in(&*s.syscalls, left.saturating_mul(1000));
     StepReturn::Continue
 }

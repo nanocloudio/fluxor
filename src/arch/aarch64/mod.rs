@@ -14,6 +14,8 @@
 //! `platform/uefi.rs` from the machine's ACPI tables.
 
 pub mod boot_mmu;
+/// Data-cache maintenance by address.
+pub mod cache;
 pub mod counters;
 pub mod cpu;
 pub mod exception;
@@ -21,6 +23,7 @@ pub mod gic;
 pub mod guard;
 pub mod isolation;
 pub mod mmio;
+pub mod power;
 pub mod psci;
 pub mod smp;
 pub mod timer;

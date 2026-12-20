@@ -1,5 +1,6 @@
 //! pcm_ramp: one second of stereo PCM at 48 kHz, frame `n` the sample
-//! `n & 0x7fff` on both channels, written as fast as the channel takes it.
+//! `n & 0x7fff` on both channels, written as fast as the channel takes it,
+//! then the stream ends.
 //! A format record (`audio_sample::format`, 48 kHz) goes before the first
 //! frame and again before the frame at the half second, as a codec states
 //! its rate at each stream it starts: a sink takes it as a rate, never as
@@ -99,7 +100,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
             s.next += n as u32;
         }
-        StepReturn::Continue
+        // A short write waits on the channel draining; the last frame
+        // written ends the stream.
+        if s.next < FRAMES {
+            StepReturn::Continue
+        } else {
+            StepReturn::Done
+        }
     }
 }
 

@@ -3,10 +3,10 @@ version = "1.0.0"
 # bare-metal targets so the same fixture can prove a QUIC bring-up on a machine.
 hardware_targets = ["rp2350", "bcm2712", "process", "uefi"]
 
-# Tick-counted: this fixture holds no deadline of its own. It reacts to frames
-# and never samples a clock, so a variable scheduler cadence changes nothing
-# about its behaviour.
-timer_class = "tick_counted"
+# Wall-clock: it reacts to frames, and its one deadline (the retry of a drive
+# the mux refused) is measured by the clock, so a variable scheduler cadence
+# changes nothing about its behaviour.
+timer_class = "wall_clock"
 
 # Multiplexed-session data from the transport (`quic.app_out`).
 [[ports]]

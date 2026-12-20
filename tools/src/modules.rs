@@ -1635,11 +1635,6 @@ pub fn pack_fmod(
         flags |= flag::ISR;
     }
     let name_bytes = header_name(name)?;
-    // `step_period` counts SCHEDULER TICKS, so on a mechanism-(b) domain —
-    // one whose tick cadence the pacer varies — the wall-clock period it
-    // implies (step_period_ticks × domain_tick_us) warps. The adaptive
-    // validator therefore rejects a non-zero value on such a domain unless
-    // the module declares `timer_class = "wall_clock"`.
     let header = Header {
         magic: MODULE_MAGIC,
         version: TABLE_VERSION,
@@ -1651,8 +1646,6 @@ pub fn pack_fmod(
         export_count: exports.len() as u16,
         schema_size: schema_size as u16,
         manifest_size: manifest_size as u16,
-        step_period: module_manifest.step_period_ticks,
-        step_phase: 0,
         name: name_bytes,
     }
     .to_bytes()
@@ -1842,8 +1835,6 @@ pub fn pack_fmod_wasm(
         export_count: 0,
         schema_size: schema_size as u16,
         manifest_size: manifest_size as u16,
-        step_period: module_manifest.step_period_ticks,
-        step_phase: 0,
         name: name_bytes,
     }
     .to_bytes();

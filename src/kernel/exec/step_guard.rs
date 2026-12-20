@@ -34,7 +34,7 @@
 //! panic as the step's fault ([`take_panic`]) and pushes a
 //! [`fault_type::PANIC`] record with the location into the fault ring.
 
-use crate::arch::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, Ordering};
+use crate::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, Ordering};
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 use crate::kernel::sys::hal;
 use core::cell::UnsafeCell;
@@ -117,6 +117,8 @@ pub mod fault_type {
     pub const MPU_FAULT: u8 = owners::FAULT_MPU;
     /// Module panicked: its own trap, with the location in the record.
     pub const PANIC: u8 = owners::FAULT_PANIC;
+    /// Module returned `Continue` with nothing that could wake it.
+    pub const STRANDED: u8 = owners::FAULT_STRANDED;
 }
 
 /// A module's own trap, read from the trap instruction's immediate
@@ -311,6 +313,8 @@ pub enum PostedFault {
     /// The module panicked; its site is in the posting core's slot
     /// ([`take_posted_panic`]).
     Panic = 11,
+    /// The module returned `Continue` with nothing that could wake it.
+    Stranded = 12,
 }
 
 /// Per-module fault bookkeeping (stored in SchedulerState).
@@ -484,7 +488,7 @@ impl ModuleFaultInfo {
 /// Default step deadline. A deadline is a fault threshold, not a budget,
 /// so it is sized to the machine the code runs on: the chip says
 /// (`platform::chip`), 2 ms on silicon.
-pub const DEFAULT_STEP_DEADLINE_US: u32 = crate::platform::chip::DEFAULT_STEP_DEADLINE_US;
+pub const DEFAULT_STEP_DEADLINE_US: u32 = crate::kernel::config::DEFAULT_STEP_DEADLINE_US;
 
 /// Burst multiplier — burst deadline = step_deadline * this.
 pub const BURST_MULTIPLIER: u32 = 8;
@@ -574,8 +578,8 @@ static POSTED_PANIC_MODULE: [AtomicU16; MAX_STEP_GUARD_CORES] =
 /// step it is running: time that is not the module's (a masked flash
 /// operation, a park for another core's). Cleared when a step starts; the
 /// scheduler takes it out of the time it records for the step.
-static EXCLUDED_US: [crate::arch::atomic::AtomicU32; MAX_STEP_GUARD_CORES] =
-    [const { crate::arch::atomic::AtomicU32::new(0) }; MAX_STEP_GUARD_CORES];
+static EXCLUDED_US: [crate::atomic::AtomicU32; MAX_STEP_GUARD_CORES] =
+    [const { crate::atomic::AtomicU32::new(0) }; MAX_STEP_GUARD_CORES];
 
 /// A step starts on this core: nothing is excluded from it yet.
 #[inline]
@@ -612,8 +616,8 @@ pub const fn charged(elapsed_us: u64, excluded_us: u32) -> u64 {
 /// Per-core time, in microseconds, the platform lets the armed step run past
 /// its deadline: on RP, the refill of an execute-in-place cache a flash
 /// write emptied. Cleared when a step is armed.
-static ALLOWANCE_US: [crate::arch::atomic::AtomicU32; MAX_STEP_GUARD_CORES] =
-    [const { crate::arch::atomic::AtomicU32::new(0) }; MAX_STEP_GUARD_CORES];
+static ALLOWANCE_US: [crate::atomic::AtomicU32; MAX_STEP_GUARD_CORES] =
+    [const { crate::atomic::AtomicU32::new(0) }; MAX_STEP_GUARD_CORES];
 
 /// The platform armed this core's step, or moved its deadline, `us` past the
 /// deadline it was asked for. Called by the platform's guard.
@@ -631,8 +635,8 @@ pub fn allowance_us() -> u32 {
 
 /// How deep in [`kernel_time`] each core is, and when its outermost hold
 /// began.
-static HOLD_DEPTH: [crate::arch::atomic::AtomicU32; MAX_STEP_GUARD_CORES] =
-    [const { crate::arch::atomic::AtomicU32::new(0) }; MAX_STEP_GUARD_CORES];
+static HOLD_DEPTH: [crate::atomic::AtomicU32; MAX_STEP_GUARD_CORES] =
+    [const { crate::atomic::AtomicU32::new(0) }; MAX_STEP_GUARD_CORES];
 static HOLD_FROM: [AtomicU64; MAX_STEP_GUARD_CORES] =
     [const { AtomicU64::new(0) }; MAX_STEP_GUARD_CORES];
 

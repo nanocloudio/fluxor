@@ -22,6 +22,7 @@ use core::ffi::c_void;
 
 use abi::contracts::image_decode as img;
 use abi::registry::answer;
+use abi::SyscallTable;
 use fluxor_abi as abi;
 use fluxor_rt::*;
 
@@ -43,6 +44,7 @@ const JOBS: usize = 8;
 
 #[repr(C)]
 struct State {
+    syscalls: *const SyscallTable,
     /// The page's job handle for each open job, `-1` for a free entry.
     jobs: [i32; JOBS],
 }
@@ -130,22 +132,36 @@ pub unsafe extern "C" fn module_new(
     _params_len: usize,
     state: *mut u8,
     state_size: usize,
-    _syscalls: *const c_void,
+    syscalls: *const c_void,
 ) -> i32 {
-    if state.is_null() {
+    if state.is_null() || syscalls.is_null() {
         return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
         return abi::answer::NO_MEMORY;
     }
     // SAFETY: the caller's contract: `state` is `state_size` writable bytes.
-    unsafe { core::ptr::write(state as *mut State, State { jobs: [-1; JOBS] }) };
+    unsafe {
+        core::ptr::write(
+            state as *mut State,
+            State {
+                syscalls: syscalls as *const SyscallTable,
+                jobs: [-1; JOBS],
+            },
+        )
+    };
     0
 }
 
 #[no_mangle]
 #[link_section = ".text.module_step"]
-pub extern "C" fn module_step(_state: *mut u8) -> StepReturn {
+pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
+    // SAFETY: the state `module_new` built, the step's alone for its duration.
+    let s = unsafe { &*(state as *const State) };
+    // The page steps this provider when a decode it answered RETRY for has
+    // settled: the consumers told to call again are woken to ask.
+    // SAFETY: the syscall table the kernel handed `module_new`.
+    unsafe { dev_notify_waiters(&*s.syscalls) };
     StepReturn::Continue
 }
 

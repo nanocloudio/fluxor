@@ -25,12 +25,14 @@ pub use super::super::super::registry::uart::WRITE;
 /// nothing in `arg` ([`io::ARG_LEN`]); a provider refuses a call that
 /// carries one (`INVALID`), so a caller on another form fails at its first
 /// call rather than moving bytes it did not mean to. The answer is a byte
-/// count, never a flag: how many of `data` the op moved, from its front — a
-/// `WRITE` queues a prefix of `data` and answers its length (0: the ring is
-/// full, nothing was taken), a `READ` fills a prefix of `data` and answers
-/// its length (0: nothing has arrived). Nothing waits: a caller resumes
-/// from the count. A negative answer is a refused call (bad handle, an
-/// `arg`) that moved nothing; [`io::taken`] reads every answer as the count.
+/// count: how many of `data` the op moved, from its front — a `WRITE`
+/// queues a prefix of `data` and answers its length, a `READ` fills a
+/// prefix of `data` and answers its length. An op that can move nothing (a
+/// full transmit ring, nothing arrived) answers `RETRY`, and the provider
+/// wakes the caller once bytes move on the bus. Nothing waits: a caller
+/// resumes from the count. Any other negative answer is a refused call (bad
+/// handle, an `arg`) that moved nothing; [`io::taken`] reads every answer as
+/// the count.
 /// `POLL` is the transmit side's drain, not an `io` op: bytes queued and not
 /// yet on the wire.
 pub mod io {

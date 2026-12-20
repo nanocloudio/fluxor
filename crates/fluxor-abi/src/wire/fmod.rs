@@ -34,10 +34,8 @@ pub mod header {
     /// `u16` manifest bytes; the manifest follows the schema. Signing grows
     /// the manifest, so the signing envelope skips this field.
     pub const MANIFEST_SIZE: usize = 20;
-    /// `u8` step period in scheduler ticks (0: every tick).
-    pub const STEP_PERIOD: usize = 22;
-    /// `u8` step phase, below the period.
-    pub const STEP_PHASE: usize = 23;
+    /// Two zero bytes, so the code after the header starts 8-aligned.
+    pub const RESERVED: usize = 22;
     /// `[u8; 32]` type name, NUL-padded.
     pub const NAME: usize = 24;
     /// Bytes of [`NAME`].
@@ -79,8 +77,6 @@ pub mod header {
         pub export_count: u16,
         pub schema_size: u16,
         pub manifest_size: u16,
-        pub step_period: u8,
-        pub step_phase: u8,
         pub name: [u8; NAME_LEN],
     }
 
@@ -103,8 +99,6 @@ pub mod header {
                 export_count: crate::wire::le::read_u16(h, EXPORT_COUNT),
                 schema_size: crate::wire::le::read_u16(h, SCHEMA_SIZE),
                 manifest_size: crate::wire::le::read_u16(h, MANIFEST_SIZE),
-                step_period: h[STEP_PERIOD],
-                step_phase: h[STEP_PHASE],
                 name,
             })
         }
@@ -122,8 +116,6 @@ pub mod header {
             h[EXPORT_COUNT..EXPORT_COUNT + 2].copy_from_slice(&self.export_count.to_le_bytes());
             h[SCHEMA_SIZE..SCHEMA_SIZE + 2].copy_from_slice(&self.schema_size.to_le_bytes());
             h[MANIFEST_SIZE..MANIFEST_SIZE + 2].copy_from_slice(&self.manifest_size.to_le_bytes());
-            h[STEP_PERIOD] = self.step_period;
-            h[STEP_PHASE] = self.step_phase;
             h[NAME..NAME + NAME_LEN].copy_from_slice(&self.name);
             h
         }

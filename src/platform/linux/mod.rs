@@ -24,6 +24,9 @@ mod hal;
 mod owner_log_tee;
 /// Runtime parameter overrides, file-backed.
 pub mod param_store;
+/// The power table: the `wait` state, its window and the time the host
+/// takes while the node waits.
+pub mod power;
 /// The runtime gives up its host privilege once its spawner is up.
 mod service;
 /// Stop signals and the drain they start.
@@ -32,6 +35,8 @@ mod stop;
 mod terminal_modes;
 /// A module's trap: the signal seam a panicking module's step returns through.
 pub mod trap;
+/// The domain loop's wait between passes: one `ppoll` over its wake sources.
+pub mod wait;
 
 /// The runtime's command line: its settings, held for the run.
 pub mod flags;

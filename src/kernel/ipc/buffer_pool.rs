@@ -58,7 +58,7 @@
 //!
 //! Both modes use the same arena-allocated buffer.
 
-use crate::arch::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use crate::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 use crate::kernel::mem::arena::{Owner, BUFFER};

@@ -656,6 +656,8 @@ fn stack_guard_probe(addr: u64) -> Option<usize> {
 
 #[no_mangle]
 extern "C" fn uefi_main(info: *const BootInfo) -> ! {
+    crate::kernel::sys::log::set_core_tag(|| crate::arch::aarch64::cpu::current_core_id() as usize);
+    crate::kernel::boot::record::set_writeback(crate::arch::aarch64::cache::clean_to_poc);
     let clock = Clock::start();
     // SAFETY: the loader's handoff, cleaned to the point of coherency before
     // the jump; read only after its magic is checked.
@@ -1103,16 +1105,14 @@ static COUNTERS: crate::kernel::sys::counters::Source = crate::kernel::sys::coun
 /// What this platform does around the shared domain loop.
 pub(super) static SMP: crate::kernel::sys::hal::Smp = crate::kernel::sys::hal::Smp {
     core_id: crate::arch::aarch64::smp::core_id,
-    signal: crate::arch::aarch64::smp::signal,
-    wait_event: crate::arch::aarch64::smp::wait_event,
-    wait_interrupt: crate::arch::aarch64::smp::wait_interrupt,
     park: crate::arch::aarch64::smp::park,
     watch: || {},
+    mark: |_, _| {},
     counter: crate::arch::aarch64::smp::counter,
     us_to_ticks: crate::arch::aarch64::smp::us_to_ticks,
-    interrupts: crate::arch::aarch64::smp::interrupts,
-    set_tick: crate::arch::aarch64::smp::set_tick,
     has_core: |domain_id| smp::online(domains::domain_core(domain_id)),
+    // The boot core's upkeep: the log to the console and the lockup watch.
+    upkeep_within: |domain_id| (domain_id == 0).then_some(WATCH_EVERY_US as u32),
     after_pass,
 };
 

@@ -36,6 +36,10 @@ pub const SIGNAL_SPAN: u8 = 3;
 /// Kernel-produced per-module process status (step timing, arena, faults),
 /// pushed to the telemetry ring on a cadence.
 pub const SIGNAL_PSTATUS: u8 = 4;
+/// Kernel-produced per-sleep record of a core: the state it slept in, how
+/// long, and why it woke. Opt-in: a consumer asks for it with
+/// [`FILTER_POWER`], and [`FILTER_ALL`] leaves it out.
+pub const SIGNAL_POWER: u8 = 5;
 
 // ── Process-status kind (header[1] when signal == PSTATUS) ───────────
 /// Step timing: total step count + the kernel's native u32×8 step histogram.
@@ -45,6 +49,10 @@ pub const PSTATUS_RES: u8 = 2;
 /// Resource-ledger pool state: capacity, in-use, peak, denials.
 /// Pool ids and classes are the `resource` contract's registry.
 pub const PSTATUS_POOL: u8 = 3;
+
+// ── Power kind (header[1] when signal == POWER) ─────────────────────
+/// One sleep of one core.
+pub const POWER_SLEEP: u8 = 1;
 
 // ── Syscall op numbers ────────── TLM_EMIT is an implicit primitive (any
 // module, like LOG_WRITE); the consumer ops require the read-only `observe`
@@ -130,8 +138,9 @@ pub const METRIC_SCALAR_SIZE: usize = HEADER_SIZE + 12;
 pub const METRIC_HIST_SIZE: usize = HEADER_SIZE + 4 + HIST_BUCKETS * 8;
 pub const METRIC_HIST16_SIZE: usize = HEADER_SIZE + 4 + HIST16_BUCKETS * 8;
 pub const SPAN_SIZE: usize = HEADER_SIZE + 52;
-/// PSTATUS step body: `[step_count u64][bucket u32 × 8]` (40 B → 52 total).
-pub const PSTATUS_STEP_SIZE: usize = HEADER_SIZE + 8 + HIST_BUCKETS * 4;
+/// PSTATUS step body: `[step_count u64][busy_us u64][bucket u32 × 8]`
+/// (48 B → 60 total).
+pub const PSTATUS_STEP_SIZE: usize = HEADER_SIZE + 16 + HIST_BUCKETS * 4;
 /// PSTATUS resource body: `[arena_used u32][arena_cap u32][faults u32][flags u32]`
 /// (16 B → 28 total).
 pub const PSTATUS_RES_SIZE: usize = HEADER_SIZE + 16;
@@ -140,6 +149,9 @@ pub const PSTATUS_RES_SIZE: usize = HEADER_SIZE + 16;
 /// (bytes for arenas, slots for tables — see the `resource` contract); the
 /// figures are `u64` because an arena on a large machine is past 4 GiB.
 pub const PSTATUS_POOL_SIZE: usize = HEADER_SIZE + 32;
+/// POWER `SLEEP`: `[core u8][state u8][reason u8][0 u8][residency_us u32]
+/// [deadline_in_us u32][source u16][0 u16]`.
+pub const POWER_SLEEP_SIZE: usize = HEADER_SIZE + 16;
 /// Largest record the ring must reserve atomically — a 16-bucket histogram
 /// metric (144 B).
 pub const MAX_RECORD_SIZE: usize = METRIC_HIST16_SIZE;
@@ -234,9 +246,10 @@ const _: () = assert!(METRIC_SCALAR_SIZE == 24);
 const _: () = assert!(METRIC_HIST_SIZE == 80);
 const _: () = assert!(METRIC_HIST16_SIZE == 144);
 const _: () = assert!(SPAN_SIZE == 64);
-const _: () = assert!(PSTATUS_STEP_SIZE == 52);
+const _: () = assert!(PSTATUS_STEP_SIZE == 60);
 const _: () = assert!(PSTATUS_RES_SIZE == 28);
 const _: () = assert!(PSTATUS_POOL_SIZE == 44);
+const _: () = assert!(POWER_SLEEP_SIZE == 28);
 const _: () = assert!(MAX_RECORD_SIZE == 144);
 const _: () = assert!(BATCH_HEADER_SIZE == 16);
 
@@ -251,6 +264,7 @@ pub fn record_len(signal: u8, kind: u8) -> usize {
         SIGNAL_PSTATUS if kind == PSTATUS_STEP => PSTATUS_STEP_SIZE,
         SIGNAL_PSTATUS if kind == PSTATUS_RES => PSTATUS_RES_SIZE,
         SIGNAL_PSTATUS if kind == PSTATUS_POOL => PSTATUS_POOL_SIZE,
+        SIGNAL_POWER if kind == POWER_SLEEP => POWER_SLEEP_SIZE,
         _ => 0,
     }
 }
@@ -262,7 +276,11 @@ pub fn record_len(signal: u8, kind: u8) -> usize {
 pub const FILTER_METRIC: u32 = 1 << 0;
 pub const FILTER_SPAN: u32 = 1 << 1;
 pub const FILTER_PSTATUS: u32 = 1 << 2;
-/// Mask selecting all signal types — the default "take everything" filter.
+/// Per-sleep power records. Not in [`FILTER_ALL`]: a record per sleep is a
+/// cost only a consumer that asks for it pays.
+pub const FILTER_POWER: u32 = 1 << 3;
+/// Mask selecting the always-on signal types — the default "take everything"
+/// filter. Per-sleep power records are asked for apart ([`FILTER_POWER`]).
 pub const FILTER_ALL: u32 = FILTER_METRIC | FILTER_SPAN | FILTER_PSTATUS;
 /// Span sample-shift lives in bits 24..32: keep 1-in-2^shift spans.
 pub const FILTER_SPAN_SHIFT_POS: u32 = 24;
@@ -275,6 +293,7 @@ pub fn filter_admits(filter: u32, signal: u8, _kind: u8) -> bool {
         SIGNAL_METRIC => FILTER_METRIC,
         SIGNAL_SPAN => FILTER_SPAN,
         SIGNAL_PSTATUS => FILTER_PSTATUS,
+        SIGNAL_POWER => FILTER_POWER,
         _ => 0,
     };
     filter & bit != 0
@@ -531,18 +550,22 @@ pub fn span_parent_id(buf: &[u8]) -> [u8; SPAN_ID_LEN] {
 // ── Process status (PSTATUS) ────────────────────────────────────────
 //
 // Kernel-produced per-module status, pushed to the ring on a cadence.
-// `STEP` carries the module's step count
-// and the kernel's native u32×8 step-time histogram (the `MON_HIST` source);
-// `RES` carries arena + fault state. Body layouts (after the 12-byte header):
-//   STEP: `[step_count u64][bucket u32 × 8]`  (offsets 12, 20..52)
+// `STEP` carries the module's step count, its duty (the busy time its steps
+// were charged, microseconds since it was seated: a reader takes the
+// difference of two records over the time between them) and the kernel's
+// native u32×8 step-time histogram (the `MON_HIST` source); `RES` carries
+// arena + fault state. Body layouts (after the 12-byte header):
+//   STEP: `[step_count u64][busy_us u64][bucket u32 × 8]`  (12, 20, 28..60)
 //   RES:  `[arena_used u32][arena_cap u32][faults u32][flags u32]`  (12..28)
 
-/// Encode a PSTATUS `STEP` record: total step count + the u32×8 step histogram.
+/// Encode a PSTATUS `STEP` record: total step count, busy time and the
+/// u32×8 step histogram.
 pub fn write_pstatus_step(
     buf: &mut [u8],
     module: u16,
     t_micros: u64,
     step_count: u64,
+    busy_us: u64,
     buckets: &[u32; HIST_BUCKETS],
 ) -> Option<usize> {
     if buf.len() < PSTATUS_STEP_SIZE {
@@ -550,8 +573,9 @@ pub fn write_pstatus_step(
     }
     write_header(buf, SIGNAL_PSTATUS, PSTATUS_STEP, module, t_micros)?;
     buf[12..20].copy_from_slice(&step_count.to_le_bytes());
+    buf[20..28].copy_from_slice(&busy_us.to_le_bytes());
     for (i, v) in buckets.iter().enumerate() {
-        let off = 20 + i * 4;
+        let off = 28 + i * 4;
         buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
     Some(PSTATUS_STEP_SIZE)
@@ -583,9 +607,15 @@ pub fn pstatus_step_count(buf: &[u8]) -> u64 {
     le::read_u64(buf, 12)
 }
 
+/// PSTATUS `STEP`: microseconds of steps charged to the module since it
+/// was seated (its duty, as a running total).
+pub fn pstatus_step_busy_us(buf: &[u8]) -> u64 {
+    le::read_u64(buf, 20)
+}
+
 /// PSTATUS `STEP`: histogram bucket `i` (0..`HIST_BUCKETS`).
 pub fn pstatus_step_bucket(buf: &[u8], i: usize) -> u32 {
-    le::read_u32(buf, 20 + i * 4)
+    le::read_u32(buf, 28 + i * 4)
 }
 
 /// PSTATUS `RES`: arena bytes in use.
@@ -606,6 +636,62 @@ pub fn pstatus_res_faults(buf: &[u8]) -> u32 {
 /// PSTATUS `RES`: status flags word.
 pub fn pstatus_res_flags(buf: &[u8]) -> u32 {
     le::read_u32(buf, 24)
+}
+
+// ── Power (POWER) ───────────────────────────────────────────────────
+//
+// Kernel-produced, one record per sleep of a core, written at the end of the
+// pass after the sleep (never from inside the wait). Body after the header:
+//   SLEEP: `[core u8][state u8][reason u8][0 u8][residency_us u32]
+//           [deadline_in_us u32][source u16][0 u16]`  (12..28)
+// `state` is the index in the target's power ladder; `reason` is the wake
+// reason's index (deadline, source, doorbell, imposed, early);
+// `deadline_in_us` is how far ahead the wake time lay when the core slept
+// (`u32::MAX` for none); `source` names what ended the sleep: the module a
+// wake source is bound to, the ringing core for a doorbell, `u16::MAX` when
+// nothing is named.
+
+/// One sleep, as a POWER `SLEEP` record carries it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sleep {
+    pub core: u8,
+    pub state: u8,
+    pub reason: u8,
+    pub residency_us: u32,
+    pub deadline_in_us: u32,
+    pub source: u16,
+}
+
+/// Encode a POWER `SLEEP` record.
+pub fn write_power_sleep(buf: &mut [u8], t_micros: u64, sleep: &Sleep) -> Option<usize> {
+    if buf.len() < POWER_SLEEP_SIZE {
+        return None;
+    }
+    write_header(buf, SIGNAL_POWER, POWER_SLEEP, 0, t_micros)?;
+    buf[12] = sleep.core;
+    buf[13] = sleep.state;
+    buf[14] = sleep.reason;
+    buf[15] = 0;
+    buf[16..20].copy_from_slice(&sleep.residency_us.to_le_bytes());
+    buf[20..24].copy_from_slice(&sleep.deadline_in_us.to_le_bytes());
+    buf[24..26].copy_from_slice(&sleep.source.to_le_bytes());
+    buf[26..28].copy_from_slice(&[0, 0]);
+    Some(POWER_SLEEP_SIZE)
+}
+
+/// Decode a POWER `SLEEP` record's body; `None` when `buf` is shorter.
+pub fn read_power_sleep(buf: &[u8]) -> Option<Sleep> {
+    if buf.len() < POWER_SLEEP_SIZE {
+        return None;
+    }
+    Some(Sleep {
+        core: buf[12],
+        state: buf[13],
+        reason: buf[14],
+        residency_us: le::read_u32(buf, 16),
+        deadline_in_us: le::read_u32(buf, 20),
+        source: u16::from_le_bytes([buf[24], buf[25]]),
+    })
 }
 
 /// One resource-ledger pool's state, as a PSTATUS `POOL` record carries it.

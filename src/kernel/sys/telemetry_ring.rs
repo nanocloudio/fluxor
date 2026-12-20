@@ -17,7 +17,7 @@
 
 use super::ring::{DropUnit, Pushed, Ring, WhenBehind, WhenIdle};
 use crate::abi::contracts::telemetry as tlm;
-use crate::arch::atomic::{AtomicU32, Ordering};
+use crate::atomic::{AtomicU32, Ordering};
 
 /// Independent drain slots. Each carries a tail, dropped counter, active flag,
 /// and filter word: `observe` + one `otel` per export destination + a spare.
@@ -51,6 +51,10 @@ static ENABLED: AtomicU32 = AtomicU32::new(0);
 fn refresh_enabled() {
     let any = (0..CONSUMERS).any(|s| RING.is_active(s));
     ENABLED.store(any as u32, Ordering::Release);
+    // Per-sleep records are made only while a consumer asks for them.
+    let asked = (0..CONSUMERS)
+        .any(|s| RING.is_active(s) && FILTERS[s].load(Ordering::Relaxed) & tlm::FILTER_POWER != 0);
+    crate::kernel::power::stats::ask_records(asked);
 }
 
 /// Pointer to the enabled word, for `SyscallTable.telemetry_enabled`. The SDK
@@ -76,12 +80,28 @@ pub fn emit(module_idx: u16, rec: &[u8]) {
         return;
     }
     let ident = module_idx.to_le_bytes();
-    let _: Pushed = RING.push(len, |k| match k {
+    let pushed: Pushed = RING.push(len, |k| match k {
         2 => ident[0],
         3 => ident[1],
         _ => rec[k],
     });
+    if matches!(pushed, Pushed::Written | Pushed::Unread) {
+        // Each consumer whose filter admits the record is owed a pass.
+        let (signal, kind) = (rec[0], rec[1]);
+        for slot in 0..CONSUMERS {
+            let owner = OWNERS[slot].load(Ordering::Relaxed);
+            if owner != NO_OWNER
+                && tlm::filter_admits(FILTERS[slot].load(Ordering::Relaxed), signal, kind)
+            {
+                crate::kernel::ipc::event::owe_pass_within(owner as usize, DRAIN_LATENCY_US);
+            }
+        }
+    }
 }
+
+/// How soon after a record lands its consumers are owed a pass: records
+/// emitted together leave in one drain.
+const DRAIN_LATENCY_US: u32 = 50_000;
 
 /// Claim a drain slot for `owner` with `filter`, seeding its tail to HEAD (start
 /// from "now"). Returns the slot id, or `NO_SPACE` if all slots are in use.
@@ -104,6 +124,13 @@ pub fn subscribe(owner: u16, filter: u32) -> i32 {
 /// none of them and their records stop being kept for nobody. Under the
 /// lock, so `ENABLED` cannot be recomputed from a half-updated slot table
 /// while a concurrent subscribe holds it.
+/// Whether `owner` holds a drain slot: an admitted record wakes it.
+pub fn subscribed(owner: u16) -> bool {
+    OWNERS
+        .iter()
+        .any(|o| o.load(Ordering::Relaxed) == u32::from(owner))
+}
+
 pub fn release_owned_by(owner: u16) {
     let held = RING.lock();
     let mut released = false;
@@ -205,4 +232,5 @@ pub fn reset() {
         OWNERS[slot].store(NO_OWNER, Ordering::Release);
     }
     ENABLED.store(0, Ordering::Release);
+    crate::kernel::power::stats::ask_records(false);
 }

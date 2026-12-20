@@ -64,6 +64,40 @@ enum MicPhase {
 /// Output buffer size in bytes (matches RX_BUFFER_WORDS * 4)
 const OUT_BUF_SIZE: usize = pio::RX_BUFFER_WORDS * 4;
 
+/// `n / d` by binary long division (no runtime divide instruction).
+fn udiv(n: u32, d: u32) -> u32 {
+    if d == 0 {
+        return u32::MAX;
+    }
+    let mut q = 0u32;
+    let mut r = 0u64;
+    let mut bit = 32u32;
+    while bit > 0 {
+        bit -= 1;
+        r = (r << 1) | ((n >> bit) & 1) as u64;
+        if r >= d as u64 {
+            r -= d as u64;
+            q |= 1 << bit;
+        }
+    }
+    q
+}
+
+/// Rate assumed while none is known.
+const DEFAULT_RATE: u32 = 16_000;
+
+/// Microseconds for half an RX buffer to fill at `rate` Hz: the capture
+/// raises no event, so a running stream is checked on this window.
+fn half_buffer_us(rate: u32) -> u32 {
+    let rate = if rate == 0 { DEFAULT_RATE } else { rate };
+    let us = udiv((pio::RX_BUFFER_WORDS as u32 >> 1) * 1_000_000, rate);
+    if us == 0 {
+        1
+    } else {
+        us
+    }
+}
+
 #[repr(C)]
 struct MicState {
     syscalls: *const SyscallTable,
@@ -339,6 +373,9 @@ unsafe fn step_running(s: &mut MicState) -> StepReturn {
     if out_poll <= 0 || ((out_poll as u32) & POLL_OUT) == 0 {
         return StepReturn::Continue;
     }
+
+    // The next buffer is due within half a buffer's fill time.
+    dev_wake_in(sys, half_buffer_us(s.sample_rate));
 
     // Check if RX buffer is ready
     let can_pull = (provider_call)(

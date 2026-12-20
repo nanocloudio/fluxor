@@ -890,6 +890,9 @@ impl Provider {
                             break;
                         };
                         progressed = true;
+                        if c.take_room_waiting() {
+                            let _ = self.ctl.send(&[control::RING, i as u8, dir::DOWN], &[]);
+                        }
                         let mut ob = Outbox {
                             up: &mut self.up,
                             ports: self.ports,
@@ -931,6 +934,9 @@ impl Provider {
                     continue;
                 };
                 progressed = true;
+                if c.take_room_waiting() {
+                    let _ = self.ctl.send(&[control::RING, i as u8, dir::DOWN], &[]);
+                }
                 let Some(&(contract, at)) = self.contracts.iter().find(|&&(_, at)| at == i) else {
                     return Err(ServeError::Protocol("a call on no contract's ring"));
                 };
@@ -955,6 +961,9 @@ impl Provider {
                         break;
                     };
                     progressed = true;
+                    if self.lanes[k].down.take_room_waiting() {
+                        let _ = self.ctl.send(&[control::LANE_RING, key, dir::DOWN], &[]);
+                    }
                     let mut ob = Outbox {
                         up: &mut self.up,
                         ports: self.ports,

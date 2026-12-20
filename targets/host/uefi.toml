@@ -34,13 +34,16 @@ loader_path = "EFI/BOOT/BOOTAA64.EFI"
 
 [kernel]
 # The kernel capacity profile, by shape: bare metal booted by UEFI firmware, its memory map the firmware's
-# (`kernel::config::profile_server`, `cfg(fluxor_profile)`).
+# (`kernel::config::profile_server`, which `boot-zone` without `dtb` selects).
 profile = "server"
 # The kernel log facade's compile-time floor: a record below it contributes
 # no format string to the image.
 log_level = "info"
 # The step guard's default deadline on the server cores this runtime targets.
 step_deadline_us = 2000
+# The default budget of one interrupt-mode step, in the generic timer's
+# counter (`hal::read_cycle_count`), whose frequency the machine sets.
+isr_budget_cycles = 2000
 # The boot stack `linker/memory-uefi.x` links, above an unmapped guard page. A
 # module steps on it.
 kernel_stack_kb = 1024
@@ -135,3 +138,43 @@ cycles = "system"
 # platform answers a workload's modules; absent, the same as `platform`.
 [providers]
 platform = ["metal_device", "pcie_device"]
+
+# The power ladder (docs/architecture/power.md): what a sleep state can stop
+# (islands), the clocks that keep counting, and the states shallowest first.
+# One core state; deeper firmware idle states are a machine's facts and are
+# not listed. `gic` is the interrupt controller, which carries the cross-core
+# doorbell.
+[power]
+islands = ["gic", "generic_timer"]
+wake_kinds = ["interrupt"]
+
+# The generic timer each core arms its alarm on (a 64-bit compare against
+# the system counter).
+[[power.clocks]]
+name = "generic_timer"
+island = "generic_timer"
+resolution_us = 1
+drift_ppm = 100
+alarm_step_us = 1
+alarm_max_us = 4294967295
+provenance = "datasheet"
+
+# WFI with interrupts masked across the last check: a pending interrupt ends
+# the wait even while masked. Under a hypervisor the exit includes the
+# hypervisor's own wake.
+[[power.states]]
+name = "wfi"
+scope = "core"
+stops = []
+wakes_from = ["gic", "generic_timer"]
+resume = "in_place"
+clock = "generic_timer"
+entry_us = 0
+exit_us = 10
+abortable_entry = true
+provenance = "estimate"
+
+# This host's own mechanism names: the vocabulary rule refuses them in the portable
+# surface, the kernel, the power surface and the architecture docs.
+[vocabulary]
+mechanisms = ["mwait", "hlt", "acpi"]

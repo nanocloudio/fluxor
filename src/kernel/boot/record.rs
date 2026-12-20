@@ -19,7 +19,7 @@
 //! wait in the log ring, which drops its oldest when full, so the repeat is
 //! what puts them on telemetry.
 
-use crate::arch::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use crate::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 // ── This boot ───────────────────────────────────────────────────────────────
 
@@ -99,7 +99,7 @@ pub fn left_out_at(i: usize) -> Option<LeftOut> {
 /// target whose image the kernel links itself has a `.uninit` section the
 /// startup code leaves as it was. A process host's run ends with its
 /// process, and a wasm instance with its page: neither keeps one.
-pub const KEPT: bool = cfg!(feature = "embedded-platform");
+pub const KEPT: bool = cfg!(feature = "reset-kept-memory");
 
 /// What ended a run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -258,8 +258,26 @@ impl Stored {
 
 const _: () = assert!(core::mem::size_of::<Crash>() == 4 * 4 + 5 * 8 + FILE_BYTES);
 
+/// Write `len` bytes at `p` out of any cache in front of memory, so a warm
+/// reset, which discards the cache, does not discard a record held there.
+///
+/// # Safety
+/// `p..p + len` is mapped.
+pub type Writeback = unsafe fn(p: *const u8, len: usize);
+
+/// The installed [`Writeback`] as an address; 0 where the record reaches
+/// memory as it is written.
+static WRITEBACK: AtomicUsize = AtomicUsize::new(0);
+
+/// Write every crash record out through `writeback` from now on. A platform
+/// with a cache a reset discards installs it at entry, before anything can
+/// fault.
+pub fn set_writeback(writeback: Writeback) {
+    WRITEBACK.store(writeback as usize, Ordering::Release);
+}
+
 /// The block a crash record lies in, which the startup code does not zero.
-#[cfg(feature = "embedded-platform")]
+#[cfg(feature = "reset-kept-memory")]
 #[link_section = ".uninit.FLUXOR_CRASH_RECORD"]
 static mut CRASH_BLOCK: core::mem::MaybeUninit<Stored> = core::mem::MaybeUninit::uninit();
 
@@ -275,9 +293,9 @@ pub fn write_crash(crash: Crash) {
 /// `fill` writes every field (start from [`Crash::new`]). The marker is
 /// cleared before and set after, as [`write_crash`] does.
 pub fn write_crash_with(fill: impl FnOnce(&mut Crash)) {
-    #[cfg(feature = "embedded-platform")]
+    #[cfg(feature = "reset-kept-memory")]
     {
-        use crate::arch::atomic::{compiler_fence, Ordering};
+        use crate::atomic::{compiler_fence, Ordering};
         let block = (&raw mut CRASH_BLOCK).cast::<Stored>();
         // SAFETY: the block is this module's alone, sized and aligned for a
         // `Stored`; the marker is cleared before the body is written and set
@@ -292,36 +310,18 @@ pub fn write_crash_with(fill: impl FnOnce(&mut Crash)) {
             (*block)._pad = 0;
             compiler_fence(Ordering::SeqCst);
             core::ptr::write_volatile(&raw mut (*block).magic, CRASH_MAGIC);
-            #[cfg(target_arch = "aarch64")]
-            clean_to_poc(block.cast::<u8>(), core::mem::size_of::<Stored>());
+            let writeback = WRITEBACK.load(Ordering::Acquire);
+            if writeback != 0 {
+                // SAFETY: a non-zero `WRITEBACK` was stored by `set_writeback`
+                // from a `Writeback`, and a fn pointer round-trips through
+                // usize; the block is mapped.
+                let writeback: Writeback = core::mem::transmute::<usize, Writeback>(writeback);
+                writeback(block.cast::<u8>(), core::mem::size_of::<Stored>());
+            }
         }
     }
-    #[cfg(not(feature = "embedded-platform"))]
+    #[cfg(not(feature = "reset-kept-memory"))]
     let _ = fill;
-}
-
-/// Write `len` bytes at `p` out of the data cache to memory: a reset
-/// discards the cache, and with it a record still held there.
-///
-/// # Safety
-/// `p..p + len` is mapped.
-#[cfg(all(feature = "embedded-platform", target_arch = "aarch64"))]
-unsafe fn clean_to_poc(p: *const u8, len: usize) {
-    let ctr: u64;
-    // SAFETY: CTR_EL0 is readable at EL1 and has no side effects.
-    unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
-    // DminLine: log2 of the smallest data cache line, in words.
-    let line = 4usize << ((ctr >> 16) & 0xF);
-    let mut at = (p as usize) & !(line - 1);
-    let end = p as usize + len;
-    while at < end {
-        // SAFETY: a clean by address of a mapped line (the caller's
-        // contract); it writes nothing the program can observe.
-        unsafe { core::arch::asm!("dc cvac, {}", in(reg) at, options(nostack)) };
-        at += line;
-    }
-    // SAFETY: a barrier, ordering the cleans before what follows.
-    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
 }
 
 /// The last run's crash record, taken at boot.
@@ -333,7 +333,7 @@ static TAKEN: AtomicU8 = AtomicU8::new(0);
 /// this record, and clear it. Once per boot, early, on the boot core.
 pub fn take_crash() {
     let first = TAKEN.swap(1, Ordering::AcqRel) == 0;
-    #[cfg(feature = "embedded-platform")]
+    #[cfg(feature = "reset-kept-memory")]
     if first {
         let block = (&raw mut CRASH_BLOCK).cast::<Stored>();
         // SAFETY: the block is read whole (any bit pattern is a valid
@@ -347,7 +347,7 @@ pub fn take_crash() {
         // SAFETY: written once, here, before `report` can read it.
         unsafe { *core::ptr::addr_of_mut!(LAST) = found };
     }
-    #[cfg(not(feature = "embedded-platform"))]
+    #[cfg(not(feature = "reset-kept-memory"))]
     let _ = first;
 }
 

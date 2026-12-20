@@ -15,12 +15,11 @@
 //! ## Signalling
 //!
 //! The producer writes the slot, publishes the head with Release, then
-//! signals the other cores (the platform's `signal`: a barrier and `sev`),
-//! which ends a wait for an event. A consumer domain waiting for its tick
-//! interrupt takes the frame on its next pass, so its tick bounds the
-//! delivery latency.
+//! rings the other cores for work (`power::ring_others_for_work`): a
+//! sleeping consumer core passes again at once, and a running one sees the
+//! mark before it sleeps, so a frame never waits out a sleep.
 
-use crate::arch::atomic::{AtomicU32, Ordering};
+use crate::atomic::{AtomicU32, Ordering};
 
 use crate::kernel::boot::config::EdgeClass;
 use crate::kernel::exec::scheduler::{self, MAX_DOMAINS};
@@ -34,9 +33,9 @@ pub const MAX_CROSS_CHANNELS: usize = 256;
 /// Number of slots in each ring buffer. Must be a power of 2. A ring's slots
 /// come out of the kernel's static pool on a microcontroller, where two hold
 /// a frame in flight and the next behind it.
-#[cfg(not(feature = "rp"))]
+#[cfg(not(feature = "pool-zone"))]
 pub const RING_SLOTS: usize = 8;
-#[cfg(feature = "rp")]
+#[cfg(feature = "pool-zone")]
 pub const RING_SLOTS: usize = 2;
 
 /// Mask for wrapping ring indices (RING_SLOTS - 1).
@@ -64,14 +63,14 @@ pub const SLOT_DATA_SIZE: usize = crate::abi::CHANNEL_BUFFER_SIZE;
 //
 // `cross_domain_stats()` reads both.
 
-use crate::arch::atomic::AtomicU64;
+use crate::atomic::AtomicU64;
 
 pub static CROSS_DOMAIN_DROPS: AtomicU64 = AtomicU64::new(0);
 pub static CROSS_DOMAIN_BACKPRESSURE: AtomicU64 = AtomicU64::new(0);
 
 /// Snapshot the cross-domain counters: `(drops, backpressure)`.
 pub fn cross_domain_stats() -> (u64, u64) {
-    use crate::arch::atomic::Ordering;
+    use crate::atomic::Ordering;
     (
         CROSS_DOMAIN_DROPS.load(Ordering::Relaxed),
         CROSS_DOMAIN_BACKPRESSURE.load(Ordering::Relaxed),
@@ -146,7 +145,7 @@ const PRODUCER_NONE: u32 = 0xFFFF_FFFF;
 /// claims the channel, and a send from any other core is refused.
 ///
 /// Protocol:
-/// - Producer: write slot at `head & MASK`, advance head (Release), SEV
+/// - Producer: write slot at `head & MASK`, advance head (Release), ring
 /// - Consumer: if `head != tail`, read slot at `tail & MASK`, advance tail (Release)
 /// - Full: `head - tail >= RING_SLOTS` — `send` refuses the frame
 #[repr(C)]
@@ -233,9 +232,9 @@ impl CrossDomainChannel {
         // Publish the new head (Release ensures slot writes are visible first)
         self.head.val.store(head.wrapping_add(1), Ordering::Release);
 
-        // Ends a consumer's wait for an event; one waiting for its tick
-        // takes the frame on its next pass.
-        super::signal();
+        // Rings the consumer's core: a sleeping one passes again at once,
+        // a running one sees the mark before it sleeps.
+        crate::kernel::power::ring_others_for_work(crate::kernel::sys::hal::core_id());
 
         true
     }
@@ -282,7 +281,7 @@ impl CrossDomainChannel {
             len
         };
         self.head.val.store(head.wrapping_add(1), Ordering::Release);
-        super::signal();
+        crate::kernel::power::ring_others_for_work(crate::kernel::sys::hal::core_id());
         Some(len)
     }
 
@@ -392,9 +391,9 @@ pub unsafe fn size_cross(n: usize) -> Result<(), crate::kernel::mem::table::Tabl
     edges.grow(n)
 }
 
-// What an edge between cores takes of the RP kernel's pool is a figure the
+// What an edge between cores takes of a microcontroller kernel's pool is a figure the
 // graph builder charges a graph's state arena: the two are one constant.
-#[cfg(all(feature = "rp", target_pointer_width = "32"))]
+#[cfg(feature = "pool-zone")]
 const _: () = assert!(
     core::mem::size_of::<CrossDomainChannel>() + core::mem::size_of::<CrossDomainEdge>()
         == fluxor_contracts::core_map::RP_CROSSING_BYTES
@@ -611,26 +610,16 @@ pub fn bridge_edges() -> Result<usize, &'static str> {
             to as crate::kernel::exec::scheduler::ModuleId,
         );
         sched.edges[e].consumer_channel = in_ch;
-        // Delivery-side wake: for a `wake: true` cross-domain edge, bind
-        // the CONSUMER-local channel — the consumer-side pump delivers
-        // into it via `channel_write`, so the existing wake hook fires at
-        // the first moment the consumer could actually read the bytes.
-        // The producer-side channel is left unbound (a write-time wake is
-        // guaranteed-spurious: the consumer's domain steps before it
-        // pumps inbound). The consumer domain's tick bounds how long the wake
-        // waits, since no interrupt ends its WFI.
-        if edge_snapshot.wake_on_write {
-            crate::kernel::ipc::channel::channel_set_wake_module(
-                in_ch,
-                edge_snapshot.to_module as i32,
-            );
-            crate::info!(
-                "[wake] cross-domain edge {}→{} consumer chan={} delivery-wake bound",
-                edge_snapshot.from_module,
-                edge_snapshot.to_module,
-                in_ch
-            );
-        }
+        // Delivery-side wake: bind the CONSUMER-local channel, which the
+        // consumer-side pump writes, so the wake fires at the first moment
+        // the consumer could read the bytes. The producer-side channel wakes
+        // nothing (its consumer is the pump).
+        crate::kernel::ipc::channel::channel_set_wake(
+            in_ch,
+            edge_snapshot.to_module as i32,
+            edge_snapshot.wake_bytes,
+            edge_snapshot.latency_us,
+        );
         bridged += 1;
         e += 1;
     }

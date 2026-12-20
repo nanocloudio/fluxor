@@ -53,6 +53,10 @@ pub mod io;
 pub mod otp_seal;
 /// RP PIO registers.
 pub mod pio_regs;
+/// The power table: `WFE` with the core's alarm at the wake time, `SEV`
+/// to ring.
+#[cfg(feature = "rp")]
+mod power;
 /// RP module protection: unprivileged gated modules behind the gateway.
 #[cfg(feature = "rp")]
 pub mod protection;

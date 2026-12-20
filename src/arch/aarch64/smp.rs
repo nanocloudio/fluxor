@@ -1,7 +1,7 @@
 //! The other cores of an AArch64 machine: bringing them up, and the shared
-//! domain loop's view of them (how a core names itself, waits, wakes the
-//! others, parks, counts time and keeps its tick), which every AArch64
-//! bare-metal platform hands to the HAL's `Smp` table.
+//! domain loop's view of them (how a core names itself, parks, counts time
+//! and seeds its timer), which every AArch64 bare-metal platform hands to the
+//! HAL's `Smp` table. How a core sleeps and is rung is `arch::aarch64::power`.
 //!
 //! Bring-up is one path for every machine: PSCI `CPU_ON` drops a core at
 //! [`trampoline`] with its MMU off and its number in `x0`; the trampoline
@@ -19,22 +19,6 @@ use super::{cpu, exception, timer};
 /// The running core's number.
 pub fn core_id() -> usize {
     cpu::current_core_id() as usize
-}
-
-/// Make this core's earlier stores visible and end every core's wait for an
-/// event.
-pub fn signal() {
-    cpu::signal_cores();
-}
-
-/// Wait for an event.
-pub fn wait_event() {
-    cpu::wait_for_event();
-}
-
-/// Wait for an interrupt.
-pub fn wait_interrupt() {
-    cpu::wait_for_interrupt();
 }
 
 /// Park for a quiesce: record the generation, then wait for events until the
@@ -56,16 +40,21 @@ pub fn us_to_ticks(us: u32) -> u32 {
     timer::us_to_ticks(us)
 }
 
-/// Interrupts core `core_id` has taken.
-pub fn interrupts(core_id: usize) -> u32 {
-    exception::CORE_INTERRUPTS[core_id.min(exception::MAX_CORES - 1)].load(Ordering::Relaxed)
-}
-
-/// Set core `core_id`'s tick period: the timer handler reloads from the
-/// core's slot on its next fire.
+/// Set core `core_id`'s timer period, on that core: the timer handler
+/// reloads from the core's slot on each fire, and a deadline sooner than the
+/// one armed is armed now. A core's first wake before its loop's first
+/// sleep arms its own (`arch::aarch64::power`).
 pub fn set_tick(core_id: usize, period_us: u32) {
     let slot = core_id.min(exception::NEXT_DEADLINE_TICKS.len() - 1);
-    exception::NEXT_DEADLINE_TICKS[slot].store(timer::us_to_ticks(period_us), Ordering::Relaxed);
+    let ticks = timer::us_to_ticks(period_us);
+    exception::NEXT_DEADLINE_TICKS[slot].store(ticks, Ordering::Relaxed);
+    let next = timer::read_timer_count_64().wrapping_add(u64::from(ticks));
+    if next < timer::timer_cval() {
+        // SAFETY: this core's own timer, from its own loop; the handler
+        // re-arms it the same way on its next fire.
+        unsafe { timer::timer_set_cval(next) };
+        exception::LAST_DEADLINE_CVAL[slot].store(next, Ordering::Relaxed);
+    }
 }
 
 // ── Bring-up ─────────────────────────────────────────────────────────────

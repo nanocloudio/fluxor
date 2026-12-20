@@ -278,6 +278,9 @@ struct DynLane {
 pub struct HostLane {
     slot: usize,
     lane: Lane,
+    /// The control descriptor bound to this module in the domain loop's
+    /// wait, -1 for none.
+    bound_fd: i32,
     ins: [i32; host_provider::MAX_CHANNELS],
     outs: [i32; host_provider::MAX_CHANNELS],
     overload: u8,
@@ -437,6 +440,7 @@ fn build(slot: usize, name_hash: u32, params: &[u8]) -> Result<Box<HostLane>, i3
     let mut st = Box::new(HostLane {
         slot,
         lane,
+        bound_fd: super::wait::UNBOUND,
         ins,
         outs,
         overload,
@@ -545,6 +549,7 @@ impl Drop for HostLane {
     fn drop(&mut self) {
         let me = core::ptr::from_mut(self) as usize;
         live().retain(|&p| p != me);
+        self.watch(false);
         if !self.serves.is_empty() {
             provider::release_module_providers(self.slot as ModuleId);
         }
@@ -1214,6 +1219,78 @@ impl HostLane {
         );
     }
 
+    /// Keep the lane's control socket in the domain loop's wait while the
+    /// lane is open and `on`, so the provider's doorbell steps this module;
+    /// out of it otherwise (a closed socket stays readable for ever).
+    fn watch(&mut self, on: bool) {
+        let fd = if on && !self.lane.closed() {
+            self.lane.control_fd()
+        } else {
+            super::wait::UNBOUND
+        };
+        if fd != self.bound_fd {
+            if !super::wait::bind(self.slot, fd) {
+                crate::warn!(
+                    "[host_lane] module {}: the domain loop's wait is full; its provider's \
+                     doorbell is not watched",
+                    self.slot
+                );
+            }
+            self.bound_fd = fd;
+        }
+    }
+
+    /// End a dispatch that waited on the provider (a call's answer, a
+    /// release's acknowledgement). The wait read the control socket, so the
+    /// doorbells the provider rang meanwhile are spent, and each ring it
+    /// rang for holds a record no doorbell will announce again. So every
+    /// ring is put back to sleep, as this module's own step leaves them,
+    /// and one that already holds a record steps this module next pass: so
+    /// does an answer taken in while `answers` says its caller is to collect
+    /// it (that step wakes the callers waiting on it). A release can come
+    /// from outside a pass, so the core is rung as well: the pass it runs
+    /// releases the wake.
+    fn rearm_after_wait(&mut self, answers: bool) {
+        let owed = self.lane.arm_doorbells();
+        if owed || (answers && self.lane.answered_pending()) {
+            crate::kernel::ipc::event::wake_next_pass(self.slot);
+            crate::kernel::sys::hal::wake_scheduler();
+        }
+    }
+
+    /// End a step that waits: answers that came in wake the callers told to
+    /// call again, the provider's next record rings the doorbell (or one
+    /// already there steps this module again), and a restart or a metrics
+    /// ask that falls due is a window.
+    fn settle_wakes(&mut self) {
+        use crate::kernel::exec::scheduler;
+        if self.lane.take_answered() {
+            crate::kernel::ipc::event::notify_waiters(self.slot);
+        }
+        self.watch(true);
+        if self.lane.arm_doorbells() {
+            crate::kernel::ipc::event::wake_next_pass(self.slot);
+        }
+        let now = std::time::Instant::now();
+        let mut due = self.restart.next_check(now);
+        if crate::kernel::sys::telemetry_ring::is_enabled() {
+            let m = self.metrics_due.saturating_duration_since(now);
+            due = Some(due.map_or(m, |d| d.min(m)));
+        }
+        match due {
+            Some(d) => {
+                // Neither is exact: an eighth of the wait, at least a
+                // millisecond, lets the wake share a pass with others.
+                let us = u32::try_from(d.as_micros()).unwrap_or(u32::MAX);
+                let slack = (us / 8).max(1_000);
+                scheduler::set_wake_at(self.slot, us, us.saturating_add(slack));
+            }
+            None => {
+                scheduler::set_wake_at(self.slot, 0, 0);
+            }
+        }
+    }
+
     /// Tell the provider about callers that are gone.
     fn reap_callers(&mut self) {
         let mut k = 0;
@@ -1249,6 +1326,7 @@ unsafe extern "C" fn host_lane_step(state: *mut u8) -> i32 {
     // SAFETY: the kernel hands the step its own instance's state.
     let st = unsafe { instance_state(state) };
     if st.retired {
+        st.watch(false);
         return 1;
     }
     if !st.serves.is_empty() {
@@ -1275,9 +1353,9 @@ unsafe extern "C" fn host_lane_step(state: *mut u8) -> i32 {
         }
     }
     if moved > 0 {
-        // Records crossed: the graph around the lane has work, and the
-        // pacer keeps stepping it at its tick rather than relaxing.
-        scheduler::report_step_effect(st.slot, scheduler::step_effect::WORK_DONE);
+        // Records crossed: more may be waiting on either side, so the lane
+        // is stepped again in the next pass.
+        crate::kernel::ipc::event::wake_next_pass(st.slot);
     }
     if st.lane.takes_ends() {
         st.end_inputs();
@@ -1289,6 +1367,7 @@ unsafe extern "C" fn host_lane_step(state: *mut u8) -> i32 {
                 );
                 set_run_exit(status);
                 st.retire();
+                st.watch(false);
                 return 1;
             }
             crate::error!(
@@ -1300,10 +1379,11 @@ unsafe extern "C" fn host_lane_step(state: *mut u8) -> i32 {
             st.lane.stop();
         } else if st.outputs_over() {
             st.retired = true;
+            st.watch(false);
             return 1;
         }
     }
-    if st.lane.is_closed() && !st.closed_said {
+    if st.lane.closed() && !st.closed_said {
         st.closed_said = true;
         crate::warn!("[host_lane] module {}: lane closed", st.slot);
         // What it ran went with it: the owners it was admitted for go
@@ -1336,6 +1416,7 @@ unsafe extern "C" fn host_lane_step(state: *mut u8) -> i32 {
             None => {}
         }
     }
+    st.settle_wakes();
     0
 }
 
@@ -1416,6 +1497,10 @@ unsafe extern "C" fn host_lane_dispatch(
                     RELEASE_WAIT
                 );
             }
+            // The wait for the acknowledgement read the control socket, and
+            // with it every doorbell the provider rang meanwhile (a socket's
+            // accept, its data): `owner_gone` took the answers in too.
+            st.rearm_after_wait(true);
         }
         return 0;
     }
@@ -1454,6 +1539,7 @@ unsafe extern "C" fn host_lane_dispatch(
         admitted: crate::kernel::workload::admission::current().map(|o| (o.slot, o.generation)),
     };
     let rc = st.lane.call_data(req, arg, data, CALL_WAIT).rc;
+    st.rearm_after_wait(crate::kernel::ipc::event::is_call_again(rc));
     if rc >= 0 && !st.callers.contains(&(slot, generation)) {
         st.callers.push((slot, generation));
     }

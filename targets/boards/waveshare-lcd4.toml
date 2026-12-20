@@ -43,3 +43,9 @@ preferred_console = "console.usb_cdc"
 observe = ["observe.console_regex", "observe.usb_enumeration"]
 power = ["power.cycle", "power.off", "power.on"]
 default_timeout_s = 20
+
+# Islands the board attaches, after the silicon's (docs/architecture/power.md):
+# the display panel and the touch controller, which their drivers hold while
+# in use.
+[power]
+islands_add = ["st7701s", "gt911"]

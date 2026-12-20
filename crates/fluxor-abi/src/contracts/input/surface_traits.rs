@@ -11,7 +11,7 @@
 // contract is purely additive.
 //
 // Producers: the browser authority (wasm_browser_surface_traits, driven by
-// resize / visualViewport / matchMedia / getGamepads / AudioContext), the
+// the page's viewport, media queries, gamepads and audio output), the
 // host authority (a host provider: the display's geometry and the host's
 // input devices), and bare-metal panels (static board manifest declaration).
 // Consumers read the same wire shape regardless of which authority is on

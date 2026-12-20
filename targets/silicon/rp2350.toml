@@ -237,7 +237,7 @@ rom_size = "0x8000"
 
 [kernel]
 # The kernel capacity profile, by shape: one static pool, split per graph between tables and arenas
-# (`kernel::config::profile_mcu`, `cfg(fluxor_profile)`).
+# (`kernel::config::profile_mcu`, which the `pool-zone` capability selects).
 profile = "mcu"
 # The kernel log facade's compile-time floor: a record below it contributes
 # no format string to the image.
@@ -283,8 +283,8 @@ state_arena_kb = 240
 # The loader's ceiling on one module's code. Modules execute in place from
 # flash, so this costs no RAM: it is a sanity bound, set by the 4 MiB part's
 # flash rather than by a guess at what an MCU module needs. A JavaScript
-# engine is some 440 KiB of code. Mirrors `MAX_MODULE_CODE_SIZE` in
-# src/kernel/config.rs, which the kernel's loader enforces.
+# engine is some 440 KiB of code. The kernel's loader enforces it
+# (`MAX_MODULE_CODE_SIZE`) and the packer refuses a module over it.
 module_code_kb = 1024
 buffer_arena_kb = 64
 # No elastic grants and no code region on an MCU: `ELASTIC_ALLOC` is refused,
@@ -342,6 +342,14 @@ usb_hz = 48000000
 # (`fluxor_sdk::crypto::pace`, whose profile a Cortex-M bench holds to
 # this file).
 step_deadline_us = 2000
+# The default budget of one interrupt-mode step, in the core's cycle counter
+# (DWT `CYCCNT`): about 13 µs at 150 MHz.
+isr_budget_cycles = 2000
+# Provider layers one capability chain may stack, and modules serving edge
+# contracts (`storage.block`, `net_tx_drain`) at once: past either a
+# registration is refused BUSY.
+provider_chain_depth = 4
+edge_servers = 16
 # The fastest system clock the default core voltage supports: RP2350 has no
 # documented support for other voltages or clocks, so the kernel refuses a
 # faster clock rather than run out of spec.
@@ -499,3 +507,103 @@ platform = ["gpio", "platform_dma", "platform_dma_handle"]
 # `[device_key] provisioned = true`.
 [device_key]
 store = "otp"
+
+# The power ladder (docs/architecture/power.md): what a sleep state can stop
+# (islands), the clocks that keep counting, and the states shallowest first.
+# Islands are shared blocks only; a `core` state stops the core that enters
+# it. `sio` carries the cross-core doorbell. The power domains a
+# `power_down` keeps (two SRAM domains and the XIP cache) are medium
+# confidence against the datasheet; entry and exit times are estimates until
+# a rig scenario measures them.
+[power]
+islands = ["sio", "timer0", "clk_sys", "clk_peri", "clk_usb", "clk_adc", "pll_sys",
+           "pll_usb", "xosc", "rosc", "gpio", "lposc", "aon_timer", "switched_core",
+           "sram0", "sram1", "xip_cache"]
+wake_kinds = ["interrupt"]
+
+# The microsecond timer every alarm of the kernel is armed on: a 32-bit
+# compare against the 1 MHz count.
+[[power.clocks]]
+name = "timer0"
+island = "timer0"
+resolution_us = 1
+drift_ppm = 100
+alarm_step_us = 1
+alarm_max_us = 4294967295
+provenance = "datasheet"
+
+# The always-on timer: a millisecond count on the low-power oscillator, the
+# one clock left in `dormant` and `power_down`. Its drift is the untrimmed
+# oscillator's until it is calibrated against the crystal.
+[[power.clocks]]
+name = "aon"
+island = "aon_timer"
+resolution_us = 1000
+drift_ppm = 50000
+alarm_step_us = 1000
+alarm_max_us = 4294967295
+provenance = "estimate"
+
+# WFE: the core waits for an event; an interrupt or a doorbell ends it, and
+# one that arrived after the last check leaves the event register set.
+[[power.states]]
+name = "wfe"
+scope = "core"
+stops = []
+wakes_from = ["sio", "timer0", "clk_sys", "clk_peri", "clk_usb", "clk_adc", "gpio", "aon_timer"]
+resume = "in_place"
+clock = "timer0"
+entry_us = 0
+exit_us = 1
+abortable_entry = true
+provenance = "estimate"
+
+# Both cores asleep with the clocks not enabled for sleep gated.
+[[power.states]]
+name = "sleep"
+scope = "chip"
+stops = ["clk_peri", "clk_usb", "clk_adc"]
+wakes_from = ["sio", "timer0", "clk_sys", "gpio", "aon_timer"]
+resume = "in_place"
+clock = "timer0"
+entry_us = 5
+exit_us = 10
+abortable_entry = true
+provenance = "estimate"
+
+# Every clock, oscillator and PLL stopped; GPIO and the always-on timer wake.
+# Leaving restarts the crystal and relocks the PLLs.
+[[power.states]]
+name = "dormant"
+scope = "chip"
+stops = ["sio", "timer0", "clk_sys", "clk_peri", "clk_usb", "clk_adc", "pll_sys", "pll_usb",
+         "xosc", "rosc"]
+wakes_from = ["gpio", "aon_timer"]
+resume = "in_place"
+clock = "aon"
+entry_us = 50
+exit_us = 1500
+abortable_entry = false
+provenance = "estimate"
+
+# The switched core domain powered off: the node boots again keeping the
+# chosen memory domains. On a signed build the boot ROM may verify the image
+# again on the way out, which is part of `exit_us`.
+[[power.states]]
+name = "power_down"
+scope = "chip"
+stops = ["sio", "timer0", "clk_sys", "clk_peri", "clk_usb", "clk_adc", "pll_sys", "pll_usb",
+         "xosc", "rosc", "switched_core"]
+wakes_from = ["gpio", "aon_timer"]
+resume = "reboot"
+retains = ["sram0", "sram1", "xip_cache"]
+clock = "aon"
+entry_us = 100
+exit_us = 5000
+abortable_entry = false
+provenance = "estimate"
+
+# This silicon's own mechanism names: the vocabulary rule refuses them in the portable
+# surface, the kernel, the power surface and the architecture docs.
+[vocabulary]
+mechanisms = ["wfe", "sev", "powman"]

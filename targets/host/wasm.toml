@@ -88,8 +88,13 @@ platform = ["fs", "storage.namespace", "storage.object"]
 
 [kernel]
 # The kernel capacity profile, by shape: planned at compile time: every table and arena a compiled array
-# (`kernel::config::profile_static`, `cfg(fluxor_profile)`).
+# (`kernel::config::profile_static`, selected where no zone capability is).
 profile = "static"
+# The step guard's default deadline.
+step_deadline_us = 2000
+# The default budget of one interrupt-mode step, in this target's cycle
+# counter (`hal::read_cycle_count`).
+isr_budget_cycles = 2000
 # The kernel log facade's compile-time floor: a record below it contributes
 # no format string to the image.
 log_level = "info"
@@ -114,3 +119,55 @@ elastic_region_kb = 2048
 # kernel takes update images, the plan adds room for two of them (the live
 # one and one being streamed) on top.
 code_region_kb = 0
+
+# The power ladder (docs/architecture/power.md): what a sleep state can stop
+# (islands), the clocks that keep counting, and the states shallowest first.
+# The wait set is the worker's event loop: messages from the page and host
+# completions (`host_events`) and its timer. A Burst is not quiet and takes
+# no state: the worker re-posts itself, bounded by the burst budget.
+[power]
+islands = ["host_events", "timer"]
+wake_kinds = ["handle"]
+
+# setTimeout on the worker: its alarm step is the browser's timer clamp, and
+# `performance.now()` is coarsened to 100 us.
+[[power.clocks]]
+name = "page_timer"
+island = "timer"
+resolution_us = 100
+drift_ppm = 500
+alarm_step_us = 4000
+alarm_max_us = 4294967295
+provenance = "estimate"
+
+# A timed wait: setTimeout for the window, ended early by a message.
+[[power.states]]
+name = "timed_wait"
+scope = "core"
+stops = []
+wakes_from = ["host_events", "timer"]
+resume = "in_place"
+clock = "page_timer"
+entry_us = 0
+exit_us = 1000
+abortable_entry = true
+provenance = "estimate"
+
+# No timer: only a message or a host completion ends it. An idle page waits
+# here and arms nothing.
+[[power.states]]
+name = "event_wait"
+scope = "core"
+stops = ["timer"]
+wakes_from = ["host_events"]
+resume = "in_place"
+entry_us = 0
+exit_us = 0
+abortable_entry = true
+provenance = "estimate"
+
+# This host's own mechanism names: the vocabulary rule refuses them in the portable
+# surface, the kernel, the power surface and the architecture docs.
+[vocabulary]
+mechanisms = ["MessageChannel", "setTimeout", "requestAnimationFrame", "postMessage", "AudioContext",
+    "visibilitychange", "waitAsync"]

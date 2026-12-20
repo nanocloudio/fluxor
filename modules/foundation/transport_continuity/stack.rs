@@ -2700,6 +2700,29 @@ impl TcStack {
         }
     }
 
+    /// When [`poll`](Self::poll) next has a deadline to act on (`now_ms`
+    /// units), `None` with none armed: a tombstone's, an operation's reply,
+    /// or a mirrored flow whose `tls` half ended waiting on `ip`'s word.
+    pub fn next_deadline(&self) -> Option<u64> {
+        let mut due = if self.tomb_deadline != 0 {
+            self.tomb_deadline
+        } else {
+            u64::MAX
+        };
+        for c in self.flows.iter() {
+            if !c.live {
+                continue;
+            }
+            if c.step != TcsStep::Idle {
+                due = due.min(c.deadline);
+            }
+            if c.mirroring && !c.end_pending && c.tls_end_by != 0 {
+                due = due.min(c.tls_end_by);
+            }
+        }
+        (due != u64::MAX).then_some(due)
+    }
+
     /// Per-layer operations whose reply never came.
     pub fn poll<O: TcsOut>(&mut self, now_ms: u64, out: &mut O) {
         if self.tomb_deadline != 0 && now_ms >= self.tomb_deadline {

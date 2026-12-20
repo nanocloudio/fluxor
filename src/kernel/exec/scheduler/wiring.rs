@@ -340,32 +340,12 @@ pub fn instantiate_one_module(
             modules[instantiated] = ModuleSlot::Dynamic(dynamic);
         }
         Ok(StartNewResult::Pending(pending)) => {
-            // Record step period before returning
-            // SAFETY: scheduler-thread context; instantiated bounded.
-            unsafe {
-                SCHED.step_period[instantiated] = found_module.header.step_period;
-                // The manifest's `step_phase` staggers modules of one
-                // period (`step_phase < period`, validated by the loader).
-                let period = SCHED.step_period[instantiated];
-                let phase = found_module.header.step_phase;
-                SCHED.step_phase[instantiated] = if period > 0 { phase % period } else { 0 };
-            }
             return InstantiateResult::Pending(pending);
         }
         Err(e) => {
             e.log("scheduler");
             return InstantiateResult::Error(-1);
         }
-    }
-
-    // Record step frequency hint from module header
-    // SAFETY: scheduler-thread context; instantiated bounded.
-    unsafe {
-        SCHED.step_period[instantiated] = found_module.header.step_period;
-        // See Pending arm above — same step_phase initialisation.
-        let period = SCHED.step_period[instantiated];
-        let phase = found_module.header.step_phase;
-        SCHED.step_phase[instantiated] = if period > 0 { phase % period } else { 0 };
     }
 
     // Protection config is parsed inside `start_new`, BETWEEN heap

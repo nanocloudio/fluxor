@@ -83,6 +83,7 @@ Each silicon target has its own HAL implementation under `src/platform/`:
 | BCM2712 (Pi 5) | `src/platform/bcm2712.rs` | Cortex-A76 at EL1; one domain loop per core, domain d on core d |
 | UEFI | `src/platform/uefi.rs` | Entered from the UEFI loader with `BootInfo` at EL1 or EL2 (aarch64); one domain loop per core, domain d on core d |
 
+<!-- vocabulary-exempt-begin: names what each platform and architecture directory holds -->
 The two RP families share `rp.rs` because both run on a Cortex-M core with
 the same peripheral families. `bcm2712.rs` runs only on a BCM2712: the die's
 facts (its GIC-400, timer, PSCI conduit, SoC blocks) are the silicon TOML's,
@@ -108,11 +109,12 @@ version and addresses, the timer's interrupt, the PSCI conduit. Its own
 ECAM window (`pci.rs`), route MSIs through a GICv3's ITS (`its.rs`) or a
 GICv2m frame, bring up the other cores (`smp.rs`) and serve driver modules
 device registers, DMA memory and MSI vectors (`devices.rs`).
+<!-- vocabulary-exempt-end -->
 
 ### RP boot and runtime
 
 The reset path and vector table are this tree's own (`platform/rp/boot.rs`,
-`arch/vector.rs`), the graph runs in a synchronous loop that idles in `WFE`,
+`arch/vector.rs`), the graph runs in a synchronous loop that sleeps in its power ladder's state 0 between passes,
 and the USB device stack is `kernel/usb` over `platform/rp/usb_device.rs`.
 No third-party runtime crate is in the RP dependency closure: each RP
 configuration resolves to a fixed, declared set of crates, and building a
@@ -255,9 +257,10 @@ transmit and a receive ring per bus in the provider. `READ` and `WRITE`
 share one form, `uart::io`: the bytes travel in `data` and nothing in
 `arg` (a provider refuses a call that carries one), and the answer is the
 count moved from the front of `data` — a `WRITE` queues a prefix and
-answers its length (0 when the ring is full), a `READ` fills a prefix and
-answers its length (0 when nothing has arrived). Nothing waits; a caller
-resumes from the count. `POLL` answers the bytes queued and not yet on the
+answers its length, a `READ` fills a prefix and answers its length. When
+nothing can move (the transmit ring is full, nothing has arrived) the op
+answers `RETRY`, and the provider wakes the caller once bytes move on the
+bus. Nothing waits; a caller resumes from the count. `POLL` answers the bytes queued and not yet on the
 wire. The harness suite `uart_pl011_io` round-trips the form through the
 provider's own dispatch.
 
@@ -479,7 +482,7 @@ with the union of every supported peripheral.
 | RP HAL | `src/platform/rp.rs`, `src/platform/rp/` |
 | BCM2712 HAL | `src/platform/bcm2712.rs`, `src/platform/bcm2712/` |
 | UEFI HAL | `src/platform/uefi.rs`, `src/platform/uefi/`; the loader is `crates/fluxor-uefi-loader`, the handoff `crates/fluxor-contracts/src/boot.rs` |
-| AArch64 architecture | `src/arch/aarch64/` — exception vectors and IRQ dispatch, GICv2 and GICv3, generic timer, cores and the EL2 drop, PSCI, the boot identity map, EL0 isolation; each configured by the platform at boot |
+| AArch64 architecture | `src/arch/aarch64/` — exception vectors and IRQ dispatch, GICv2 and GICv3, generic timer, cores and the EL2 drop, core power calls to the firmware, the boot identity map, EL0 isolation; each configured by the platform at boot |
 | Cortex-M architecture | `src/arch/` — vector table, NVIC, instruction primitives |
 | Silicon definitions | `targets/silicon/*.toml` |
 | Board definitions | `targets/boards/*.toml` |
@@ -502,14 +505,14 @@ else:
    unprivileged (EL0 under the MMU on aarch64, the MPU on RP; see
    [module_isolation.md](module_isolation.md)), and `stack_fence_*`, which the
    RP platform implements and the others install as no-ops.
-2. **`platform::chip`** — the cfg-selected per-target *constants* module
-   (arena sizes, capacity ceilings). These size static arrays, so they must be
-   compile-time constants; a cfg-selected constants module IS the compile-time
-   half of the HAL. Not a boundary violation: rp2040 (264 KiB) and rp2350
-   (520 KiB) cannot share one arena figure, so the sizes are inherently
-   per-silicon and must be pulled at compile time. All kernel capacity reads
-   go through `crate::kernel::config` — the ONLY kernel↔`platform::chip`
-   reference — so this seam is a single audited surface.
+2. **`kernel::config::facts`** — the per-target *constants* build.rs
+   generates from the target's TOML (arena sizes, capacity ceilings, the
+   sleep ladder). These size static arrays, so they must be compile-time
+   constants; the generated facts module IS the compile-time half of the
+   HAL. rp2040 (264 KiB) and rp2350 (520 KiB) cannot share one arena figure,
+   so the sizes are per-silicon facts read at compile time, not branches on
+   chip identity. All kernel capacity reads go through `crate::kernel::config`,
+   which names no platform module, so this seam is a single audited surface.
 
 The kernel branches on capability, not chip identity. Platform-conditional
 behaviour is expressed as capability features that a chip or host feature

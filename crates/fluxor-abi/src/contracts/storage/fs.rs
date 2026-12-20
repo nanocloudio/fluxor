@@ -382,9 +382,10 @@ pub use super::super::super::registry::fs::FSYNC_SUBMIT;
 
 /// Non-blocking poll of a fence ticket from [`FSYNC_SUBMIT`].
 /// `handle=file`; `arg` holds the `u64` LE ticket. Returns 0 = durable,
-/// 1 = pending, or a negative answer if a fenced write failed or the
-/// ticket is not live on this file. The caller (WAL) must withhold its
-/// durable acknowledgement until this returns 0.
+/// `IN_PROGRESS` = pending (the caller is woken when the provider's
+/// write-back moves, and asks again), or another negative answer if a
+/// fenced write failed or the ticket is not live on this file. The caller
+/// (WAL) must withhold its durable acknowledgement until this returns 0.
 ///
 /// ## Exact meaning of a successful poll
 ///
@@ -403,10 +404,10 @@ pub use super::super::super::registry::fs::FSYNC_SUBMIT;
 ///
 /// A negative return latches: the covered writes are unprovable, the file
 /// does not become `LocalDurable`, and the caller must treat the fence
-/// as failed and recover through checked [`WRITE`] + [`FSYNC`]. A `1`
-/// return may mean either "device writes outstanding" or "metadata
-/// publication is queued behind a full ring"; both clear by polling
-/// again on a later step, and neither consumes the ticket.
+/// as failed and recover through checked [`WRITE`] + [`FSYNC`]. An
+/// `IN_PROGRESS` return may mean either "device writes outstanding" or
+/// "metadata publication is queued behind a full ring"; both clear by
+/// asking again once woken, and neither consumes the ticket.
 ///
 /// ## Name publication is a different fence
 ///

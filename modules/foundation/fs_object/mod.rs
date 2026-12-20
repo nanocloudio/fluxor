@@ -1514,10 +1514,34 @@ pub unsafe extern "C" fn module_new(
 }
 
 /// Providers are called through `provider_call`, never stepped for work.
+/// A step comes when a call moved a resumable op on (the caller is woken to
+/// ask again), or when the filesystem this module passed a "not yet" on
+/// from has made progress: either way its callers may now ask again.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[cfg_attr(not(feature = "host-test"), link_section = ".text.module_step")]
-pub extern "C" fn module_step(_state: *mut u8) -> StepReturn {
+pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
+    if !state.is_null() {
+        // SAFETY: the instance block `module_new` initialised.
+        let s = unsafe { &*(state as *const State) };
+        if !s.syscalls.is_null() {
+            // SAFETY: the kernel's syscall table.
+            unsafe { dev_notify_waiters(&*s.syscalls) };
+        }
+    }
     StepReturn::Continue
+}
+
+/// Where the resumable work stands: changes whenever an ask moves a write,
+/// a listing or the store's setup on, or counts a refusal.
+fn progress_mark(s: &State) -> u64 {
+    let w = &s.write;
+    let c = &s.scan;
+    let mut m = w.written ^ w.hashed.rotate_left(17);
+    m ^= u64::from(w.stage) << 56 | u64::from(w.live) << 48 | u64::from(w.refused) << 32;
+    m ^= u64::from(c.batch_at) << 40 | u64::from(c.batch_left) << 24 | u64::from(c.refused) << 8;
+    m ^= (u64::from(c.count) | u64::from(c.opens) << 8 | u64::from(c.live) << 16) << 4;
+    m ^= u64::from(c.dir as u32).rotate_left(29);
+    m ^ (u64::from(s.caps_known) << 62 | u64::from(s.root_made) << 61)
 }
 
 /// # Safety
@@ -1560,7 +1584,8 @@ pub unsafe extern "C" fn fs_object_dispatch(
     if opcode == abi::fence::QUERY_OP {
         return op_fence_query(s, handle, a);
     }
-    match opcode {
+    let before = progress_mark(s);
+    let rc = match opcode {
         obj::PUT => op_put(s, a, d),
         obj::GET => op_get(s, a),
         obj::HEAD => op_head(s, a),
@@ -1575,7 +1600,16 @@ pub unsafe extern "C" fn fs_object_dispatch(
         ns::CAPS => abi::kernel_abi::caps_word::answer(a, 0),
         ns::LIST => op_ns_list(s, a, d),
         _ => abi::answer::UNKNOWN_OP,
+    };
+    let again =
+        rc == abi::answer::IN_PROGRESS || rc == abi::answer::RETRY || rc == abi::answer::BUSY;
+    if again && progress_mark(s) != before && !s.syscalls.is_null() {
+        // The op moved on and waits only for the caller's next ask: step
+        // next pass so the caller is woken to make it.
+        // SAFETY: the kernel's syscall table.
+        unsafe { dev_wake_self(&*s.syscalls) };
     }
+    rc
 }
 
 fluxor_rt::wasm_entry!();

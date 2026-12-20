@@ -374,6 +374,10 @@ fn share_combine(s: &mut State, opener: i32, args: &[u8], env: &[u8]) -> i32 {
         return rc;
     }
     token_done(s, &jk);
+    if rc == IN_PROGRESS {
+        // The first share is held: the caller's next call brings the other.
+        s.waiters = WAITERS_MOVED;
+    }
     // A refusal drops the share held; a reconstruction spends it.
     if rc != IN_PROGRESS {
         if let Some(m) = mine {

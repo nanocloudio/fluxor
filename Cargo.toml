@@ -50,11 +50,11 @@ default = ["chip-rp2350b"]
 # Umbrella feature pulled in by every embedded chip feature; gates the
 # `#![no_std]` `fluxor` binary so hosted builds can compile against the
 # lib alone.
-embedded-platform = []
+embedded-platform = ["reset-kept-memory"]
 
 # RP-family silicon support: register layers, generated facts, the boot
 # artefacts, the USB device stack and the step loop that runs the graph.
-rp = []
+rp = ["pool-zone", "xip"]
 
 # Single binary for both RP2350A and RP2350B. Always compile with B (superset).
 # Runtime silicon detection (SYSINFO.package_sel) gates pin availability.
@@ -74,10 +74,38 @@ chip-rp2040 = ["rp", "embedded-platform", "kernel-mpu"]
 #              bridging the edges between cores, and the quiesce that parks
 #              the other cores.
 #   dtb:       boot configuration/identity read from a device tree.
+#   process-host: the kernel is a process of a host operating system: its
+#              zone is mapped from the host, its tables come from the host's
+#              allocator, freed memory goes back to the host, and workloads
+#              run in host sandboxes.
+#   boot-zone: the platform hands the kernel its zone at boot, from the
+#              machine's memory map; tables are carved from it and sized from
+#              the graph, and a table that moves hands its old block back to
+#              the zone's free extents.
+#   pool-zone: the zone is one static pool that each graph plans afresh,
+#              forgetting every table and arena of the previous plan.
+#   xip:       code executes in place from flash; the hot kernel paths
+#              and read-only tables they read are linked into RAM.
+#   reset-kept-memory: the image has memory the startup code leaves as it
+#              was, so a record written before a warm reset is read after it.
+#   metal-devices: the kernel serves the machine's device registers and DMA
+#              memory to driver modules (the metal_device contract).
+#   module-instances: each module runs in an instance of its own, outside
+#              the kernel's address space, and reads kernel memory only
+#              through ops.
+# The list src/kernel may branch on is [package.metadata.fluxor.kernel]
+# below; `fluxor ci` refuses any other cfg there.
 kernel-vm = []
 kernel-mpu = []
 smp = []
 dtb = []
+process-host = []
+boot-zone = []
+pool-zone = []
+xip = []
+reset-kept-memory = []
+metal-devices = []
+module-instances = []
 
 # BCM2712 (Cortex-A76, aarch64). Requires target aarch64-unknown-none. A
 # bcm2712 image is built for a board (`FLUXOR_BOARD`, which
@@ -94,11 +122,13 @@ chip-bcm2712 = [
 aarch64-metal = [
     "embedded-platform",
     "kernel-vm",
+    "boot-zone",
+    "metal-devices",
 ]
 
 # Linux hosted (aarch64 userspace). Uses std.
 # Loads real PIC .fmod modules and runs the same scheduler/graph model.
-host-linux = ["libc", "dep:fluxor-host-lane", "dep:fluxor-host-root", "fluxor-contracts/alloc"]
+host-linux = ["process-host", "libc", "dep:fluxor-host-lane", "dep:fluxor-host-root", "fluxor-contracts/alloc"]
 
 # WASM target. Builds the kernel as a wasm32-unknown-unknown library.
 # A small bootstrap shim (browser, wasmtime, edge) provides the host
@@ -107,10 +137,29 @@ host-linux = ["libc", "dep:fluxor-host-lane", "dep:fluxor-host-root", "fluxor-co
 # This feature gates the kernel into the same code paths as
 # `host-linux` for std/no-std purposes, except `no_std` and without
 # Linux-specific deps.
-host-wasm = []
+host-wasm = ["module-instances"]
 # UEFI-booted bare metal (aarch64): the kernel entry the UEFI loader jumps
 # to, with the machine as the loader read it from the firmware.
 host-uefi = ["aarch64-metal", "smp"]
+
+# What src/kernel may branch on (tools/src/target_branch_gate.rs): the
+# capability features above and the build cfgs build.rs derives from a
+# target's `[kernel]` section, never a chip, board, host or architecture.
+[package.metadata.fluxor.kernel]
+capabilities = [
+    "kernel-vm",
+    "kernel-mpu",
+    "smp",
+    "dtb",
+    "process-host",
+    "boot-zone",
+    "pool-zone",
+    "xip",
+    "reset-kept-memory",
+    "metal-devices",
+    "module-instances",
+]
+capability_cfgs = ["fluxor_planned_tables", "fluxor_update_images", "fluxor_raw_noise"]
 
 [build-dependencies]
 # The domain-to-core map's rules, which the build script holds a target's

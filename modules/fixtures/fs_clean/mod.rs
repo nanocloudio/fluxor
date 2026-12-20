@@ -48,12 +48,12 @@ const PH_READ: u8 = 1;
 const PH_REMOVE: u8 = 2;
 const PH_DONE: u8 = 3;
 
-/// Attempts per refused name, and the steps between them.
+/// Attempts per refused name, and the milliseconds between them.
 const RETRIES: u32 = 20;
-const RETRY_STEPS: u32 = 250;
+const RETRY_MS: u32 = 250;
 
-/// Steps between heartbeats: about five seconds at a 1 ms tick.
-const BEAT_STEPS: u32 = 5000;
+/// Milliseconds between heartbeats.
+const BEAT_MS: u32 = 5000;
 
 const CENSUS_KINDS: usize = 5;
 
@@ -69,16 +69,19 @@ struct CleanState {
     removed: u32,
     failed: u32,
     last_rc: i32,
-    since_beat: u32,
+    /// When the last heartbeat went out, ms on the clock.
+    beat_ms: u32,
     /// The listing ran out of room for names (more files than recorded).
     truncated: u32,
     /// Every file listed, by name ending: `.krn .kmn .klg .wal .snp`, then
     /// any other. Counted over the whole listing, past the names recorded,
     /// so a root too large to name is still described.
     census: [u32; CENSUS_KINDS + 1],
-    /// Attempts at the current name, and steps to wait before the next.
+    /// Attempts at the current name; while `backoff` is set, the next waits
+    /// until `retry_ms` on the clock.
     tries: u32,
     backoff: u32,
+    retry_ms: u32,
     suffixes: [u8; MAX_SUFFIXES],
     name_len: [u8; MAX_NAMES],
     names: [[u8; MAX_NAME]; MAX_NAMES],
@@ -291,17 +294,46 @@ pub unsafe extern "C" fn module_new(
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut CleanState);
     let sys = &*s.syscalls;
-
-    s.since_beat += 1;
-    if s.since_beat >= BEAT_STEPS {
-        s.since_beat = 0;
-        if s.phase >= PH_REMOVE {
+    let now = dev_millis(sys) as u32;
+    if s.beat_ms == 0 {
+        s.beat_ms = now;
+    }
+    let mut wait_ms = u32::MAX;
+    if s.phase >= PH_REMOVE {
+        let gone = now.wrapping_sub(s.beat_ms);
+        if gone >= BEAT_MS {
+            s.beat_ms = now;
             emit_listing(s);
             emit_census(s);
             emit_result(s);
+            wait_ms = BEAT_MS;
+        } else {
+            wait_ms = BEAT_MS - gone;
         }
     }
+    let (phase, cursor, removed, census) = (s.phase, s.cursor, s.removed, s.census);
+    let out = clean_step(s, sys, now);
+    if s.backoff != 0 {
+        let gone = now.wrapping_sub(s.retry_ms.wrapping_sub(RETRY_MS));
+        wait_ms = wait_ms.min(RETRY_MS - gone.min(RETRY_MS));
+    } else if s.phase != phase || s.cursor != cursor || s.removed != removed || s.census != census {
+        // Moved on (a phase, a name, a listing batch): the next request is
+        // the next pass's. A request the provider answered RETRY wakes this
+        // module through the provider.
+        dev_wake_self(sys);
+    }
+    if s.phase >= PH_REMOVE && phase < PH_REMOVE {
+        s.beat_ms = now;
+        wait_ms = wait_ms.min(BEAT_MS);
+    }
+    if wait_ms != u32::MAX {
+        dev_wake_in(sys, wait_ms.max(1) * 1000);
+    }
+    out
+}
 
+/// One step of the clean: a request of the current phase.
+unsafe fn clean_step(s: &mut CleanState, sys: &SyscallTable, now: u32) -> StepReturn {
     match s.phase {
         PH_OPEN => {
             let mut root = *b"/";
@@ -368,10 +400,13 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 }
                 let mut path = [0u8; MAX_NAME];
                 path[..n].copy_from_slice(&s.names[i][..n]);
-                if s.backoff > 0 {
-                    s.backoff -= 1;
-                    s.cursor -= 1;
-                    return StepReturn::Continue;
+                if s.backoff != 0 {
+                    if now.wrapping_sub(s.retry_ms) > u32::MAX / 2 {
+                        // Not yet the retry's time.
+                        s.cursor -= 1;
+                        return StepReturn::Continue;
+                    }
+                    s.backoff = 0;
                 }
                 let rc = (sys.provider_call)(
                     -1,
@@ -400,7 +435,8 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 s.tries += 1;
                 if s.tries < RETRIES {
                     s.cursor -= 1;
-                    s.backoff = RETRY_STEPS;
+                    s.backoff = 1;
+                    s.retry_ms = now.wrapping_add(RETRY_MS);
                 } else {
                     s.failed += 1;
                     s.tries = 0;

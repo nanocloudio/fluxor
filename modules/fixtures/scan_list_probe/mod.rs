@@ -61,6 +61,9 @@ pub struct State {
     /// Arms made and arms refused as busy.
     armed: u32,
     busy: u32,
+    /// The wait between status reads: a quarter of the time one entry takes
+    /// to send, so each arm lands well ahead of its band.
+    poll_us: u32,
     entries: u16,
     /// The UART and the DREQ of its transmit FIFO.
     uart: u8,
@@ -251,7 +254,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     put(&mut line, &mut n, b"[scan_list] ");
 
     if s.phase == FAILED {
-        return StepReturn::Continue;
+        return StepReturn::Done;
     }
     if s.phase == STARTING {
         match start(s, sys) {
@@ -261,6 +264,10 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 let now = dev_micros(sys);
                 s.last_report_us = now;
                 s.next_report_us = now + REPORT_US;
+                // Ten bit times a byte, `SPAN` bytes an entry.
+                let entry_us = (SPAN as u64 * 10 * 1_000_000) / u64::from(s.baud.max(1));
+                s.poll_us = (entry_us >> 2).max(1).min(u64::from(u32::MAX)) as u32;
+                dev_wake_self(sys);
             }
             Err((rc, step)) => {
                 s.phase = FAILED;
@@ -269,10 +276,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 put(&mut line, &mut n, b" at=");
                 put_dec(&mut line, &mut n, step);
                 dev_log(sys, 1, line.as_ptr(), n);
+                return StepReturn::Done;
             }
         }
         return StepReturn::Continue;
     }
+    // The list runs on the DMA's clock; the next status read is due a
+    // fraction of an entry from now, whatever this step finds.
+    dev_wake_in(sys, s.poll_us);
 
     let mut status = [0u8; dma_raw::list_status::LEN];
     if dev_call(

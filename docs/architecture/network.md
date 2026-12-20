@@ -663,7 +663,7 @@ interoperability constraints, not gaps awaiting opportunistic patching:
   its stand-in. The 64-bit targets carry it; the small profiles keep their
   state arena, and refuse `ip6` and `gateway6`.
 
-### Per-tick step
+### A step
 
 Each step the IP module:
 
@@ -765,7 +765,7 @@ window and never more than `SWEEP_SLICE_MAX` records in one step, so a
 window owed after a stall is repaid over several steps rather than as
 one multi-millisecond walk; a handshake held back by neighbour
 resolution is remembered in a bounded list (`ARP_WAIT_MAX`) that an ARP
-reply retries, with the sweep's per-tick retry covering a full list;
+reply retries, with the sweep's per-step retry covering a full list;
 a slot is allocated by popping a free stack that every release pushes,
 and when the stack is empty — the table is full — one bounded slice
 (`ALLOC_SCAN_SLICE`) per step rebuilds it and the arrival is refused, so

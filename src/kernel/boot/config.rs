@@ -35,8 +35,8 @@
 //! [config, 256-byte aligned]
 //! ``
 //!
-//! An RP board boots the graph of one of its flash A/B slots when it has an
-//! admissible one (`platform::rp::config::choose_slot`). A process host is handed
+//! A platform that keeps graph slots of its own boots the graph of one when it
+//! has an admissible one (`hal::graph_slot`). A process host is handed
 //! its image as a file and admits it itself; wasm embeds its blobs.
 
 use fluxor_contracts::boot_config::{self, BootConfig, Workloads};
@@ -152,17 +152,6 @@ impl HardwareContext {
 // Node image layout
 // ============================================================================
 
-extern "C" {
-    #[cfg(feature = "rp")]
-    static __end_block_addr: u8;
-    #[cfg(feature = "aarch64-metal")]
-    static __end_data_addr: u8;
-    /// First byte `_start` zeroes on a RAM-loaded aarch64 image: the end of
-    /// the window the node image after the kernel lies in.
-    #[cfg(feature = "aarch64-metal")]
-    static __bss_start: u8;
-}
-
 /// Where the admitted node image's regions lie in memory.
 #[derive(Debug, Clone, Copy)]
 pub struct FlashLayout {
@@ -205,13 +194,12 @@ impl FlashLayout {
 }
 
 /// The bytes the node's provisioning record may lie in, as the booted
-/// image's header locates them: on RP the board's provisioning sector, which
-/// the header names, on a RAM-loaded aarch64 image the trailer after the
-/// payload, below `.bss`. At most the header's record bound; empty when the
-/// graph takes no record, no image is admitted, the header puts the record
-/// anywhere else, or the bound does not fit where the record is kept (each
-/// said once).
-#[cfg(any(feature = "rp", feature = "aarch64-metal"))]
+/// image's header locates them: the board's provisioning sector where the
+/// platform keeps one (`hal::record_sector`), which the header names, else
+/// the trailer after the payload, inside the window the image was carried
+/// in. At most the header's record bound; empty when the graph takes no
+/// record, no image is admitted, the header puts the record anywhere else,
+/// or the bound does not fit where the record is kept (each said once).
 pub fn record_window() -> &'static [u8] {
     let Some(layout) = read_layout() else {
         return &[];
@@ -220,33 +208,33 @@ pub fn record_window() -> &'static [u8] {
     if bound == 0 {
         return &[];
     }
-    #[cfg(feature = "rp")]
-    let (at, room) = {
-        use crate::abi::platform::rp::flash_layout::{PROVISION_SIZE, XIP_BASE};
-        let sector = XIP_BASE + crate::platform::chip::GRAPH_FLASH.provision;
-        if layout.record_addr != u64::from(sector) {
-            crate::error!(
-                "[provision] the image keeps its record at {:#x}, not in this board's                  provisioning sector at {:#x}; no record is read",
-                layout.record_addr,
-                sector
-            );
-            return &[];
+    let (at, room) = match crate::kernel::sys::hal::record_sector() {
+        Some((sector, size)) => {
+            if layout.record_addr != u64::from(sector) {
+                crate::error!(
+                    "[provision] the image keeps its record at {:#x}, not in this board's                  provisioning sector at {:#x}; no record is read",
+                    layout.record_addr,
+                    sector
+                );
+                return &[];
+            }
+            (sector, size)
         }
-        (sector, PROVISION_SIZE as usize)
-    };
-    #[cfg(not(feature = "rp"))]
-    let (at, room) = {
-        if layout.record_addr != 0 {
-            crate::error!(
-                "[provision] the image keeps its record at {:#x}; a RAM-loaded image takes it                  after its payload, so no record is read",
-                layout.record_addr
-            );
-            return &[];
+        None => {
+            if layout.record_addr != 0 {
+                crate::error!(
+                    "[provision] the image keeps its record at {:#x}; a RAM-loaded image takes it                  after its payload, so no record is read",
+                    layout.record_addr
+                );
+                return &[];
+            }
+            let Some((image_at, image_len)) = crate::kernel::sys::hal::firmware_image() else {
+                return &[];
+            };
+            let at = layout.config_addr.saturating_add(layout.config_size);
+            let end = image_at as usize + image_len as usize;
+            (at, end.saturating_sub(at as usize))
         }
-        let at = layout.config_addr.saturating_add(layout.config_size);
-        // SAFETY: a linker symbol; only its address is taken.
-        let end = unsafe { &__bss_start as *const u8 as usize };
-        (at, end.saturating_sub(at as usize))
     };
     if bound > room {
         crate::error!(
@@ -256,63 +244,22 @@ pub fn record_window() -> &'static [u8] {
         return &[];
     }
     // SAFETY: `[at, at + bound)` lies in memory mapped for the life of the
-    // kernel: the provisioning sector of the board's XIP flash on RP, the
-    // part of a RAM-loaded image's load window before `.bss` on aarch64
-    // (`room` above).
+    // kernel: the board's provisioning sector, or the part of the window the
+    // image was carried in after its payload (`room` above).
     unsafe { core::slice::from_raw_parts(at as usize as *const u8, bound) }
 }
 
-/// Where the node image a firmware image carries lies: the first 256-byte
-/// boundary past the kernel's file-backed end. On RP that end is
-/// `__end_block_addr`, past everything the flash holds for the kernel; on a
-/// RAM-loaded aarch64 image it is `__end_data_addr`, before `.bss`, which
-/// `_start` zeroes in RAM.
-#[cfg(any(feature = "rp", feature = "aarch64-metal"))]
-fn firmware_image_addr() -> u32 {
-    #[cfg(feature = "rp")]
-    // SAFETY: a linker symbol; only its address is taken.
-    let end = unsafe { &__end_block_addr as *const u8 as u32 };
-    #[cfg(not(feature = "rp"))]
-    // SAFETY: a linker symbol; only its address is taken.
-    let end = unsafe { &__end_data_addr as *const u8 as u32 };
-    end.div_ceil(256) * 256
-}
-
-/// Bytes from `at` the firmware image's node image may occupy: what lies
-/// between it and the next thing the platform owns.
-///
-/// - A RAM-loaded aarch64 image (Pi 5, CM5, a uefi image) carries it between
-///   the end of its file-backed sections and `.bss`, which `_start` zeroes
-///   before `main`: the window ends at `__bss_start` (`linker/memory-bcm2712.x`,
-///   `linker/memory-uefi.x`).
-/// - An RP image executes in place from flash, and the platform states the
-///   window below its graph slots (`platform::rp::config::firmware_image_window`).
-#[cfg(any(feature = "rp", feature = "aarch64-metal"))]
-fn firmware_image_window(at: u32) -> u32 {
-    #[cfg(feature = "rp")]
-    {
-        crate::platform::rp::config::firmware_image_window(at)
-    }
-    #[cfg(not(feature = "rp"))]
-    {
-        // SAFETY: a linker symbol; only its address is taken.
-        let end = unsafe { &__bss_start as *const u8 as usize };
-        (end as u32).saturating_sub(at)
-    }
-}
-
-/// The node image after the kernel, admitted, or `None` (said why).
-#[cfg(any(feature = "rp", feature = "aarch64-metal"))]
-fn firmware_image_layout(own_pin: &[u8; 32]) -> Option<FlashLayout> {
-    let at = firmware_image_addr();
-    let window = firmware_image_window(at);
+/// The node image after the kernel, in the window `(at, len)` the firmware
+/// image carries it in (`hal::firmware_image`), admitted, or `None` (said
+/// why).
+fn firmware_image_layout((at, window): (u32, u32), own_pin: &[u8; 32]) -> Option<FlashLayout> {
     if window == 0 {
         crate::error!("[config] no room for a node image at 0x{at:08x}");
         return None;
     }
-    // SAFETY: `[at, at + window)` is mapped for the life of the kernel: it
-    // is the flash below the graph slots on RP, and the part of a RAM-loaded
-    // image's load before `.bss` on aarch64 (`firmware_image_window`).
+    // SAFETY: `[at, at + window)` is mapped for the life of the kernel: the
+    // platform states it as the window the firmware image carries its node
+    // image in.
     let image = unsafe { core::slice::from_raw_parts(at as usize as *const u8, window as usize) };
     match super::node_image::admit(image, own_pin) {
         Ok(header) => Some(FlashLayout::of(at, &header)),
@@ -329,15 +276,15 @@ fn firmware_image_layout(own_pin: &[u8; 32]) -> Option<FlashLayout> {
 /// The layout chosen this boot, held so the image is admitted (and its
 /// payload hashed) once: boot asks for it more than once. 0 = not yet
 /// chosen, 1 = chosen.
-static LAYOUT_CHOSEN: crate::arch::atomic::AtomicU8 = crate::arch::atomic::AtomicU8::new(0);
+static LAYOUT_CHOSEN: crate::atomic::AtomicU8 = crate::atomic::AtomicU8::new(0);
 static mut LAYOUT: Option<FlashLayout> = None;
 
-/// The node image this kernel boots: on RP the admitted flash slot with the
-/// higher epoch, else (and on a RAM-loaded aarch64 image) the image after the
-/// kernel. `None` where no image is admitted, and on targets whose graph is
-/// handed over another way (a process host, wasm).
+/// The node image this kernel boots: the admitted graph slot with the higher
+/// epoch where the platform keeps slots, else the image after the kernel.
+/// `None` where no image is admitted, and on targets whose graph is handed
+/// over another way (a process host, wasm).
 pub fn read_layout() -> Option<FlashLayout> {
-    use crate::arch::atomic::Ordering;
+    use crate::atomic::Ordering;
     if LAYOUT_CHOSEN.load(Ordering::Acquire) == 1 {
         // SAFETY: written once below before the flag is released, and never
         // again; the Acquire load orders this read after that write.
@@ -355,19 +302,12 @@ pub fn read_layout() -> Option<FlashLayout> {
 }
 
 fn choose_layout() -> Option<FlashLayout> {
-    #[cfg(any(feature = "rp", feature = "aarch64-metal"))]
-    {
-        let own_pin = super::node_image::own_abi_pin();
-        #[cfg(feature = "rp")]
-        if let Some(layout) = crate::platform::rp::config::choose_slot(&own_pin) {
-            return Some(layout);
-        }
-        firmware_image_layout(&own_pin)
+    let window = crate::kernel::sys::hal::firmware_image()?;
+    let own_pin = super::node_image::own_abi_pin();
+    if let Some(layout) = crate::kernel::sys::hal::graph_slot(&own_pin) {
+        return Some(layout);
     }
-    #[cfg(not(any(feature = "rp", feature = "aarch64-metal")))]
-    {
-        None
-    }
+    firmware_image_layout(window, &own_pin)
 }
 
 /// The config of the node image this kernel boots: the bytes
@@ -408,14 +348,14 @@ const _: () = assert!(
 /// domain. On the static profiles it is the profile's compiled count
 /// (`kernel::config::GRAPH_EDGES`); on a process host and aarch64 bare metal the edge
 /// table is sized from the graph and this bounds it.
-#[cfg(any(fluxor_process, feature = "aarch64-metal"))]
+#[cfg(any(feature = "process-host", feature = "boot-zone"))]
 pub const MAX_GRAPH_EDGES: usize = 255 * 128;
-#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
+#[cfg(not(any(feature = "process-host", feature = "boot-zone")))]
 pub const MAX_GRAPH_EDGES: usize = crate::kernel::config::GRAPH_EDGES;
 /// The edge-id range of the small (static) profiles, named so the tools'
 /// capacity mirror can pin it against this source text.
 pub const SMALL_GRAPH_EDGES: usize = 128;
-#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
+#[cfg(not(any(feature = "process-host", feature = "boot-zone")))]
 const _: () = assert!(
     MAX_GRAPH_EDGES == SMALL_GRAPH_EDGES,
     "a static profile's edge domain is the named small-profile count"
@@ -438,14 +378,13 @@ const _: () = assert!(
 /// `scheduler::log_arena_usage` and the resource ledger
 /// (`POOL_CONFIG_ARENA`). Params are not copied anywhere, so the pair is an
 /// observation of the graph, not a pool that can run out.
-static CONFIG_PARAMS_BYTES: crate::arch::atomic::AtomicUsize =
-    crate::arch::atomic::AtomicUsize::new(0);
-static CONFIG_BLOB_LEN: crate::arch::atomic::AtomicUsize = crate::arch::atomic::AtomicUsize::new(0);
+static CONFIG_PARAMS_BYTES: crate::atomic::AtomicUsize = crate::atomic::AtomicUsize::new(0);
+static CONFIG_BLOB_LEN: crate::atomic::AtomicUsize = crate::atomic::AtomicUsize::new(0);
 
 /// `(params_bytes, blob_len)` of the config last parsed: the module params
 /// borrowed in place from the blob, against the blob's length.
 pub fn config_params_usage() -> (usize, usize) {
-    use crate::arch::atomic::Ordering;
+    use crate::atomic::Ordering;
     (
         CONFIG_PARAMS_BYTES.load(Ordering::Relaxed),
         CONFIG_BLOB_LEN.load(Ordering::Relaxed),
@@ -553,11 +492,10 @@ pub struct GraphEdge {
     /// 3=bulk, 4=transaction (contracts `RateClass`). Feeds
     /// MODULE_FLOW_BUDGET grants and the wake-on-write class gate.
     pub rate_class: u8,
-    /// `wake: true` on the wiring entry: a successful
-    /// `channel_write` on this edge latches the consumer's
-    /// event-wake bit and rings the scheduler doorbell so an idle
-    /// sleep is cut short.
-    pub wake_on_write: bool,
+    /// Unread bytes at which a write wakes the consumer, and how long fewer
+    /// may wait (µs, 0 = until the threshold).
+    pub wake_bytes: u32,
+    pub latency_us: u32,
     /// The consumer port declares `retains_send`: it keeps its own copy of
     /// what it sends until the provider reports it acknowledged. Set by the
     /// composer; read back through `channel::FACTS`.
@@ -606,7 +544,8 @@ impl GraphEdge {
             edge_class: e.class,
             buffer_bytes: e.buffer_bytes,
             rate_class: e.rate_class,
-            wake_on_write: e.wake_on_write,
+            wake_bytes: e.wake_bytes,
+            latency_us: e.latency_us,
             retains_send: e.retains_send,
         }
     }
@@ -646,19 +585,20 @@ pub struct Config {
     pub domain_tick_us: [u16; MAX_DOMAINS],
     /// Per-domain execution mode.
     pub domain_exec_mode: [fluxor_contracts::boot_config::ExecMode; MAX_DOMAINS],
-    /// Per-domain adaptive-tick enable flags. `0` = adaptive off.
-    ///   bit 0: enable mechanism (a) demand-driven idle.
-    ///   bit 1: enable mechanism (b) adaptive cadence.
+    /// Per-domain adaptive flags. `0`: a busy graph paces on the nominal
+    /// tick. Bit 0 (`ADAPTIVE_CADENCE`): it paces on the latency ladder
+    /// between `domain_tick_min_us` and `domain_tick_max_us`. An idle graph
+    /// sleeps until a wake either way.
     pub domain_adaptive_flags: [u8; MAX_DOMAINS],
-    /// Per-domain adaptive-tick latency floor target, µs (mechanism (b)). The
+    /// Per-domain adaptive-cadence latency floor target, µs. The
     /// pacer never drives the tick below `max(tick_min_us, worst_step×margin)`.
     /// A blob value of 0, and every domain the blob declares no record for,
     /// takes that domain's effective tick (so an unconfigured domain has no
     /// adaptive headroom — a no-op).
     pub domain_tick_min_us: [u16; MAX_DOMAINS],
-    /// Per-domain adaptive-tick relaxed/idle backstop cadence, µs. The idle
-    /// sleep (a) and the cooldown ceiling (b) relax toward this. 0 takes the
-    /// domain's effective tick, as for `domain_tick_min_us`.
+    /// Per-domain adaptive-cadence ceiling, µs: the most relaxed rung a busy
+    /// graph's ladder cools toward. 0 takes the domain's effective tick, as
+    /// for `domain_tick_min_us`.
     pub domain_tick_max_us: [u16; MAX_DOMAINS],
     /// Execution domains the graph declares.
     pub domain_count: u8,
@@ -716,8 +656,9 @@ impl Config {
 pub fn read_config_into(dest: &mut Config) -> bool {
     // The node's provisioning record is the booted image's, read with its
     // config at boot, so nothing later re-admits the image to find it.
-    #[cfg(any(feature = "rp", feature = "aarch64-metal"))]
-    super::provision::install(record_window());
+    if crate::kernel::sys::hal::firmware_image().is_some() {
+        super::provision::install(record_window());
+    }
     match layout_config_window() {
         Some(blob) => read_config_from_slice(blob, dest),
         None => {
@@ -823,8 +764,8 @@ fn bounded(
 /// lives as long as the kernel does.
 pub fn read_config_from_slice(blob: &[u8], config: &mut Config) -> bool {
     *config = Config::empty();
-    CONFIG_PARAMS_BYTES.store(0, crate::arch::atomic::Ordering::Relaxed);
-    CONFIG_BLOB_LEN.store(0, crate::arch::atomic::Ordering::Relaxed);
+    CONFIG_PARAMS_BYTES.store(0, crate::atomic::Ordering::Relaxed);
+    CONFIG_BLOB_LEN.store(0, crate::atomic::Ordering::Relaxed);
     // SAFETY: the caller keeps `blob` mapped and unchanged for as long as
     // `config` is used (this function's contract, as for every module's
     // borrowed params); the views `config` keeps into it live no longer.
@@ -958,8 +899,8 @@ fn fill(blob: &'static [u8], config: &mut Config) -> Result<(), Refusal> {
         resource_ledger::set_declared(e.pool, e.n);
     }
 
-    CONFIG_PARAMS_BYTES.store(graph.params_bytes(), crate::arch::atomic::Ordering::Relaxed);
-    CONFIG_BLOB_LEN.store(bc.total_len(), crate::arch::atomic::Ordering::Relaxed);
+    CONFIG_PARAMS_BYTES.store(graph.params_bytes(), crate::atomic::Ordering::Relaxed);
+    CONFIG_BLOB_LEN.store(bc.total_len(), crate::atomic::Ordering::Relaxed);
     Ok(())
 }
 
@@ -967,30 +908,28 @@ fn fill(blob: &'static [u8], config: &mut Config) -> Result<(), Refusal> {
 /// `fs` provider's `asset://<name>`); every other platform refuses a blob
 /// that carries one, its assets being programs of the image.
 fn check_assets(bc: &BootConfig<'_>) -> Result<(), Refusal> {
-    if cfg!(fluxor_process) || bc.assets().is_none() {
+    if cfg!(feature = "process-host") || bc.assets().is_none() {
         return Ok(());
     }
     Err(Refusal::Assets)
 }
 
-/// The platform's hardware section: a platform that declares one (RP) decodes
-/// and checks it, and refuses a blob without it; every other platform refuses
-/// a blob that carries one.
+/// The platform's hardware section: a platform that declares one
+/// (`hal::check_hardware`) decodes and checks it, and refuses a blob without
+/// it; every other platform refuses a blob that carries one.
 fn check_hardware(bc: &BootConfig<'_>) -> Result<(), Refusal> {
-    #[cfg(feature = "rp")]
-    {
-        let hw = bc
-            .hardware()
-            .ok_or(Refusal::Hardware("this platform needs one"))?;
-        crate::platform::rp::config::decode_hardware(hw)
-            .map(|_| ())
-            .map_err(Refusal::Hardware)
-    }
-    #[cfg(not(feature = "rp"))]
-    {
-        if bc.hardware().is_some() {
-            return Err(Refusal::Hardware("this platform has none"));
+    match crate::kernel::sys::hal::check_hardware() {
+        Some(check) => {
+            let hw = bc
+                .hardware()
+                .ok_or(Refusal::Hardware("this platform needs one"))?;
+            check(hw).map_err(Refusal::Hardware)
         }
-        Ok(())
+        None => {
+            if bc.hardware().is_some() {
+                return Err(Refusal::Hardware("this platform has none"));
+            }
+            Ok(())
+        }
     }
 }

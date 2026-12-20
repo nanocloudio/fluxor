@@ -4,7 +4,10 @@
 //! `uart` contract (`abi::contracts::hal::uart`, id 0x000A): a transmit and
 //! a receive ring per bus, pumped against the FIFOs each step. `READ` and
 //! `WRITE` take the contract's one `io` form — bytes in `data`, no `arg`,
-//! the count moved as the answer — and copy between a ring and `data`.
+//! the count moved as the answer — and copy between a ring and `data`. A
+//! call that can move nothing (an empty receive ring, a full transmit ring)
+//! answers `RETRY`, and the step that next moves bytes on the bus wakes the
+//! callers told so.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
@@ -37,6 +40,13 @@ const RING: usize = 256;
 /// Bytes moved each way per bus per step.
 const BURST: usize = 32;
 
+/// Bits in half the 32-byte PL011 FIFO at 8N1 (16 bytes x 10 bits): the
+/// FIFOs raise no interrupt here, so an open bus is pumped every time this
+/// many bits can have crossed the wire.
+const HALF_FIFO_BITS: u32 = 160;
+/// Baud assumed until `CONFIGURE` names one.
+const DEFAULT_BAUD: u32 = 115_200;
+
 #[repr(C)]
 struct UartHandle {
     in_use: u8,
@@ -57,6 +67,37 @@ struct BusRings {
     /// The bus's raw claim while any handle is open on it; negative
     /// otherwise.
     claim: i32,
+    /// Microseconds for half a FIFO at the bus's baud: the pump window.
+    window_us: u32,
+}
+
+/// `n / d` by binary long division (no runtime divide instruction).
+fn udiv(n: u32, d: u32) -> u32 {
+    if d == 0 {
+        return u32::MAX;
+    }
+    let mut q = 0u32;
+    let mut r = 0u64;
+    let mut bit = 32u32;
+    while bit > 0 {
+        bit -= 1;
+        r = (r << 1) | ((n >> bit) & 1) as u64;
+        if r >= d as u64 {
+            r -= d as u64;
+            q |= 1 << bit;
+        }
+    }
+    q
+}
+
+/// The pump window for `baud`.
+fn window_for(baud: u32) -> u32 {
+    let us = udiv(HALF_FIFO_BITS * 1_000_000, baud);
+    if us == 0 {
+        1
+    } else {
+        us
+    }
 }
 
 #[repr(C)]
@@ -137,7 +178,8 @@ fn bus_open(s: &UartState, bus: u8) -> bool {
 }
 
 /// Move up to [`BURST`] bytes each way between `bus`'s rings and its FIFOs.
-unsafe fn pump_bus(s: &mut UartState, bus: u8) {
+/// Whether any byte moved.
+unsafe fn pump_bus(s: &mut UartState, bus: u8) -> bool {
     let sys = &*s.syscalls;
     let r = &mut s.buses[bus as usize];
     let claim = r.claim;
@@ -151,6 +193,7 @@ unsafe fn pump_bus(s: &mut UartState, bus: u8) {
         r.tx_len -= 1;
         n += 1;
     }
+    let sent = n;
     n = 0;
     while n < BURST && (r.rx_len as usize) < RING {
         if uart_reg_read(sys, claim, UARTFR) & FR_RXFE != 0 {
@@ -162,6 +205,7 @@ unsafe fn pump_bus(s: &mut UartState, bus: u8) {
         r.rx_len += 1;
         n += 1;
     }
+    sent != 0 || n != 0
 }
 
 /// Queue `src` on the transmit ring; the bytes it took.
@@ -284,7 +328,14 @@ pub unsafe extern "C" fn module_provider_dispatch(
                 return 0;
             }
             let src = core::slice::from_raw_parts(data, data_len);
-            ring_put(&mut s.buses[bus as usize], src) as i32
+            let n = ring_put(&mut s.buses[bus as usize], src);
+            if n == 0 {
+                // Full: the step that drains the ring wakes the caller.
+                return answer::RETRY;
+            }
+            // The bytes go out from the next step.
+            dev_wake_self(&*s.syscalls);
+            n as i32
         }
         UART_READ => {
             if arg.len() != abi::contracts::hal::uart::io::ARG_LEN {
@@ -294,7 +345,12 @@ pub unsafe extern "C" fn module_provider_dispatch(
                 return 0;
             }
             let dst = core::slice::from_raw_parts_mut(data, data_len);
-            ring_take(&mut s.buses[bus as usize], dst) as i32
+            match ring_take(&mut s.buses[bus as usize], dst) {
+                // Nothing has arrived: the step that receives wakes the
+                // caller.
+                0 => answer::RETRY,
+                n => n as i32,
+            }
         }
         UART_POLL => s.buses[bus as usize].tx_len as i32,
         UART_CONFIGURE => {
@@ -305,6 +361,7 @@ pub unsafe extern "C" fn module_provider_dispatch(
             let baud = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
             let sys = &*s.syscalls;
             configure_uart(sys, s.buses[bus as usize].claim, baud);
+            s.buses[bus as usize].window_us = window_for(baud);
             0
         }
         _ => answer::UNKNOWN_OP,
@@ -346,6 +403,7 @@ pub unsafe extern "C" fn module_new(
         s.ctrl_chan = ctrl_chan;
         for r in s.buses.iter_mut() {
             r.claim = -1;
+            r.window_us = window_for(DEFAULT_BAUD);
         }
 
         let sys = &*s.syscalls;
@@ -361,12 +419,27 @@ pub unsafe extern "C" fn module_new(
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut UartState);
+    let mut next_us = 0u32;
+    let mut moved = false;
     let mut bus = 0u8;
     while (bus as usize) < MAX_BUSES {
         if bus_open(s, bus) {
-            pump_bus(s, bus);
+            moved |= pump_bus(s, bus);
+            let w = s.buses[bus as usize].window_us;
+            if next_us == 0 || w < next_us {
+                next_us = w;
+            }
         }
         bus += 1;
+    }
+    if moved {
+        // Room or bytes for a caller told `RETRY`.
+        dev_notify_waiters(&*s.syscalls);
+    }
+    // Pumped again once half a FIFO can have crossed the wire, only while a
+    // bus is open.
+    if next_us != 0 {
+        dev_wake_in(&*s.syscalls, next_us);
     }
     // Ready on the first step: nothing is brought up before a consumer's
     // first open, and the scheduler holds this provider's consumers until

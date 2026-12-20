@@ -6,8 +6,9 @@
 //! domain 0. The platform starts its cores and enters [`run`] on each
 //! secondary; everything that decides what a pass does is here, so every
 //! platform with more than one core steps a graph the same way. What differs
-//! is the HAL's `Smp` table: how a core waits, wakes and parks, which
-//! domains have a core, and the housekeeping a platform does after each pass.
+//! is the HAL's `Smp` table (how a core parks, which domains have a core,
+//! the housekeeping a platform does after each pass) and its power table
+//! (how a core sleeps and is rung, `kernel::power`).
 //!
 //! Boot, on the primary: `prepare_graph`, then
 //! [`cross::bridge_edges`], then [`instantiate`] (or the platform's own
@@ -18,47 +19,48 @@
 
 pub mod core_map;
 /// Compiled beside [`quiesce`], whose core count it shares.
-#[cfg(target_has_atomic = "32")]
+#[cfg(any(feature = "smp", feature = "process-host"))]
 pub mod primary_call;
-/// Compiled where the processor has compare-and-swap: a target without it
-/// (ARMv6-M) runs every domain on one loop and has no other core to park.
-#[cfg(target_has_atomic = "32")]
+/// Compiled where another core runs a domain, and on a process host, whose
+/// tests drive the protocol: a kernel that runs every domain on one loop
+/// has no other core to park.
+#[cfg(any(feature = "smp", feature = "process-host"))]
 pub mod quiesce;
 
-#[cfg(all(feature = "smp", not(fluxor_process)))]
+#[cfg(feature = "smp")]
 pub mod cross;
 
-#[cfg(all(feature = "smp", not(fluxor_process)))]
+#[cfg(feature = "smp")]
 pub use self::smp::*;
 
 /// The core this build runs `domain` on.
 pub const fn domain_core(domain: usize) -> usize {
-    core_map::core_of(&crate::platform::chip::DOMAIN_CORES, domain)
+    core_map::core_of(&crate::kernel::config::facts::DOMAIN_CORES, domain)
 }
 
 /// Whether an edge between domains `from` and `to` crosses cores in this
 /// build.
 pub const fn crosses_cores(from: usize, to: usize) -> bool {
-    core_map::crosses_cores(&crate::platform::chip::DOMAIN_CORES, from, to)
+    core_map::crosses_cores(&crate::kernel::config::facts::DOMAIN_CORES, from, to)
 }
 
 /// The domains `core`'s loop passes over in this build, a bit per domain.
 pub const fn core_domains(core: usize) -> u8 {
-    core_map::domains_of(&crate::platform::chip::DOMAIN_CORES, core)
+    core_map::domains_of(&crate::kernel::config::facts::DOMAIN_CORES, core)
 }
 
 /// The loop, the instantiation and the quiesce entry points of a kernel that
 /// runs domains on more than one core.
-#[cfg(all(feature = "smp", not(fluxor_process)))]
+#[cfg(feature = "smp")]
 mod smp;
 
 /// Park every other core for a structural change: on a kernel that runs
 /// every domain on core 0 there is none, and nothing is parked.
-#[cfg(not(all(feature = "smp", not(fluxor_process))))]
+#[cfg(not(feature = "smp"))]
 pub fn quiesce_peers() -> bool {
     false
 }
 
 /// Release the cores [`quiesce_peers`] parked: none on a one-core kernel.
-#[cfg(not(all(feature = "smp", not(fluxor_process))))]
+#[cfg(not(feature = "smp"))]
 pub fn release_quiesce() {}

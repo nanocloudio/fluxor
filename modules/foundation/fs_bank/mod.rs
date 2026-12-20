@@ -161,6 +161,8 @@ unsafe fn backend_scan(s: &mut BankState) -> bool {
     let mut batches = 0usize;
     while !drained {
         if batches >= SCAN_BATCHES_PER_STEP {
+            // The step's share is spent: the scan resumes next pass.
+            dev_wake_self(s.sys());
             return false;
         }
         batches += 1;

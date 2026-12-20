@@ -2,7 +2,6 @@
 //! flash window, the step guard and module timer, the MPU, the OTP seal key
 //! and the fallback UART.
 
-use crate::kernel::exec::bare_metal::WakeLatch;
 use crate::kernel::sys::hal::{Boot, Console, Guard, HalOps, Irq, Mem, Seal, Time};
 
 /// HAL `irq_bind` for RP: enable the NVIC line for an `irq` module's IRQ so it
@@ -119,12 +118,6 @@ fn rp_irq_unbind(irq: u32) -> i32 {
     }
 }
 
-/// Scheduler wake latch. Producers set it and then `SEV`; core 0's step loop
-/// consumes it. Latch first, event second — the
-/// reverse order loses a wake whenever the consumer's `WFE` returns between
-/// the two.
-pub static SCHEDULER_WAKE: WakeLatch = WakeLatch::new();
-
 fn rp_disable_interrupts() -> u32 {
     let was = u32::from(crate::arch::cortex_m::interrupts_masked());
     // SAFETY: `rp_restore_interrupts` puts back exactly the mask read here.
@@ -138,13 +131,6 @@ fn rp_restore_interrupts(saved: u32) {
         // the mask, so enabling them is the caller's prior state.
         unsafe { crate::arch::cortex_m::enable_interrupts() };
     }
-}
-
-fn rp_wake_scheduler() {
-    // Latch first, event second. The reverse order loses a wake whenever the
-    // consumer's `WFE` returns between the two.
-    SCHEDULER_WAKE.signal();
-    crate::arch::cortex_m::sev();
 }
 
 // Flash bounds come from linker symbols declared in
@@ -297,7 +283,24 @@ static PROTECTION: crate::kernel::sys::hal::Protection = crate::kernel::sys::hal
     protected_call: crate::platform::rp::protection::protected_call,
     stack_fence_arm: crate::platform::rp::boot::stack_fence_arm,
     stack_fence_intact: crate::platform::rp::boot::stack_fence_intact,
+    region_model: Some(crate::platform::rp::protection::MODEL),
+    exception_frame_bytes: crate::platform::rp::protection::EXCEPTION_FRAME_BYTES,
+    slots: None,
+    size_slots: None,
 };
+
+extern "C" {
+    static __end_block_addr: u8;
+}
+
+/// The node image after the kernel: past everything the flash holds for the
+/// kernel, below the graph slots.
+fn rp_firmware_image() -> (u32, u32) {
+    // SAFETY: a linker symbol; only its address is taken.
+    let end = unsafe { &__end_block_addr as *const u8 as u32 };
+    let at = end.div_ceil(256) * 256;
+    (at, super::config::firmware_image_window(at))
+}
 
 /// The step guard on core 0's timer, and the module timer.
 static GUARD: Guard = Guard {
@@ -322,10 +325,12 @@ pub(super) static RP_HAL_OPS: HalOps = HalOps {
     irq: Irq {
         disable: rp_disable_interrupts,
         restore: rp_restore_interrupts,
-        wake_scheduler: rp_wake_scheduler,
         bind: rp_irq_bind,
         unbind: rp_irq_unbind,
         mask: rp_irq_mask,
+        isr_frame: crate::kernel::exec::interrupt::direct,
+        ring_line: None,
+        in_handler: Some(crate::arch::cortex_m::in_handler_mode),
     },
     // One counter (`platform::rp::timer`), the one `step_guard` arms its
     // alarms from: a deadline and the guard measuring it agree. No RTC: the
@@ -334,6 +339,10 @@ pub(super) static RP_HAL_OPS: HalOps = HalOps {
         now_micros: crate::platform::rp::timer::now_us,
         read_cycle_count: rp_read_cycle_count,
         wall: None,
+    },
+    power: crate::kernel::sys::hal::Power {
+        enter: super::power::enter,
+        ring: super::power::ring,
     },
     mem: Mem {
         flash_base: rp_flash_base,
@@ -345,6 +354,12 @@ pub(super) static RP_HAL_OPS: HalOps = HalOps {
         code_region_protect: rp_code_region_protect,
         pic_barrier: rp_pic_barrier,
         csprng_fill: rp_csprng_fill,
+        report_map: None,
+        #[cfg(fluxor_raw_noise)]
+        raw_noise: Some(super::entropy::raw_noise),
+        #[cfg(not(fluxor_raw_noise))]
+        raw_noise: None,
+        spin_backoff: || {},
     },
     // The RP2350's OTP seal key (`otp_seal`), when the page holds one: read
     // once, then soft-locked for the rest of the boot. An RP2040 has no OTP
@@ -368,7 +383,19 @@ pub(super) static RP_HAL_OPS: HalOps = HalOps {
     boot: Boot {
         init_providers: rp_init_providers,
         release_module_handles: rp_release_module_handles,
+        module_wakes: |_| false,
         runtime_params: rp_runtime_params,
+        firmware_image: Some(rp_firmware_image),
+        graph_slot: Some(super::config::choose_slot),
+        record_sector: Some((
+            crate::abi::platform::rp::flash_layout::XIP_BASE + super::chip::GRAPH_FLASH.provision,
+            crate::abi::platform::rp::flash_layout::PROVISION_SIZE as usize,
+        )),
+        check_hardware: Some(|hw| super::config::decode_hardware(hw).map(|_| ())),
+        plan_tables: hal_plan_tables,
+        admitted_slots: Some(super::config::admitted_slots),
+        flash_layout: Some(|| super::chip::GRAPH_FLASH.encode()),
+        ethernet_mac: None,
     },
     guard: Some(&GUARD),
     #[cfg(feature = "smp")]
@@ -379,4 +406,16 @@ pub(super) static RP_HAL_OPS: HalOps = HalOps {
     metal_device: None,
     host_provider: None,
     step_seam: None,
+    host_memory: None,
 };
+
+/// [`crate::kernel::sys::hal::Boot::plan_tables`]: this platform's plan.
+///
+/// # Safety
+/// As `chip::plan_tables`.
+unsafe fn hal_plan_tables(
+    size: crate::kernel::sys::hal::TableSizing<'_>,
+) -> Result<(), crate::kernel::sys::resource_ledger::Refused> {
+    // SAFETY: the caller's contract, forwarded.
+    unsafe { super::chip::plan_tables(size) }
+}

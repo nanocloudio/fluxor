@@ -14,7 +14,7 @@
 //! machine has no hardware for is `UNKNOWN_OP` (the semantics text is
 //! `crates/fluxor-abi/src/contracts/hal/metal_device.rs`).
 
-use crate::arch::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use crate::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use crate::abi::contracts::hal::metal_device as op;
 use crate::kernel::exec::scheduler::{self, ModuleId};
@@ -67,6 +67,9 @@ pub struct MetalDeviceOps {
     pub dma_alloc: fn(DmaKind, usize, usize) -> Option<u64>,
     /// The scan-before-bind PCI operations, where the machine has them.
     pub pci: Option<&'static PciOps>,
+    /// Run `Maint` over every data-cache line of `[addr, addr + size)`, a
+    /// range inside one DMA allocation, and complete it before returning.
+    pub maintain: fn(addr: u64, size: u32, m: Maint),
 }
 
 /// The index an aperture handle carries: [`APERTURE_BASE`] plus the
@@ -95,7 +98,7 @@ fn put(arg: &mut [u8], at: usize, n: usize, v: u64) {
 /// Most DMA allocations the machine's drivers hold at once: an NVMe
 /// controller's queues and per-slot write pages, twice over, with room for a
 /// NIC's rings. None on a machine without the contract.
-const ALLOCS: usize = if cfg!(feature = "aarch64-metal") {
+const ALLOCS: usize = if cfg!(feature = "metal-devices") {
     512
 } else {
     0
@@ -170,46 +173,15 @@ fn allocation(handle: i32) -> Option<(u64, u32)> {
     })
 }
 
-#[derive(Clone, Copy)]
-enum Maint {
+/// A data-cache maintenance operation over a DMA range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Maint {
+    /// Write dirty lines back and discard them.
     CleanInvalidate,
+    /// Write dirty lines back.
     Clean,
+    /// Discard lines without writing them back.
     Invalidate,
-}
-
-/// Run one maintenance instruction over every line of `[addr, addr+size)`.
-fn maintain(addr: u64, size: u32, m: Maint) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        // Step by the smallest data-cache line the core reports, so no line
-        // of the range is skipped.
-        let ctr: u64;
-        // SAFETY: reads an ID register.
-        unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
-        let step = 4u64 << ((ctr >> 16) & 0xF);
-        let mut line = addr & !(step - 1);
-        let end = addr + u64::from(size);
-        while line < end {
-            // SAFETY: the range lies inside one DMA allocation, which is
-            // mapped; maintenance by VA neither reads nor writes it.
-            unsafe {
-                match m {
-                    Maint::CleanInvalidate => {
-                        core::arch::asm!("dc civac, {}", in(reg) line, options(nostack))
-                    }
-                    Maint::Clean => core::arch::asm!("dc cvac, {}", in(reg) line, options(nostack)),
-                    Maint::Invalidate => {
-                        core::arch::asm!("dc ivac, {}", in(reg) line, options(nostack))
-                    }
-                }
-            }
-            line += step;
-        }
-        // SAFETY: a barrier; completes the maintenance above.
-        unsafe { core::arch::asm!("dsb sy", options(nostack)) };
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    let _ = (addr, size, m);
 }
 
 /// The `metal_device` provider.
@@ -313,7 +285,7 @@ pub fn dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -
                     Maint::Invalidate
                 }
             };
-            maintain(addr, len, m);
+            (ops.maintain)(addr, len, m);
             0
         }
         op::PCIE_RESCAN => match ops.pci {

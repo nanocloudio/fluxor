@@ -423,6 +423,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             s.measurement += 1;
             s.stage = S_START;
         }
+        // Every step takes the next chunk.
+        dev_wake_self(sys(s));
         StepReturn::Continue
     }
 }

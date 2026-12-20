@@ -231,7 +231,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
         let s = &mut *(state as *mut State);
         if s.syscalls.is_null() || s.done != 0 {
-            return StepReturn::Continue;
+            return StepReturn::Done;
         }
         s.done = 1;
         let first = black_box(s.first);
@@ -240,7 +240,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if names && ops {
             say(s, b"[switch_probe] done");
         }
-        StepReturn::Continue
+        StepReturn::Done
     }
 }
 

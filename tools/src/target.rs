@@ -698,6 +698,47 @@ impl CatalogTarget {
     pub fn is_host(&self) -> bool {
         crate::capacity::catalog::HOST_NAMES.contains(&self.name)
     }
+
+    /// Where its description lives in the catalog.
+    pub fn path(&self) -> String {
+        let dir = if self.is_board() {
+            "boards"
+        } else if self.is_host() {
+            "host"
+        } else {
+            "silicon"
+        };
+        format!("targets/{dir}/{}.toml", self.name)
+    }
+
+    /// Where the description of the silicon or host a board stands on lives.
+    fn base_path(&self) -> String {
+        let board = table_in(&self.own, "board");
+        let on = |key: &str| board?.get(key)?.as_str();
+        match (on("silicon"), on("host")) {
+            (Some(s), _) => format!("targets/silicon/{s}.toml"),
+            (None, Some(h)) => format!("targets/host/{h}.toml"),
+            (None, None) => "its base".to_string(),
+        }
+    }
+
+    /// Its power ladder (`[power]`): its own, or for a board its base's with
+    /// the islands the board adds.
+    pub fn power(&self) -> Result<crate::target_power::PowerFacts> {
+        let base_path = self.base_path();
+        let base = self.base.as_ref().map(|b| (base_path.as_str(), b));
+        crate::target_power::parse(&self.path(), &self.own, base).map_err(Error::Config)
+    }
+}
+
+/// Every target of the catalog states a valid power ladder: each silicon and
+/// host its own `[power]`, each board its base's with at most the islands it
+/// adds. The first refusal names its file and field.
+pub fn check_power_catalog() -> Result<()> {
+    for t in catalog() {
+        t.power()?;
+    }
+    Ok(())
 }
 
 /// The table at a dotted path of `doc`.
@@ -1370,6 +1411,7 @@ fn load_silicon_target(path: &Path, kind: TargetKind) -> Result<TargetDescriptor
         .map_err(|e| Error::Config(format!("Failed to read {}: {}", path.display(), e)))?;
     let silicon: TomlSiliconFile = toml::from_str(&content)
         .map_err(|e| Error::Config(format!("Failed to parse {}: {}", path.display(), e)))?;
+    check_power_section(path, &content, None)?;
 
     let build = silicon.build.map(|b| {
         let uf2_id = parse_hex_u32(&b.uf2_family_id).unwrap_or(0);
@@ -1522,6 +1564,37 @@ fn load_silicon_target(path: &Path, kind: TargetKind) -> Result<TargetDescriptor
     })
 }
 
+/// Hold the `[power]` section of the description at `path` (its text
+/// `text`; a board's with the description of its base at `base`) to the
+/// ladder rules, where the files state one. Every catalog target states one
+/// ([`check_power_catalog`]); a project's own target that states none is not
+/// refused here.
+fn check_power_section(path: &Path, text: &str, base: Option<&Path>) -> Result<()> {
+    let read = |p: &Path, text: &str| {
+        toml::from_str::<toml::Table>(text)
+            .map_err(|e| Error::Config(format!("Failed to parse {}: {e}", p.display())))
+    };
+    let doc = read(path, text)?;
+    let base_doc = match base {
+        None => None,
+        Some(b) => {
+            let t = std::fs::read_to_string(b)
+                .map_err(|e| Error::Config(format!("Failed to read {}: {e}", b.display())))?;
+            Some(read(b, &t)?)
+        }
+    };
+    let stated =
+        doc.contains_key("power") || base_doc.as_ref().is_some_and(|d| d.contains_key("power"));
+    if !stated {
+        return Ok(());
+    }
+    let base_name = base.map(|b| b.display().to_string());
+    let base_arg = base_name.as_deref().zip(base_doc.as_ref());
+    crate::target_power::parse(&path.display().to_string(), &doc, base_arg)
+        .map(|_| ())
+        .map_err(Error::Config)
+}
+
 fn load_board_target(board_path: &Path, targets_dir: &Path) -> Result<TargetDescriptor> {
     let content = std::fs::read_to_string(board_path)
         .map_err(|e| Error::Config(format!("Failed to read {}: {}", board_path.display(), e)))?;
@@ -1571,6 +1644,7 @@ fn load_board_target(board_path: &Path, targets_dir: &Path) -> Result<TargetDesc
     }
 
     let mut desc = load_silicon_target(&base_path, base_kind)?;
+    check_power_section(board_path, &content, Some(&base_path))?;
     desc.kind = TargetKind::Board;
 
     // Overlay board info

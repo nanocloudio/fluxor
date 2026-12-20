@@ -74,116 +74,56 @@ impl Default for PendingBudget {
     }
 }
 
-// ARMv6-M (Cortex-M0+, RP2040) has no LDREX/STREX; `arch::atomic` supplies
-// `swap` there over a critical section and is the native instruction on
-// ARMv8-M and AArch64.
-use crate::arch::atomic::{AtomicBool, Ordering};
+use crate::atomic::{AtomicU32, Ordering};
 
-/// A producer-set, consumer-cleared wake flag.
-///
-/// The smallest primitive that cannot lose a wake. The protocol is
-/// two-sided and both sides matter:
-///
-/// - **Producer**: [`signal`](Self::signal), then the architecture's event
-///   instruction (`SEV` on Cortex-M). Latch first, event second — the reverse
-///   order loses a wake whenever the consumer's `WFE` returns between them.
-/// - **Consumer**: [`take`](Self::take) *before* sleeping, and again after
-///   every wake. Never sleep without re-checking.
-///
-/// The lost-wake hazard this exists for: the consumer checks for work, finds
-/// none, and is about to sleep when a producer signals. If the consumer then
-/// slept unconditionally, the wake is gone and the system hangs until the
-/// next unrelated interrupt. It is safe here because the architecture's event
-/// register is *sticky* — a `SEV` that lands after the check but before the
-/// `WFE` leaves the event register set, so the `WFE` returns immediately and
-/// the caller's re-check sees the latch.
-pub struct WakeLatch {
-    flagged: AtomicBool,
+/// What ended a [`check_and_wait`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waited {
+    /// The rung word was set.
+    pub rung: bool,
+    /// The wake time had come.
+    pub deadline: bool,
 }
 
-impl WakeLatch {
-    /// A latch with no pending wake.
-    pub const fn new() -> Self {
-        Self {
-            flagged: AtomicBool::new(false),
-        }
-    }
-
-    /// Record a wake. Idempotent: several signals before one `take` are one
-    /// wake, which is correct — the consumer re-examines all its work.
-    ///
-    /// `Release` pairs with `take`'s `Acquire`, so whatever the producer
-    /// wrote before signalling is visible to the woken consumer. On ARMv6-M
-    /// the pairing is provided by `arch::atomic`'s critical section
-    /// rather than by the barrier, which is stronger, not weaker.
-    #[inline]
-    pub fn signal(&self) {
-        self.flagged.store(true, Ordering::Release);
-    }
-
-    /// Consume a pending wake, reporting whether there was one.
-    #[inline]
-    pub fn take(&self) -> bool {
-        self.flagged.swap(false, Ordering::Acquire)
-    }
-
-    /// Whether a wake is pending, without consuming it. For assertions and
-    /// diagnostics — a consumer deciding whether to sleep must use `take`,
-    /// or it will sleep on a wake it just observed.
-    #[inline]
-    pub fn peek(&self) -> bool {
-        self.flagged.load(Ordering::Acquire)
-    }
-}
-
-impl Default for WakeLatch {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// [`wait_for_wake`] returned because its deadline passed. The wake reasons
-/// are bit flags: a deadline and an event can land in the same instant, and
-/// neither may be swallowed by the other.
-pub const WOKEN_DEADLINE: u32 = 1 << 0;
-/// [`wait_for_wake`] returned because the latch was set.
-pub const WOKEN_EVENT: u32 = 1 << 1;
-
-/// Wait until `deadline_us` or a wake, whichever comes first.
+/// Wait until `rung` is set or the clock reaches `wake_at`, whichever comes
+/// first; both when they coincide, so neither is swallowed by the other.
 ///
-/// Returns the wake flags: [`WOKEN_EVENT`] when the latch was set,
-/// [`WOKEN_DEADLINE`] when the deadline passed, and both when they coincide.
+/// Each turn looks at `rung` and the clock with `mask` in force and waits
+/// with it still in force, then lifts it (`unmask` with what `mask`
+/// returned). That is what makes the look and the wait one step on each
+/// machine:
 ///
-/// `now` reads the monotonic clock and `wait` parks the core until *any*
-/// event (`WFE`). Both are injected so the ordering hazards this function
-/// exists to survive can be driven deterministically from a host test —
-/// a lost wake reproduced only on hardware is a lost wake nobody debugs.
+/// - **A wait for an event** masks nothing: a ring (an event sent to the
+///   core) or an interrupt that lands after the look leaves the event
+///   register set, so the wait returns at once.
+/// - **A wait for an interrupt** masks interrupts across the look and
+///   waits with them masked; a pending interrupt ends the wait even so, and
+///   is taken when the mask lifts.
 ///
-/// `wait` may return spuriously and is expected to: `WFE` wakes on any
-/// event, including ones meant for something else. That is why the loop
-/// re-checks rather than trusting the return.
-pub fn wait_for_wake(
-    latch: &WakeLatch,
-    deadline_us: u64,
+/// `wait` may return for anything at all, and is expected to: the loop looks
+/// again rather than trusting the return. `now`, `mask`, `unmask` and `wait`
+/// are injected so the orderings this exists for are driven
+/// deterministically from a host test.
+pub fn check_and_wait(
+    rung: &AtomicU32,
+    wake_at: Option<u64>,
     mut now: impl FnMut() -> u64,
+    mut mask: impl FnMut() -> u32,
+    mut unmask: impl FnMut(u32),
     mut wait: impl FnMut(),
-) -> u32 {
+) -> Waited {
     loop {
-        // Latch first: a wake that arrived while we were getting here must
-        // be reported even if the deadline has also passed, or a busy
-        // producer's signal is silently swallowed by a late tick.
-        let event = latch.take();
-        let expired = now() >= deadline_us;
-        if event || expired {
-            let mut reason = 0;
-            if event {
-                reason |= WOKEN_EVENT;
-            }
-            if expired {
-                reason |= WOKEN_DEADLINE;
-            }
-            return reason;
+        let saved = mask();
+        let rang = rung.load(Ordering::SeqCst) != 0;
+        let due = wake_at.is_some_and(|at| now() >= at);
+        if rang || due {
+            unmask(saved);
+            return Waited {
+                rung: rang,
+                deadline: due,
+            };
         }
         wait();
+        unmask(saved);
     }
 }

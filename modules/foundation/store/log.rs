@@ -256,6 +256,9 @@ fn open_step(s: &mut State) -> OpenStep {
             return OpenStep::Ready;
         }
     }
+    // The step's share of calls is spent, not waiting on the filesystem.
+    // SAFETY: the instance's syscall table.
+    unsafe { dev_wake_self(s.sys()) };
     OpenStep::Pending
 }
 
@@ -977,9 +980,10 @@ fn write_failed(s: &mut State) -> i32 {
 
 /// The store's step: an undecided write whose caller stopped asking is
 /// carried on, and its decision kept for the ask that collects it.
-fn carry_inflight(s: &mut State) {
+/// `true` when the write was decided here.
+fn carry_inflight(s: &mut State) -> bool {
     if s.inflight.live == 0 {
-        return;
+        return false;
     }
     let ask = s.inflight.ask;
     let rev = s.inflight.rev;
@@ -990,7 +994,9 @@ fn carry_inflight(s: &mut State) {
             rc,
             rev,
         };
+        return true;
     }
+    false
 }
 
 /// Answer a write asked again: the write in flight driven on, a decision

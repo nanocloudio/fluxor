@@ -197,7 +197,9 @@ pub struct State {
     /// The `seal_in` port: the owner's key, one 32-byte frame over the lane
     /// the node agent writes (`seal = owner`); -1 unwired.
     seal_in: i32,
-    _pad1: u8,
+    /// A call was answered "call again" (`RETRY`, `BUSY`, `IN_PROGRESS`)
+    /// since the waiters were last told to.
+    waiters: u8,
     warned_unsealable: u8,
     // ── A removal waiting on the medium ──
     /// The scope and label `DESTROY_BY_LABEL` removed from the image, and
@@ -574,13 +576,97 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     let s = unsafe { &mut *(state as *mut State) };
     // SAFETY: the kernel's table, live for the instance.
     s.call_start_us = unsafe { dev_micros(s.sys()) } as u32;
+    let mark = step_mark(s);
     seal_in_step(s);
     store_step(s);
     derive_step(s);
     ml_wipe_step(s);
     #[cfg(not(target_arch = "arm"))]
     custody_step(s);
+    arm_step(s, mark);
     StepReturn::Continue
+}
+
+/// `waiters`: a "call again" answer is owed a notice when work moves.
+const WAITERS_OWED: u8 = 1;
+/// `waiters`: what a caller was told to ask again about moved in a call
+/// (a job advanced, a job or the tape freed): notice is due next step.
+const WAITERS_MOVED: u8 = 2;
+
+/// A call freed what an owed caller waits on.
+fn waiters_moved(s: &mut State) {
+    if s.waiters != 0 {
+        s.waiters = WAITERS_MOVED;
+    }
+}
+
+/// The slot table, read-only.
+fn slots_ro(s: &State) -> &[Slot] {
+    // SAFETY: as `slots`: `n_slots` entries of this instance's heap.
+    unsafe { core::slice::from_raw_parts(s.slots, usize::from(s.n_slots)) }
+}
+
+/// A fold of what the vault's own steps move: the store's phase and
+/// position, the record key, the derivation in hand, a slot released.
+fn step_mark(s: &State) -> u64 {
+    let st = &s.store;
+    let mut h = u64::from(st.phase)
+        | u64::from(st.reading) << 8
+        | u64::from(st.slot) << 16
+        | u64::from(st.loaded) << 24
+        | u64::from(s.key_state) << 32
+        | u64::from(s.derive.slot) << 40
+        | u64::from(s.derive.ready) << 56;
+    h = h.wrapping_mul(0x100_0000_01B3) ^ (u64::from(st.off) | u64::from(st.fed) << 32);
+    h = h.wrapping_mul(0x100_0000_01B3) ^ st.durable_seq;
+    h = h.wrapping_mul(0x100_0000_01B3) ^ st.live_seq;
+    if !s.slots.is_null() {
+        for sl in slots_ro(s) {
+            h = h.wrapping_mul(0x100_0000_01B3) ^ u64::from(sl.flags);
+        }
+    }
+    h
+}
+
+/// After the vault's own step: a step that moved anything tells the
+/// callers it answered "call again" to ask once more, and runs again next
+/// pass; metered work in hand (a derivation, a workspace wipe) runs again
+/// next pass; an IO in flight at the blocks source is reaped once more, so
+/// its `RETRY` leaves this vault the source's waiter, stepped when the
+/// next completion lands; a backoff arms its end. Callers still owed an answer are told
+/// again once a sign job's idle limit has passed, the longest any
+/// "call again" here waits on the clock.
+fn arm_step(s: &mut State, mark: u64) {
+    // SAFETY: set at construction to the kernel's table, which outlives
+    // every instance; not a borrow of `s`.
+    let sys: &SyscallTable = unsafe { &*s.syscalls };
+    let moved = step_mark(s) != mark;
+    if (moved && s.waiters != 0) || s.waiters == WAITERS_MOVED {
+        s.waiters = 0;
+        // SAFETY: the kernel's table, live for the instance.
+        unsafe { dev_notify_waiters(sys) };
+    }
+    let metered = s.derive.slot != 0 && !s.derive.ready;
+    #[cfg(feature = "ml_dsa")]
+    let metered = metered || (!s.ml.is_null() && ml(s).dirty_from.is_some());
+    // SAFETY: as above; the last block call of the step.
+    let reaped = unsafe { s.store.blk.reap_to_wait(sys) };
+    if moved || metered || reaped {
+        // SAFETY: as above.
+        unsafe { dev_wake_self(sys) };
+        return;
+    }
+    let st = &s.store;
+    let wait_us = if st.phase == phase::BACKOFF {
+        let left = st.until.saturating_sub(now_ms(s)).min(RETRY_MS) as u32;
+        left.saturating_mul(1000).max(1)
+    } else if s.waiters != 0 {
+        (kv::sign::JOB_IDLE_MS as u32).saturating_mul(1000)
+    } else {
+        return;
+    };
+    // SAFETY: as above.
+    unsafe { dev_wake_in(sys, wait_us) };
 }
 
 /// # Safety
@@ -627,10 +713,21 @@ pub unsafe extern "C" fn key_vault_dispatch(
     };
     if opcode == abi::internal::reconfigure::OWNER_RELEASED {
         owner_released(s, a);
+        // SAFETY: the kernel's table, live for the instance.
+        unsafe { dev_wake_self(s.sys()) };
         return 0;
     }
     seal_in_step(s);
-    dispatch(s, handle, opcode, a, d)
+    let rc = dispatch(s, handle, opcode, a, d);
+    // A call may leave the vault work for its own step (an image to write,
+    // a token key to release, a derivation begun); a "call again" answer
+    // is owed a notice when that work moves.
+    if (rc == RETRY || rc == BUSY || rc == IN_PROGRESS) && s.waiters == 0 {
+        s.waiters = WAITERS_OWED;
+    }
+    // SAFETY: as above.
+    unsafe { dev_wake_self(s.sys()) };
+    rc
 }
 
 /// The length of the owner's key on `seal_in`.

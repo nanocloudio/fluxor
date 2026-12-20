@@ -7,7 +7,7 @@
 //! work". During the idle phase it returns `Continue` with no burst, so the
 //! pacer sees the domain as idle.
 //!
-//! This lets a rig fixture exercise mechanism (b)'s AIMD cadence on bcm2712
+//! This lets a rig fixture exercise adaptive cadence's AIMD cadence on bcm2712
 //! with a controllable, deterministic load — the real network poll-stack never
 //! bursts, so it always looks idle to the pacer. Per-step work is deliberately
 //! tiny so the §5.3 floor (worst_step × margin) stays near `tick_min`, giving

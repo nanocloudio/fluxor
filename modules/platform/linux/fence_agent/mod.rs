@@ -348,11 +348,13 @@ unsafe fn emit_fenced(s: &mut AgentState) {
     );
 }
 
-/// Poll a running actuator. Its exit code is the answer: zero starts the
-/// hold-up on a cut and completes a restore, anything else refuses.
-unsafe fn poll_actuator(s: &mut AgentState) {
+/// Ask after a running actuator. Its exit code is the answer: zero starts
+/// the hold-up on a cut and completes a restore, anything else refuses.
+/// True while it still runs, the command runner then waking this module at
+/// the command's next change.
+unsafe fn poll_actuator(s: &mut AgentState) -> bool {
     if s.pending.phase != PHASE_RUNNING || s.proc_slot < 0 {
-        return;
+        return false;
     }
     let sys = &*s.syscalls;
     // The command's output is not the signal, but it must be drained: the
@@ -381,8 +383,8 @@ unsafe fn poll_actuator(s: &mut AgentState) {
         core::ptr::null_mut(),
         0,
     );
-    if status > 0 {
-        return;
+    if status == abi::answer::IN_PROGRESS {
+        return true;
     }
     // `status == 0` is done, with the exit code in `st`; a negative status
     // is the executor refusing the query, which is no better than a failed
@@ -406,7 +408,7 @@ unsafe fn poll_actuator(s: &mut AgentState) {
     if code != 0 {
         s.pending = NO_ACTUATION;
         refuse(s, &addr, op, netid::refusal::ACTUATOR);
-        return;
+        return false;
     }
     if op == netid::ADDR_FENCE {
         // The actuator has cut the host; the host may still be emitting on
@@ -429,6 +431,7 @@ unsafe fn poll_actuator(s: &mut AgentState) {
         emit(s, netid::MSG_ADDR_ARMED, &p);
         log_addr(s, b"[fence_agent] restored ", &addr, &[]);
     }
+    false
 }
 
 /// Confirm a cut once the fenced host's hold-up has passed.
@@ -544,8 +547,24 @@ pub unsafe extern "C" fn module_new(
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut AgentState);
-    poll_actuator(s);
+    let asked = poll_actuator(s);
     confirm_quiet(s);
     service_ctl(s);
+    // Control frames wake it; the command runner wakes it while an
+    // actuator it asked after runs; an actuator started this step is asked
+    // after on the next; the clock owes the end of a cut's hold-up.
+    let sys = &*s.syscalls;
+    match s.pending.phase {
+        PHASE_RUNNING if !asked => dev_wake_self(sys),
+        PHASE_HOLDING => {
+            let left = s
+                .pending
+                .quiet_until_ms
+                .wrapping_sub(dev_millis(sys) as u32);
+            let left = if left > u32::MAX / 2 { 1 } else { left.max(1) };
+            dev_wake_in(sys, left.saturating_mul(1000));
+        }
+        _ => {}
+    }
     StepReturn::Continue
 }

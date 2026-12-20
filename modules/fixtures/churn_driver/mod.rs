@@ -18,7 +18,7 @@ use fluxor_contracts::params_tlv::{TLV_END, TLV_MAGIC, TLV_VERSION};
 use fluxor_rt::*;
 
 /// CREATE header + a composed graph of at most two modules and two edges.
-const ARG_BYTES: usize = 256;
+const ARG_BYTES: usize = 512;
 /// The largest module pack `pack_hex` carries (pack mode).
 const PACK_MAX: usize = 16 * 1024;
 

@@ -6,7 +6,6 @@ use crate::kernel::sys::hal::{Boot, Console, HalOps, Irq, Mem, Seal, Time};
 use crate::platform::linux::param_store;
 use crate::platform::linux::workload::linux_workload_dispatch;
 use std::sync::{Mutex, OnceLock};
-use std::thread;
 
 /// The instant on `CLOCK_MONOTONIC` the runtime's time counts from, in
 /// microseconds: set once, first thing at boot. Every host provider is told
@@ -35,30 +34,6 @@ fn linux_disable_interrupts() -> u32 {
     0
 }
 fn linux_restore_interrupts(_state: u32) {}
-
-/// Domain-loop thread handle, captured before the first pass.
-/// `linux_wake_scheduler` clones and unparks it so an event signaled
-/// from any thread (or from an ISR-equivalent callback) can interrupt
-/// the runtime's `park_timeout` and run woken modules — the host analogue
-/// of RP's `WakeLatch` + `SEV` breaking it out of `WFE`.
-static LINUX_MAIN_THREAD: OnceLock<thread::Thread> = OnceLock::new();
-
-/// Capture the current thread as the wake target. Call once, before
-/// the scheduler loop starts.
-pub(super) fn linux_install_wake_thread() {
-    let _ = LINUX_MAIN_THREAD.set(thread::current());
-}
-
-fn linux_wake_scheduler() {
-    // Best-effort: if the runtime thread has been captured, unpark it.
-    // Spurious unparks are fine — the domain loop drains wake bits each
-    // iteration. Before capture (early boot) wake is a no-op; the bit
-    // still latches in EVENT_WAKE_PENDING and the first scheduler tick
-    // observes it.
-    if let Some(t) = LINUX_MAIN_THREAD.get() {
-        t.unpark();
-    }
-}
 
 /// The host's calendar clock, with what `adjtimex(2)` says of its
 /// synchronisation (`platform::linux::clock`).
@@ -349,15 +324,21 @@ pub(super) static LINUX_HAL_OPS: HalOps = HalOps {
     irq: Irq {
         disable: linux_disable_interrupts,
         restore: linux_restore_interrupts,
-        wake_scheduler: linux_wake_scheduler,
         bind: |_, _, _, _| crate::kernel::sys::answer::UNKNOWN_OP,
         unbind: |_| 0,
         mask: |_, _| {},
+        isr_frame: crate::kernel::exec::interrupt::direct,
+        ring_line: None,
+        in_handler: None,
     },
     time: Time {
         now_micros: linux_now_micros,
         read_cycle_count: linux_read_cycle_count,
         wall: Some(linux_wall_clock),
+    },
+    power: crate::kernel::sys::hal::Power {
+        enter: super::power::enter,
+        ring: super::power::ring,
     },
     mem: Mem {
         flash_base: linux_flash_base,
@@ -369,6 +350,12 @@ pub(super) static LINUX_HAL_OPS: HalOps = HalOps {
         code_region_protect: linux_code_region_protect,
         pic_barrier: linux_pic_barrier,
         csprng_fill: linux_csprng_fill,
+        report_map: None,
+        raw_noise: None,
+        #[cfg(target_arch = "aarch64")]
+        spin_backoff: linux_yield,
+        #[cfg(not(target_arch = "aarch64"))]
+        spin_backoff: || {},
     },
     seal: Seal {
         provenance: linux_seal_provenance,
@@ -391,7 +378,16 @@ pub(super) static LINUX_HAL_OPS: HalOps = HalOps {
     boot: Boot {
         init_providers: linux_init_providers,
         release_module_handles: linux_release_module_handles,
+        module_wakes: super::wait::wakes,
         runtime_params: linux_runtime_params,
+        firmware_image: None,
+        graph_slot: None,
+        record_sector: None,
+        check_hardware: None,
+        plan_tables: hal_plan_tables,
+        admitted_slots: None,
+        flash_layout: None,
+        ethernet_mac: None,
     },
     // Modules step on a host thread, which nothing interrupts and whose
     // stack the operating system guards.
@@ -401,6 +397,10 @@ pub(super) static LINUX_HAL_OPS: HalOps = HalOps {
     metal_device: None,
     host_provider: Some(&super::host_lane::HOST_PROVIDER),
     step_seam: Some(super::trap::guarded),
+    host_memory: Some(&crate::kernel::sys::hal::HostMemory {
+        map_zone: super::process::map_zone,
+        release_to_zero: super::process::release_to_zero,
+    }),
 };
 
 fn linux_csprng_fill(buf: &mut [u8]) -> i32 {
@@ -412,3 +412,22 @@ fn linux_csprng_fill(buf: &mut [u8]) -> i32 {
 }
 
 // ============================================================================
+
+/// [`crate::kernel::sys::hal::Boot::plan_tables`]: this platform's plan.
+///
+/// # Safety
+/// As `chip::plan_tables`.
+unsafe fn hal_plan_tables(
+    size: crate::kernel::sys::hal::TableSizing<'_>,
+) -> Result<(), crate::kernel::sys::resource_ledger::Refused> {
+    // SAFETY: the caller's contract, forwarded.
+    unsafe { super::chip::plan_tables(size) }
+}
+
+/// A spin's pause: aarch64 `YIELD`, a hint, side-effect-free at any
+/// privilege level.
+#[cfg(target_arch = "aarch64")]
+fn linux_yield() {
+    // SAFETY: as above.
+    unsafe { core::arch::asm!("yield", options(nomem, nostack)) };
+}

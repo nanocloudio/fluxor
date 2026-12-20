@@ -317,11 +317,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the host imports are the module's binding; every pointer is
     // into this module's own state or heap block, valid for its length.
     unsafe {
-        match s.phase {
-            PHASE_COLLECTING => collect(s, sys),
-            PHASE_DECODING => decoding(s, sys),
-            PHASE_OUTPUTTING => outputting(s, sys),
-            _ => {}
+        // A phase that ends hands on to the next in the same step: each
+        // waits only on what it is waiting for (input, the page's decode,
+        // room on `pixels`), so none is left with nothing to wake it.
+        if s.phase == PHASE_COLLECTING {
+            collect(s, sys);
+        }
+        if s.phase == PHASE_DECODING {
+            decoding(s, sys);
+        }
+        if s.phase == PHASE_OUTPUTTING {
+            outputting(s, sys);
         }
         s.serve.step(sys);
     }

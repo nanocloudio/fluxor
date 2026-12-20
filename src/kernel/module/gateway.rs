@@ -24,8 +24,8 @@
 //! The mechanism that traps (SVC on Arm, a host import on wasm) is the
 //! platform's; the decision is made here, once, for every target.
 
-use crate::arch::atomic::AtomicU64;
-use crate::arch::atomic::{AtomicBool, Ordering};
+use crate::atomic::AtomicU64;
+use crate::atomic::{AtomicBool, Ordering};
 
 use crate::kernel::exec::scheduler::MAX_MODULES;
 use crate::kernel::sys::answer;
@@ -618,7 +618,7 @@ fn mint_result(module: usize, rc: i32) -> isize {
 }
 
 fn note_refusal(module: usize, op: u32, a: &[usize; 6], why: Refusal) {
-    use crate::arch::atomic::AtomicU32;
+    use crate::atomic::AtomicU32;
     // A refusal is the module misbehaving; logging every one would let it
     // flood the log. The first few say what happened, and a steady trickle
     // after that keeps a persistent offender visible.

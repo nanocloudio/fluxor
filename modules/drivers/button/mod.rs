@@ -38,6 +38,9 @@ use fluxor_rt::*;
 /// Debounce time in milliseconds
 const DEBOUNCE_MS: u32 = 30;
 
+/// Level-sample window when the pin has no edge watch, in microseconds.
+const SAMPLE_US: u32 = 5_000;
+
 // ============================================================================
 // State Structure
 // ============================================================================
@@ -47,6 +50,9 @@ struct ButtonState {
     syscalls: *const SyscallTable,
     out_chan: i32,
     gpio_handle: i32,
+    /// The pin's both-edge watch; negative when the platform has none and
+    /// the level is sampled on a window instead.
+    watch_handle: i32,
     // --- Config params ---
     pin: u8,
     control_id: u8,
@@ -153,6 +159,18 @@ pub unsafe extern "C" fn module_new(
         }
         s.gpio_handle = handle;
 
+        // Watch both edges: each edge rings the watch, which steps this
+        // module to sample the level and start the debounce window.
+        let mut edge = [abi::contracts::hal::gpio::edge::BOTH];
+        s.watch_handle = (sys.provider_call)(
+            handle,
+            abi::registry::gpio::WATCH_EDGE,
+            edge.as_mut_ptr(),
+            1,
+            core::ptr::null_mut(),
+            0,
+        );
+
         0
     }
 }
@@ -179,6 +197,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let sys = &*s.syscalls;
         let now = dev_millis(sys) as u32;
 
+        // Take the pending edge, if any; the level read below is the truth.
+        if s.watch_handle >= 0 {
+            dev_handle_poll(sys, s.watch_handle, POLL_IN);
+        }
+
         // ---- Read GPIO + debounce ----
 
         let level = (sys.provider_call)(
@@ -190,7 +213,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             0,
         );
         if level < 0 {
-            return StepReturn::Continue; // GPIO error, skip
+            // GPIO error: sample again on the next window.
+            dev_wake_in(sys, SAMPLE_US);
+            return StepReturn::Continue;
         }
 
         let pressed = if s.active_low != 0 {
@@ -200,14 +225,21 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         };
         let raw_state = if pressed { 1u8 } else { 0u8 };
 
+        // Milliseconds left until a pending level settles; 0 when none.
+        let mut settle_ms = 0u32;
         if raw_state != s.last_raw {
             s.last_raw = raw_state;
             s.state_change_time = now;
+            if raw_state != s.current_state {
+                settle_ms = DEBOUNCE_MS;
+            }
         } else if raw_state != s.current_state {
             let elapsed = now.wrapping_sub(s.state_change_time);
             if elapsed >= DEBOUNCE_MS {
                 s.current_state = raw_state;
                 s.state_processed = 0;
+            } else {
+                settle_ms = DEBOUNCE_MS - elapsed;
             }
         }
 
@@ -220,6 +252,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             if poll > 0 && ((poll as u32) & POLL_OUT) != 0 {
                 (sys.channel_write)(s.out_chan, byte.as_ptr(), 1);
             }
+        }
+
+        if settle_ms != 0 {
+            // Re-sample when the debounce window closes.
+            dev_wake_in(sys, settle_ms * 1000);
+        } else if s.watch_handle < 0 {
+            dev_wake_in(sys, SAMPLE_US);
         }
 
         StepReturn::Continue

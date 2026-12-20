@@ -11,7 +11,7 @@ use crate::kernel::exec::scheduler::{self, setup, StepResult};
 use crate::kernel::module::syscalls;
 use crate::platform::rp::step_guard as step_guard_backend;
 
-use super::hal::{RP_HAL_OPS, SCHEDULER_WAKE};
+use super::hal::RP_HAL_OPS;
 use crate::platform::rp::config::Hardware;
 use crate::platform::rp::config::{self, PioRole};
 
@@ -504,13 +504,11 @@ impl Stall {
 /// the graph halts (returns `false`).
 ///
 /// Core 0's loop: its domains are stepped, the USB device stack is
-/// pumped, the console is drained, and the core idles in `WFE` until the
-/// earlier of the pacer's deadline and the device stack's. Nothing here can
+/// pumped, the console is drained, and the core sleeps until the earlier
+/// of the pacer's deadline, the device stack's and the heartbeat. Nothing here can
 /// wait on anything else, which is what keeps the USB pump serviced under
 /// every module's behaviour.
 fn rp_run_domain_loop(module_count: usize) -> bool {
-    use crate::kernel::exec::bare_metal::wait_for_wake;
-
     let tick_period_us = scheduler::tick_us() as u64;
 
     crate::info!("[sched] running modules={module_count} tick_us={tick_period_us}");
@@ -630,45 +628,34 @@ fn rp_run_domain_loop(module_count: usize) -> bool {
             return true;
         }
 
-        scheduler::pass::wake_all();
+        // A per-sleep record of the last sleep, for a consumer that asks.
+        crate::kernel::power::stats::flush_records(0);
 
-        // The tighter of the two deadlines. The pacer speaks for the graph
-        // and the device stack for the bus; idling past either one breaks
-        // the thing that owns it.
-        let sleep_us = u64::from(pass.deadline_us.min(usb_service_us));
-        let deadline = crate::platform::rp::timer::now_us().saturating_add(sleep_us);
-
-        // Arm the alarm before parking, and disarm after.
-        //
-        // `WFE` wakes on an *enabled* interrupt, an `SEV`, or a spurious
-        // event. Nothing else runs on this core, and no `SEV` is owed to it
-        // — the alarm is the only thing certain to end the sleep. Without it `wait_for_wake` parks on the first
-        // iteration and never re-reads the clock, which stops the USB pump
-        // below it and takes the board off the bus with every earlier stage
-        // of boot having succeeded.
-        crate::platform::rp::timer::arm_scheduler_alarm(deadline);
-
-        // Take before sleeping, and the latch is re-checked inside: a wake
-        // that lands between the check and the `WFE` leaves the event
-        // register set, so the `WFE` returns at once.
-        SCHEDULER_WAKE.take();
+        // Sleep (`kernel::power`) until a wake, or the tighter of the
+        // deadlines: the pacer speaks for the graph, the device stack for
+        // the bus (a kernel deadline), the heartbeat for the node; idling
+        // past any one breaks the thing that owns it. A wake latched during
+        // the pass has marked the core rung, so the sleep returns at once
+        // and the next pass steps it.
+        let now = crate::platform::rp::timer::now_us();
+        let quiet = scheduler::pass::quiet_statement(
+            crate::kernel::exec::domains::core_domains(0),
+            &pass,
+            now,
+        )
+        .merge(crate::kernel::power::due_in(now, usb_service_us))
+        .merge(crate::kernel::power::heartbeat(now, 1));
         #[cfg(feature = "smp")]
         crate::platform::rp::trail::mark_on(
             0,
             crate::platform::rp::trail::Point::Wait,
-            sleep_us as u32,
+            quiet
+                .deadline
+                .map_or(u32::MAX, |w| w.latest.saturating_sub(now) as u32),
         );
-        wait_for_wake(
-            &SCHEDULER_WAKE,
-            deadline,
-            crate::platform::rp::timer::now_us,
-            crate::arch::cortex_m::wfe,
-        );
+        crate::kernel::power::sleep(0, &quiet);
         #[cfg(feature = "smp")]
         crate::platform::rp::trail::mark_on(0, crate::platform::rp::trail::Point::Woke, 0);
-        crate::platform::rp::timer::disarm_scheduler_alarm();
-
-        scheduler::pass::wake_all();
     }
 }
 

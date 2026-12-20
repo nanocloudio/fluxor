@@ -11,7 +11,7 @@
 //! a test of two constants, so its format string never reaches the image.
 //! [`set_level`] lowers the level further at run time.
 
-use crate::arch::atomic::{AtomicU8, AtomicUsize, Ordering};
+use crate::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 /// A record's level, numbered as the `LOG_WRITE` syscall numbers them.
 #[repr(u8)]
@@ -78,6 +78,19 @@ static SINK: AtomicUsize = AtomicUsize::new(0);
 /// Route every record to `sink` from now on.
 pub fn set_sink(sink: Sink) {
     SINK.store(sink as usize, Ordering::Release);
+}
+
+/// The core a record is logged from, where several cores log to one ring.
+pub type CoreOf = fn() -> usize;
+
+/// The installed [`CoreOf`] as an address; 0 leaves records untagged.
+static CORE_OF: AtomicUsize = AtomicUsize::new(0);
+
+/// Tag every ring record with the core that logged it, read by `core_of`,
+/// from now on. A platform whose cores share the ring installs it at entry,
+/// before its first record.
+pub fn set_core_tag(core_of: CoreOf) {
+    CORE_OF.store(core_of as usize, Ordering::Release);
 }
 
 /// Admit records at `level` and above from now on (never past
@@ -175,22 +188,24 @@ impl<const N: usize> Line<N> {
 }
 
 /// The default sink: the record's text and `\r\n`, pushed whole into the
-/// kernel log ring. Where several AArch64 cores log into the one ring, the
-/// text is prefixed `c<n> `, the core that emitted it.
+/// kernel log ring. Where the platform tags records with their core
+/// ([`set_core_tag`]), the text is prefixed `c<n> `, the core that emitted it.
 fn ring_sink(args: core::fmt::Arguments<'_>) {
     super::log_ring::push_record(ring_line(args).as_bytes());
 }
 
-/// A record as the ring holds it: the text (after the core, where several
-/// AArch64 cores log), truncated, and `\r\n`.
+/// A record as the ring holds it: the text (after the core, where records
+/// are tagged), truncated, and `\r\n`.
 fn ring_line(args: core::fmt::Arguments<'_>) -> Line<256> {
-    #[cfg(all(feature = "aarch64-metal", feature = "smp"))]
-    let mut line = Line::<256>::format(
-        format_args!("c{} {}", crate::arch::aarch64::cpu::current_core_id(), args),
-        2,
-    );
-    #[cfg(not(all(feature = "aarch64-metal", feature = "smp")))]
-    let mut line = Line::<256>::format(args, 2);
+    let mut line = match CORE_OF.load(Ordering::Acquire) {
+        0 => Line::<256>::format(args, 2),
+        addr => {
+            // SAFETY: a non-zero `CORE_OF` was stored by `set_core_tag` from a
+            // `CoreOf`, and a fn pointer round-trips through usize.
+            let core_of: CoreOf = unsafe { core::mem::transmute::<usize, CoreOf>(addr) };
+            Line::<256>::format(format_args!("c{} {}", core_of(), args), 2)
+        }
+    };
     line.push(b"\r\n");
     line
 }

@@ -10,7 +10,7 @@
 //! to it and `ota_ingest` reads the image from `bytes`. Logs
 //! `[intake] bound port=<p>` once listening, `[intake] open` and
 //! `[intake] closed bytes=<n>` per connection, and the same `bytes=` as a
-//! heartbeat every `LOG_PERIOD` steps while one is open.
+//! heartbeat every `LOG_MS` milliseconds while one is open.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
@@ -30,7 +30,10 @@ const NET_MSG_BOUND: u8 = np::MSG_BOUND;
 const NET_CMD_BIND: u8 = np::CMD_BIND;
 const NET_CMD_CLOSE: u8 = np::CMD_CLOSE;
 
-const LOG_PERIOD: u32 = 5000;
+/// Milliseconds between heartbeats while a connection is open.
+const LOG_MS: u32 = 5000;
+/// Milliseconds between binds until one is answered.
+const BIND_RETRY_MS: u32 = 256;
 /// One inbound frame: the largest record `net_in` accepts.
 const BUF: usize = NET_IN_ACCEPTS_RECORD;
 /// Frames read per step.
@@ -49,7 +52,10 @@ pub struct IntakeState {
     port: u16,
     bound: u8,
     resolved: u8,
-    step_count: u32,
+    /// The clock, in ms, at the last bind sent and the last heartbeat (or,
+    /// with no connection open, the last step).
+    bind_ms: u32,
+    log_ms: u32,
     /// The open connection's id, or `NO_CONN`.
     conn: u32,
     /// Bytes handed on for the open connection.
@@ -260,7 +266,8 @@ pub unsafe extern "C" fn module_new(
     s.port = 7100;
     s.bound = 0;
     s.resolved = 0;
-    s.step_count = 0;
+    s.bind_ms = 0;
+    s.log_ms = 0;
     s.conn = NO_CONN;
     s.taken = 0;
     s.held_at = 0;
@@ -280,6 +287,7 @@ pub unsafe extern "C" fn module_new(
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut IntakeState);
     let sys = &*s.syscalls;
+    let now = dev_millis(sys) as u32;
     if s.resolved == 0 {
         let mut arg = [1u8, PORT_OUT_BYTES];
         s.bytes_out = (sys.provider_call)(
@@ -291,16 +299,32 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             0,
         );
         s.resolved = 1;
+        s.bind_ms = now.wrapping_sub(BIND_RETRY_MS);
     }
-    s.step_count = s.step_count.wrapping_add(1);
-    if s.bound == 0 && s.step_count % 256 == 1 {
+    if s.bound == 0 && now.wrapping_sub(s.bind_ms) >= BIND_RETRY_MS {
+        s.bind_ms = now;
         send_bind(s);
     }
     if s.bytes_out >= 0 {
         service(s);
     }
-    if s.conn != NO_CONN && s.step_count.is_multiple_of(LOG_PERIOD) {
+    if s.conn == NO_CONN {
+        s.log_ms = now;
+    } else if now.wrapping_sub(s.log_ms) >= LOG_MS {
+        s.log_ms = now;
         say(sys, b"[intake] bytes=", Some(s.taken));
+    }
+    // Frames and room on `bytes` wake it; the clock owes the next bind
+    // while unbound and the next heartbeat while a connection is open.
+    let mut wait_ms = u32::MAX;
+    if s.bound == 0 {
+        wait_ms = BIND_RETRY_MS - now.wrapping_sub(s.bind_ms).min(BIND_RETRY_MS);
+    }
+    if s.conn != NO_CONN {
+        wait_ms = wait_ms.min(LOG_MS - now.wrapping_sub(s.log_ms).min(LOG_MS));
+    }
+    if wait_ms != u32::MAX {
+        dev_wake_in(sys, wait_ms.max(1) * 1000);
     }
     StepReturn::Continue
 }

@@ -48,7 +48,8 @@ const HDR: usize = 3;
 /// copy block).
 pub const REC_MAX: usize = 128;
 const RECS_PER_STEP: usize = 64;
-const LOG_PERIOD: u32 = 512;
+/// Milliseconds between heartbeats, at least.
+const LOG_PERIOD_MS: u32 = 500;
 
 use abi::contracts::net::packet as pkt;
 
@@ -86,7 +87,8 @@ pub struct ShardState {
     /// still to skip.
     skip: [u32; 1 + SHARDS],
     next_merge: u8,
-    step_count: u32,
+    /// Clock (ms) of the last heartbeat line.
+    beat_ms: u32,
     /// The flow hash's key, once `keyed`.
     pub key: [u8; 16],
     keyed: bool,
@@ -311,6 +313,14 @@ unsafe fn heartbeat(s: &mut ShardState) {
     if now == s.logged {
         return;
     }
+    let sys = &*s.syscalls;
+    let clock = dev_millis(sys) as u32;
+    let since = clock.wrapping_sub(s.beat_ms);
+    if since < LOG_PERIOD_MS {
+        dev_wake_in(sys, (LOG_PERIOD_MS - since).saturating_mul(1000));
+        return;
+    }
+    s.beat_ms = clock;
     s.logged = now;
     let mut line = [0u8; 192];
     let mut at = 0;
@@ -414,15 +424,12 @@ unsafe fn take_key(s: &mut ShardState) -> bool {
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut ShardState);
-    s.step_count = s.step_count.wrapping_add(1);
     if take_key(s) {
         route(s);
     } else {
         s.held_unkeyed = s.held_unkeyed.wrapping_add(1);
     }
     merge(s);
-    if s.step_count.is_multiple_of(LOG_PERIOD) {
-        heartbeat(s);
-    }
+    heartbeat(s);
     StepReturn::Continue
 }

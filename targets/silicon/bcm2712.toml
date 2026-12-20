@@ -40,7 +40,7 @@ dma_channels = 16
 
 [kernel]
 # The kernel capacity profile, by shape: bare metal on a board whose firmware and device tree give the memory map
-# (`kernel::config::profile_soc`, `cfg(fluxor_profile)`).
+# (`kernel::config::profile_soc`, which `boot-zone` with `dtb` selects).
 profile = "soc"
 # The kernel log facade's compile-time floor: a record below it contributes
 # no format string to the image.
@@ -50,6 +50,9 @@ log_level = "info"
 update_images = true
 # The step guard's default deadline on the Cortex-A76.
 step_deadline_us = 2000
+# The default budget of one interrupt-mode step, in the generic timer's
+# counter (`hal::read_cycle_count`): about 37 µs at the Pi 5's 54 MHz.
+isr_budget_cycles = 2000
 # The EL1 stack each core runs on: the primary's `__stack_start..__stack_end`
 # (`linker/memory-bcm2712.x`) and each secondary's `CORE_STACK_SIZE`
 # (`multicore.rs`), each above an unmapped guard page. A module that is not
@@ -181,3 +184,42 @@ workload = []
 # `[device_key] provisioned = true`.
 [device_key]
 store = "otp"
+
+# The power ladder (docs/architecture/power.md): what a sleep state can stop
+# (islands), the clocks that keep counting, and the states shallowest first.
+# One core state: the deeper core and chip states the firmware may offer
+# through PSCI are unconfirmed on this board and are not listed. `gic` is the
+# interrupt controller, which carries the cross-core doorbell (an SGI).
+[power]
+islands = ["gic", "generic_timer"]
+wake_kinds = ["interrupt"]
+
+# The generic timer each core arms its alarm on (a 64-bit compare against
+# the 54 MHz system counter).
+[[power.clocks]]
+name = "generic_timer"
+island = "generic_timer"
+resolution_us = 1
+drift_ppm = 100
+alarm_step_us = 1
+alarm_max_us = 4294967295
+provenance = "datasheet"
+
+# WFI with interrupts masked across the last check: a pending interrupt ends
+# the wait even while masked.
+[[power.states]]
+name = "wfi"
+scope = "core"
+stops = []
+wakes_from = ["gic", "generic_timer"]
+resume = "in_place"
+clock = "generic_timer"
+entry_us = 0
+exit_us = 2
+abortable_entry = true
+provenance = "estimate"
+
+# This silicon's own mechanism names: the vocabulary rule refuses them in the portable
+# surface, the kernel, the power surface and the architecture docs.
+[vocabulary]
+mechanisms = ["wfi", "psci", "sgi"]

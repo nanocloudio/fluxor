@@ -1319,6 +1319,34 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if s.syscalls.is_null() {
             return StepReturn::error(abi::answer::FAILED);
         }
-        pump(s)
+        let entry = s.phase;
+        let ret = pump(s);
+        arm_window(s, entry);
+        ret
     }
 }
+
+/// Arm what the next step waits for. A phase entered this step runs on the
+/// next pass; a connect, response or backoff clock arms its end; frames and
+/// a refused write wake the module through its channels.
+unsafe fn arm_window(s: &State, entry: Phase) {
+    let sys = &*s.syscalls;
+    if s.phase != entry {
+        dev_wake_self(sys);
+        return;
+    }
+    let now = dev_millis(sys);
+    let due = match s.phase {
+        Phase::Init => s.boot_delay_ms as u64,
+        Phase::WaitConnect => s.state_start_ms + CONNECT_TIMEOUT_MS + 1,
+        Phase::RecvHeader | Phase::RecvBody => s.state_start_ms + RESPONSE_TIMEOUT_MS + 1,
+        Phase::Idle if s.poll_s > 0 => s.next_poll_ms,
+        Phase::Backoff => s.state_start_ms + s.backoff_ms,
+        _ => return,
+    };
+    let wait_ms = due.saturating_sub(now).min(WAIT_MAX_MS) as u32;
+    dev_wake_in(sys, wait_ms.saturating_mul(1000).max(1));
+}
+
+/// Longest single wait armed, in ms; a longer one is re-armed when it fires.
+const WAIT_MAX_MS: u64 = 60_000;

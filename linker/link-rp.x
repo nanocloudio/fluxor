@@ -103,7 +103,9 @@ SECTIONS
          * and executable, privileged only (`protection::protect_kernel_ro`).
          * It opens `.data` at the start of RAM, so it is aligned for that
          * region; it ends on 2 KiB, the subregion of the largest region a
-         * PMSAv6/v7 MPU draws it with, so no writable data shares one. */
+         * PMSAv6/v7 MPU draws it with (and a multiple of a PMSAv8 MPU's
+         * 32-byte granule), so no writable data shares one. How large it
+         * may grow is the silicon's MPU's to say (`memory-rp*.x`). */
         __kernel_ro_start = .;
         *(.data.ram_func .data.ram_func.*);
         *(.data.kernel_ro .data.kernel_ro.*);
@@ -117,7 +119,6 @@ SECTIONS
     __sidata = LOADADDR(.data);
 
     ASSERT(__kernel_ro_start == ORIGIN(RAM), "the kernel's read-only RAM must open RAM, aligned for its MPU region")
-    ASSERT(__kernel_ro_end - __kernel_ro_start <= 16K, "the kernel's read-only RAM outgrew the 16 KiB region a PMSAv6/v7 MPU draws it with")
 
     .bss (NOLOAD) : ALIGN(4)
     {

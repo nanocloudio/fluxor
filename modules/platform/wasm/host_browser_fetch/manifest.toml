@@ -4,9 +4,11 @@ hardware_targets = ["wasm"]
 # Browser HTTP fetch source. Opens the configured URL on first
 # step (via the host shim's `host_fetch_open` import), then drains
 # the response body as it arrives and emits the bytes on the
-# `bytes` output port. On EOF the shim returns -1; the module
-# ends the stream (`channel::SET_HUP`) so downstream consumers
-# (e.g. `media_loader.rom`) can finalise.
+# `bytes` output port. At the end of the body the module ends the
+# stream (`channel::SET_HUP`) so downstream consumers (e.g.
+# `media_loader.rom`) can finalise; a request that cannot be made or
+# fails ends it in error (`channel::SET_ERR`). Either way the module
+# finishes.
 #
 # Used in the WASM browser-host deployment as the analogue of
 # `host_asset_source` on a process host: a way to bind external static

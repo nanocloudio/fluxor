@@ -80,9 +80,9 @@ const ROLE_DRIVE: u8 = 1;
 /// one — the bytes have to be THESE bytes, on THIS stream.
 const PROBE: &[u8] = b"fluxor-mux-selftest";
 
-/// Ticks between driver attempts, so a handshake that is still completing is
-/// retried rather than treated as a failure.
-const DRIVE_RETRY_TICKS: u32 = 200;
+/// Milliseconds between driver attempts, so a handshake that is still
+/// completing is retried rather than treated as a failure.
+const DRIVE_RETRY_MS: u32 = 200;
 
 #[repr(C)]
 struct EchoState {
@@ -108,7 +108,9 @@ struct EchoState {
     _pad: [u8; 1],
     session_id: u32,
     stream_id: u32,
-    ticks: u32,
+    /// When the driver last asked for a stream, ms on the clock; 0 when the
+    /// next ask is due now.
+    drive_ms: u32,
     /// Bytes read into `buf` and not yet consumed, from `buf_off`. A frame
     /// whose reply the transport cannot take yet stays here, and nothing
     /// more is read until it goes: the fixture's own backpressure is the
@@ -159,7 +161,7 @@ pub unsafe extern "C" fn module_new(
         s.have_session = 0;
         s.session_id = 0;
         s.stream_id = 0;
-        s.ticks = 0;
+        s.drive_ms = 0;
         s.buf_len = 0;
         s.buf_off = 0;
         s.frame_done = 0;
@@ -282,6 +284,8 @@ unsafe fn latch_session(s: &mut EchoState, body: usize, _plen: usize) {
     ]);
     s.have_session = 1;
     dev_log(sys, 3, b"[mux_echo] session up".as_ptr(), 21);
+    // A driver asks for its stream next pass.
+    dev_wake_self(sys);
 }
 
 /// Return per-stream flow-control credit for bytes this fixture has
@@ -386,14 +390,19 @@ unsafe fn close_stream(s: &mut EchoState, body: usize) -> bool {
 /// first open is expected to go unanswered. A self-test that gave up there
 /// would report a transport failure that is really its own impatience.
 unsafe fn drive(s: &mut EchoState) {
-    s.ticks = s.ticks.wrapping_add(1);
     if s.have_stream != 0 || s.have_session == 0 || s.mux_out < 0 {
         return;
     }
-    if s.ticks % DRIVE_RETRY_TICKS != 1 {
+    let sys = &*s.syscalls;
+    let now = dev_millis(sys) as u32;
+    let gone = now.wrapping_sub(s.drive_ms);
+    if s.drive_ms != 0 && gone < DRIVE_RETRY_MS {
+        dev_wake_in(sys, (DRIVE_RETRY_MS - gone) * 1000);
         return;
     }
-    let sys = &*s.syscalls;
+    s.drive_ms = now.max(1);
+    // Asked again if no stream is opened by then.
+    dev_wake_in(sys, DRIVE_RETRY_MS * 1000);
     let plen = mux::SESSION_ID_BYTES + 1;
     let mut f = [0u8; mux::FRAME_HDR + mux::SESSION_ID_BYTES + 1];
     f[0] = mux::CMD_MUX_STREAM_OPEN;
@@ -508,7 +517,8 @@ unsafe fn driver_frame(s: &mut EchoState, t: u8, body: usize, plen: usize) {
     // Open another so the signal recurs — a self-test that fired once could not
     // tell "it works" from "it worked once and then wedged".
     s.have_stream = 0;
-    s.ticks = 0;
+    s.drive_ms = 0;
+    dev_wake_self(sys);
 }
 
 // ── Param schema ───────────────────────────────────────────────────────────

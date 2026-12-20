@@ -36,6 +36,10 @@
 //! with a policy confined to the module (see
 //! `config::builder::workload_step_budget`, which refuses at build time what
 //! the kernel would refuse at admission).
+//!
+//! Every module record carries when it is stepped beyond what it waits on
+//! ([`ModuleWake`]: its manifest's `steps` and cadence), and every edge the
+//! threshold and latency at which a write wakes its consumer ([`edge_wake`]).
 
 use fluxor_contracts::graph::plan::{
     self, Fan, FanDir, PlanError, PlanModule, PlanPort, RingPlatform,
@@ -44,7 +48,7 @@ use fluxor_contracts::graph::{self, EdgeRecord, Endpoint, GraphSpec, ModuleRecor
 
 pub use fluxor_contracts::graph::FaultPolicy;
 
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, PortSpec};
 
 /// Whether a params TLV tag is a node tag — mirrors the kernel's
 /// `scheduler::is_node_param_tag`: 0xF0–0xF7 (the restart settings 0xF2 and
@@ -105,6 +109,50 @@ impl StepBudget {
     }
 }
 
+/// When a module is stepped beyond what it waits on, as its record carries
+/// it: stepped every pass, or a static window (`0, 0`: none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ModuleWake {
+    pub every_pass: bool,
+    pub cadence_earliest_ms: u32,
+    pub cadence_latest_ms: u32,
+}
+
+/// The threshold and latency bound of an edge into `consumer`'s port, of
+/// rate class `rate_class`, whose ring is `ring` bytes, the consumer stepping
+/// on a `tick_us` tick: what the port declares (`wake_bytes`, `latency_us`),
+/// else by rate class — control and transaction edges wake on any write
+/// with no latency bound; audio, video and bulk at half the ring, a
+/// remainder waiting one tick. A declared threshold past the ring is
+/// refused, naming the port.
+pub fn edge_wake(
+    rate_class: u8,
+    ring: u32,
+    consumer: Option<&PortSpec>,
+    tick_us: u32,
+) -> Result<(u32, u32), String> {
+    let streamed = matches!(rate_class, 1..=3);
+    let declared = consumer.and_then(|p| p.wake_bytes);
+    let wake_bytes = match declared {
+        Some(b) => b,
+        None if streamed => (ring / 2).max(1),
+        None => 1,
+    };
+    if declared.is_some() && wake_bytes > ring {
+        return Err(format!(
+            "port '{}' declares `wake_bytes = {wake_bytes}`, more than the {ring}-byte ring \
+             of the edge into it holds: a write could never wake it",
+            consumer.and_then(|p| p.name.as_deref()).unwrap_or("?")
+        ));
+    }
+    let latency_us = match consumer.and_then(|p| p.latency_us) {
+        Some(l) => l,
+        None if streamed => tick_us,
+        None => 0,
+    };
+    Ok((wake_bytes, latency_us))
+}
+
 /// Largest graph one `apply_add` admits, fans included — mirrors
 /// `kernel::exec::scheduler::live::MAX_ADD_MODULES`.
 pub const MAX_ADD_MODULES: usize = 64;
@@ -144,6 +192,8 @@ pub struct GraphModule {
     pub budget: StepBudget,
     /// Its params TLV.
     pub params: Vec<u8>,
+    /// When it is stepped beyond what it waits on.
+    pub wake: ModuleWake,
     /// Its manifest's ports; empty for a host-provider module.
     pub ports: Vec<PlanPort>,
     /// It may consume from an aliased mailbox.
@@ -171,6 +221,7 @@ pub struct ComposedModule {
     pub host_provider: bool,
     pub budget: StepBudget,
     pub params: Vec<u8>,
+    pub wake: ModuleWake,
 }
 
 /// A declared graph composed: its declared modules (indices `0..n`), then
@@ -196,6 +247,9 @@ impl Composition {
                 host_provider: m.host_provider,
                 step_deadline_us: m.budget.deadline_us,
                 burst_us: m.budget.burst_us,
+                cadence_earliest_ms: m.wake.cadence_earliest_ms,
+                cadence_latest_ms: m.wake.cadence_latest_ms,
+                every_pass: m.wake.every_pass,
                 fault_policy: m.budget.fault_policy,
                 params: &m.params,
             })
@@ -300,6 +354,7 @@ pub fn compose(
             host_provider: m.host_provider,
             budget: m.budget,
             params: m.params.clone(),
+            wake: m.wake,
         })
         .collect();
     for (k, fan) in composed.fans.iter().enumerate() {
@@ -313,6 +368,7 @@ pub fn compose(
             host_provider: r.host_provider,
             budget: StepBudget::default(),
             params,
+            wake: ModuleWake::default(),
         });
     }
     Ok(Composition {
@@ -449,15 +505,6 @@ pub struct Workload {
     pub buffer_cap: u32,
     /// The workload's graph, composed.
     pub graph: Composition,
-    /// Idle-safe attestation (graph YAML `idle_safe: true` on the workload): the
-    /// operator asserts every module in this workload is demand-driven — it makes
-    /// progress only when an event or its own periodic schedule wakes it, and
-    /// never relies on being stepped to notice anything. Carried in the
-    /// workload record's flags (`WorkloadRecord::idle_safe`). The scheduler ANDs the attestation across every
-    /// module the owner holds and parks the whole graph when idle only if all
-    /// of them attest; an UNATTESTED workload is fail-closed — never parked, only
-    /// relaxed to a liveness step every `tick_max`.
-    pub idle_safe: bool,
     /// The endpoints the workload may listen on, each `[protocol u8][port
     /// u16 LE]` (graph YAML `endpoints:` on the workload): its owner's
     /// `net.endpoint` grants, carried in its boot record. A workload with
@@ -590,7 +637,6 @@ mod tests {
             state_cap: 4096,
             buffer_cap: 8192,
             graph: composed(&modules, &edges, true).expect("composes"),
-            idle_safe: false,
             endpoints: Vec::new(),
         }
     }
@@ -605,6 +651,11 @@ mod tests {
             fault_policy: FaultPolicy::Tolerate,
         };
         m.params = vec![0xFE, 0x01];
+        m.wake = ModuleWake {
+            every_pass: false,
+            cadence_earliest_ms: 100,
+            cadence_latest_ms: 112,
+        };
         let b = encode_workload(&workload(vec![m], vec![])).unwrap();
         let g = graph::decode(&b).expect("the codec takes it");
         let h = g.header();
@@ -616,8 +667,58 @@ mod tests {
         assert_eq!((r.name_hash, r.domain), (0xAABB_CCDD, 1));
         assert_eq!((r.step_deadline_us, r.burst_us), (12_000, 16_000));
         assert_eq!(r.fault_policy, FaultPolicy::Tolerate);
+        assert_eq!((r.cadence_earliest_ms, r.cadence_latest_ms), (100, 112));
+        assert!(!r.every_pass);
         assert_eq!(r.params, &[0xFE, 0x01]);
         assert_eq!(g.order().collect::<Vec<_>>(), [0]);
+    }
+
+    #[test]
+    fn an_edge_wakes_by_its_port_else_its_rate_class() {
+        // Control and transaction: any write, no latency bound.
+        assert_eq!(edge_wake(0, 8192, None, 1000), Ok((1, 0)));
+        assert_eq!(edge_wake(4, 8192, None, 1000), Ok((1, 0)));
+        // Audio, video, bulk: half the ring, a remainder waits one tick.
+        assert_eq!(edge_wake(3, 8192, None, 500), Ok((4096, 500)));
+        // The port's declaration wins, each figure on its own.
+        let port = PortSpec {
+            direction: 0,
+            content_type: 0,
+            flags: 0,
+            name: Some("in".to_string()),
+            index: 0,
+            buffer_size: 0,
+            max_record: 0,
+            rate_class_max: None,
+            rate_class_default: None,
+            requires_capability: None,
+            contract: None,
+            serves: None,
+            contract_optional: false,
+            facts: std::collections::BTreeMap::new(),
+            fact_params: std::collections::BTreeMap::new(),
+            gates_readiness: true,
+            accepts_record: 0,
+            retains_send: false,
+            datagram_only: false,
+            send_buffer_param: None,
+            send_pool_param: None,
+            send_pool_lanes_param: None,
+            record_limit_param: None,
+            record_floor: 0,
+            inline_body_param: None,
+            forwards: None,
+            wake_bytes: Some(64),
+            latency_us: None,
+        };
+        assert_eq!(edge_wake(3, 8192, Some(&port), 500), Ok((64, 500)));
+        let port = PortSpec {
+            latency_us: Some(2000),
+            ..port.clone()
+        };
+        assert_eq!(edge_wake(0, 8192, Some(&port), 500), Ok((64, 2000)));
+        // A threshold past the ring never wakes: refused.
+        assert!(edge_wake(0, 32, Some(&port), 500).is_err());
     }
 
     #[test]

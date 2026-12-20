@@ -4,7 +4,8 @@
 //! restates a kernel figure: a profile's static pool sizes are its
 //! `STATIC_POOLS` table, its default reserves its `DEFAULT_RESERVES`, and the
 //! module range the constants those tables name; the arena sizes those
-//! constants take from `platform::chip` are the target TOML's `[kernel]`
+//! constants take from the kernel's facts (`config::facts`) are the target
+//! TOML's `[kernel]`
 //! section, which build.rs generates them from and this crate embeds too; the
 //! owner-slot range is read the same way from `src/kernel/workload/owner.rs`.
 //! A kernel change is therefore a tools rebuild, never an edit here.
@@ -35,8 +36,8 @@ pub(crate) mod catalog {
     include!(concat!(env!("OUT_DIR"), "/target_catalog.rs"));
 }
 
-/// A kernel profile and the target TOML its `platform::chip` sizes are
-/// generated from (build.rs `emit_capacity`), where it has one: every
+/// A kernel profile and the target TOML its `facts::` sizes are generated
+/// from (build.rs `emit_capacity`), where it has one: every
 /// profile but RP's, whose sizes are per die and which the target descriptor
 /// carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,8 +72,9 @@ impl Profile {
 }
 
 /// The kernel profile a target's TOML selects: the `[kernel] profile` it
-/// declares (its own, or that of the silicon or host a board stands on), the
-/// fact build.rs turns into `cfg(fluxor_profile)` for the kernel. `own` is the
+/// declares (its own, or that of the silicon or host a board stands on). The
+/// kernel selects the same profile from its build's capabilities, and
+/// build.rs refuses a build where the two disagree. `own` is the
 /// target's TOML text, `base` the silicon's or host's a board stands on. A
 /// target that declares no profile has no kernel the CLI builds.
 pub fn select_profile(own: &'static str, base: Option<&'static str>) -> Result<Profile, String> {
@@ -134,8 +136,8 @@ pub fn kernel_profile(target: &str) -> &'static str {
     profile(target).name
 }
 
-/// `crate::platform::chip::<NAME>_SIZE` of `p`: its TOML's `[kernel]
-/// <name>_kb`, in bytes, as build.rs generates it.
+/// `facts::<NAME>_SIZE` of `p`: its TOML's `[kernel] <name>_kb`, in bytes,
+/// as build.rs generates it.
 fn chip_size(p: Profile, konst: &str) -> Option<u64> {
     let key = format!("{}_kb", konst.strip_suffix("_SIZE")?.to_ascii_lowercase());
     let kb = p.kernel()?.get(&key)?.as_integer()?;
@@ -144,12 +146,12 @@ fn chip_size(p: Profile, konst: &str) -> Option<u64> {
 
 /// Evaluate a profile's integer expression: a literal product (`16 * 1024`),
 /// the name of another constant of the same profile, or a size the profile
-/// takes from `platform::chip` ([`chip_size`]). `None` for anything else
-/// (profile_mcu's per-silicon `crate::platform::chip::…` sizes, which the
+/// takes from the kernel's facts (`facts::…`, [`chip_size`]). `None` for
+/// anything else (profile_mcu's per-silicon `facts::…` figures, which the
 /// silicon TOML carries and the target descriptor reads).
 fn eval(p: Profile, expr: &str) -> Option<u64> {
     let expr = expr.trim();
-    if let Some(konst) = expr.strip_prefix("crate::platform::chip::") {
+    if let Some(konst) = expr.strip_prefix("facts::") {
         return chip_size(p, konst);
     }
     if let Some(v) = expr
@@ -470,7 +472,7 @@ pub fn kernel_static_lanes(target: &str) -> Option<u64> {
     match kernel_profile(target) {
         "profile_static" => cfg_const(
             KERNEL_LANES,
-            Some("not(any(fluxor_process, feature = \"aarch64-metal\"))"),
+            Some("not(any(feature = \"process-host\", feature = \"boot-zone\"))"),
             "STATIC_LANES",
         ),
         _ => None,

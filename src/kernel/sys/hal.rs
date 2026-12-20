@@ -15,7 +15,7 @@
 //! the kernel ([`now_millis`], `sys::clock`).
 
 use super::seal_provenance::SealProvenance;
-use crate::arch::atomic::AtomicU32;
+use crate::atomic::AtomicU32;
 
 /// A hosted runtime's step seam ([`HalOps::step_seam`]): runs a module
 /// entry and answers `false` when the module trapped inside it.
@@ -26,6 +26,8 @@ pub type StepSeam = fn(&mut dyn FnMut()) -> bool;
 pub struct HalOps {
     pub irq: Irq,
     pub time: Time,
+    /// Sleeping and waking: every platform realises both entries.
+    pub power: Power,
     pub mem: Mem,
     pub seal: Seal,
     pub console: Console,
@@ -54,9 +56,49 @@ pub struct HalOps {
     /// returns through the protection backend's exception return or the
     /// host's catch, and the entry is called directly.
     pub step_seam: Option<StepSeam>,
+    /// The host's memory, on a kernel that is a process of its host; `None`
+    /// on a machine whose memory the kernel holds itself.
+    pub host_memory: Option<&'static HostMemory>,
 }
 
-/// The interrupt controller and the scheduler's wake.
+/// What a host operating system lends a kernel that is its process.
+#[derive(Clone, Copy)]
+pub struct HostMemory {
+    /// Fresh private memory of `bytes` for the kernel's zone at a multiple
+    /// of `align`, read as zero, backed only as it is written; called once,
+    /// by the first plan.
+    pub map_zone: fn(bytes: usize, align: usize) -> Option<usize>,
+    /// Every byte of `[ptr, ptr + len)` reads zero when it returns, whatever
+    /// the host does with the pages.
+    pub release_to_zero: unsafe fn(ptr: *mut u8, len: usize),
+}
+
+/// Run a module's interrupt entry inside the frame that keeps the
+/// interrupted context's register state across module code.
+pub type IsrFrame = unsafe fn(crate::kernel::exec::irq::ModuleIsrEntryFn, *mut u8) -> i32;
+
+/// How a core sleeps and how it is woken (`kernel::power`).
+#[derive(Clone, Copy)]
+pub struct Power {
+    /// Wait on core `core` (the calling core) in ladder state `entry.state`
+    /// until a wake source of `entry.wakes` fires, `rung` turns non-zero, or
+    /// the kernel clock reaches `entry.wake_at` (no earlier than
+    /// `entry.wake_at - entry.slack_us`, where the platform merges wakeups).
+    /// The look at `rung` and the wait are one step: a ring that lands
+    /// between them ends the wait at once. A state the platform does not
+    /// realise is waited in as state 0.
+    pub enter: fn(
+        core: usize,
+        entry: &crate::kernel::power::Entry,
+        rung: &AtomicU32,
+    ) -> crate::kernel::power::Woke,
+    /// End core `core`'s `enter` from anywhere: another core, an interrupt,
+    /// a host callback. A ring that finds the core outside `enter` is not
+    /// lost: the kernel marks the core's rung word first.
+    pub ring: fn(core: usize),
+}
+
+/// The interrupt controller.
 #[derive(Clone, Copy)]
 pub struct Irq {
     /// Mask interrupts on this core and return the previous state
@@ -64,8 +106,6 @@ pub struct Irq {
     pub disable: fn() -> u32,
     /// Restore the state a `disable` returned.
     pub restore: fn(u32),
-    /// End the scheduler's idle wait (an event, an unpark).
-    pub wake_scheduler: fn(),
     /// Bind `event_handle` to line `irq`. `ack` says how the interrupt path
     /// quiets the device behind the line before it signals; `target_core`
     /// is the core of the owning domain, which takes the line. Returns 0 or
@@ -78,6 +118,18 @@ pub struct Irq {
     /// nothing else; callable from interrupt context, so the dispatcher can
     /// hold a level-triggered line whose module latched an outcome.
     pub mask: fn(irq: u32, masked: bool),
+    /// Run a module's interrupt or timer entry inside the frame that keeps
+    /// the interrupted context's register state (FP/SIMD) across module
+    /// code; `interrupt::direct` where the interrupt entry already keeps it.
+    pub isr_frame: IsrFrame,
+    /// Ring doorbell line `line` of core `core` for a module
+    /// (`kernel_abi::RING_CORE`); `false` when either is out of range.
+    /// `None` where modules ring no core.
+    pub ring_line: Option<fn(core: u8, line: u8) -> bool>,
+    /// Whether this core is running an exception handler now, where the
+    /// machine tells thread code from handler code; `None` where every
+    /// kernel call runs in thread context.
+    pub in_handler: Option<fn() -> bool>,
 }
 
 /// The clocks.
@@ -128,6 +180,17 @@ pub struct Mem {
     /// pool; another negative answer when the source failed. A refused draw
     /// leaves no usable bytes in `buf`.
     pub csprng_fill: fn(buf: &mut [u8]) -> i32,
+    /// Log the machine's memory map beside the zeroing report, where the
+    /// platform reads one at boot.
+    pub report_map: Option<fn()>,
+    /// The platform's slow raw noise source, served raw where the target
+    /// declares one (`[kernel] raw_noise`): takes samples one a byte into
+    /// `out`, paced with the source's other samples, and never credits or
+    /// absorbs them into the random pool: `(taken, min_us, max_us)`.
+    pub raw_noise: Option<RawNoise>,
+    /// A pause in a lock's spin, after many failed tries, that lets a
+    /// sibling hardware thread or core run.
+    pub spin_backoff: fn(),
 }
 
 /// A reading of a host's calendar clock: Unix milliseconds, and
@@ -182,19 +245,12 @@ pub struct Guard {
 pub type ParkWait = fn(generation_word: &AtomicU32, parked_word: &AtomicU32, generation: u32);
 
 /// The other cores, as the shared domain loop (`exec::domains`) drives them.
-/// Which core runs which domain is the target's `[smp] domain_cores`.
+/// Which core runs which domain is the target's `[smp] domain_cores`. How a
+/// core sleeps and is rung is the power table's ([`Power`]).
 #[derive(Clone, Copy)]
 pub struct Smp {
     /// The core this is called on.
     pub core_id: fn() -> usize,
-    /// Make this core's earlier stores visible to the other cores and end
-    /// every core's wait for an event.
-    pub signal: fn(),
-    /// Wait for an event: a `signal`, an interrupt taken on this core, or
-    /// nothing at all. The caller re-checks what it waits for.
-    pub wait_event: fn(),
-    /// Wait for an interrupt taken on this core. May return early.
-    pub wait_interrupt: fn(),
     /// Park this core for a quiesce.
     pub park: ParkWait,
     /// While core 0 waits for the others to park: notice a core that will
@@ -204,14 +260,17 @@ pub struct Smp {
     pub counter: fn() -> u64,
     /// Microseconds as ticks of `counter`.
     pub us_to_ticks: fn(us: u32) -> u32,
-    /// Interrupts core `core_id` has taken, read on that core.
-    pub interrupts: fn(core_id: usize) -> u32,
-    /// Set the period of core `core_id`'s tick, on that core: the interrupt
-    /// a `tick` domain's loop waits for.
-    pub set_tick: fn(core_id: usize, period_us: u32),
     /// Whether a core runs domain `domain_id`'s loop once the domain has
     /// modules (domains 1 and up; the boot core runs domain 0).
     pub has_core: fn(domain_id: usize) -> bool,
+    /// Record where this core's loop is, for a platform that keeps a
+    /// record a reset leaves in place (`aux` as [`LoopPoint`] says); a
+    /// no-op elsewhere.
+    pub mark: fn(point: LoopPoint, aux: u32),
+    /// How soon after a pass of domain `domain_id` the platform's after-pass
+    /// work is owed again (a log to move to the console, a lockup watch), µs:
+    /// a kernel deadline the domain's sleep merges. `None`: nothing is owed.
+    pub upkeep_within: fn(domain_id: usize) -> Option<u32>,
     /// After each pass of a domain's loop, on the domain's core, with the
     /// passes the loop has made: the console drain, periodic reports, the
     /// uptime limit, and on the core that runs domain 0 from the shared loop,
@@ -222,6 +281,31 @@ pub struct Smp {
         mode: fluxor_contracts::boot_config::ExecMode,
         passes: u32,
     ),
+}
+
+/// Where a core's loop is, as [`Smp::mark`] records it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopPoint {
+    /// The top of the loop; `aux` its pass count.
+    Loop,
+    /// A module step begins; `aux` the module.
+    Step,
+    /// The module step returned; `aux` the module.
+    Stepped,
+    /// The core sleeps; `aux` the µs to its wake time, `u32::MAX` for none.
+    Wait,
+    /// The sleep ended.
+    Woke,
+    /// A primary-core call posted, its answer awaited; `aux` the module.
+    Delegate,
+    /// The call answered; `aux` the answer.
+    Delegated,
+    /// The primary serves the posted calls.
+    Serve,
+    /// The primary served them.
+    Served,
+    /// The primary waits for the other cores to park.
+    Quiesce,
 }
 
 /// The memory a gated module's protection region covers: its code, its
@@ -267,6 +351,19 @@ pub struct Protection {
     pub stack_fence_arm: fn(depth: usize),
     /// Whether the stack stayed inside the armed fence.
     pub stack_fence_intact: fn() -> bool,
+    /// How the protection unit draws a gated module's regions, where it
+    /// draws regions (an MPU); `None` under page tables.
+    pub region_model: Option<fluxor_contracts::isolation::RegionModel>,
+    /// Bytes an exception frame takes on a gated module's own stack.
+    pub exception_frame_bytes: usize,
+    /// `(held, free)` isolation slots, where isolation keeps a slot pool.
+    pub slots: Option<fn() -> (usize, usize)>,
+    /// Size the isolation slot pool to `n` slots, where isolation keeps one.
+    ///
+    /// # Safety
+    /// Graph preparation: no module runs.
+    pub size_slots:
+        Option<unsafe fn(n: usize) -> Result<(), crate::kernel::mem::table::TableError>>,
 }
 
 /// The sealing key and the signing root.
@@ -301,9 +398,59 @@ pub struct Boot {
     pub init_providers: fn(),
     /// Release the platform handles a module held.
     pub release_module_handles: fn(crate::kernel::exec::scheduler::ModuleId),
+    /// Whether the platform may wake a module through something the kernel
+    /// does not hold: work a host started for it and will report with a
+    /// module wake. The stranded check (`pass::stranded`) asks it last.
+    pub module_wakes: fn(crate::kernel::exec::scheduler::ModuleId) -> bool,
     /// The params one module instance is handed ([`RuntimeParams`]).
     pub runtime_params: fn(module_id: u16, compiled: &[u8]) -> RuntimeParams,
+    /// Where the firmware image carries the node image after the kernel,
+    /// `(at, len)`: `at` the first 256-byte boundary past the kernel's
+    /// file-backed end, `len` the bytes from it the node image may occupy.
+    /// `None` where the graph is handed over another way.
+    pub firmware_image: Option<fn() -> (u32, u32)>,
+    /// Of the platform's own graph slots, the admitted one with the higher
+    /// epoch; `None` from it when neither is admissible. `None` where the
+    /// platform keeps no graph slots.
+    pub graph_slot: Option<GraphSlot>,
+    /// `(address, bytes)` of the board's provisioning sector, where the
+    /// record is kept apart from the image; `None` where it is the trailer
+    /// after the image's payload.
+    pub record_sector: Option<(u32, usize)>,
+    /// Decode and check the config's hardware section, where the platform
+    /// declares one; `None` where a blob carrying one is refused.
+    pub check_hardware: Option<CheckHardware>,
+    /// Frame the kernel's table sizing (`size`) with the platform's own
+    /// plan of its memory: it may plan around the kernel's tables and size
+    /// the tables it keeps after them.
+    ///
+    /// # Safety
+    /// Graph preparation: no module runs and nothing holds a reference into
+    /// any of the tables.
+    pub plan_tables: PlanTables,
+    /// The graph slots this boot's selector admitted, bit 0 = A, bit 1 = B,
+    /// where the platform keeps graph slots.
+    pub admitted_slots: Option<fn() -> u8>,
+    /// The platform's flash partition as `kernel_abi::FLASH_LAYOUT` answers
+    /// it, where it keeps one.
+    pub flash_layout: Option<fn() -> [u8; crate::abi::platform::rp::flash_layout::GRAPH_FLASH_LEN]>,
+    /// The board's Ethernet MAC, where its firmware states one.
+    pub ethernet_mac: Option<fn() -> Option<[u8; 6]>>,
 }
+
+/// [`Mem::raw_noise`]: `(taken, min_us, max_us)`.
+pub type RawNoise = fn(out: &mut [u8]) -> (usize, u32, u32);
+/// The table sizing a platform frames ([`Boot::plan_tables`]).
+pub type TableSizing<'a> =
+    &'a mut dyn FnMut() -> Result<(), crate::kernel::sys::resource_ledger::Refused>;
+/// [`Boot::plan_tables`].
+pub type PlanTables =
+    unsafe fn(size: TableSizing<'_>) -> Result<(), crate::kernel::sys::resource_ledger::Refused>;
+
+/// [`Boot::graph_slot`].
+pub type GraphSlot = fn(own_pin: &[u8; 32]) -> Option<crate::kernel::boot::config::FlashLayout>;
+/// [`Boot::check_hardware`].
+pub type CheckHardware = fn(hardware: &[u8]) -> Result<(), &'static str>;
 
 /// The result of a protected call that could not be made: a fault, so the
 /// scheduler applies the module's fault policy. The module never runs.
@@ -355,9 +502,30 @@ pub fn restore_interrupts(state: u32) {
     (ops().irq.restore)(state)
 }
 
+/// Something a module waits on may have changed: every core passes again
+/// before it sleeps (`kernel::power::wake`). Interrupt-safe.
 #[inline(always)]
 pub fn wake_scheduler() {
-    (ops().irq.wake_scheduler)()
+    crate::kernel::power::wake()
+}
+
+/// See [`Power::enter`].
+#[inline]
+pub fn power_enter(
+    core: usize,
+    entry: &crate::kernel::power::Entry,
+    rung: &AtomicU32,
+) -> crate::kernel::power::Woke {
+    (ops().power.enter)(core, entry, rung)
+}
+
+/// See [`Power::ring`]; nothing before the HAL is installed (the first pass
+/// sees what was marked).
+#[inline(always)]
+pub fn power_ring(core: usize) {
+    if is_initialised() {
+        (ops().power.ring)(core)
+    }
 }
 
 /// How a bound line behaves (`event::line` on the wire). The kernel never
@@ -402,19 +570,13 @@ pub fn now_millis() -> u64 {
     millis_of_micros(now_micros())
 }
 
-/// `us / 1000`. A 64-bit target divides natively. A Cortex-M0+ has no
-/// divide instruction at all, and the library's 64-bit division costs it
-/// hundreds of cycles on every `MILLIS`, so there it is [`div_1000_mul`].
+/// `us / 1000`, from 32-bit multiplies alone ([`div_1000_mul`]): a core
+/// with no divide instruction would otherwise pay the library's 64-bit
+/// division, hundreds of cycles, on every `MILLIS`, and a core with one
+/// pays a few multiplies.
 #[inline(always)]
 pub fn millis_of_micros(us: u64) -> u64 {
-    #[cfg(armv6m)]
-    {
-        div_1000_mul(us)
-    }
-    #[cfg(not(armv6m))]
-    {
-        us / 1_000
-    }
+    div_1000_mul(us)
 }
 
 /// `x / 1000` from 32-bit multiplies alone, exact for every `u64`.
@@ -509,6 +671,123 @@ pub fn csprng_fill(buf: &mut [u8]) -> i32 {
     (ops().mem.csprng_fill)(buf)
 }
 
+/// See [`Mem::report_map`]; nothing where the platform keeps no map.
+pub fn report_memory_map() {
+    if let Some(report) = ops().mem.report_map {
+        report()
+    }
+}
+
+/// The zone the first plan maps from the host; `None` where there is no
+/// host to map it from, or the host refused.
+pub fn map_zone(bytes: usize, align: usize) -> Option<usize> {
+    ops().host_memory.and_then(|h| (h.map_zone)(bytes, align))
+}
+
+/// Return `[ptr, ptr + len)` to zero, handing its pages back to the host
+/// where there is one.
+///
+/// # Safety
+/// The range is the caller's and nothing references it any more.
+pub unsafe fn release_to_zero(ptr: *mut u8, len: usize) {
+    match ops().host_memory {
+        // SAFETY: the caller's contract.
+        Some(h) => unsafe { (h.release_to_zero)(ptr, len) },
+        // SAFETY: the caller's contract.
+        None => unsafe { core::ptr::write_bytes(ptr, 0, len) },
+    }
+}
+
+/// See [`Irq::isr_frame`].
+#[inline(always)]
+pub fn isr_frame() -> IsrFrame {
+    ops().irq.isr_frame
+}
+
+/// See [`Boot::firmware_image`].
+pub fn firmware_image() -> Option<(u32, u32)> {
+    ops().boot.firmware_image.map(|window| window())
+}
+
+/// See [`Boot::graph_slot`].
+pub fn graph_slot(own_pin: &[u8; 32]) -> Option<crate::kernel::boot::config::FlashLayout> {
+    ops().boot.graph_slot.and_then(|choose| choose(own_pin))
+}
+
+/// See [`Boot::record_sector`].
+pub fn record_sector() -> Option<(u32, usize)> {
+    ops().boot.record_sector
+}
+
+/// See [`Irq::ring_line`].
+pub fn ring_line() -> Option<fn(u8, u8) -> bool> {
+    ops().irq.ring_line
+}
+
+/// Ring doorbell line `line` of core `core` for a module: 0; `INVALID` when
+/// either is out of range; `UNKNOWN_OP` where modules ring no core.
+pub fn ring_core_line(core: u8, line: u8) -> i32 {
+    match ops().irq.ring_line {
+        Some(ring) if ring(core, line) => 0,
+        Some(_) => crate::kernel::sys::answer::INVALID,
+        None => crate::kernel::sys::answer::UNKNOWN_OP,
+    }
+}
+
+/// Whether this core is running an exception handler now; `false` where the
+/// machine does not tell.
+pub fn in_handler_mode() -> bool {
+    ops().irq.in_handler.is_some_and(|f| f())
+}
+
+/// See [`Mem::raw_noise`].
+pub fn raw_noise() -> Option<RawNoise> {
+    ops().mem.raw_noise
+}
+
+/// See [`Mem::spin_backoff`].
+#[inline]
+pub fn spin_backoff() {
+    (ops().mem.spin_backoff)()
+}
+
+/// See [`Boot::plan_tables`].
+///
+/// # Safety
+/// As [`Boot::plan_tables`].
+pub unsafe fn plan_tables(
+    size: TableSizing<'_>,
+) -> Result<(), crate::kernel::sys::resource_ledger::Refused> {
+    // SAFETY: the caller's contract, forwarded.
+    unsafe { (ops().boot.plan_tables)(size) }
+}
+
+/// See [`Boot::admitted_slots`].
+pub fn admitted_slots() -> Option<u8> {
+    ops().boot.admitted_slots.map(|slots| slots())
+}
+
+/// See [`Boot::flash_layout`].
+pub fn flash_layout() -> Option<[u8; crate::abi::platform::rp::flash_layout::GRAPH_FLASH_LEN]> {
+    ops().boot.flash_layout.map(|layout| layout())
+}
+
+/// See [`Boot::ethernet_mac`].
+pub fn ethernet_mac() -> Option<[u8; 6]> {
+    ops().boot.ethernet_mac.and_then(|mac| mac())
+}
+
+/// See [`Protection::size_slots`].
+pub fn isolation_size_slots(
+) -> Option<unsafe fn(usize) -> Result<(), crate::kernel::mem::table::TableError>> {
+    ops().protection.and_then(|p| p.size_slots)
+}
+
+/// See [`Boot::check_hardware`].
+pub fn check_hardware() -> Option<CheckHardware> {
+    ops().boot.check_hardware
+}
+
 // ── Step guard and module timer ───────────────────────────────────────
 
 #[inline(always)]
@@ -591,6 +870,14 @@ pub fn module_timer_poll() {
 
 // ── Cores ─────────────────────────────────────────────────────────────
 
+/// Record where this core's loop is ([`Smp::mark`]); a no-op without one.
+#[inline]
+pub fn mark(point: LoopPoint, aux: u32) {
+    if let Some(s) = smp() {
+        (s.mark)(point, aux)
+    }
+}
+
 /// The other cores, where the machine runs any.
 #[inline(always)]
 pub fn smp() -> Option<&'static Smp> {
@@ -615,6 +902,23 @@ pub fn core_id() -> usize {
 }
 
 // ── Module protection ─────────────────────────────────────────────────
+
+/// The protection unit's region model; `None` with no backend or one that
+/// draws no regions.
+pub fn protection_region_model() -> Option<fluxor_contracts::isolation::RegionModel> {
+    ops().protection.and_then(|p| p.region_model)
+}
+
+/// Bytes an exception frame takes on a gated module's stack; 0 with no
+/// backend.
+pub fn protection_exception_frame_bytes() -> usize {
+    ops().protection.map_or(0, |p| p.exception_frame_bytes)
+}
+
+/// `(held, free)` isolation slots; `None` where isolation keeps no slot pool.
+pub fn isolation_slots() -> Option<(usize, usize)> {
+    ops().protection.and_then(|p| p.slots).map(|slots| slots())
+}
 
 #[inline]
 pub fn protection_reset() {
@@ -726,6 +1030,13 @@ pub fn serial_write(bytes: &[u8]) -> usize {
 #[inline(always)]
 pub fn init_providers() {
     (ops().boot.init_providers)()
+}
+
+/// Whether the platform may wake `module_idx` through a handle the kernel
+/// does not hold ([`Boot::module_wakes`]).
+#[inline(always)]
+pub fn platform_wakes(module_idx: crate::kernel::exec::scheduler::ModuleId) -> bool {
+    (ops().boot.module_wakes)(module_idx)
 }
 
 #[inline(always)]

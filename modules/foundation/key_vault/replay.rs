@@ -171,6 +171,8 @@ impl Tape {
 /// Forget the op on the tape, and an ML-DSA signature it holds in the
 /// ML-DSA scratch.
 fn tape_wipe(s: &mut State) {
+    // A caller refused while the tape was another's may now take it.
+    waiters_moved(s);
     #[cfg(feature = "ml_dsa")]
     if s.tape.ml_held {
         ml_abandon(s);
@@ -374,6 +376,8 @@ fn tape_record(s: &mut State, kind: u8, input: &[u8], out: &[u8]) {
 /// The operation in hand did not finish this call.
 fn tape_pending(s: &mut State) {
     s.tape.pending = true;
+    // The op's repeat advances it (or finds what the vault's steps derived).
+    s.waiters = WAITERS_MOVED;
 }
 
 /// `private_key`'s P-256 public key, uncompressed.

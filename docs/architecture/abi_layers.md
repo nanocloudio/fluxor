@@ -577,8 +577,11 @@ arena: the kernel borrows them from the config blob in place.) It lives in
 `src/kernel/config.rs`, one profile per shape of kernel
 (`profile_process`, `profile_soc`, `profile_server`, `profile_static`,
 `profile_mcu`),
-selected by the target TOML's `[kernel] profile` (`cfg(fluxor_profile)`); the RP arenas come from the silicon
-TOMLs through `build.rs` → `chip_generated.rs` → `platform::chip`.
+selected by the kernel's memory capabilities (`process-host`, `boot-zone`
+with or without `dtb`, `pool-zone`, or none), which the target TOML's
+`[kernel] profile` must agree with; the arenas and the RP per-silicon
+figures come from the target TOMLs through `build.rs` → the kernel facts
+(`kernel::config::facts`).
 Everything in `crates/fluxor-abi` is hashed into the ABI-surface digest, so
 a kernel size stated here would make raising it an ABI epoch and a
 workspace republish though no module reads it.

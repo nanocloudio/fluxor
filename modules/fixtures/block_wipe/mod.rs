@@ -23,8 +23,8 @@ const BLOCK_MAX: usize = 4096;
 /// Blocks written per step: each is a synchronous request, and one device
 /// round trip is all a step may hold.
 const PER_STEP: u32 = 1;
-/// Steps between repeats of the verdict.
-const BEAT_STEPS: u32 = 5000;
+/// Milliseconds between repeats of the verdict.
+const BEAT_MS: u32 = 5000;
 
 #[repr(C)]
 struct WipeState {
@@ -32,7 +32,8 @@ struct WipeState {
     blk: BlockClient,
     sectors: u32,
     cursor: u32,
-    since_beat: u32,
+    /// When the verdict was last said, ms on the clock.
+    beat_ms: u32,
     /// Slowest single write, in microseconds.
     worst_us: u32,
     /// 0 writing, 1 flushing, 2 done, 3 failed.
@@ -72,6 +73,9 @@ unsafe fn finish(s: &mut WipeState, rc: i32) {
     s.rc = rc;
     s.phase = if rc == 0 { 2 } else { 3 };
     say(s);
+    let sys = &*s.syscalls;
+    s.beat_ms = dev_millis(sys) as u32;
+    dev_wake_in(sys, BEAT_MS * 1000);
 }
 
 fluxor_rt::module_facts! { state: WipeState }
@@ -128,10 +132,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut WipeState);
     let sys = &*s.syscalls;
     if s.phase >= 2 {
-        s.since_beat += 1;
-        if s.since_beat >= BEAT_STEPS {
-            s.since_beat = 0;
+        let now = dev_millis(sys) as u32;
+        let gone = now.wrapping_sub(s.beat_ms);
+        if gone >= BEAT_MS {
+            s.beat_ms = now;
             say(s);
+            dev_wake_in(sys, BEAT_MS * 1000);
+        } else {
+            dev_wake_in(sys, (BEAT_MS - gone) * 1000);
         }
         return StepReturn::Continue;
     }
@@ -179,6 +187,8 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         if s.cursor >= s.sectors {
             s.phase = 1;
         }
+        // The next blocks, or the flush, are the next pass's.
+        dev_wake_self(sys);
         return StepReturn::Continue;
     }
     let rc = s.blk.flush(sys);

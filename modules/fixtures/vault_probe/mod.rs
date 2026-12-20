@@ -172,12 +172,29 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             s.last_report_ms = now;
             report(s);
         }
-        return StepReturn::Continue;
+    } else {
+        let before = (s.opened, s.signed);
+        if s.opened != 0 {
+            sign_step(s);
+        } else {
+            open_step(s);
+        }
+        if s.done == 0 && (s.opened, s.signed) != before {
+            dev_wake_self(sys);
+        }
+        // A vault that answered RETRY wakes it when it can serve.
     }
-    if s.opened != 0 {
-        sign_step(s);
-        return StepReturn::Continue;
+    if s.done != 0 {
+        let now = dev_millis(sys);
+        let left = REPORT_MS - now.saturating_sub(s.last_report_ms).min(REPORT_MS);
+        dev_wake_in(sys, (left.max(1) as u32) * 1000);
     }
+    StepReturn::Continue
+}
+
+/// Open (or generate) the key, and read what the vault says of it.
+unsafe fn open_step(s: &mut State) {
+    let sys = &*s.syscalls;
     let ll = s.label_len as usize;
     let mut arg = [0u8; kv::open::MAX_ARG];
     let mut pub_out = [0u8; 128];
@@ -191,7 +208,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         s.done = 1;
         s.rc = -22;
         report(s);
-        return StepReturn::Continue;
+        return;
     };
     let h = (sys.provider_call)(
         -1,
@@ -203,14 +220,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     );
     if h == answer::RETRY {
         s.waits = s.waits.wrapping_add(1);
-        return StepReturn::Continue;
+        return;
     }
     if h < 0 {
         s.done = 1;
         s.last_report_ms = dev_millis(sys);
         s.rc = h;
         report(s);
-        return StepReturn::Continue;
+        return;
     }
     let mut i = 0usize;
     while i < 8 {
@@ -240,7 +257,6 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         s.handle = h;
         s.opened = 1;
     }
-    StepReturn::Continue
 }
 
 /// One `SIGN` call on the opened key, asked again while the vault answers

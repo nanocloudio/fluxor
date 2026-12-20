@@ -47,10 +47,13 @@
 //!                           4=uint32  5=unorm8x4
 //!   Applied outside frame gating (device state, not frame content).
 //!
-//! - FRAME_BEGIN [0x01] [frame_tick:u32, clear_r:f32, clear_g:f32, clear_b:f32]
-//!   (`frame_tick` gates frames generated before the GPU was ready: a frame
-//!   stamped earlier than the driver's own step count at readiness is
-//!   discarded; a producer may pass u32::MAX to always pass the gate.)
+//! - FRAME_BEGIN [0x01] [frame_ms:u32, clear_r:f32, clear_g:f32, clear_b:f32]
+//!   (`frame_ms` gates frames generated before the GPU was ready: the
+//!   producer stamps the kernel clock in milliseconds (`dev_millis`, low 32
+//!   bits) when it generates the frame, and a frame stamped earlier than the
+//!   moment the backend became ready is discarded. The first frame that
+//!   passes opens the gate for the rest of the stream. A producer may pass
+//!   u32::MAX to always pass the gate.)
 //! - SET_UNIFORMS [0x02] [pipeline_id:u32] [byte_len:u32] [bytes…] — written
 //!   verbatim into that pipeline's uniform buffer; layout is a contract
 //!   between the app's shader and the app's producer module, opaque here.
@@ -90,7 +93,7 @@
 //!   (needed to render the scene into the target with depth testing). The
 //!   target's colour is a sampleable texture the MSAA pass resolves into.
 //!   Device state — applied outside frame gating.
-//! - BEGIN_PASS [0x05] [frame_tick:u32] [render_target:u32] [flags:u32]
+//! - BEGIN_PASS [0x05] [frame_ms:u32] [render_target:u32] [flags:u32]
 //!                     [clear_r:f32, clear_g:f32, clear_b:f32]
 //!   Begins a render pass into `render_target` (0 = swapchain). flags bit0 = attach
 //!   depth. The first BEGIN_PASS of a frame opens the encoder and takes the
@@ -207,12 +210,12 @@ struct State {
     init_status: i32,
     in_frame: bool,
     frames: u32,
-    /// The driver's own step count, which a frame's `frame_tick` is held
-    /// against.
-    steps: u32,
-    /// The step count when the backend became ready: older frames are
-    /// discarded.
-    ready_tick: u32,
+    /// The clock (milliseconds, low 32 bits) when the backend became ready:
+    /// frames stamped earlier are discarded.
+    ready_ms: u32,
+    /// Where the stale-frame gate stands: `GATE_UNREADY`, `GATE_CLOSED`
+    /// (holding frames against `ready_ms`) or `GATE_OPEN`.
+    gate: u8,
     /// True while discarding a stale frame: commands are still parsed by
     /// their encoded length (so the stream stays framed), but their host
     /// effects are suppressed until the matching CMD_FRAME_END. Avoids
@@ -224,6 +227,28 @@ struct State {
     cmd_len: u32,
     cmd_cap: u32,
     cmd_offset: u32,
+}
+
+/// The backend has not been ready yet.
+const GATE_UNREADY: u8 = 0;
+/// Frames stamped before `ready_ms` are discarded.
+const GATE_CLOSED: u8 = 1;
+/// A fresh frame has passed: the channel is in order, so every later frame
+/// is fresh too.
+const GATE_OPEN: u8 = 2;
+
+/// Whether a frame stamped `frame_ms` was generated before the backend
+/// became ready. Compared by wrapping distance, and only until the first
+/// fresh frame, so the 32-bit clock wrapping later never reads as stale.
+fn frame_is_stale(st: &mut State, frame_ms: u32) -> bool {
+    if frame_ms == u32::MAX || st.gate == GATE_OPEN {
+        return false;
+    }
+    if (frame_ms.wrapping_sub(st.ready_ms) as i32) < 0 {
+        return true;
+    }
+    st.gate = GATE_OPEN;
+    false
 }
 
 /// The command buffer: 64 KiB, the module's heap arena.
@@ -297,8 +322,8 @@ pub unsafe extern "C" fn module_new(
         s.init_status = GPU_INIT_NOT_STARTED;
         s.in_frame = false;
         s.frames = 0;
-        s.steps = 0;
-        s.ready_tick = 0;
+        s.ready_ms = 0;
+        s.gate = GATE_UNREADY;
         s.skip_frame = false;
         s.cmd_len = 0;
         s.cmd_offset = 0;
@@ -327,7 +352,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let st = &mut *(state as *mut State);
         let sys = &*st.syscalls;
-        st.steps = st.steps.wrapping_add(1);
 
         // The page device is shared, and a loss or a reset by another of its
         // consumers ends it under this module: the backend then answers
@@ -341,19 +365,30 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if st.init_status == GPU_INIT_PENDING {
             st.init_status = host_gpu_raster_poll_init();
         }
-        // No commands until the backend is up.
+        // No WebGPU on this page, or no device: nothing this module can
+        // render, so it fails with the backend's answer.
+        if st.init_status < 0 {
+            log_msg(sys, b"[gpu] backend init failed");
+            return StepReturn::error(st.init_status);
+        }
+        // No commands until the backend is up; the host wakes this module
+        // when initialisation settles.
         if st.init_status != GPU_INIT_READY {
             return StepReturn::Continue;
         }
-        if st.ready_tick == 0 {
-            st.ready_tick = st.steps;
+        if st.gate == GATE_UNREADY {
+            st.ready_ms = dev_millis(sys) as u32;
+            st.gate = GATE_CLOSED;
             log_msg(sys, b"[gpu] backend ready");
         }
 
-        // Read commands from channel
+        // Read commands from channel. A full buffer leaves input unread,
+        // which no new write will announce: step again once it is processed.
+        let mut buffer_full = false;
         loop {
             let available = st.cmd_cap - st.cmd_len;
             if available == 0 {
+                buffer_full = true;
                 break;
             }
             let n = (sys.channel_read)(
@@ -430,12 +465,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
 
                 CMD_FRAME_BEGIN => {
-                    // 16 bytes: frame_tick (u32) + clear color (3 floats)
+                    // 16 bytes: frame_ms (u32) + clear color (3 floats)
                     if st.cmd_offset + 16 > st.cmd_len {
                         st.cmd_offset -= 1; // Rewind
                         break;
                     }
-                    let frame_tick = read_u32(st.cmd_buf, st.cmd_offset as usize);
+                    let frame_ms = read_u32(st.cmd_buf, st.cmd_offset as usize);
                     st.cmd_offset += 4;
                     let r = read_f32(st.cmd_buf, st.cmd_offset as usize);
                     let g = read_f32(st.cmd_buf, st.cmd_offset as usize + 4);
@@ -447,7 +482,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     // bytes), mark the frame as skipped: the loop keeps decoding
                     // each command by its encoded length so the stream stays
                     // framed, and host effects are suppressed until FRAME_END.
-                    if frame_tick < st.ready_tick {
+                    if frame_is_stale(st, frame_ms) {
                         st.skip_frame = true;
                         continue;
                     }
@@ -463,14 +498,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
 
                 CMD_BEGIN_PASS => {
-                    // 24 bytes: frame_tick, render_target, flags, clear r/g/b. The
+                    // 24 bytes: frame_ms, render_target, flags, clear r/g/b. The
                     // multi-pass frame opener (scene→offscreen, then post→
                     // swapchain); gated exactly like FRAME_BEGIN.
                     if st.cmd_offset + 24 > st.cmd_len {
                         st.cmd_offset -= 1;
                         break;
                     }
-                    let frame_tick = read_u32(st.cmd_buf, st.cmd_offset as usize);
+                    let frame_ms = read_u32(st.cmd_buf, st.cmd_offset as usize);
                     let render_target = read_u32(st.cmd_buf, st.cmd_offset as usize + 4);
                     let flags = read_u32(st.cmd_buf, st.cmd_offset as usize + 8);
                     let r = read_f32(st.cmd_buf, st.cmd_offset as usize + 12);
@@ -479,7 +514,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     st.cmd_offset += 24;
 
                     // Stale frame: keep decoding, suppress host effects.
-                    if frame_tick < st.ready_tick {
+                    if frame_is_stale(st, frame_ms) {
                         st.skip_frame = true;
                         continue;
                     }
@@ -680,6 +715,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
             st.cmd_len = remaining;
             st.cmd_offset = 0;
+        }
+        if buffer_full && st.cmd_len < st.cmd_cap {
+            dev_wake_self(sys);
         }
         StepReturn::Continue
     }

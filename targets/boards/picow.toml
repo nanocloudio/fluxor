@@ -89,3 +89,8 @@ build_env_secret = ["WIFI_PASSWORD"]
 # Audio hardware fact: I2S out via PIO-driven pins (D-BOARD-STACK).
 [platform.audio]
 sink = "i2s"
+
+# Islands the board attaches, after the silicon's (docs/architecture/power.md):
+# the CYW43 radio's supply, which its driver holds while the radio is in use.
+[power]
+islands_add = ["cyw43"]

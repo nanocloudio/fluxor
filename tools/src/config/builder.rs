@@ -22,6 +22,62 @@ pub(crate) struct ModuleEntry {
     pub budget: crate::add_subgraph::StepBudget,
     /// Its params TLV.
     pub params: Vec<u8>,
+    /// When it is stepped beyond what it waits on: its manifest's `steps`
+    /// and cadence, a `cadence_param` resolved against the instance.
+    pub wake: crate::add_subgraph::ModuleWake,
+}
+
+/// The record's wake fields for instance `name` (`module`, its YAML) of a
+/// module whose manifest is `manifest` and whose param schema is `schema`:
+/// `steps = "every_pass"`, a `cadence_ms` window, or a `cadence_param`
+/// period read from the instance (what it sets, else the param's default),
+/// due at the period and stepped by the period and an eighth. A
+/// `cadence_param` naming a param the schema lacks or that is not a u32, or
+/// a period of 0, is refused.
+pub(crate) fn module_wake_of(
+    manifest: Option<&Manifest>,
+    schema: Option<&schema::ParamSchema>,
+    module: &Value,
+    name: &str,
+) -> Result<crate::add_subgraph::ModuleWake> {
+    let Some(m) = manifest else {
+        return Ok(crate::add_subgraph::ModuleWake::default());
+    };
+    let (cadence_earliest_ms, cadence_latest_ms) = match &m.wake.cadence {
+        None => (0, 0),
+        Some(manifest::Cadence::Window {
+            earliest_ms,
+            latest_ms,
+        }) => (*earliest_ms, *latest_ms),
+        Some(manifest::Cadence::Param(param)) => {
+            let def = schema.and_then(|ps| ps.find(param).map(|d| (ps, d)));
+            let Some((ps, def)) = def else {
+                return Err(Error::Config(format!(
+                    "module '{name}': its manifest's cadence_param = \"{param}\" names no \
+                     param of its schema"
+                )));
+            };
+            if def.ptype != schema::ParamType::U32 {
+                return Err(Error::Config(format!(
+                    "module '{name}': its manifest's cadence_param = \"{param}\" names a param \
+                     that is not a u32: the period is a u32 number of milliseconds"
+                )));
+            }
+            let period = schema::effective_param_value(module, ps, param).unwrap_or(0);
+            if period == 0 {
+                return Err(Error::Config(format!(
+                    "module '{name}': `{param}` is 0, and it sets the module's period \
+                     (cadence_param): give it a period above 0 ms"
+                )));
+            }
+            manifest::Cadence::of_period(period)
+        }
+    };
+    Ok(crate::add_subgraph::ModuleWake {
+        every_pass: m.wake.every_pass,
+        cadence_earliest_ms,
+        cadence_latest_ms,
+    })
 }
 
 /// What a module entry's params buffer starts at before it grows to fit:
@@ -135,16 +191,11 @@ const MAX_DOMAINS: usize = 4;
 /// `kernel::step_guard::BURST_MULTIPLIER`.
 const BURST_DEADLINE_MULTIPLIER: u32 = 8;
 
-/// Adaptive-tick per-domain enable bits — mirror
-/// `kernel::scheduler::ADAPTIVE_FLAG_{IDLE,CADENCE}`.
-const ADAPTIVE_FLAG_IDLE: u8 = 0x01;
-const ADAPTIVE_FLAG_CADENCE: u8 = 0x02;
+/// The adaptive-tick per-domain enable bit: the boot config's.
+const ADAPTIVE_FLAG_CADENCE: u8 = boot_config::ADAPTIVE_CADENCE;
 /// Valid per-domain tick bounds (µs), mirrors the kernel `tick_us` range.
 const TICK_US_MIN: u32 = 100;
 const TICK_US_MAX: u32 = 50_000;
-/// Default raft `heartbeat_interval_ms` when the module doesn't override it
-/// (150 ms — a common Raft liveness-gate default).
-const DEFAULT_HEARTBEAT_MS: u64 = 150;
 
 /// Effective tick_us when the config doesn't set one anywhere. Mirrors
 /// the kernel's `DEFAULT_TICK_US`, which `scheduler::tick_us` answers when
@@ -353,35 +404,27 @@ fn validate_scheduler_budgets(
 
 /// Validate the adaptive-tick per-domain config.
 ///
-/// Runs only when at least one domain sets `adaptive_flags` — an unconfigured
-/// graph is untouched (byte-identical). Enforces:
+/// Runs only when at least one domain sets `adaptive_flags` (bit 0, adaptive
+/// cadence: adaptive cadence) — an unconfigured graph is untouched. Idle is no
+/// flag: every domain sleeps until a module it steps is due. Enforces:
 ///   * **Range**: per adaptive domain, non-zero `tick_min_us`/`tick_max_us` ∈
 ///     `[100, 50000]` and `tick_min ≤ tick_max` (0 = "use tick_us"). Warns when
 ///     `tick_min == tick_max` (adaptive enabled but no range ⇒ no-op).
-///   * **Burst-at-floor**: for a mechanism-(b) domain, each module's
+///   * **Burst-at-floor**: for a adaptive-cadence domain, each module's
 ///     `step_deadline_us × BURST` must fit `16 × tick_min_us` — the smallest
 ///     cadence the domain can reach.
-///   * **Liveness**: demand-driven idle (bit 0) on a domain hosting a
-///     liveness module (`raft_engine`) requires `tick_max_us <
-///     heartbeat_interval_ms × 1000`, else an idle leader misses heartbeats →
-///     spurious elections.
 ///   * **Multi-node raft**: a `raft_engine` on an adaptive domain in a
 ///     multi-node cluster (`voter_count`/`peer_count > 1`) is rejected — the
 ///     raft-owning domain must be fixed cadence (both mechanisms off).
 ///
-///   * **Timer-class attestation**: on a mechanism-(b) domain every
+///   * **Timer-class attestation**: on a adaptive-cadence domain every
 ///     admitted module must POSITIVELY attest cadence tolerance (`wall_clock` or
 ///     explicit `agnostic`); an unattested module (no `timer_class` / no
-///     manifest) defaults to step_counted and is blocked (fail closed). A
-///     non-zero `step_period_ticks` (manifest → ABI header byte 1) is blocked on
-///     (b) unless `wall_clock`. On an (a)-only domain the gate is lenient (only
-///     `tick_counted`/`guaranteed` rejected).
+///     manifest) defaults to step_counted and is blocked (fail closed).
 ///
 ///   * **Replicated-clock**: a `replicated_clock`-class module (ttl/lease) is
 ///     blocked on (b) unless the domain asserts
-///     `replica_agreed_cadence: true` (and never on a multi-node cluster);
-///     mechanism (a) idle is clamped so `tick_max_us` stays below the tick
-///     emission interval.
+///     `replica_agreed_cadence: true` (and never on a multi-node cluster).
 ///   * **Guaranteed-class WCET**: a `guaranteed`-class module is blocked on (b)
 ///     unless the domain asserts `guaranteed_wcet_revalidated: true` (the
 ///     operator re-ran WCET/budget schedulability at `tick_min_us`).
@@ -446,7 +489,7 @@ fn validate_adaptive_tick(
     // Per-domain operator attestations, the two escape hatches:
     //  * `guaranteed_wcet_revalidated` — the operator asserts the domain's
     //    WCET/budget schedulability was re-run at `tick_min_us`, permitting a
-    //    `guaranteed`-class module on a mechanism-(b) domain.
+    //    `guaranteed`-class module on a adaptive-cadence domain.
     //  * `replica_agreed_cadence` — the operator asserts every replica paces
     //    the replicated-tick emission identically, permitting a
     //    `replicated_clock`-class module on a (single-node) (b) domain.
@@ -509,12 +552,21 @@ fn validate_adaptive_tick(
     // pool seats is paced; the owner pool's own bound is the boot plan's
     // (`capacity::check_boot_plan`).
 
+    if config
+        .get("execution")
+        .is_some_and(|e| e.get("bcm_wake_policy").is_some())
+    {
+        return Err(Error::Config(
+            "execution: unknown key `bcm_wake_policy`; a sleeping core is woken by its own \
+             doorbell interrupt, which every wake raises, not by a graph statement"
+                .to_string(),
+        ));
+    }
+
     // Unconfigured ⇒ nothing more to check (byte-identical path).
     if flags.iter().all(|&f| f == 0) {
         return Ok(());
     }
-
-    let silicon = resolved_target.or_else(|| config.get("target").and_then(|t| t.as_str()));
 
     let eff = |d: usize| -> u32 {
         let dt = domain_tick_us.get(d).copied().unwrap_or(0);
@@ -532,11 +584,12 @@ fn validate_adaptive_tick(
         if flags[d] == 0 {
             continue;
         }
-        let allowed = (ADAPTIVE_FLAG_IDLE | ADAPTIVE_FLAG_CADENCE) as u64;
+        let allowed = ADAPTIVE_FLAG_CADENCE as u64;
         if flags[d] & !allowed != 0 {
             return Err(Error::Config(format!(
                 "domain '{}': adaptive_flags={:#x} sets reserved bits; only bit 0 \
-                 (demand-driven idle) and bit 1 (adaptive cadence) are defined.",
+                 (adaptive cadence) is defined. Idle is no flag: every domain sleeps \
+                 until a module it steps is due.",
                 label(d),
                 flags[d]
             )));
@@ -568,50 +621,6 @@ fn validate_adaptive_tick(
         }
     }
 
-    // BCM2712 wake-policy declaration (required statement). On bcm2712 (pi5),
-    // demand-driven idle (mechanism (a), bit 0) is NOT fully event-driven —
-    // `tick` idle uses WFI, which software SEV does not break — so every
-    // adaptive-idle config MUST declare how it bounds first-wake latency:
-    // `clamp` (the default), `doorbell` (a software-generated inter-processor
-    // interrupt that kicks the idle core, opt-in), or `wfe` (only where the
-    // platform contract proves it safe). The declaration
-    // forces the deployment to acknowledge "bounded idle polling", not
-    // "event-driven idle". rp, the process hosts and wasm are event-driven and exempt.
-    // Registry-resolved: bcm2712 silicon (pi5, raw bcm2712),
-    // NOT a process host (event-driven, exempt) — no substring matching.
-    let is_bcm = silicon
-        .and_then(|s| crate::target::load_target(s, project).ok())
-        .is_some_and(|d| !d.is_host() && d.id == "bcm2712");
-    let any_idle = (0..MAX_DOMAINS).any(|d| flags[d] & ADAPTIVE_FLAG_IDLE as u64 != 0);
-    if is_bcm && any_idle {
-        let policy = config
-            .get("execution")
-            .and_then(|e| e.get("bcm_wake_policy"))
-            .and_then(|v| v.as_str());
-        match policy {
-            Some("clamp") | Some("doorbell") | Some("wfe") => {}
-            Some(other) => {
-                return Err(Error::Config(format!(
-                    "execution.bcm_wake_policy = \"{other}\" is not recognised; bcm2712 \
-                     adaptive idle must declare one of \"clamp\", \"doorbell\", or \
-                     \"wfe\"."
-                )));
-            }
-            None => {
-                return Err(Error::Config(
-                    "bcm2712 (pi5) adaptive idle (adaptive_flags bit 0) requires an \
-                     explicit `execution.bcm_wake_policy` of \"clamp\", \"doorbell\", \
-                     or \"wfe\". bcm2712 idle is WFI-based and not fully event-driven, \
-                     so the deployment must declare how first-wake latency is bounded \
-                     (clamp = bounded idle polling, the default; doorbell = a \
-                     software-generated inter-processor interrupt that kicks the idle \
-                     core; wfe = only where proven safe)."
-                        .to_string(),
-                ));
-            }
-        }
-    }
-
     // Multi-node detection: any module declaring voter_count/peer_count > 1,
     // in EITHER the top-level or nested `params:` style (both packed).
     let multi_node = module_list.iter().any(|m| {
@@ -632,50 +641,16 @@ fn validate_adaptive_tick(
             continue;
         }
 
-        // Timer-class attestation: a module that counts scheduler ticks as
-        // time (`tick_counted`) or needs a fixed-cadence WCET
-        // (`guaranteed`) cannot run on an adaptive-tick domain — a variable
-        // cadence warps its timers / breaks its real-time guarantee. Read from
-        // the graph's resolved manifests, keyed by instance name.
-        //
-        // The policy is SCOPED TO THE MECHANISM:
-        //  * Mechanism (b) (variable cadence): every admitted module must
-        //    POSITIVELY attest cadence tolerance (`wall_clock` or explicit
-        //    `agnostic`). An Unattested module (no timer_class / no manifest)
-        //    defaults to step_counted and is BLOCKED until attested — fail closed.
-        //    A non-zero `step_period_ticks` is also blocked unless `wall_clock`.
-        //  * Mechanism (a)-only: the lenient gate — only the hard-unsafe classes
-        //    (`tick_counted`/`guaranteed`) are rejected; idle-relax alone doesn't
-        //    warp a running module, and the type-specific gates below (the
-        //    replicated-clock and raft heartbeat idle clamps) cover it.
+        // Timer-class attestation on a adaptive-cadence (variable cadence)
+        // domain: every admitted module must POSITIVELY attest cadence
+        // tolerance (`wall_clock` or explicit `agnostic`). An Unattested
+        // module (no timer_class / no manifest) defaults to step_counted and
+        // is BLOCKED until attested — fail closed. Read from the graph's
+        // resolved manifests, keyed by instance name.
         let cadence = flags[d] & ADAPTIVE_FLAG_CADENCE as u64 != 0;
-        let idle = flags[d] & ADAPTIVE_FLAG_IDLE as u64 != 0;
         if let Some(man) = manifests.get(mname) {
-            // Replicated clock under mechanism (a): demand-driven idle must not
-            // stall the committed-tick emitter long enough to delay replicated
-            // expiry. Same clamp as the raft liveness gate below — it applies
-            // whenever idle is enabled, independent of the cadence flag.
-            if idle && man.timer_class.is_replicated_clock() {
-                let interval_ms = module_param_u64(m, "tick_interval_ms")
-                    .or_else(|| module_param_u64(m, "heartbeat_interval_ms"))
-                    .unwrap_or(DEFAULT_HEARTBEAT_MS);
-                let interval_us = interval_ms.saturating_mul(1000);
-                let emax = if tmax[d] > 0 { tmax[d] } else { eff(d) as u64 };
-                if emax >= interval_us {
-                    return Err(Error::Config(format!(
-                        "module '{mname}' (timer_class=replicated_clock) on adaptive \
-                         domain '{}': demand-driven idle (adaptive_flags bit 0) with \
-                         tick_max_us={emax} ≥ tick emission interval ({interval_ms} ms \
-                         = {interval_us} us). An idle domain would stop stepping the \
-                         tick emitter, so committed/replicated expiry stalls until the \
-                         backstop fires. Set tick_max_us < {interval_us}, or clear \
-                         bit 0 on this domain.",
-                        label(d),
-                    )));
-                }
-            }
             if cadence {
-                // Replicated clock under mechanism (b): a committed clock
+                // Replicated clock under adaptive cadence: a committed clock
                 // self-reads wall-clock time (so it passes the attestation gate
                 // above), but varying the *emission cadence* shifts expiry timing.
                 // Independent per-node pacing cannot agree, so it is blocked
@@ -685,18 +660,18 @@ fn validate_adaptive_tick(
                     if multi_node {
                         return Err(Error::Config(format!(
                             "module '{mname}' (timer_class=replicated_clock) cannot run \
-                             on mechanism-(b) domain '{}' of a multi-node cluster \
+                             on adaptive-cadence domain '{}' of a multi-node cluster \
                              (voter_count/peer_count > 1): independent per-node pacing \
                              changes the replicated-tick emission rate, so replicas \
                              diverge on expiry order. Pin the replicated-clock-owning \
-                             domain to fixed cadence (clear adaptive_flags bit 1).",
+                             domain to fixed cadence (clear adaptive_flags bit 0).",
                             label(d),
                         )));
                     }
                     if !replica_agreed[d] {
                         return Err(Error::Config(format!(
                             "module '{mname}' (timer_class=replicated_clock) cannot run \
-                             on mechanism-(b) (variable-cadence) domain '{}' unless the \
+                             on adaptive-cadence domain '{}' unless the \
                              config asserts that all replicas pace the replicated-tick \
                              emission identically. Set `replica_agreed_cadence: true` on \
                              the domain only if that holds, else pin the domain to fixed \
@@ -705,7 +680,7 @@ fn validate_adaptive_tick(
                         )));
                     }
                 } else if man.timer_class == TimerClass::Guaranteed {
-                    // Guaranteed WCET under mechanism (b): (b) lowers the tick
+                    // Guaranteed WCET under adaptive cadence: (b) lowers the tick
                     // and the domain budget IS the tick, so the module's
                     // schedulability — proven at a fixed tick — can be silently
                     // shrunk. Allowed only when the operator asserts the WCET/budget
@@ -716,7 +691,7 @@ fn validate_adaptive_tick(
                     if !guar_reval[d] {
                         return Err(Error::Config(format!(
                             "module '{mname}' (timer_class=guaranteed) cannot run on \
-                             mechanism-(b) (variable-cadence) domain '{}': mechanism (b) \
+                             adaptive-cadence domain '{}': adaptive cadence \
                              can drive the tick down to tick_min_us, shrinking the domain \
                              budget below the value its WCET schedulability was proven \
                              at. Re-validate the domain's WCET/budget schedulability at \
@@ -727,27 +702,12 @@ fn validate_adaptive_tick(
                     }
                 } else if !man.timer_class.tolerates_variable_cadence() {
                     return Err(Error::Config(format!(
-                        "module '{mname}' (timer_class={}) cannot run on mechanism-(b) \
+                        "module '{mname}' (timer_class={}) cannot run on adaptive-cadence \
                          (variable-cadence) domain '{}': it must positively attest \
                          `timer_class = \"wall_clock\"` (or `\"agnostic\"` if it is \
                          genuinely cadence-independent). An unattested module defaults \
                          to step_counted and is blocked on (b) until attested.",
                         man.timer_class.as_str(),
-                        label(d),
-                    )));
-                }
-                // A coarse step period counts TICKS, so the
-                // wall-clock period (step_period_ticks × domain_tick_us) warps as
-                // the pacer moves — blocked unless the module reads real time.
-                if man.step_period_ticks != 0 && man.timer_class != TimerClass::WallClock {
-                    return Err(Error::Config(format!(
-                        "module '{mname}' (step_period_ticks={}) cannot run on \
-                         mechanism-(b) domain '{}': its period counts scheduler ticks, \
-                         so the wall-clock cadence (step_period_ticks × domain_tick_us) \
-                         warps as the pacer moves. Declare `timer_class = \"wall_clock\"` \
-                         only if it re-derives its period from real time, else move it \
-                         to a fixed-cadence domain.",
-                        man.step_period_ticks,
                         label(d),
                     )));
                 }
@@ -757,16 +717,6 @@ fn validate_adaptive_tick(
                 // declares `tick_counted` and is already rejected above by the
                 // attestation gate, on every platform. So no residual graph shape
                 // is left for the validator to reject here.
-            } else if man.timer_class.forbids_adaptive() {
-                return Err(Error::Config(format!(
-                    "module '{mname}' (timer_class={}) cannot run on adaptive-tick \
-                     domain '{}': a {} module's timekeeping does not tolerate a \
-                     variable scheduler cadence. Move it to a fixed-cadence \
-                     domain (adaptive_flags=0) or correct its timer_class.",
-                    man.timer_class.as_str(),
-                    label(d),
-                    man.timer_class.as_str(),
-                )));
             }
         }
 
@@ -789,7 +739,7 @@ fn validate_adaptive_tick(
                     return Err(Error::Config(format!(
                         "module '{mname}' in adaptive (cadence) domain '{}': burst deadline \
                          {burst} us (step_deadline_us={dl} × {BURST_DEADLINE_MULTIPLIER}) exceeds \
-                         16 × tick_min_us ({}). Mechanism (b) can drive the tick down to \
+                         16 × tick_min_us ({}). Adaptive cadence can drive the tick down to \
                          tick_min_us, so the burst guardrail must fit there. Lower \
                          step_deadline_us or raise tick_min_us.",
                         label(d),
@@ -813,25 +763,6 @@ fn validate_adaptive_tick(
                  heartbeat and election timing identically.",
                 label(d)
             )));
-        }
-        // Demand-driven idle on a liveness domain requires the backstop to
-        // fire before a heartbeat is due.
-        if flags[d] & ADAPTIVE_FLAG_IDLE as u64 != 0 {
-            let hb_ms =
-                module_param_u64(m, "heartbeat_interval_ms").unwrap_or(DEFAULT_HEARTBEAT_MS);
-            let hb_us = hb_ms.saturating_mul(1000);
-            let emax = if tmax[d] > 0 { tmax[d] } else { eff(d) as u64 };
-            if emax >= hb_us {
-                return Err(Error::Config(format!(
-                    "raft_engine '{mname}' on adaptive domain '{}': demand-driven idle \
-                     (adaptive_flags bit 0) with tick_max_us={emax} ≥ heartbeat_interval \
-                     ({hb_ms} ms = {hb_us} us). An idle leader would stop emitting heartbeats \
-                     for up to tick_max_us while followers count toward election timeout → \
-                     spurious elections. Set tick_max_us < {hb_us}, or clear bit 0 on this \
-                     domain.",
-                    label(d)
-                )));
-            }
         }
     }
 
@@ -2986,6 +2917,16 @@ fn build_module_entry_in(
         Some(a) if !a.is_host_provider() => schema::param_schema(a)?,
         _ => None,
     };
+    let wake = match (&pic_schema, served) {
+        (Some(ps), _) => module_wake_of(manifests.get(name), Some(ps), module, name)?,
+        (None, Some(served)) => module_wake_of(
+            manifests.get(name),
+            Some(&schema::ParamSchema::from_manifest(&served.manifest)),
+            module,
+            name,
+        )?,
+        (None, None) => module_wake_of(manifests.get(name), None, module, name)?,
+    };
     // On a module whose schema declares `trust` (tls, quic) the key is a
     // trust-anchor source spec: validated against the schema with the
     // other keys, then lifted out, since its value is resolved to an anchor bundle
@@ -3645,6 +3586,7 @@ fn build_module_entry_in(
         host_provider: false,
         budget,
         params: entry,
+        wake,
     })
 }
 

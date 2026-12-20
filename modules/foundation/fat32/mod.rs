@@ -941,6 +941,9 @@ struct Fat32State {
     /// more than `TX_BARRIER_MAX`.
     tx_barriers: u8,
     tx_overflow: u8,
+    /// A call answered "call again" whose work the same call then finished:
+    /// no completion is left to wake its caller, so the next step does.
+    notify_owed: u8,
     /// A queued FAT clear (param `clear_free_region`): next cluster, end.
     clear_next: u32,
     clear_end: u32,
@@ -9435,8 +9438,10 @@ unsafe fn fs_op_fsync_submit(s: &mut Fat32State, handle: i32, arg: *mut u8, arg_
 }
 
 /// FSYNC_POLL: non-blocking poll of a fence ticket (`u64` LE in `arg`).
-/// Returns 0 = durable, 1 = pending, or a negative answer if a fenced write
-/// failed or the ticket does not name a live fence on this file.
+/// Returns 0 = durable, `IN_PROGRESS` = pending (the caller is this
+/// provider's waiter, woken when the write-back moves), or another negative
+/// answer if a fenced write failed or the ticket does not name a live fence
+/// on this file.
 ///
 /// ## What a 0 return means
 ///
@@ -9493,7 +9498,7 @@ unsafe fn fs_op_fsync_poll(s: &mut Fat32State, handle: i32, arg: *const u8, arg_
     }
     let wait = s.fences[idx].device_ticket as u32;
     if !fs_durable(s, wait) {
-        return 1;
+        return answer::IN_PROGRESS;
     }
     if s.fences[idx].stage == FENCE_STAGE_META {
         let covered = s.fences[idx].size;
@@ -9545,7 +9550,7 @@ unsafe fn fs_op_fsync_poll(s: &mut Fat32State, handle: i32, arg: *const u8, arg_
     if rc == answer::RETRY {
         // A sector on its way or a full window — retry on the next poll.
         // The ticket stays in the data stage with nothing consumed.
-        return 1;
+        return answer::IN_PROGRESS;
     }
     if rc != 0 {
         s.fences[idx].stage = 0;
@@ -9553,7 +9558,7 @@ unsafe fn fs_op_fsync_poll(s: &mut Fat32State, handle: i32, arg: *const u8, arg_
     }
     s.fences[idx].stage = FENCE_STAGE_META;
     s.fences[idx].device_ticket = u64::from(s.op_wait_epoch);
-    1
+    answer::IN_PROGRESS
 }
 
 /// # Safety
@@ -9579,6 +9584,193 @@ pub unsafe extern "C" fn fat32_fs_dispatch(
         return answer::INVALID;
     }
     let s = &mut *(state as *mut Fat32State);
+    let rc = fs_dispatch(s, handle, opcode, arg, arg_len, data, data_len);
+    // A call that left requests at the source, or work for the step (an
+    // operation undecided, a closed handle to finish, a chain to free, a
+    // write to age out), has the step carry it on: the step's own reap is
+    // what makes this module a waiter on the source.
+    let pending = s.blk.in_flight() > 0 || fs_step_owed(s);
+    // A "call again" with nothing left pending was overtaken by the call's
+    // own pump: the kernel records the caller as a waiter once this call
+    // returns, and the next step tells it to ask again.
+    let call_again = rc == answer::RETRY || rc == answer::BUSY || rc == answer::IN_PROGRESS;
+    if call_again && !pending {
+        s.notify_owed = 1;
+    }
+    if !s.syscalls.is_null() && (pending || s.notify_owed != 0) {
+        dev_wake_self(&*s.syscalls);
+    }
+    rc
+}
+
+/// Work the step carries on that no request at the source stands for.
+fn fs_step_owed(s: &Fat32State) -> bool {
+    if s.init_phase != Fat32InitPhase::Done || s.rename_recovered == 0 {
+        return true;
+    }
+    if fs_open_epoch_dirty(s) || s.wb_kick != 0 || s.fs_settle_pending != 0 {
+        return true;
+    }
+    if fs_has_pending_frees(s) {
+        return true;
+    }
+    let mut z = 0usize;
+    while z < ZERO_RUN_SLOTS {
+        if s.zero_runs[z].live != 0 {
+            return true;
+        }
+        z += 1;
+    }
+    let mut i = 0usize;
+    while i < FS_OP_SLOTS {
+        if s.ops[i].state == OPS_WAIT || s.ops[i].state == OPS_PREALLOC {
+            return true;
+        }
+        i += 1;
+    }
+    let mut k = 0usize;
+    while k < MAX_OPEN_FILES {
+        if s.open_files[k].in_use == OF_DETACHED {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+/// The open epoch holds writes that wait to age out.
+fn fs_open_epoch_dirty(s: &Fat32State) -> bool {
+    s.open_dirty_ms != 0 && fs_epoch_has_items(s, s.epoch)
+}
+
+/// What the step's work has reached: requests issued and outstanding,
+/// operations, closed handles and chains still owed, the write-back's
+/// epochs. A step that moves any of it may move more next step.
+fn fs_progress_mark(s: &Fat32State) -> u64 {
+    let mut m = s.blk.last_seq();
+    m = mix(m, s.blk.in_flight() as u64);
+    m = mix(m, s.blk.reads_pending() as u64);
+    m = mix(m, u64::from(s.epoch));
+    m = mix(m, u64::from(s.wb_epoch));
+    m = mix(m, u64::from(s.fs_settle_pending));
+    m = mix(m, u64::from(s.rename_recovered));
+    m = mix(m, s.init_phase as u64);
+    let mut q = 0usize;
+    while q < UNLINK_FREE_SLOTS {
+        m = mix(m, u64::from(s.unlink_free[q]));
+        q += 1;
+    }
+    let mut i = 0usize;
+    while i < FS_OP_SLOTS {
+        m = mix(m, u64::from(s.ops[i].state));
+        i += 1;
+    }
+    let mut k = 0usize;
+    while k < MAX_OPEN_FILES {
+        let of = &s.open_files[k];
+        m = mix(m, u64::from(of.in_use));
+        m = mix(m, u64::from(of.scratch_io));
+        k += 1;
+    }
+    let mut c = 0usize;
+    while c < CACHE_SLOTS {
+        m = mix(m, u64::from(s.cache[c].state));
+        c += 1;
+    }
+    m
+}
+
+fn mix(m: u64, v: u64) -> u64 {
+    m.rotate_left(7) ^ v
+}
+
+/// Arm what the step waits on next: the next step at once when it moved
+/// and work is left; nothing beyond the source's own wake while requests
+/// are out (a last reap answered `RETRY` makes this module its waiter);
+/// the open epoch's write-back age; the observe interval while telemetry
+/// is collected.
+unsafe fn fs_arm_wake(s: &mut Fat32State, mark: u64, owed: bool) {
+    let sys = &*s.syscalls;
+    s.blk.reap_to_wait(sys);
+    let moved = fs_progress_mark(s) != mark;
+    if moved {
+        // A completion landed or an operation moved: a caller told `RETRY`
+        // or `IN_PROGRESS` may now be answered.
+        dev_notify_waiters(sys);
+    }
+    if owed && (moved || s.blk.in_flight() == 0) && !fs_wb_aging_only(s) {
+        dev_wake_self(sys);
+        return;
+    }
+    let now = dev_millis(sys);
+    let mut next_ms = u64::MAX;
+    if s.wb_epoch == s.epoch && fs_open_epoch_dirty(s) {
+        let age = now.wrapping_sub(s.open_dirty_ms);
+        next_ms = WB_DELAY_MS.saturating_sub(age).max(1);
+    }
+    if dev_telemetry_enabled(sys) {
+        let since = now.wrapping_sub(s.last_observe_ms);
+        next_ms = next_ms.min(FAT32_OBSERVE_INTERVAL_MS.saturating_sub(since).max(1));
+    }
+    if next_ms != u64::MAX {
+        dev_wake_in(sys, (next_ms.min(60_000) as u32) * 1000);
+    }
+}
+
+/// The only work left is the open epoch's writes, waiting to age out (or
+/// to fill the cache, or be asked for) before they are written.
+fn fs_wb_aging_only(s: &Fat32State) -> bool {
+    if s.init_phase != Fat32InitPhase::Done || s.rename_recovered == 0 {
+        return false;
+    }
+    if s.wb_epoch != s.epoch || s.wb_kick != 0 || !fs_open_epoch_dirty(s) {
+        return false;
+    }
+    if s.fs_settle_pending != 0 && fs_wb_idle(s) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < FS_OP_SLOTS {
+        if s.ops[i].state == OPS_WAIT || s.ops[i].state == OPS_PREALLOC {
+            return false;
+        }
+        i += 1;
+    }
+    let mut k = 0usize;
+    while k < MAX_OPEN_FILES {
+        if s.open_files[k].in_use == OF_DETACHED {
+            return false;
+        }
+        k += 1;
+    }
+    let mut c = 0usize;
+    while c < CACHE_SLOTS {
+        if s.cache[c].state == CS_WRITING {
+            return false;
+        }
+        c += 1;
+    }
+    // A queued chain whose epoch is written is freed now; one whose epoch
+    // is still open waits with it.
+    let mut q = 0usize;
+    while q < UNLINK_FREE_SLOTS {
+        if s.unlink_free[q] >= 2 && s.wb_epoch.wrapping_sub(s.unlink_epoch[q]) as i32 > 0 {
+            return false;
+        }
+        q += 1;
+    }
+    true
+}
+
+unsafe fn fs_dispatch(
+    s: &mut Fat32State,
+    handle: i32,
+    opcode: u32,
+    arg: *mut u8,
+    arg_len: usize,
+    data: *mut u8,
+    data_len: usize,
+) -> i32 {
     if !s.syscalls.is_null() {
         s.call_t0 = dev_micros(&*s.syscalls);
     }
@@ -10079,6 +10271,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
 
         s.tick_count = s.tick_count.wrapping_add(1);
+        if s.notify_owed != 0 {
+            s.notify_owed = 0;
+            dev_notify_waiters(&*s.syscalls);
+        }
         s.call_t0 = dev_micros(&*s.syscalls);
         s.call_gen = s.call_gen.wrapping_add(1);
         s.miss = 0;
@@ -10086,10 +10282,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // bit, then the rename replay, as far as the cache allows each step.
         // A call that arrives before the steps finish settles the rest (see
         // the dispatch).
+        let mark = fs_progress_mark(s);
         if s.rename_recovered == 0 && s.init_phase == Fat32InitPhase::Done {
             fs_pump(s);
             fs_settle_mount(s);
             fs_pump(s);
+            fs_arm_wake(s, mark, true);
             return StepReturn::Continue;
         }
         let now_ms = dev_millis(&*s.syscalls);
@@ -10180,7 +10378,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let tx_pre = s.tlm.bytes_out;
         let bp_pre = s.tlm.bp_steps;
 
-        let rc = step_inner(s);
+        let was_init = s.init_phase != Fat32InitPhase::Done;
+        let (rc, busy) = step_inner(s);
 
         tlm_idle_if_unchanged(&mut s.tlm, rx_pre, tx_pre, bp_pre);
         // Borrow `syscalls` raw so the emit helper can hold `&mut s.tlm`
@@ -10188,17 +10387,21 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let sys = &*s.syscalls;
         let scratch_ptr = s.tlm_scratch.as_mut_ptr();
         let scratch_len = s.tlm_scratch.len();
-        let tick = s.tick_count;
-        if observe_due {
-            dev_tlm_maybe_emit(
-                sys,
-                b"[fat32]",
-                &mut s.tlm,
-                tick,
-                0,
-                scratch_ptr,
-                scratch_len,
-            );
+        dev_tlm_maybe_emit(
+            sys,
+            b"[fat32]",
+            &mut s.tlm,
+            FAT32_OBSERVE_INTERVAL_MS as u32,
+            scratch_ptr,
+            scratch_len,
+        );
+        if was_init && s.init_phase == Fat32InitPhase::Done {
+            // Mounted: every call answered `RETRY` meanwhile may go on.
+            dev_notify_waiters(sys);
+        }
+        if rc == StepReturn::Continue {
+            let owed = busy || fs_step_owed(s);
+            fs_arm_wake(s, mark, owed);
         }
         rc
     }
@@ -10207,10 +10410,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 /// Per-tick scheduler entry. Factored out so `module_step` can wrap
 /// the call with telemetry capture; every early return inside still
 /// passes through the tlm emit path.
-unsafe fn step_inner(s: &mut Fat32State) -> StepReturn {
+unsafe fn step_inner(s: &mut Fat32State) -> (StepReturn, bool) {
     // Run initialization if not done
     if s.init_phase != Fat32InitPhase::Done {
-        return init_step(s);
+        return (init_step(s), true);
     }
 
     // The write-back, the operations taken and not yet decided, the
@@ -10218,11 +10421,11 @@ unsafe fn step_inner(s: &mut Fat32State) -> StepReturn {
     // unlinked chains and the settle — every one of them bounded, none
     // waiting (see `fs_background_step`). This step is also what reaps the
     // block source's completions when no caller is asking.
-    fs_background_step(s);
+    let busy = fs_background_step(s);
 
     // Requests are served by the FS_CONTRACT dispatch (`fat32_fs_dispatch`
     // exported below); the per-step path carries only deferred work.
-    StepReturn::Continue
+    (StepReturn::Continue, busy)
 }
 
 // ============================================================================

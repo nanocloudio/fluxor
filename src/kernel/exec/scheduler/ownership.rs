@@ -419,8 +419,14 @@ pub fn free_module_state(module_idx: usize) {
     sched.upstream_mask[module_idx] = ModuleMask::EMPTY;
     sched.starvation_suspect.clear(module_idx);
     sched.starvation_reported.clear(module_idx);
-    sched.step_period[module_idx] = 0;
-    sched.step_phase[module_idx] = 0;
-    sched.module_next_due_us[module_idx] = 0;
+    sched.every_pass[module_idx] = false;
+    sched.cadence_earliest_us[module_idx] = 0;
+    sched.cadence_latest_us[module_idx] = 0;
+    sched.cadence_next_us[module_idx] = 0;
+    sched.wake_at_earliest_us[module_idx] = 0;
+    sched.wake_at_latest_us[module_idx] = 0;
+    sched.stepped[module_idx] = false;
+    sched.busy_us[module_idx] = 0;
+    crate::kernel::ipc::event::clear_waits(module_idx);
     sched.set_module_code_region(module_idx, 0, 0);
 }

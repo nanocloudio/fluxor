@@ -9,6 +9,9 @@ hardware_targets = ["bcm2712"]
 # Instances paired `protection: isolated` and privileged, at 0 and 10 ops,
 # give the EL0 round trip (window less bodies at 0 ops) and the per-op slope.
 timer_class = "wall_clock"
+# Scheduler measurement: the window is a count of its own steps and the wall
+# time they span, which is the EL0 round trip only when every pass steps it.
+steps = "every_pass"
 
 [[resources]]
 requires_contract = "timer"

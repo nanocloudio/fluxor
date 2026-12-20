@@ -19,7 +19,7 @@
 //! (`hal::RuntimeParams`); a platform with no parameter store of its own
 //! resolves them through [`runtime_params`].
 
-use crate::arch::atomic::{AtomicU8, Ordering};
+use crate::atomic::{AtomicU8, Ordering};
 use fluxor_contracts::provision::{self, Record, Unresolved};
 
 /// 0 = not read yet, 1 = read.
@@ -101,19 +101,16 @@ pub fn module_answers(params: &[u8]) -> bool {
 /// Bytes of the buffer a module's references are written out in where the
 /// platform keeps no parameter store: a whole value of the longest an entry
 /// holds, twice over, beside the module's own params.
-#[cfg(feature = "aarch64-metal")]
 const MERGE_BYTES: usize = 128 * 1024;
 
 /// Where [`runtime_params`] writes a module's resolved params, one instance
 /// at a time.
-#[cfg(feature = "aarch64-metal")]
 static mut MERGE: [u8; MERGE_BYTES] = [0u8; MERGE_BYTES];
 
 /// The params a module is handed on a platform with no parameter store: its
 /// compiled params in place, or, when they carry references, the params with
 /// each reference written out from the node's record, in storage valid until
 /// the next call.
-#[cfg(feature = "aarch64-metal")]
 pub fn runtime_params(compiled: &[u8]) -> crate::kernel::sys::hal::RuntimeParams {
     use crate::kernel::sys::hal::RuntimeParams;
     if !provision::has_refs(compiled) {

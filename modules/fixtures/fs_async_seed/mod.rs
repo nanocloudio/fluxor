@@ -44,9 +44,6 @@ use abi::contracts::storage::fs::{
     OPEN as FS_OPEN, OPEN_CREATE as FS_OPEN_CREATE, READ as FS_READ, WRITE as FS_WRITE,
 };
 
-/// `FSYNC_POLL`'s answer while the fence is still in flight.
-const FENCE_PENDING: i32 = 1;
-
 const MAX_PREFIX: usize = 32;
 /// prefix + 4 digits + ".DAT"
 const MAX_PATH: usize = MAX_PREFIX + 8;
@@ -68,12 +65,13 @@ fluxor_rt::name_table!(
     ]
 );
 
-/// Steps between repeats of the verdict line (the first can be emitted
-/// before the log's transport is up).
-const BEAT_STEPS: u32 = 5000;
-/// A provider answering `RETRY` this many steps running is not busy any
-/// more, and saying so beats a scenario timeout with nothing to read.
-const MAX_WAITS: u32 = 200_000;
+/// Milliseconds between repeats of the verdict line (the first can be
+/// emitted before the log's transport is up).
+const BEAT_MS: u32 = 5000;
+/// A provider answering `RETRY` for this many milliseconds running is not
+/// busy any more, and saying so beats a scenario timeout with nothing to
+/// read.
+const MAX_WAIT_MS: u32 = 200_000;
 
 #[repr(C)]
 struct SeedState {
@@ -100,8 +98,13 @@ struct SeedState {
     /// Bytes written so far in this file, and the size of each.
     progress: u32,
     size: u32,
-    waits: u32,
-    since_beat: u32,
+    /// When the current wait on `RETRY` began, ms on the clock.
+    wait_ms: u32,
+    /// When the verdict was last repeated, ms on the clock.
+    beat_ms: u32,
+    /// The step moved on (a request answered).
+    moved: u8,
+    _pad_moved: [u8; 3],
     verdict_rc: i32,
     verdict_phase: u8,
     _pad: [u8; 3],
@@ -301,24 +304,54 @@ pub unsafe extern "C" fn module_new(
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut SeedState);
     let sys = &*s.syscalls;
-
-    s.since_beat += 1;
-    if s.since_beat >= BEAT_STEPS {
-        s.since_beat = 0;
-        if s.finished != 0 {
-            if s.failed != 0 {
-                emit_fail(s, s.verdict_phase, s.verdict_rc);
-            } else if s.prefix_len != 0 {
-                emit_done(s);
-            }
+    let now = dev_millis(sys) as u32;
+    if s.finished == 0 {
+        if s.wait_ms == 0 {
+            s.wait_ms = now;
         }
+        let (phase, progress) = (s.phase, s.progress);
+        s.moved = 0;
+        let out = seed_step(s, sys, now);
+        if s.finished == 0 {
+            if s.moved != 0 || s.phase != phase || s.progress != progress {
+                // Moved on: the next request is the next pass's.
+                s.wait_ms = now;
+                dev_wake_self(sys);
+            } else {
+                // Waiting on the provider (a pending fence answers
+                // `IN_PROGRESS`), which wakes this module when it moves;
+                // stepped at the give-up time if it never does.
+                let gone = now.wrapping_sub(s.wait_ms).min(MAX_WAIT_MS);
+                dev_wake_in(sys, (MAX_WAIT_MS - gone + 1) * 1000);
+            }
+            return out;
+        }
+        s.beat_ms = now;
+        dev_wake_in(sys, BEAT_MS * 1000);
+        return out;
     }
-    if s.finished != 0 {
+    if s.failed == 0 && s.prefix_len == 0 {
+        // Nothing was declared, so there is no verdict to repeat.
+        return StepReturn::Done;
+    }
+    let gone = now.wrapping_sub(s.beat_ms);
+    if gone < BEAT_MS {
+        dev_wake_in(sys, (BEAT_MS - gone) * 1000);
         return StepReturn::Continue;
     }
+    s.beat_ms = now;
+    if s.failed != 0 {
+        emit_fail(s, s.verdict_phase, s.verdict_rc);
+    } else {
+        emit_done(s);
+    }
+    dev_wake_in(sys, BEAT_MS * 1000);
+    StepReturn::Continue
+}
 
-    s.waits += 1;
-    if s.waits > MAX_WAITS {
+/// One step of the seed: a request of the current phase.
+unsafe fn seed_step(s: &mut SeedState, sys: &SyscallTable, now: u32) -> StepReturn {
+    if now.wrapping_sub(s.wait_ms) > MAX_WAIT_MS {
         return fail(s, answer::RETRY);
     }
 
@@ -341,7 +374,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             s.file = rc;
             s.progress = 0;
             s.phase = PH_WRITE;
-            s.waits = 0;
+            s.moved = 1;
             StepReturn::Continue
         }
 
@@ -378,7 +411,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 return fail(s, rc);
             }
             s.progress += rc as u32;
-            s.waits = 0;
+            s.moved = 1;
             StepReturn::Continue
         }
 
@@ -398,7 +431,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 return fail(s, rc);
             }
             s.phase = PH_POLL;
-            s.waits = 0;
+            s.moved = 1;
             StepReturn::Continue
         }
 
@@ -411,7 +444,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == FENCE_PENDING || rc == answer::RETRY || rc == answer::IN_PROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -420,7 +453,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             // Durable: the name is announced only now.
             emit_durable(s);
             s.phase = PH_CLOSE;
-            s.waits = 0;
+            s.moved = 1;
             StepReturn::Continue
         }
 
@@ -441,7 +474,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             }
             s.file = -1;
             s.idx += 1;
-            s.waits = 0;
+            s.moved = 1;
             if s.idx >= s.count {
                 s.round += 1;
                 if s.round >= s.rounds {
@@ -481,7 +514,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             s.progress = 0;
             s.vmismatch = 0;
             s.phase = PH_VREAD;
-            s.waits = 0;
+            s.moved = 1;
             StepReturn::Continue
         }
 
@@ -530,7 +563,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 i += 1;
             }
             s.progress += got as u32;
-            s.waits = 0;
+            s.moved = 1;
             StepReturn::Continue
         }
 
@@ -547,7 +580,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 s.file = -1;
             }
             s.idx += 1;
-            s.waits = 0;
+            s.moved = 1;
             if s.idx >= s.count {
                 s.phase = PH_DONE;
                 s.finished = 1;

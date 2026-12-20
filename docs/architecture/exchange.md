@@ -230,8 +230,10 @@ grant and the refusal it owes are taken after each record and written by the
 module that owns the port.
 
 A module that writes answers places them through `ExchangeOutbox`
-(`crates/fluxor-rt/src/exchange.rs`): a record the channel has no room for is
-held and placed on a later step, so no answer is dropped.
+(`crates/fluxor-rt/src/exchange.rs`): a record the channel has no room for now
+is held and placed on a later step, so no answer is dropped. A record that can
+never land (larger than the channel, a handle that is not open) is not held:
+`send` and `flush` answer `Err`, and the step fails, where the monitor shows it.
 
 ## Contracts behind an exchange
 

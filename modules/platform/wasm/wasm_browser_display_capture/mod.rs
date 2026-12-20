@@ -226,7 +226,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the state `module_new` built, the step's alone for its duration.
     let st = unsafe { &mut *(state as *mut State) };
     if st.out_chan < 0 || st.buf_ptr.is_null() {
-        return StepReturn::Continue;
+        return StepReturn::Done;
     }
     // SAFETY: the syscall table the kernel handed `module_new`.
     let sys = unsafe { &*st.syscalls };
@@ -305,6 +305,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             break; // channel full — try again next step (back-pressure)
         }
         st.pos += w as u32;
+    }
+    // The last frame written after the stop ends the stream; until then a
+    // new frame or room on `frames` wakes it.
+    if st.ended && st.pos >= st.len {
+        return StepReturn::Done;
     }
     StepReturn::Continue
 }

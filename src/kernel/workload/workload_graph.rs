@@ -1052,12 +1052,9 @@ unsafe fn live_stats_record(opcode: u32, rc: i32, us: u64) {
     // What gated workload modules hold: isolation slots and minted gateway
     // handles, each back to its fixed point when churn reaps cleanly (their
     // isolated pages are the state arena's, counted above).
-    #[cfg(feature = "chip-bcm2712")]
-    {
+    if let Some((used, free)) = crate::kernel::sys::hal::isolation_slots() {
         crate::info!(
-            "[live] iso slots={} free={} gate_handles={}",
-            crate::arch::aarch64::isolation::slots_in_use(),
-            crate::arch::aarch64::isolation::free_slots(),
+            "[live] iso slots={used} free={free} gate_handles={}",
             crate::kernel::module::gateway::minted_in_use(),
         );
     }

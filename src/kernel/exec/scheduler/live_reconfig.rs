@@ -35,12 +35,20 @@ pub fn hold_idle() {
     }
 }
 
+/// The module that entered `Draining` (the drain's orchestrator), woken
+/// whenever a module finishes while the drain lasts; `NO_MODULE` outside a
+/// drain or when the kernel entered it.
+static DRAIN_ORCHESTRATOR: crate::atomic::AtomicU16 = crate::atomic::AtomicU16::new(NO_MODULE);
+
 /// Set the current reconfigure phase.
 ///
 /// Capturing the entry tick for `Draining` arms the kernel-side
 /// drain-timeout ceiling. Transitioning *out* of `Draining` clears
-/// the marker so a later `Draining` starts its ceiling afresh.
+/// the marker so a later `Draining` starts its ceiling afresh. The module
+/// entering `Draining` is its orchestrator: each module that finishes
+/// during the drain wakes it ([`note_module_finished`]).
 pub fn set_reconfigure_phase(phase: ReconfigurePhase) {
+    use crate::atomic::Ordering;
     // SAFETY: reconfigure orchestrator runs on the scheduler thread.
     unsafe {
         let was_draining = SCHED.reconfigure_phase == ReconfigurePhase::Draining;
@@ -50,11 +58,32 @@ pub fn set_reconfigure_phase(phase: ReconfigurePhase) {
                 if !was_draining {
                     SCHED.drain_started_ms = crate::kernel::sys::hal::now_millis();
                 }
+                let caller = current_module_index();
+                let orchestrator = if caller < module_slots() {
+                    caller as ModuleId
+                } else {
+                    NO_MODULE
+                };
+                DRAIN_ORCHESTRATOR.store(orchestrator, Ordering::Release);
             }
             _ => {
                 SCHED.drain_started_ms = u64::MAX;
+                DRAIN_ORCHESTRATOR.store(NO_MODULE, Ordering::Release);
             }
         }
+    }
+}
+
+/// Module `module_idx` has finished: while a drain lasts, its orchestrator
+/// is woken to read the round again.
+pub(crate) fn note_module_finished(module_idx: usize) {
+    use crate::atomic::Ordering;
+    let orchestrator = DRAIN_ORCHESTRATOR.load(Ordering::Acquire);
+    if orchestrator == NO_MODULE || usize::from(orchestrator) == module_idx {
+        return;
+    }
+    if crate::kernel::ipc::event::latch_module_wake(usize::from(orchestrator)) {
+        crate::kernel::sys::hal::wake_scheduler();
     }
 }
 
@@ -81,7 +110,10 @@ pub fn call_module_drain(module_idx: usize) -> i32 {
         // module's step: its context is what comes back afterwards.
         // SAFETY: `m` is the dynamic-module slot's owned handle; `call_drain`
         // is its ABI surface invoked from a safe scheduler context.
-        with_module_context(module_idx, || unsafe { m.call_drain() })
+        let rc = with_module_context(module_idx, || unsafe { m.call_drain() });
+        // A drain is a wake: the module's next step starts on it.
+        crate::kernel::ipc::event::wake_next_pass(module_idx);
+        rc
     } else {
         crate::kernel::sys::answer::UNKNOWN_OP
     }
@@ -116,6 +148,9 @@ pub fn begin_stop_drain(waiting: &mut ModuleMask) -> usize {
             // SAFETY: `m` is a live dynamic-module slot on the scheduler
             // thread; `call_drain` is its ABI surface.
             let rc = with_module_context(i, || unsafe { m.call_drain() });
+            // A drain is a wake, as in `call_module_drain`: a module with
+            // work in flight finishes it from its next step.
+            crate::kernel::ipc::event::wake_next_pass(i);
             if rc == 0 {
                 waiting.set(i);
             }

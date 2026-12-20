@@ -464,9 +464,19 @@ pub unsafe extern "C" fn module_new(
 }
 
 /// Providers are called through `provider_call`, never stepped for work.
+/// A step comes only when the file system this module passed a `RETRY`
+/// on from has made progress: its own callers may now ask again.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[cfg_attr(not(feature = "host-test"), link_section = ".text.module_step")]
-pub extern "C" fn module_step(_state: *mut u8) -> StepReturn {
+pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
+    if !state.is_null() {
+        // SAFETY: the instance block `module_new` initialised.
+        let s = unsafe { &*(state as *const State) };
+        if !s.syscalls.is_null() {
+            // SAFETY: the kernel's syscall table.
+            unsafe { dev_notify_waiters(s.sys()) };
+        }
+    }
     StepReturn::Continue
 }
 

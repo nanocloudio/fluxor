@@ -426,6 +426,16 @@ impl QcStack {
         }
     }
 
+    /// When [`tick`](Self::tick) next has a deadline to act on: one past
+    /// the earliest a reply is waited for until, `None` with none waited.
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.flows
+            .iter()
+            .filter(|c| c.live && c.step != QcsStep::Idle)
+            .map(|c| c.deadline.saturating_add(1))
+            .min()
+    }
+
     // ── the anchor's operations ──────────────────────────────────────────
 
     pub fn ctl<O: QcsOut>(&mut self, frame: &[u8], now: u64, out: &mut O) {

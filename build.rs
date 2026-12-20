@@ -18,6 +18,11 @@ use fluxor_contracts::core_map;
 #[path = "src/platform/rp/timer_ledger.rs"]
 mod timer_ledger;
 
+/// The reader of a target's `[power]` section, shared with the tools, which
+/// check every target of the catalog with it.
+#[path = "tools/src/target_power.rs"]
+mod target_power;
+
 // ============================================================================
 // TOML schema (only the [kernel] section)
 // ============================================================================
@@ -192,15 +197,11 @@ struct BoardThermal {
     fan: String,
 }
 
-/// `[kernel.tick]`: the bcm2712 tick's optional wake mechanisms, both off
-/// unless the board turns them on.
+/// `[kernel.tick]`: the bcm2712 tick's optional mechanism, off unless the
+/// board turns it on.
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct BoardTick {
-    /// A wake also raises the doorbell SGI, so a core parked in WFI wakes
-    /// at once rather than at its next tick.
-    #[serde(default)]
-    wake_doorbell: bool,
     /// The per-core timer re-arms to an absolute `cval` deadline rather
     /// than a relative `tval`.
     #[serde(default)]
@@ -325,9 +326,6 @@ struct KernelConfig {
     kernel_pool_kb: u32,
     state_arena_kb: u32,
     buffer_arena_kb: u32,
-    config_buffer_kb: u32,
-    log_ring_kb: u32,
-    telemetry_ring_kb: u32,
     ram_static_max_kb: u32,
     kernel_stack_reserve_kb: u32,
     sys_hz: u32,
@@ -504,30 +502,7 @@ fn generate_chip_rs(
         k.kernel_pool_kb,
         k.ram_static_max_kb
     );
-    emit_const(
-        &mut g,
-        "KERNEL_POOL_SIZE",
-        "usize",
-        &format!("{}", k.kernel_pool_kb * 1024),
-    );
-    emit_const(
-        &mut g,
-        "MAX_MODULE_CONFIG_SIZE",
-        "usize",
-        &format!("{}", k.config_buffer_kb * 1024),
-    );
-    emit_const(
-        &mut g,
-        "LOG_RING_CAPACITY",
-        "usize",
-        &format!("{}", k.log_ring_kb * 1024),
-    );
-    emit_const(
-        &mut g,
-        "TELEMETRY_RING_CAPACITY",
-        "usize",
-        &format!("{}", k.telemetry_ring_kb * 1024),
-    );
+    // The pool and the ring sizes are kernel facts (`emit_kernel_facts`).
 
     // The kernel stack: what the RAM region leaves above the static-RAM
     // ceiling, and the part of it the kernel keeps for its own frames at a
@@ -1347,9 +1322,8 @@ fn main() {
     // `crates/fluxor-abi/src/config.rs` is mounted by BOTH the kernel and every PIC
     // module, and its `profile_embedded` block picks connection ceilings and
     // `TARGET_CLASS` by `fluxor_abi`: the RP parts differ by 3.75x and
-    // `target_arch` cannot tell thumbv6m from thumbv8m. The kernel's own
-    // `kernel::config::profile_mcu` reads it too, for the per-die code-size
-    // ceiling, so the kernel build must set the same value the module build
+    // `target_arch` cannot tell thumbv6m from thumbv8m. The kernel build
+    // mounts that file too, so it must set the same value the module build
     // does; leaving the name undeclared would also make every use of it an
     // unexpected-cfg error under `-D warnings`.
     //
@@ -1396,7 +1370,16 @@ fn main() {
     };
     emit_log_level(out, target_toml);
     emit_clock(out, target_toml);
-    emit_kernel_facts(out, target_toml);
+    // The board the build names, whose `[kernel] step_deadline_us` stands
+    // over the target's.
+    let board = match &platform {
+        Platform::Bcm2712 => active_board("bcm2712"),
+        Platform::HostUefi => active_board("uefi"),
+        Platform::Rp2040 => active_board("rp2040"),
+        Platform::Rp2350 => active_board("rp2350"),
+        Platform::Process { .. } | Platform::HostWasm => None,
+    };
+    emit_kernel_facts(out, target_toml, board.as_ref().map(|(_, b)| b));
     emit_capacity(
         out,
         target_toml,
@@ -1496,12 +1479,19 @@ fn emit_capacity(out: &Path, toml_path: &str, extra: &[(&str, &str)]) {
 /// - `[kernel] raw_noise = true` → `cfg(fluxor_raw_noise)`: the platform has
 ///   a slow raw noise source under the random pool and serves it raw
 ///   (`diag::ENTROPY_RAW`); without it the op answers `UNKNOWN_OP`.
-/// - `[kernel] profile` → `cfg(fluxor_profile = "…")`: the kernel capacity
-///   profile (`kernel::config::profile_<name>`), named by shape, one of
-///   [`KERNEL_PROFILES`]. `profile = "process"` goes with `process = true`.
+/// - `[kernel] profile`: the kernel capacity profile
+///   (`kernel::config::profile_<name>`), named by shape, one of
+///   [`KERNEL_PROFILES`]. The kernel selects its profile from the
+///   capabilities the build enables ([`capability_profile`]); the composer
+///   reads it from this key, and a build where the two disagree fails.
+///   `profile = "process"` goes with `process = true`.
 /// - `[target] runtime_bit` → `RUNTIME_BIT`, the manifest runtime bit this
 ///   kernel admits modules as; on a process host `[kernel] sandbox_range` →
 ///   `MAX_SANDBOXES`.
+/// - `[kernel] step_deadline_us` (or the board's own) →
+///   `DEFAULT_STEP_DEADLINE_US`; `[kernel] isr_budget_cycles` →
+///   `DEFAULT_ISR_BUDGET_CYCLES`, in the target's cycle counter.
+/// - On the `mcu` profile, the per-silicon sizes [`MCU_FACTS`] lists.
 ///
 /// All in `kernel_facts_generated.rs`.
 /// The kernel capacity profiles, by shape: a process of a host OS; bare metal
@@ -1510,20 +1500,50 @@ fn emit_capacity(out: &Path, toml_path: &str, extra: &[(&str, &str)]) {
 /// graph.
 const KERNEL_PROFILES: &[&str] = &["process", "soc", "server", "static", "mcu"];
 
-fn emit_kernel_facts(out: &Path, toml_path: &str) {
+/// The capacity profile the enabled capabilities select, by how the kernel
+/// gets its memory: mapped from a host (`process-host`), handed over at boot
+/// from a device tree (`boot-zone` with `dtb`) or from firmware's memory map
+/// (`boot-zone` alone), one static pool (`pool-zone`), or compiled arrays
+/// (none). The zone capabilities exclude one another.
+fn capability_profile() -> &'static str {
+    let on = |f: &str| env::var_os(feature_env(f)).is_some();
+    let zones: Vec<&str> = ["process-host", "boot-zone", "pool-zone"]
+        .into_iter()
+        .filter(|f| on(f))
+        .collect();
+    assert!(
+        zones.len() <= 1,
+        "build.rs: the zone capabilities {zones:?} exclude one another"
+    );
+    match zones.first() {
+        Some(&"process-host") => "process",
+        Some(&"boot-zone") if on("dtb") => "soc",
+        Some(&"boot-zone") => "server",
+        Some(_) => "mcu",
+        None => "static",
+    }
+}
+
+/// The `mcu` profile's per-silicon `[kernel]` facts, the constant each
+/// becomes and its scale: sizes in KiB (scaled to bytes) and counts. Every
+/// one is required of an `mcu` target and refused elsewhere, where the
+/// profile states its own.
+const MCU_FACTS: &[(&str, &str, i64)] = &[
+    ("kernel_pool_kb", "KERNEL_POOL_SIZE", 1024),
+    ("config_buffer_kb", "MAX_MODULE_CONFIG_SIZE", 1024),
+    ("log_ring_kb", "LOG_RING_CAPACITY", 1024),
+    ("telemetry_ring_kb", "TELEMETRY_RING_CAPACITY", 1024),
+    ("module_code_kb", "MAX_MODULE_CODE_SIZE", 1024),
+    ("provider_chain_depth", "PROVIDER_CHAIN_DEPTH", 1),
+    ("edge_servers", "EDGE_SERVERS", 1),
+];
+
+fn emit_kernel_facts(out: &Path, toml_path: &str, board: Option<&BoardToml>) {
     println!("cargo:rerun-if-changed={toml_path}");
     println!("cargo:rustc-check-cfg=cfg(fluxor_process)");
     println!("cargo:rustc-check-cfg=cfg(fluxor_planned_tables)");
     println!("cargo:rustc-check-cfg=cfg(fluxor_update_images)");
     println!("cargo:rustc-check-cfg=cfg(fluxor_raw_noise)");
-    println!(
-        "cargo:rustc-check-cfg=cfg(fluxor_profile, values({}))",
-        KERNEL_PROFILES
-            .iter()
-            .map(|p| format!("\"{p}\""))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
     let text = fs::read_to_string(toml_path).unwrap_or_else(|e| panic!("{toml_path}: {e}"));
     let doc: toml::Table = toml::from_str(&text).unwrap_or_else(|e| panic!("{toml_path}: {e}"));
     let kernel = doc
@@ -1586,7 +1606,12 @@ fn emit_kernel_facts(out: &Path, toml_path: &str) {
         "{toml_path}: [kernel] profile \"process\" is the profile of, and only of, a kernel with \
          [kernel] process = true"
     );
-    println!("cargo:rustc-cfg=fluxor_profile=\"{profile}\"");
+    let selected = capability_profile();
+    assert!(
+        profile == selected,
+        "{toml_path}: [kernel] profile {profile:?}, but the build's capabilities select the \
+         {selected:?} profile"
+    );
     match kernel.get("tables").map(|v| v.as_str()) {
         None => println!("cargo:rustc-cfg=fluxor_planned_tables"),
         Some(Some("static")) => {}
@@ -1637,7 +1662,154 @@ fn emit_kernel_facts(out: &Path, toml_path: &str) {
             });
         emit_const(&mut g, "MAX_SANDBOXES", "usize", &n.to_string());
     }
+    emit_const(
+        &mut g,
+        "DEFAULT_STEP_DEADLINE_US",
+        "u32",
+        &step_deadline_us(toml_path, board).to_string(),
+    );
+    let isr_budget = kernel
+        .get("isr_budget_cycles")
+        .and_then(toml::Value::as_integer)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            panic!("{toml_path}: [kernel] isr_budget_cycles (a positive integer) is required")
+        });
+    emit_const(
+        &mut g,
+        "DEFAULT_ISR_BUDGET_CYCLES",
+        "u32",
+        &isr_budget.to_string(),
+    );
+    for &(key, konst, scale) in MCU_FACTS {
+        match (profile == "mcu", kernel.get(key)) {
+            (true, Some(v)) => {
+                let n = v
+                    .as_integer()
+                    .filter(|&n| n > 0)
+                    .unwrap_or_else(|| panic!("{toml_path}: [kernel] {key} is a positive integer"));
+                emit_const(&mut g, konst, "usize", &(n * scale).to_string());
+            }
+            (true, None) => panic!("{toml_path}: [kernel] {key} is required of the mcu profile"),
+            (false, Some(_)) => panic!(
+                "{toml_path}: [kernel] {key} is an mcu profile fact; the {profile:?} profile \
+                 states its own"
+            ),
+            (false, None) => {}
+        }
+    }
+    emit_power(&mut g, toml_path, &doc);
     fs::write(out.join("kernel_facts_generated.rs"), g).unwrap();
+}
+
+/// `[power]` of `toml_path` (parsed as `doc`), with the islands the active
+/// board adds, appended to `g` as the ladder the kernel selects sleep states
+/// from: `LADDER` (`fluxor_contracts::power::Ladder`), `WAIT_SET_MAX`, and
+/// the names of its islands, clocks and states for reports and telemetry
+/// (`ISLAND_NAMES`, `CLOCK_NAMES`, `SLEEP_STATE_NAMES`). A ladder the rules refuse fails the
+/// build naming the file and field.
+fn emit_power(g: &mut String, toml_path: &str, doc: &toml::Table) {
+    use std::fmt::Write as _;
+    println!("cargo:rerun-if-changed=tools/src/target_power.rs");
+    println!("cargo:rerun-if-changed=crates/fluxor-contracts/src/power.rs");
+    let stem = Path::new(toml_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let board = power_board(stem);
+    let facts = match &board {
+        Some((path, board_doc)) => target_power::parse(path, board_doc, Some((toml_path, doc))),
+        None => target_power::parse(toml_path, doc, None),
+    }
+    .unwrap_or_else(|e| panic!("{e}"));
+    const P: &str = "::fluxor_contracts::power";
+    let from = board
+        .as_ref()
+        .map_or(String::new(), |(b, _)| format!(" and {b}"));
+    writeln!(
+        g,
+        "\n/// The power ladder of this target (`[power]` of {toml_path}{from}): its\n\
+         /// islands, clocks and sleep states, shallowest first.\n\
+         pub static LADDER: {P}::Ladder<'static> = {P}::Ladder {{\n    islands: {},\n    clocks: &[",
+        facts.islands.len()
+    )
+    .unwrap();
+    for c in &facts.clocks {
+        writeln!(
+            g,
+            "        {P}::Clock {{ island: {}, resolution_us: {}, drift_ppm: {}, alarm_step_us: {}, \
+             alarm_max_us: {}, provenance: {P}::Provenance::{:?} }},",
+            c.island, c.resolution_us, c.drift_ppm, c.alarm_step_us, c.alarm_max_us, c.provenance
+        )
+        .unwrap();
+    }
+    g.push_str("    ],\n    states: &[\n");
+    for s in &facts.states {
+        writeln!(
+            g,
+            "        {P}::SleepState {{ scope: {P}::Scope::{:?}, stops: {P}::Islands({:#x}), \
+             wakes_from: {P}::Islands({:#x}), resume: {P}::Resume::{:?}, \
+             retains: {P}::Islands({:#x}), clock: {:?}, entry_us: {}, exit_us: {}, \
+             abortable_entry: {}, break_even_us: {}, current_ua: {:?}, \
+             provenance: {P}::Provenance::{:?} }},",
+            s.scope,
+            s.stops.0,
+            s.wakes_from.0,
+            s.resume,
+            s.retains.0,
+            s.clock,
+            s.entry_us,
+            s.exit_us,
+            s.abortable_entry,
+            s.break_even_us,
+            s.current_ua,
+            s.provenance
+        )
+        .unwrap();
+    }
+    writeln!(
+        g,
+        "    ],\n    wake_kinds: {:#x},\n    wait_set_max: {:?},\n}};",
+        facts.wake_kinds, facts.wait_set_max
+    )
+    .unwrap();
+    writeln!(
+        g,
+        "/// `LADDER.wait_set_max`, for sizing a wait set at compile time.\n\
+         pub const WAIT_SET_MAX: Option<u32> = {:?};",
+        facts.wait_set_max
+    )
+    .unwrap();
+    let names = |what: &str, konst: &str, v: &[String]| {
+        format!(
+            "/// The names of the ladder's {what}, by index.\npub static {konst}: [&str; {}] = {:?};\n",
+            v.len(),
+            v
+        )
+    };
+    g.push_str(&names("islands", "ISLAND_NAMES", &facts.islands));
+    g.push_str(&names("clocks", "CLOCK_NAMES", &facts.clock_names));
+    g.push_str(&names("states", "SLEEP_STATE_NAMES", &facts.state_names));
+}
+
+/// The board file the build names (`FLUXOR_BOARD`) and its parsed TOML, when
+/// it stands on the target `stem`: its `[power] islands_add` join the ladder.
+/// A board for another target, or none, adds nothing here; the platform
+/// emitters hold the board to the target being built.
+fn power_board(stem: &str) -> Option<(String, toml::Table)> {
+    println!("cargo:rerun-if-env-changed=FLUXOR_BOARD");
+    let id = env::var("FLUXOR_BOARD").ok()?;
+    let path = format!("targets/boards/{id}.toml");
+    let text = fs::read_to_string(&path).ok()?;
+    println!("cargo:rerun-if-changed={path}");
+    let doc: toml::Table = toml::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let board = doc.get("board")?;
+    let on = board
+        .get("silicon")
+        .or_else(|| board.get("host"))
+        .and_then(toml::Value::as_str)?;
+    (on == stem).then_some((path, doc))
 }
 
 /// `[clock]` of `toml_path` as `clock_generated.rs` (every platform's `chip`
@@ -2045,12 +2217,6 @@ fn emit_bcm2712(out: &Path) {
         &format!("{:#x}", parse_addr(uart)),
     );
     let tick = kernel.tick.as_ref();
-    emit_const(
-        &mut g,
-        "WAKE_DOORBELL",
-        "bool",
-        &format!("{}", tick.is_some_and(|t| t.wake_doorbell)),
-    );
     emit_const(
         &mut g,
         "ABSOLUTE_REARM",

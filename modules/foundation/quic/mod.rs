@@ -133,6 +133,22 @@ const HANDSHAKE_STEP_BUDGET_US: u64 = 1_000;
 unsafe fn handshake_budget_spent(sys: &SyscallTable, t_start: u64) -> bool {
     dev_micros(sys).wrapping_sub(t_start) >= HANDSHAKE_STEP_BUDGET_US
 }
+
+/// Ask for the next step at once when a handshake loop stopped on its
+/// step or time budget with the connection still handshaking: the work
+/// left over is this module's own, and nothing else would step it.
+#[inline(never)]
+unsafe fn handshake_cut_wake(s: &QuicState, idx: usize, steps: u32, t_start: u64) {
+    let sys = &*s.syscalls;
+    if s.conns[idx].phase == ConnPhase::Handshaking
+        && (steps >= HANDSHAKE_STEPS_MAX || handshake_budget_spent(sys, t_start))
+    {
+        dev_wake_self(sys);
+    }
+}
+
+/// Session pumps one handshake loop runs in a step.
+const HANDSHAKE_STEPS_MAX: u32 = 64;
 /// Configured ALPN list buffer (comma-separated raw tokens, e.g.
 /// `mqtt,h3`). 64 bytes holds several protocol names with separators.
 const MAX_ALPN_CFG: usize = 64;
@@ -508,6 +524,9 @@ pub(crate) struct QuicState {
     /// (cadence gated on `dev_millis` — quic has no per-step counter).
     tlm: TlmCounters,
     tlm_last_ms: u64,
+    /// [`beat_mark`] when the last state beat was written: the next beat is
+    /// due only once it moves.
+    beat_mark: u32,
     /// Head-sampling rate (per-mille) for `quic.connection` spans. Per-target
     /// default: 50‰ on aarch64 (pi5-class), 0‰ on MCUs. Decided per accepted
     /// connection from its minted trace id.
@@ -965,6 +984,7 @@ pub unsafe extern "C" fn module_new(
     s.cont_vault_key = -1;
     s.tlm = TlmCounters::new();
     s.tlm_last_ms = 0;
+    s.beat_mark = 0;
     s.refused_conns = 0;
     s.stray_dgrams = 0;
     s.rng_cid_fail = 0;
@@ -1918,7 +1938,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // Drive far enough to get the ClientHello queued.
             let mut steps = 0;
             let t_start = dev_micros(&*s.syscalls);
-            while steps < 64
+            while steps < HANDSHAKE_STEPS_MAX
                 && s.conns[idx].phase == ConnPhase::Handshaking
                 && !handshake_budget_spent(&*s.syscalls, t_start)
             {
@@ -1929,6 +1949,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
                 steps += 1;
             }
+            handshake_cut_wake(s, idx, steps, t_start);
             s.client_started = true;
         }
     }
@@ -1940,7 +1961,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if s.conns[i].phase == ConnPhase::Handshaking {
             let mut steps = 0;
             let t_start = dev_micros(&*s.syscalls);
-            while steps < 64
+            while steps < HANDSHAKE_STEPS_MAX
                 && s.conns[i].phase == ConnPhase::Handshaking
                 && !handshake_budget_spent(&*s.syscalls, t_start)
             {
@@ -1957,6 +1978,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
                 steps += 1;
             }
+            handshake_cut_wake(s, i, steps, t_start);
         }
         k += 1;
     }
@@ -2201,6 +2223,14 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
     }
+    // The receive budget is spent: datagrams left in `net_in` are read at
+    // the next step, which no further write would otherwise cause.
+    if rx_left == 0 {
+        let poll = (sys.channel_poll)(s.net_in, POLL_IN);
+        if poll > 0 && (poll as u32 & POLL_IN) != 0 {
+            dev_wake_self(sys);
+        }
+    }
 
     // Drive newly-arrived bytes through the queue path again, the
     // connections the datagrams opened among them.
@@ -2211,7 +2241,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if s.conns[i].phase == ConnPhase::Handshaking && s.conns[i].inbound_len > 0 {
             let mut steps = 0;
             let t_start = dev_micros(&*s.syscalls);
-            while steps < 64
+            while steps < HANDSHAKE_STEPS_MAX
                 && s.conns[i].phase == ConnPhase::Handshaking
                 && !handshake_budget_spent(&*s.syscalls, t_start)
             {
@@ -2223,6 +2253,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
                 steps += 1;
             }
+            handshake_cut_wake(s, i, steps, t_start);
         }
         k += 1;
     }
@@ -2584,10 +2615,130 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         k += 1;
     }
 
-    // StepOutcome::Continue (0). A `1` return maps to StepOutcome::Done
-    // and would finalize the module; quic is a long-lived server/client
-    // that must be stepped every tick to drain net_in and pump handshakes.
+    quic_arm(s);
     StepReturn::Continue
+}
+
+/// Longest wait armed at once; a later deadline is re-armed on waking.
+const QUIC_WAIT_MAX_MS: u64 = 60_000;
+/// A vault call or custody job answered call-again is looked at again at
+/// least this often, so its refusal at the limit is not left to the
+/// provider's completion alone.
+const VAULT_POLL_MS: u64 = 100;
+/// A client whose dial could not take a connection slot tries again
+/// after this long.
+const DIAL_RETRY_MS: u64 = 10;
+/// Heartbeat period of [`maybe_emit_telemetry`].
+const QUIC_BEAT_MS: u64 = 5_000;
+
+/// Every counter the state beat reports, folded into one value: it moves
+/// whenever one of them does, so an idle endpoint has no beat due.
+fn beat_mark(s: &QuicState) -> u32 {
+    s.tlm
+        .bytes_in
+        .wrapping_add(s.tlm.bytes_out)
+        .wrapping_add(s.refused_conns)
+        .wrapping_add(s.stray_dgrams)
+        .wrapping_add(s.rx_overrun)
+        .wrapping_add(s.resets_sent)
+        .wrapping_add(s.rng_cid_fail)
+        .wrapping_add(s.reservation_exhausted_stall)
+        .wrapping_add(u32::from(s.live_n))
+}
+
+/// Arm the step's wake before it answers Continue: at once when work this
+/// step left is this module's own, otherwise the earliest of every timer
+/// the step tests against the clock, and nothing when none runs. Input,
+/// drain and provider completion wake it besides.
+#[inline(never)]
+unsafe fn quic_arm(s: &mut QuicState) {
+    let sys = &*s.syscalls;
+    let now = dev_millis(sys);
+    let handshaking = s.conns.iter().any(|c| c.phase == ConnPhase::Handshaking);
+    let inbound_left = s.conns.iter().any(|c| {
+        matches!(c.phase, ConnPhase::Handshaking | ConnPhase::Established)
+            && c.inbound_len > 0
+            && c.inbound_off < c.inbound_len
+    });
+    let errored = s.conns.iter().any(|c| c.phase == ConnPhase::Errored);
+    let cred = s.creds.next_wake();
+    if inbound_left || errored || (handshaking && s.step_meter.started()) || cred == Some(0) {
+        dev_wake_self(sys);
+        return;
+    }
+    let mut due = u64::MAX;
+    if let Some(at) = cred {
+        due = due.min(at);
+    }
+    if beat_mark(s) != s.beat_mark {
+        due = due.min(s.tlm_last_ms.saturating_add(QUIC_BEAT_MS));
+    }
+    if s.mode == 1 {
+        if s.ticket_keys_pending {
+            due = due.min(s.ticket_keys_due_ms);
+        } else if (s.ticket_key[0] >= 0 || s.ticket_key[1] >= 0) && s.ticket_rotate_s != 0 {
+            let period = u64::from(s.ticket_rotate_s) * 1000;
+            due = due.min(s.ticket_rotated_ms.saturating_add(period));
+        }
+    }
+    if !s.endpoint.is_ready() && matches!(s.endpoint.phase, BindPhase::Backoff) {
+        let left_us = s
+            .endpoint
+            .backoff_until_micros
+            .saturating_sub(dev_micros(sys));
+        due = due.min(now.saturating_add(left_us / 1000 + 1));
+    }
+    if s.mode == 0 {
+        if s.redial_at != 0 {
+            due = due.min(s.redial_at);
+        } else if s.redial_ms != 0 && s.client_started && !handshaking {
+            let live = s.conns.iter().any(|c| c.phase == ConnPhase::Established);
+            if !live {
+                due = now;
+            }
+        }
+        if !s.client_started && s.endpoint.is_ready() && s.creds.ready() {
+            due = due.min(now.saturating_add(DIAL_RETRY_MS));
+        }
+    }
+    let mut k = 0;
+    while k < usize::from(s.live_n) {
+        let c = &s.conns[usize::from(s.live_slots[k])];
+        k += 1;
+        match c.phase {
+            ConnPhase::Handshaking | ConnPhase::Established => {
+                due = due.min(conn_timer_due(c));
+                let waiting =
+                    (c.cont_emission_held && !c.cont_held_confirmed) || c.cont_recv_hold_len != 0;
+                if mirror_strict(c) && waiting {
+                    let since = if c.cont_horizon_since_ms == 0 {
+                        now
+                    } else {
+                        c.cont_horizon_since_ms
+                    };
+                    due = due.min(since.saturating_add(CONT_HORIZON_MS + 1));
+                }
+            }
+            ConnPhase::Closed => {
+                // Closing or draining until `close_at_ms`; one owed only its
+                // span, its application's notice or a fresh key is retried.
+                if c.close_at_ms != 0 && now < c.close_at_ms {
+                    due = due.min(c.close_at_ms);
+                } else {
+                    due = due.min(now.saturating_add(DIAL_RETRY_MS));
+                }
+            }
+            _ => {}
+        }
+    }
+    if s.continuity.vault_held_len != 0 || custody_attest_pending(s) {
+        due = due.min(now.saturating_add(VAULT_POLL_MS));
+    }
+    if due == u64::MAX {
+        return;
+    }
+    let wait_ms = due.saturating_sub(now).min(QUIC_WAIT_MAX_MS);
+    dev_wake_in(sys, (wait_ms as u32).saturating_mul(1000).max(1));
 }
 
 /// # Safety
@@ -3569,6 +3720,12 @@ unsafe fn mux_pump_upstream(s: &mut QuicState) {
             return;
         }
     }
+    // The step's command budget is spent: what the application wrote
+    // beyond it is read at the next step, which nothing else would cause.
+    let p = (sys.channel_poll)(s.app_in, POLL_IN);
+    if p > 0 && (p as u32 & POLL_IN) != 0 {
+        dev_wake_self(sys);
+    }
 }
 
 /// Offer one command read from `app_in`. False only when it must wait at
@@ -3847,7 +4004,7 @@ unsafe fn discard_bytes(sys: &SyscallTable, ch: i32, mut count: usize) {
 
 /// Module-scope telemetry: emit cumulative `bytes_in` / `bytes_out` counters to
 /// the `observe` collector when the telemetry port is wired (no-op otherwise),
-/// at a ~5s wallclock cadence. Metric ids follow `[observability].metrics`
+/// at a ~5s wallclock cadence while its counters move. Metric ids follow `[observability].metrics`
 /// order: 0 = bytes_in, 1 = bytes_out. Counter semantics are monotonic, so the
 /// deltas are NOT reset here.
 #[inline(never)]
@@ -3859,10 +4016,9 @@ unsafe fn maybe_emit_telemetry(s: &mut QuicState) {
         return;
     }
     s.tlm_last_ms = now;
-    // Bounded state beat, telemetry-wired or not. Anything logged once at
-    // module_new/bind is written before DHCP has bound and so never leaves
-    // the board over UDP telemetry; only a RECURRING line is observable to
-    // an off-board capture, whenever it happens to attach. Endpoint id,
+    s.beat_mark = beat_mark(s);
+    // Bounded state beat, telemetry-wired or not, written while the
+    // endpoint's counters move (`quic_arm` arms it only then). Endpoint id,
     // conn count, refusals, and the ingress counter only.
     {
         let mut active: u32 = 0;

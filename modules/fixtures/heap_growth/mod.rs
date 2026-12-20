@@ -20,6 +20,10 @@ use fluxor_rt::*;
 
 /// Bytes allocated per step.
 const CHUNK: u32 = 16 * 1024;
+/// The period of growth: one chunk per step, a step a millisecond.
+const GROW_PERIOD_US: u32 = 1000;
+/// Milliseconds between progress lines.
+const LOG_MS: u32 = 1024;
 /// The heap's cap, which its graph grants (`heap: { arena_bytes: 33554432 }`)
 /// above the one chunk it declares: the kernel commits the declared chunk at
 /// instantiation and the rest a segment at a time, each doubling what is
@@ -36,7 +40,9 @@ pub struct State {
     cycles: u32,
     peak: u32,
     fails: u32,
-    steps: u32,
+    /// When the last progress line went out, ms on the clock; 0 before the
+    /// first.
+    log_ms: u32,
 }
 
 fn put(line: &mut [u8], n: &mut usize, b: &[u8]) {
@@ -101,7 +107,6 @@ pub unsafe extern "C" fn module_new(
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut State);
     let sys = &*s.syscalls;
-    s.steps = s.steps.wrapping_add(1);
     let p = (sys.heap_alloc)(CHUNK);
     let slot = s.held.get_mut(s.count as usize);
     match (p.is_null(), slot) {
@@ -124,7 +129,9 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             s.cycles = s.cycles.wrapping_add(1);
         }
     }
-    if s.steps % 1024 == 1 {
+    let now = dev_millis(sys) as u32;
+    if s.log_ms == 0 || now.wrapping_sub(s.log_ms) >= LOG_MS {
+        s.log_ms = now.max(1);
         let mut line = [0u8; 96];
         let mut n = 0;
         put(&mut line, &mut n, b"[heap_growth] cycle=");
@@ -137,6 +144,8 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         put_dec(&mut line, &mut n, s.fails);
         dev_log(sys, 3, line.as_ptr(), n);
     }
+    // One growth a millisecond.
+    dev_wake_in(sys, GROW_PERIOD_US);
     StepReturn::Continue
 }
 

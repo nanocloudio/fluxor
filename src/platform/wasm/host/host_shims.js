@@ -258,22 +258,26 @@ registerProcessor('pcm-ring', PcmRing);
   // NOT reintroduce a block scheduler or a deep buffer — the ring is shallow
   // (~40ms) and clock-locked, so it's low-latency AND drift-free.
   // The kernel step pump, shared by the Worker and the main-thread page.
-  // `kernel_step` returns the scheduler's sleep in µs: 0 while work is
-  // pending (a module bursting, a wake latched), else the pass engine's
-  // deadline, which a graph's adaptive idle (`adaptive_flags` bit 0) relaxes
-  // to its `tick_max_us`. A burst steps until `budgetMs` or `stepMax`, or
-  // until a step asks to sleep `IDLE_SLEEP_MIN_US` or longer; then the pump
-  // sleeps on a timer for that long, and `wake()` (input, a message from the
-  // page) ends the sleep at once. A shorter sleep yields through a
-  // MessageChannel and steps again, as a tick faster than the browser's timer
-  // clamp needs. Host completions (a fetch, a decode, a GPU map) are seen at
-  // the next step, within one deadline.
-  //   o.step()          one kernel_step; returns its sleep, µs
+  // `kernel_step` returns how long the scheduler may wait, µs: 0 while work
+  // is pending (a module bursting, a wake latched), u32::MAX when nothing is
+  // due at all, else the time to its next window. A burst steps while the
+  // answer is 0, until `budgetMs` or `stepMax`, and then yields through a
+  // MessageChannel so the event loop runs between budget slices. Any other
+  // answer ends the burst: the pump sleeps on a timer for that long, or with
+  // no timer at all for u32::MAX, and `wake()` ends the sleep at once. Every
+  // host completion a module waits on (input, socket and fetch data, a
+  // decode, a frame, the audio lead) latches that module's wake through
+  // `kernel_host_event` and then calls `wake()`; the kernel calls it too
+  // (`host_wake_scheduler`) when it latches a wake from host context.
+  //   o.step()          one kernel_step; returns its wait, µs
   //   o.budgetMs        most time one burst holds the thread
   //   o.stepMax         most steps one burst runs
   //   o.onTrap(err)     a step threw; the pump stops
   //   o.onPerf(stats)   every ~2 s: { ticksPerSec, bursts, budgetBound, sleeps }
-  const IDLE_SLEEP_MIN_US = 4000;
+  const NO_DEADLINE_US = 0xFFFFFFFF;
+  // The wake of the pump running in this realm (a Worker or a page runs one).
+  let pumpWake = null;
+  function wakeScheduler() { if (pumpWake) pumpWake(); }
   function makePump(o) {
     const ch = new MessageChannel();
     let timer = 0, sleeping = false, stopped = false, posted = false;
@@ -294,7 +298,7 @@ registerProcessor('pcm-ring', PcmRing);
       for (; i < o.stepMax; i++) {
         try { sleepUs = o.step() >>> 0; diagTicks++; }
         catch (err) { stopped = true; o.onTrap(err); return; }
-        if (sleepUs >= IDLE_SLEEP_MIN_US) { bound = false; break; }
+        if (sleepUs > 0) { bound = false; break; }
         if (performance.now() - start >= o.budgetMs) break;
       }
       diagBursts++;
@@ -306,32 +310,42 @@ registerProcessor('pcm-ring', PcmRing);
                    budgetBound: diagBudgetBound, sleeps: diagSleeps });
         diagTicks = 0; diagBursts = 0; diagBudgetBound = 0; diagSleeps = 0; diagLast = now;
       }
-      if (sleepUs >= IDLE_SLEEP_MIN_US) {
-        sleeping = true;
-        diagSleeps++;
-        timer = setTimeout(burst, sleepUs / 1000);
-      } else {
+      if (sleepUs === 0) {
         post();
+        return;
       }
+      sleeping = true;
+      diagSleeps++;
+      if (sleepUs !== NO_DEADLINE_US) timer = setTimeout(burst, sleepUs / 1000);
     }
     ch.port1.onmessage = burst;
-    return {
+    const pump = {
       start: post,
       // End a sleep now: something the kernel reads has arrived.
       wake() {
         if (!sleeping || stopped) return;
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         sleeping = false;
         timer = 0;
         post();
       },
-      stop() { stopped = true; if (timer) clearTimeout(timer); },
+      stop() {
+        stopped = true;
+        if (timer) clearTimeout(timer);
+        if (pumpWake === pump.wake) pumpWake = null;
+      },
       sleeping: () => sleeping,
     };
+    pumpWake = pump.wake;
+    return pump;
   }
 
-  function createAudioScheduler(onLog) {
+  // `onReady()` runs when the renderer becomes able to consume (the context
+  // runs and a ring node is connected): the host wakes the audio sink, which
+  // holds its PCM upstream until then.
+  function createAudioScheduler(onLog, onReady) {
     onLog = onLog || (() => {});
+    const readyNow = () => { if (onReady && audioCtx && audioCtx.state === 'running' && workletNode) onReady(); };
     let audioCtx = null;
     let workletNode = null;       // the 'pcm-ring' AudioWorkletNode
     let workletInitStarted = false;
@@ -375,6 +389,7 @@ registerProcessor('pcm-ring', PcmRing);
             waitingLogged = false;
             removeUnlockListeners();
             flushPending();
+            readyNow();
           } else {
             // WebKit may require a new trusted gesture after an interruption.
             installUnlockListeners();
@@ -425,6 +440,7 @@ registerProcessor('pcm-ring', PcmRing);
       onLog(2, '[audio] ScriptProcessor fallback ready (no AudioWorklet — non-secure context; ctx=' + ctx.state + ')');
       ctx.resume().catch(() => {});
       flushPending();
+      readyNow();
     }
     // Kick off the (async) worklet module load + node creation exactly once.
     // addModule works on a suspended context, so the node is ready by the time
@@ -447,6 +463,7 @@ registerProcessor('pcm-ring', PcmRing);
         onLog(2, '[audio] fixed-rate worklet ready (ctx=' + ctx.state + ', rate=1.00) — resuming');
         ctx.resume().catch(() => {}); // kick it in case it came up suspended/interrupted
         flushPending();
+        readyNow();
       }).catch((err) => { onLog(3, '[audio] worklet init failed: ' + (err && err.message || err)); });
     }
     const UNLOCK_EVENTS = ['pointerdown', 'pointerup', 'click', 'keydown', 'touchstart', 'touchend'];
@@ -686,12 +703,21 @@ registerProcessor('pcm-ring', PcmRing);
     if (queue.length > cap) queue.splice(0, queue.length - cap);
   }
 
+  // The host built in this realm (`buildHostImports`) wakes the modules that
+  // drain an input class when records reach its queue; a realm with no host
+  // (the page while the kernel steps in a Worker) wakes nobody here, and the
+  // Worker wakes them when the batch lands (`putInputQueues`).
+  let inputArrived = null;
+  function noteInput(cls) { if (inputArrived) inputArrived(cls); }
+
   // Append one record to a class queue, within the class's cap. Every
-  // producer on the page pushes through here.
+  // producer on the page pushes through here, or calls `noteInput` after a
+  // push of its own.
   function pushInput(win, cls, rec) {
     const queue = inputQueueOf(win, cls);
     queue.push(rec);
     capQueue(queue, INPUT_QUEUE_CAPS[cls]);
+    noteInput(cls);
   }
 
   // Empty every non-empty class queue into `{ class: records[] }`, or null
@@ -715,6 +741,7 @@ registerProcessor('pcm-ring', PcmRing);
       const queue = inputQueueOf(win, cls);
       for (const rec of recs) queue.push(rec);
       capQueue(queue, INPUT_QUEUE_CAPS[cls]);
+      noteInput(cls);
     }
   }
 
@@ -873,18 +900,34 @@ registerProcessor('pcm-ring', PcmRing);
       return pushed;
     }
 
+    // The loop runs only while a pad is connected, or one still held has
+    // its release to report: with no pad, no animation frame wakes the page.
+    // A pad arriving is announced by `gamepadconnected`.
     let running = false;
     let handle = 0;
+    const anyConnected = () => {
+      const pads = nav.getGamepads();
+      if (pads) for (const g of pads) if (g && g.connected) return true;
+      return false;
+    };
+    const frame = () => {
+      handle = 0;
+      if (!running) return;
+      poll();
+      if (held.size || anyConnected()) handle = win.requestAnimationFrame(frame);
+    };
+    const wake = () => {
+      if (running && !handle) handle = win.requestAnimationFrame(frame);
+    };
     if (!opts.noAutoWire && nav && nav.getGamepads && typeof win.requestAnimationFrame === 'function') {
       running = true;
-      const frame = () => {
-        if (!running) return;
-        poll();
-        handle = win.requestAnimationFrame(frame);
-      };
-      handle = win.requestAnimationFrame(frame);
+      if (typeof win.addEventListener === 'function') win.addEventListener('gamepadconnected', wake);
+      if (anyConnected()) wake();
     }
     function stop() {
+      if (running && typeof win.removeEventListener === 'function') {
+        win.removeEventListener('gamepadconnected', wake);
+      }
       running = false;
       if (handle && typeof win.cancelAnimationFrame === 'function') win.cancelAnimationFrame(handle);
       handle = 0;
@@ -2286,7 +2329,65 @@ registerProcessor('pcm-ring', PcmRing);
     // module bridge (`host_instantiate_module`) runs each one with `caller`
     // set to it.
     let caller = null;
+    // The kernel's index of the module whose host binding is running, -1
+    // while none is (the kernel's own provider bindings run then).
+    let callerModule = -1;
     function cbuf() { return caller.buffer; }
+
+    // ── Module wakes from host completions ───────────────────────────
+    // A module returns from its step to wait; the host wakes it when it
+    // queues something the module reads: `kernel_host_event(index)` latches
+    // that module's wake, then the pump's `wake()` ends a sleep.
+    // The module a host call is for: the one whose binding is running, else
+    // the one the kernel is serving (a provider call into the kernel's own
+    // bindings), else -1.
+    // No module: kernel context, or a binding made for none.
+    const NO_MODULE = -1;
+    function currentModule() {
+      if (callerModule >= 0) return callerModule;
+      const k = getKernel();
+      if (!k || typeof k.exports.kernel_current_module !== 'function') return NO_MODULE;
+      return k.exports.kernel_current_module() | 0;
+    }
+    function hostEvent(index) {
+      if (!(index >= 0)) return;
+      const k = getKernel();
+      if (k && typeof k.exports.kernel_host_event === 'function') k.exports.kernel_host_event(index >>> 0);
+      wakeScheduler();
+    }
+    // A host entry (a fetch, a socket, a decode job, a stream) remembers the
+    // modules waiting on it: whoever opened it, and whoever was told to call
+    // again. Each change to the entry wakes them all.
+    function awaitEntry(entry) {
+      const m = currentModule();
+      if (m >= 0) (entry.waiters || (entry.waiters = new Set())).add(m);
+    }
+    function settleEntry(entry) {
+      if (!entry || !entry.waiters) return;
+      for (const m of entry.waiters) hostEvent(m);
+    }
+    // The module indices bound to each binding name, for host state no one
+    // handle names (input queues, a page-reported audio lead).
+    const modulesByName = new Map();
+    function hostEventNamed(name) {
+      const set = modulesByName.get(name);
+      if (set) for (const m of set) hostEvent(m);
+    }
+    // The module that drains each input class.
+    const INPUT_CLASS_MODULE = {
+      keyboard: 'wasm_browser_keyboard',
+      pointer: 'wasm_browser_pointer',
+      button: 'wasm_browser_button',
+      gamepad: 'wasm_browser_gamepad',
+      action: 'wasm_browser_action',
+      surface_traits: 'wasm_browser_surface_traits',
+      text: 'wasm_browser_accessibility',
+      accessibility_action: 'wasm_browser_accessibility',
+    };
+    inputArrived = (cls) => {
+      const name = INPUT_CLASS_MODULE[cls];
+      if (name) hostEventNamed(name);
+    };
     function cview(p, l) { return new Uint8Array(cbuf(), p, l); }
     function cstr(p, l) { return new TextDecoder().decode(cview(p, l)); }
     // Write a 24-byte StreamTime { consumed_units u64, queued u32, rate_q16 u32,
@@ -2315,6 +2416,9 @@ registerProcessor('pcm-ring', PcmRing);
     // ── universal kernel imports ─────────────────────────────────────
     const universal = {
       host_now_us: () => BigInt(Math.round(performance.now() * 1000)),
+
+      // The kernel latched a wake outside a step: end the pump's sleep.
+      host_wake_scheduler: () => wakeScheduler(),
 
       host_csprng_fill: (ptr, len) => {
         if (!self.crypto || !self.crypto.getRandomValues) return ANSWER.UNKNOWN_OP;
@@ -2355,6 +2459,7 @@ registerProcessor('pcm-ring', PcmRing);
           const handle = nextFetchHandle++;
           const entry = { reader: null, queue: [], eof: false, contentLength: ANSWER.RETRY, bytes: 0, consumed: 0, writeKey: null, staged: [] };
           fetches.set(handle, entry);
+          awaitEntry(entry);
 
           // The write layer comes first. `objStore` holds everything
           // written through this shim (and everything hydrated from OPFS
@@ -2408,10 +2513,12 @@ registerProcessor('pcm-ring', PcmRing);
               entry.eof = true;
               entry.contentLength = ANSWER.IO_FAILED;
               console.warn(`host_fetch: HTTP ${resp.status} ${resp.statusText} for ${url}`);
+              settleEntry(entry);
               return;
             }
             const cl = resp.headers.get('content-length');
             entry.contentLength = cl ? parseInt(cl, 10) : ANSWER.UNKNOWN_OP;
+            settleEntry(entry);
             const reader = resp.body.getReader();
             entry.reader = reader;
             // Backpressure: cap the undelivered queue so a large
@@ -2427,15 +2534,18 @@ registerProcessor('pcm-ring', PcmRing);
               const { done, value } = await reader.read();
               if (done) {
                 entry.eof = true;
+                settleEntry(entry);
                 break;
               }
               entry.queue.push(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
               entry.bytes += value.byteLength;
+              settleEntry(entry);
             }
           }).catch((err) => {
             entry.eof = true;
             entry.contentLength = ANSWER.IO_FAILED;
             console.error(`host_fetch: ${err.message} for ${url}`);
+            settleEntry(entry);
           });
           return handle;
         } catch (err) {
@@ -2443,12 +2553,18 @@ registerProcessor('pcm-ring', PcmRing);
           return ANSWER.FAILED;
         }
       },
-      // Bytes taken; RETRY while more is still coming; 0 at the end; BAD_HANDLE
-      // for a handle that is not one of these.
+      // Bytes taken; RETRY while more is still coming; 0 at the end;
+      // IO_FAILED, once every byte that did arrive is taken, when the fetch
+      // failed (refused, an HTTP error, a body cut short); BAD_HANDLE for a
+      // handle that is not one of these.
       host_fetch_recv: (handle, bufPtr, bufLen) => {
         const entry = fetches.get(handle);
         if (!entry) return ANSWER.BAD_HANDLE;
-        if (entry.queue.length === 0) return entry.eof ? 0 : ANSWER.RETRY;
+        if (entry.queue.length === 0) {
+          if (entry.eof) return entry.contentLength === ANSWER.IO_FAILED ? ANSWER.IO_FAILED : 0;
+          awaitEntry(entry);
+          return ANSWER.RETRY;
+        }
         if (bufLen === 0) return ANSWER.RETRY; // bytes wait: 0 would read as the end
         const chunk = entry.queue[0];
         const n = Math.min(chunk.length, bufLen);
@@ -2462,7 +2578,9 @@ registerProcessor('pcm-ring', PcmRing);
       // fetch failed, UNKNOWN_OP when the response names no length.
       host_fetch_size: (handle) => {
         const entry = fetches.get(handle);
-        return entry ? entry.contentLength : ANSWER.BAD_HANDLE;
+        if (!entry) return ANSWER.BAD_HANDLE;
+        if (entry.contentLength === ANSWER.RETRY) awaitEntry(entry);
+        return entry.contentLength;
       },
       // Append `len` bytes to the handle's staged content. Staging rather
       // than committing per call is what makes a sequence of writes one
@@ -2893,7 +3011,11 @@ registerProcessor('pcm-ring', PcmRing);
           let url = rawKey;
           if (fetchUrlOverride) url = fetchUrlOverride(url);
           const existing = headByKey.get(url);
-          if (existing !== undefined) return existing;
+          if (existing !== undefined) {
+            const held = objects.get(existing);
+            if (held) awaitEntry(held);
+            return existing;
+          }
 
           const handle = nextObjectHandle++;
           // A HEAD stream's queue carries exactly the 16-byte meta
@@ -2901,6 +3023,7 @@ registerProcessor('pcm-ring', PcmRing);
           const entry = { reader: null, queue: [], eof: false, bytes: 0, isHead: true };
           objects.set(handle, entry);
           headByKey.set(url, handle);
+          awaitEntry(entry);
 
           if (url.startsWith('asset://')) {
             const bytes = assetBank.get(url.slice('asset://'.length));
@@ -2911,15 +3034,17 @@ registerProcessor('pcm-ring', PcmRing);
           }
 
           fetch(url, { method: 'HEAD' }).then((resp) => {
-            if (!resp.ok) { entry.eof = true; return; }
+            if (!resp.ok) { entry.eof = true; settleEntry(entry); return; }
             const cl = parseInt(resp.headers.get('content-length') || '0', 10) || 0;
             const lm = resp.headers.get('last-modified');
             const mtime = lm ? Math.floor(Date.parse(lm) / 1000) : 0;
             entry.queue.push(encodeMeta(cl, mtime));
             entry.eof = true;
+            settleEntry(entry);
           }).catch((err) => {
             entry.eof = true;
             console.error(`host_object_head: ${err.message} for ${url}`);
+            settleEntry(entry);
           });
           return handle;
         } catch (err) {
@@ -2951,12 +3076,17 @@ registerProcessor('pcm-ring', PcmRing);
           if (fetchUrlOverride) url = fetchUrlOverride(url);
           const idKey = `${url}\0${off}\0${len}`;
           const existing = rangeByKey.get(idKey);
-          if (existing !== undefined) return existing;
+          if (existing !== undefined) {
+            const held = objects.get(existing);
+            if (held) awaitEntry(held);
+            return existing;
+          }
 
           const handle = nextObjectHandle++;
           const entry = { reader: null, queue: [], eof: false, bytes: 0, isHead: false, idKey };
           objects.set(handle, entry);
           rangeByKey.set(idKey, handle);
+          awaitEntry(entry);
 
           if (url.startsWith('asset://')) {
             const bytes = assetBank.get(url.slice('asset://'.length));
@@ -2970,7 +3100,7 @@ registerProcessor('pcm-ring', PcmRing);
           // Inclusive end byte per RFC 9110 §14.1.
           const range = `bytes=${off}-${off + len - 1}`;
           fetch(url, { headers: { Range: range } }).then(async (resp) => {
-            if (!resp.ok) { entry.eof = true; return; }
+            if (!resp.ok) { entry.eof = true; settleEntry(entry); return; }
             // 206 Partial Content → body IS the requested window. 200 OK
             // → the server ignored `Range` and sent the whole object from
             // byte 0, so we must skip `off` bytes and cap at `len`
@@ -3004,10 +3134,13 @@ registerProcessor('pcm-ring', PcmRing);
               entry.bytes += chunk.length;
               remaining -= chunk.length;
               if (remaining <= 0) { entry.eof = true; try { reader.cancel().catch(() => {}); } catch (_) {} break; }
+              settleEntry(entry);
             }
+            settleEntry(entry);
           }).catch((err) => {
             entry.eof = true;
             console.error(`host_object_range_open: ${err.message} for ${url}`);
+            settleEntry(entry);
           });
           return handle;
         } catch (err) {
@@ -3021,7 +3154,11 @@ registerProcessor('pcm-ring', PcmRing);
       host_object_recv: (handle, bufPtr, bufLen) => {
         const entry = objects.get(handle);
         if (!entry) return ANSWER.BAD_HANDLE;
-        if (entry.queue.length === 0) return entry.eof ? 0 : ANSWER.RETRY;
+        if (entry.queue.length === 0) {
+          if (entry.eof) return 0;
+          awaitEntry(entry);
+          return ANSWER.RETRY;
+        }
         if (bufLen === 0) return ANSWER.RETRY; // bytes wait: 0 would read as the end
         const chunk = entry.queue[0];
         const n = Math.min(chunk.length, bufLen);
@@ -3447,18 +3584,25 @@ registerProcessor('pcm-ring', PcmRing);
           const sock = new WebSocket(url);
           sock.binaryType = 'arraybuffer';
           const handle = nextWsHandle++;
-          const entry = { socket: sock, rxQueue: [], open: false };
+          const entry = { socket: sock, rxQueue: [], open: false, closed: false };
           wsSockets.set(handle, entry);
-          sock.addEventListener('open',  () => { entry.open = true; });
-          sock.addEventListener('close', () => { entry.open = false; });
+          awaitEntry(entry);
+          sock.addEventListener('open',  () => { entry.open = true; settleEntry(entry); });
+          sock.addEventListener('close', () => {
+            entry.open = false;
+            entry.closed = true;
+            settleEntry(entry);
+          });
           sock.addEventListener('error', () => {
             console.warn(`host_ws[${handle}]: connection failed (${url})`);
+            settleEntry(entry);
           });
           sock.addEventListener('message', (e) => {
             const data = e.data instanceof ArrayBuffer
               ? new Uint8Array(e.data)
               : new TextEncoder().encode(String(e.data));
             entry.rxQueue.push(data);
+            settleEntry(entry);
           });
           return handle;
         } catch (err) {
@@ -3485,7 +3629,10 @@ registerProcessor('pcm-ring', PcmRing);
       },
       host_ws_recv: (handle, bufPtr, bufLen) => {
         const entry = wsSockets.get(handle);
-        if (!entry || entry.rxQueue.length === 0) return 0;
+        if (!entry) return ANSWER.BAD_HANDLE;
+        // A socket that ended (refused, failed or closed) answers
+        // NOT_CONNECTED once every message it received has been taken.
+        if (entry.rxQueue.length === 0) return entry.closed ? ANSWER.NOT_CONNECTED : 0;
         const msg = entry.rxQueue[0];
         const n = Math.min(msg.length, bufLen);
         cview(bufPtr, n).set(msg.subarray(0, n));
@@ -3541,6 +3688,7 @@ registerProcessor('pcm-ring', PcmRing);
           const entry = { status: HTTP_PENDING, head: '', queue: [], eof: false, failed: false,
                           reader: null, bytes: 0, consumed: 0 };
           httpExchanges.set(handle, entry);
+          awaitEntry(entry);
           fetch(url, { method, headers, body, redirect: 'follow' }).then(async (resp) => {
             let block = '';
             resp.headers.forEach((value, name) => { block += `${name}: ${value}\r\n`; });
@@ -3548,8 +3696,10 @@ registerProcessor('pcm-ring', PcmRing);
             entry.status = resp.status;
             if (!resp.body) {
               entry.eof = true;
+              settleEntry(entry);
               return;
             }
+            settleEntry(entry);
             const reader = resp.body.getReader();
             entry.reader = reader;
             // Backpressure: the undelivered queue is capped so a large
@@ -3562,10 +3712,12 @@ registerProcessor('pcm-ring', PcmRing);
               const { done, value } = await reader.read();
               if (done) {
                 entry.eof = true;
+                settleEntry(entry);
                 break;
               }
               entry.queue.push(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
               entry.bytes += value.byteLength;
+              settleEntry(entry);
             }
           }).catch((err) => {
             // Before the head: the request never happened. After it: the
@@ -3575,6 +3727,7 @@ registerProcessor('pcm-ring', PcmRing);
             entry.failed = true;
             entry.eof = true;
             console.warn(`host_http: ${err.message} for ${method} ${url}`);
+            settleEntry(entry);
           });
           return handle;
         } catch (err) {
@@ -3584,7 +3737,9 @@ registerProcessor('pcm-ring', PcmRing);
       },
       host_http_status: (handle) => {
         const entry = httpExchanges.get(handle);
-        return entry ? entry.status : ANSWER.BAD_HANDLE;
+        if (!entry) return ANSWER.BAD_HANDLE;
+        if (entry.status === HTTP_PENDING) awaitEntry(entry);
+        return entry.status;
       },
       host_http_head: (handle, bufPtr, bufLen) => {
         const entry = httpExchanges.get(handle);
@@ -3601,7 +3756,7 @@ registerProcessor('pcm-ring', PcmRing);
         const entry = httpExchanges.get(handle);
         if (!entry) return ANSWER.BAD_HANDLE;
         if (entry.queue.length === 0) {
-          if (!entry.eof) return ANSWER.RETRY;
+          if (!entry.eof) { awaitEntry(entry); return ANSWER.RETRY; }
           return entry.failed ? HTTP_FAILED : 0;
         }
         if (bufLen === 0) return ANSWER.RETRY;
@@ -3661,9 +3816,11 @@ registerProcessor('pcm-ring', PcmRing);
           const handle = nextWsLink++;
           const entry = { socket: sock, rxQueue: [], events: [], opened: false };
           wsLinks.set(handle, entry);
+          awaitEntry(entry);
           sock.addEventListener('open', () => {
             entry.opened = true;
             entry.events.push([WS_LINK_OPEN, 0]);
+            settleEntry(entry);
           });
           sock.addEventListener('close', (e) => {
             // Which of the two it is turns on whether the link ever
@@ -3672,6 +3829,7 @@ registerProcessor('pcm-ring', PcmRing);
             // apart. 1006 is what a transport that went without a close
             // frame is called.
             entry.events.push(entry.opened ? [WS_LINK_CLOSED, e.code || 1006] : [WS_LINK_FAILED, 0]);
+            settleEntry(entry);
           });
           sock.addEventListener('error', () => {
             // A close event always follows; that is where it is reported.
@@ -3680,6 +3838,7 @@ registerProcessor('pcm-ring', PcmRing);
             const binary = e.data instanceof ArrayBuffer;
             const data = binary ? new Uint8Array(e.data) : new TextEncoder().encode(String(e.data));
             entry.rxQueue.push({ opcode: binary ? WS_OP_BINARY : WS_OP_TEXT, data, at: 0 });
+            settleEntry(entry);
           });
           return handle;
         } catch (err) {
@@ -3745,7 +3904,8 @@ registerProcessor('pcm-ring', PcmRing);
     //    `played`): the
     //    Worker's, which forwards PCM to the page's scheduler, so pacing never
     //    drifts between paths.
-    const audioSched = o.audioOut || createAudioScheduler(onLog);
+    const audioSched = o.audioOut
+      || createAudioScheduler(onLog, () => hostEventNamed('wasm_browser_audio'));
     const audioShim = {
       host_audio_play: (ptr, len, sampleRate, channels) => {
         const i16 = new Int16Array(cbuf().slice(ptr, ptr + len));
@@ -3896,7 +4056,27 @@ registerProcessor('pcm-ring', PcmRing);
     // the wasm side a luma frame framed as [w:u16 LE][h:u16 LE][luma w*h].
     const CAM_DIM = 160; // square capture; resolves a low-version token QR
     let camState = null; // { video, canvas, ctx, ready }
+    // Wake module `who` at each new frame of a playing capture `st`: the
+    // video's frame callback where the browser has one, else at 30 Hz.
+    // Stops when the capture ends.
+    function wakeOnFrames(st, who) {
+      const v = st.video;
+      if (typeof v.requestVideoFrameCallback === 'function') {
+        const next = () => {
+          if (st.ended) return;
+          hostEvent(who);
+          v.requestVideoFrameCallback(next);
+        };
+        v.requestVideoFrameCallback(next);
+        return;
+      }
+      const timer = setInterval(() => {
+        if (st.ended) { clearInterval(timer); return; }
+        hostEvent(who);
+      }, 33);
+    }
     function startCamera() {
+      const who = currentModule();
       const video = document.createElement('video');
       video.autoplay = true; video.playsInline = true; video.muted = true;
       const canvas = document.createElement('canvas');
@@ -3905,7 +4085,7 @@ registerProcessor('pcm-ring', PcmRing);
       camState = st;
       navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
         .then((stream) => { video.srcObject = stream; return video.play(); })
-        .then(() => { st.ready = true; })
+        .then(() => { st.ready = true; hostEvent(who); wakeOnFrames(st, who); })
         .catch((err) => { console.error('[camera] getUserMedia:', err && err.message); });
     }
     const cameraShim = {
@@ -3941,6 +4121,7 @@ registerProcessor('pcm-ring', PcmRing);
     const DISPLAY_ENDED = ANSWER.NO_DEVICE;
     let dispState = null; // { video, canvas, ctx, ready, ended }
     function startDisplayCapture() {
+      const who = currentModule();
       const video = document.createElement('video');
       video.autoplay = true; video.playsInline = true; video.muted = true;
       const canvas = document.createElement('canvas');
@@ -3961,15 +4142,16 @@ registerProcessor('pcm-ring', PcmRing);
           // The browser's own "Stop sharing" ends the track without telling the
           // page anything else. This is the only notice we get, and it is the
           // notice the graph needs.
-          stream.getVideoTracks().forEach((t) => { t.onended = () => { st.ended = true; }; });
+          stream.getVideoTracks().forEach((t) => { t.onended = () => { st.ended = true; hostEvent(who); }; });
           video.srcObject = stream;
           return video.play();
         })
-        .then(() => { st.ready = true; })
+        .then(() => { st.ready = true; hostEvent(who); wakeOnFrames(st, who); })
         // A refusal is a decision, not a failure to retry: it ends the capture.
         .catch((err) => {
           st.ended = true;
           console.warn('[display-capture] getDisplayMedia:', err && err.message);
+          hostEvent(who);
         });
     }
     const displayCaptureShim = {
@@ -4055,13 +4237,15 @@ registerProcessor('pcm-ring', PcmRing);
       const handle = nextImageHandle++;
       const job = { state: 'pending', buf: null, pos: 0, error: null };
       imageDecodes.set(handle, job);
+      awaitEntry(job);
       source
         .then((bytes) => decodeToRgb565(bytes, width, height))
-        .then((out) => { job.buf = out; job.state = 'ready'; })
+        .then((out) => { job.buf = out; job.state = 'ready'; settleEntry(job); })
         .catch((err) => {
           job.state = 'error';
           job.error = err.message;
           console.error(label + '[' + handle + '] failed: ' + err.message);
+          settleEntry(job);
         });
       return handle;
     };
@@ -4191,12 +4375,13 @@ registerProcessor('pcm-ring', PcmRing);
         if (format !== IMG_FORMAT_RGB565 && format !== IMG_FORMAT_RGBA8) return ANSWER.INVALID;
         job.type = cstr(typePtr, typeLen);
         job.state = 'pending';
+        awaitEntry(job);
         decodeNatural(job, format, maxPixels >>> 0)
           .catch((err) => {
             job.state = 'error';
             job.error = err.message;
           })
-          .then(() => { job.parts = []; });
+          .then(() => { job.parts = []; settleEntry(job); });
         return 0;
       },
       // The decoded extent, `[width u16][height u16]` little-endian at
@@ -4205,7 +4390,7 @@ registerProcessor('pcm-ring', PcmRing);
       host_image_request_extent: (handle, outPtr) => {
         const job = imageDecodes.get(handle);
         if (!job) return ANSWER.BAD_HANDLE;
-        if (job.state === 'collecting' || job.state === 'pending') return ANSWER.RETRY;
+        if (job.state === 'collecting' || job.state === 'pending') { awaitEntry(job); return ANSWER.RETRY; }
         if (job.state === 'too_large') return ANSWER.TOO_BIG;
         if (job.state === 'error') return ANSWER.IO_FAILED;
         const out = cview(outPtr, 4);
@@ -4218,7 +4403,7 @@ registerProcessor('pcm-ring', PcmRing);
       host_image_decode_size: (handle) => {
         const job = imageDecodes.get(handle);
         if (!job) return ANSWER.BAD_HANDLE;
-        if (job.state === 'pending') return ANSWER.RETRY;
+        if (job.state === 'pending') { awaitEntry(job); return ANSWER.RETRY; }
         if (job.state === 'error') return ANSWER.IO_FAILED;
         return job.buf.length;
       },
@@ -4228,7 +4413,7 @@ registerProcessor('pcm-ring', PcmRing);
         const job = imageDecodes.get(handle);
         if (!job) return ANSWER.BAD_HANDLE;
         if (job.state === 'error') return ANSWER.IO_FAILED;
-        if (job.state !== 'ready') return ANSWER.RETRY;
+        if (job.state !== 'ready') { awaitEntry(job); return ANSWER.RETRY; }
         const remaining = job.buf.length - job.pos;
         if (remaining === 0) return 0;
         const n = Math.min(remaining, bufLen);
@@ -4395,7 +4580,10 @@ registerProcessor('pcm-ring', PcmRing);
           // holding its own host handles. A module importing one its binding
           // lacks is refused here rather than trapping at its first call.
           const handles = handleOwner();
-          const bound = bindModule(name, { get buffer() { return childInst.exports.memory.buffer; } }, handles);
+          // The kernel instantiates a module while that module is its
+          // current one: its index is what the host latches to wake it.
+          const index = currentModule();
+          const bound = bindModule(name, { get buffer() { return childInst.exports.memory.buffer; } }, handles, index);
           for (const imp of WebAssembly.Module.imports(mod)) {
             if (imp.module === 'env' && Object.prototype.hasOwnProperty.call(env, imp.name)) continue;
             const fn = imp.module === 'env' && imp.kind === 'function' && bound
@@ -4409,7 +4597,12 @@ registerProcessor('pcm-ring', PcmRing);
           }
           childInst = new WebAssembly.Instance(mod, { env });
           const handle = nextHandle++;
-          moduleInstances.set(handle, { inst: childInst, name, handles, faulted: false, dispatching: false });
+          moduleInstances.set(handle, { inst: childInst, name, index, handles, faulted: false, dispatching: false });
+          if (index >= 0) {
+            let set = modulesByName.get(name);
+            if (!set) modulesByName.set(name, set = new Set());
+            set.add(index);
+          }
           return handle;
         } catch (err) {
           onLog(4, '[error] [host] module instantiation failed: ' + (err && err.message || err));
@@ -4448,6 +4641,8 @@ registerProcessor('pcm-ring', PcmRing);
         if (!rec) return ANSWER.BAD_HANDLE;
         rec.handles.release();
         moduleInstances.delete(handle);
+        const set = modulesByName.get(rec.name);
+        if (set) set.delete(rec.index);
         return 0;
       },
 
@@ -4538,6 +4733,7 @@ registerProcessor('pcm-ring', PcmRing);
         this.lostReason = message || String(reason);
         this.epoch = (this.epoch + 1) >>> 0 || 1;
         for (const cb of this.onLost) { try { cb(); } catch (e) { console.error(e); } }
+        settleEntry(this);
       },
 
       // Start acquisition once. Answers the current status; the caller polls.
@@ -4583,6 +4779,7 @@ registerProcessor('pcm-ring', PcmRing);
             console.error('[gpu] init failed:', e.message);
             this.status = ANSWER.IO_FAILED;
           }
+          settleEntry(this);
         })();
         return GPU_INIT_PENDING;
       },
@@ -4642,12 +4839,27 @@ registerProcessor('pcm-ring', PcmRing);
     // renders then land on canvas textures the compositor has already expired
     // and present as BLACK. Gate to one submitted frame per animation frame:
     // begin_frame refuses (RETRY) until the next rAF opens the window.
+    // A module refused for this refresh waits on `gpuVsyncWait`: the next
+    // animation frame wakes it, once. The frame is asked for only when one
+    // was submitted: with nothing drawn, no animation frame wakes the page.
     let gpuFrameSubmittedThisVsync = false;
-    (function gpuVsyncPump() {
+    const gpuVsyncWait = {};
+    function gpuVsyncPump() {
       gpuFrameSubmittedThisVsync = false;
+      if (gpuVsyncWait.waiters) {
+        settleEntry(gpuVsyncWait);
+        gpuVsyncWait.waiters = null;
+      }
+    }
+    function gpuFrameSubmitted() {
+      if (gpuFrameSubmittedThisVsync) return;
+      gpuFrameSubmittedThisVsync = true;
       requestAnimationFrame(gpuVsyncPump);
-    })();
+    }
     let gpuInitStatus = GPU_INIT_NOT_STARTED;
+    // The raster module waiting on its device: woken when init settles or
+    // the device is lost.
+    const gpuRasterWait = {};
     let gpuWidth = 0;
     let gpuHeight = 0;
 
@@ -4745,6 +4957,7 @@ registerProcessor('pcm-ring', PcmRing);
           return ANSWER.UNKNOWN_OP;
         }
         gpuInitStatus = GPU_INIT_PENDING;
+        awaitEntry(gpuRasterWait);
         (async () => {
         try {
           // The shared device, not one of its own: a compute output can only
@@ -4765,6 +4978,7 @@ registerProcessor('pcm-ring', PcmRing);
             // initialises again; until the app sends its pipelines, targets
             // and geometry again, commands naming them are refused.
             gpuService.onLost.push(() => {
+              settleEntry(gpuRasterWait);
               gpuInitialized = false;
               gpuDevice = null;
               gpuInitStatus = GPU_INIT_NOT_STARTED;
@@ -4828,6 +5042,8 @@ registerProcessor('pcm-ring', PcmRing);
         } catch (err) {
           console.error('[webgpu] Init failed:', err.message);
           gpuInitStatus = ANSWER.IO_FAILED;
+        } finally {
+          settleEntry(gpuRasterWait);
         }
         })();
         return GPU_INIT_PENDING;
@@ -4991,7 +5207,10 @@ registerProcessor('pcm-ring', PcmRing);
       // Poll WebGPU init status: 0 = ready, 1 = pending, 2 = not started,
       // <0 = error (UNKNOWN_OP no WebGPU, NO_DEVICE no adapter, IO_FAILED init threw). The module
       // calls `host_gpu_raster_init` once, then polls this until it is not PENDING.
-      host_gpu_raster_poll_init: () => gpuInitStatus,
+      host_gpu_raster_poll_init: () => {
+        if (gpuInitStatus === GPU_INIT_PENDING) awaitEntry(gpuRasterWait);
+        return gpuInitStatus;
+      },
 
       // Streamed vertex upload into a buffer slot: BEGIN allocates a staging
       // buffer; CHUNK appends; when the accumulated bytes reach the declared
@@ -5148,7 +5367,7 @@ registerProcessor('pcm-ring', PcmRing);
         if (!gpuInitialized || !gpuDevice || !gpuContext) {
           return ANSWER.NO_DEVICE;
         }
-        if (gpuFrameSubmittedThisVsync) return ANSWER.RETRY; // one frame per refresh
+        if (gpuFrameSubmittedThisVsync) { awaitEntry(gpuVsyncWait); return ANSWER.RETRY; } // one frame per refresh
         gpuEncoder = gpuDevice.createCommandEncoder();
         // Single-pass form: one swapchain pass, depth iff any pipeline uses it.
         return gpuOpenPass(0, r, g, b, gpuAnyDepth && !!gpuDepthTexture);
@@ -5178,7 +5397,7 @@ registerProcessor('pcm-ring', PcmRing);
       host_gpu_raster_begin_pass: (targetId, r, g, b, flags) => {
         if (!gpuInitialized || !gpuDevice || !gpuContext) return ANSWER.NO_DEVICE;
         if (!gpuEncoder) {
-          if (gpuFrameSubmittedThisVsync) return ANSWER.RETRY;
+          if (gpuFrameSubmittedThisVsync) { awaitEntry(gpuVsyncWait); return ANSWER.RETRY; }
           gpuEncoder = gpuDevice.createCommandEncoder();
         } else if (gpuPass) {
           gpuPass.end();
@@ -5248,7 +5467,7 @@ registerProcessor('pcm-ring', PcmRing);
         if (gpuPass) { gpuPass.end(); gpuPass = null; }
         gpuDevice.queue.submit([gpuEncoder.finish()]);
         gpuEncoder = null;
-        gpuFrameSubmittedThisVsync = true;
+        gpuFrameSubmitted();
         return 0;
       },
     };
@@ -5517,6 +5736,7 @@ registerProcessor('pcm-ring', PcmRing);
     const gpuServiceShim = {
       host_gpu_service_init: () => {
         const status = gpuService.ensure();
+        if (status === GPU_INIT_PENDING) awaitEntry(gpuService);
         if (status === GPU_INIT_READY && !gpuServiceShim._hooked) {
           gpuServiceShim._hooked = true;
           gpuService.onLost.push(svcReset);
@@ -5721,15 +5941,18 @@ registerProcessor('pcm-ring', PcmRing);
         const key = slot >>> 0;
         const entry = { pipeline: null, state: SVC_PENDING };
         svcPipelines.set(key, entry);
+        awaitEntry(entry);
         d.createComputePipelineAsync({
           layout: 'auto',
           compute: { module: m.module, entryPoint: m.entry },
         }).then((pipeline) => {
           entry.pipeline = pipeline;
           entry.state = SVC_DONE;
+          settleEntry(entry);
         }).catch((e) => {
           console.error('[gpu.service] pipeline', key, 'failed:', e.message);
           entry.state = ANSWER.IO_FAILED;
+          settleEntry(entry);
         });
         return 0;
       },
@@ -5856,6 +6079,7 @@ registerProcessor('pcm-ring', PcmRing);
           }
           const entry = { pipeline: null, state: SVC_PENDING, raster: true, stencilRef };
           svcPipelines.set(key, entry);
+          awaitEntry(entry);
           d.createRenderPipelineAsync({
             layout: 'auto',
             vertex: { module: m.module, entryPoint: m.entry, buffers },
@@ -5869,9 +6093,11 @@ registerProcessor('pcm-ring', PcmRing);
           }).then((pipeline) => {
             entry.pipeline = pipeline;
             entry.state = SVC_DONE;
+            settleEntry(entry);
           }).catch((e) => {
             console.error('[gpu.service] raster pipeline', key, 'failed:', e.message);
             entry.state = ANSWER.IO_FAILED;
+            settleEntry(entry);
           });
           return 0;
         } catch (e) {
@@ -5881,7 +6107,9 @@ registerProcessor('pcm-ring', PcmRing);
       },
       host_gpu_service_poll_pipeline: (slot) => {
         const e = svcPipelines.get(slot >>> 0);
-        return e ? e.state : ANSWER.BAD_HANDLE;
+        if (!e) return ANSWER.BAD_HANDLE;
+        if (e.state === SVC_PENDING) awaitEntry(e);
+        return e.state;
       },
       host_gpu_service_release_pipeline: (slot) => { svcPipelines.delete(slot >>> 0); return 0; },
       host_gpu_service_release_program: (slot) => { svcModules.delete(slot >>> 0); return 0; },
@@ -6134,6 +6362,7 @@ registerProcessor('pcm-ring', PcmRing);
         }
         const entry = { state: SVC_PENDING };
         svcTickets.set(ticket >>> 0, entry);
+        awaitEntry(entry);
         // Conservative queue completion: the fence answers when the queue has
         // drained, which is a fact the API gives. A per-submit GPU timestamp
         // is not available here, and the provider's outcome says so rather
@@ -6147,13 +6376,16 @@ registerProcessor('pcm-ring', PcmRing);
             } else {
               entry.state = SVC_DONE;
             }
+            settleEntry(entry);
           })
-          .catch(() => { entry.state = ANSWER.IO_FAILED; });
+          .catch(() => { entry.state = ANSWER.IO_FAILED; settleEntry(entry); });
         return 0;
       },
       host_gpu_service_poll_submit: (ticket) => {
         const t = svcTickets.get(ticket >>> 0);
-        return t ? t.state : ANSWER.BAD_HANDLE;
+        if (!t) return ANSWER.BAD_HANDLE;
+        if (t.state === SVC_PENDING) awaitEntry(t);
+        return t.state;
       },
       host_gpu_service_release_ticket: (ticket) => { svcTickets.delete(ticket >>> 0); return 0; },
 
@@ -6169,7 +6401,7 @@ registerProcessor('pcm-ring', PcmRing);
         len = len >>> 0;
         const existing = svcReads.get(key);
         if (existing) {
-          if (existing.state === SVC_PENDING) return ANSWER.RETRY;
+          if (existing.state === SVC_PENDING) { awaitEntry(existing); return ANSWER.RETRY; }
           if (existing.state < 0) { svcDropRead(key, existing); return ANSWER.IO_FAILED; }
           // The window mapped is the one first asked for. A later call may
           // offer a different room, so never answer more than was mapped.
@@ -6245,11 +6477,13 @@ registerProcessor('pcm-ring', PcmRing);
             staging, span: staged, lead: 0, len, state: SVC_PENDING, levels, logicalOffset,
           };
           svcReads.set(key, entry);
+          awaitEntry(entry);
           staging.mapAsync(GPUMapMode.READ, 0, staged)
-            .then(() => { entry.state = SVC_DONE; })
+            .then(() => { entry.state = SVC_DONE; settleEntry(entry); })
             .catch((err) => {
               console.error('[gpu.service] texture readback map:', err.message);
               entry.state = ANSWER.IO_FAILED;
+              settleEntry(entry);
             });
           return ANSWER.RETRY;
         }
@@ -6267,11 +6501,13 @@ registerProcessor('pcm-ring', PcmRing);
         d.queue.submit([enc.finish()]);
         const entry = { staging, span, lead, len, state: SVC_PENDING };
         svcReads.set(key, entry);
+        awaitEntry(entry);
         staging.mapAsync(GPUMapMode.READ, 0, span)
-          .then(() => { entry.state = SVC_DONE; })
+          .then(() => { entry.state = SVC_DONE; settleEntry(entry); })
           .catch((err) => {
             console.error('[gpu.service] readback map:', err.message);
             entry.state = ANSWER.IO_FAILED;
+            settleEntry(entry);
           });
         return ANSWER.RETRY;
       },
@@ -6282,12 +6518,17 @@ registerProcessor('pcm-ring', PcmRing);
         const d = gpuService.device;
         if (!d) return ANSWER.NO_DEVICE;
         const key = ticket >>> 0;
-        if (svcTickets.has(key)) return svcTickets.get(key).state;
+        if (svcTickets.has(key)) {
+          const held = svcTickets.get(key);
+          if (held.state === SVC_PENDING) awaitEntry(held);
+          return held.state;
+        }
         const entry = { state: SVC_PENDING };
         svcTickets.set(key, entry);
+        awaitEntry(entry);
         d.queue.onSubmittedWorkDone()
-          .then(() => { entry.state = SVC_DONE; })
-          .catch(() => { entry.state = ANSWER.IO_FAILED; });
+          .then(() => { entry.state = SVC_DONE; settleEntry(entry); })
+          .catch(() => { entry.state = ANSWER.IO_FAILED; settleEntry(entry); });
         return SVC_PENDING;
       },
 
@@ -6458,13 +6699,14 @@ registerProcessor('pcm-ring', PcmRing);
       });
     }
     // The binding of the module `name` bound to `memory` (anything with a
-    // `buffer`): each of its functions runs with `caller` set to it. `null`
-    // when no binding is registered under the name.
-    function bindModule(name, memory, owner) {
+    // `buffer`): each of its functions runs with `caller` set to it and
+    // `callerModule` to the module's kernel index `index`. `null` when no
+    // binding is registered under the name.
+    function bindModule(name, memory, owner, index) {
       const binding = bindingFor(name);
       // The audio context exists only for a graph with an audio sink.
       if (binding && name === 'wasm_browser_audio' && audioSched.wire) audioSched.wire();
-      return binding ? bindTo(binding, memory, owner || handleOwner()) : null;
+      return binding ? bindTo(binding, memory, owner || handleOwner(), index) : null;
     }
     // The kernel's memory, as a binding the kernel calls is bound to.
     const kernelMemory = { get buffer() { return getKernel().exports.memory.buffer; } };
@@ -6524,16 +6766,18 @@ registerProcessor('pcm-ring', PcmRing);
       };
     }
     const kernelHandles = handleOwner();
-    function bindTo(binding, memory, owner) {
+    function bindTo(binding, memory, owner, index) {
       const bound = {};
+      const boundModule = index >= 0 ? index : NO_MODULE;
       for (const key of Object.keys(binding)) {
         const fn = binding[key];
         if (typeof fn !== 'function') continue;
         const role = HANDLE_ROLES[key];
         const run = (args) => {
-          const was = caller;
+          const was = caller, wasModule = callerModule;
           caller = memory;
-          try { return fn(...args); } finally { caller = was; }
+          callerModule = boundModule;
+          try { return fn(...args); } finally { caller = was; callerModule = wasModule; }
         };
         if (!role) {
           bound[key] = (...args) => run(args);
@@ -6574,6 +6818,9 @@ registerProcessor('pcm-ring', PcmRing);
       // The kernel's import object is `env`; `bindModule(name, memory)` is the
       // host binding a module of that name gets, as the module bridge binds it.
       bindModule,
+      // Wake every instance of the module `name`: host state that arrives by
+      // message (the Worker's audio-lead report) and names no handle.
+      wakeModulesNamed: hostEventNamed,
     };
   }
 
@@ -6649,6 +6896,7 @@ registerProcessor('pcm-ring', PcmRing);
   window.fluxor.makePump = makePump;
   window.fluxor.installGamepadPoller = installGamepadPoller;
   window.fluxor.pushInput = pushInput;                       // every page-side producer
+  window.fluxor.noteInput = noteInput;                       // a producer that pushes itself
   window.fluxor.postInputBatch = postInputBatch;             // page → Worker
   window.fluxor.putInputQueues = putInputQueues;             // Worker side of the same
   window.fluxor.surfaceGeometry = surfaceGeometry;

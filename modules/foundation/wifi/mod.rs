@@ -356,6 +356,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let sys_ptr = s.syscalls;
         let sys = &*sys_ptr;
         let now = dev_millis(sys);
+        let entry_phase = s.phase;
 
         // Always drain status events first (non-blocking)
         drain_status_events(s);
@@ -400,25 +401,25 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             WifiPhase::WaitReady => {
                 // Event-driven: RADIO_READY event on the status channel is
                 // the primary signal.
-                if s.radio_ready {
-                    s.phase = WifiPhase::Associate;
-                    return StepReturn::Continue;
-                }
                 // State-driven fallback: use the latest netif state byte
                 // if the state channel is wired (cyw43.netif_state →
                 // wifi.netif_state).
-                match s.last_netif_state {
-                    NETIF_STATE_NO_LINK => s.phase = WifiPhase::Associate,
-                    NETIF_STATE_NO_ADDRESS | NETIF_STATE_READY => {
-                        s.phase = WifiPhase::Connected;
-                        log_msg(s, b"[wifi] already up");
+                if s.radio_ready {
+                    s.phase = WifiPhase::Associate;
+                } else {
+                    match s.last_netif_state {
+                        NETIF_STATE_NO_LINK => s.phase = WifiPhase::Associate,
+                        NETIF_STATE_NO_ADDRESS | NETIF_STATE_READY => {
+                            s.phase = WifiPhase::Connected;
+                            log_msg(s, b"[wifi] already up");
+                        }
+                        NETIF_STATE_ERROR => {
+                            log_err(s, b"[wifi] radio err");
+                            s.phase = WifiPhase::Disconnected;
+                            s.last_time_ms = now;
+                        }
+                        _ => {}
                     }
-                    NETIF_STATE_ERROR => {
-                        log_err(s, b"[wifi] radio err");
-                        s.phase = WifiPhase::Disconnected;
-                        s.last_time_ms = now;
-                    }
-                    _ => {}
                 }
             }
 
@@ -479,7 +480,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 while read_scan_result(s) {}
 
                 // Timeout: if no SCAN_DONE event arrives within 10s, move on
-                if now - s.last_time_ms > 10000 {
+                if now - s.last_time_ms > SCAN_TIMEOUT_MS {
                     log_msg(s, b"[wifi] scan timeout");
                     s.phase = WifiPhase::SelectNetwork;
                 }
@@ -546,7 +547,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
             WifiPhase::Scan => {
                 // Scan mode (no scan_chan): wait for timeout
-                if now - s.last_time_ms > 10000 {
+                if now - s.last_time_ms > SCAN_TIMEOUT_MS {
                     log_msg(s, b"[wifi] scan done");
                     s.phase = WifiPhase::ScanDone;
                 }
@@ -557,8 +558,44 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
+        arm_window(s, sys, entry_phase, now);
         StepReturn::Continue
     }
+}
+
+/// What the next step waits for. A phase entered this step is evaluated on
+/// the next pass; a phase with a timeout or backoff arms its end; the rest
+/// wait for a status or netif-state event on their inputs.
+unsafe fn arm_window(s: &WifiConnectState, sys: &SyscallTable, entry_phase: WifiPhase, now: u64) {
+    if s.phase != entry_phase {
+        dev_wake_self(sys);
+        return;
+    }
+    let due = match s.phase {
+        WifiPhase::CollectScan | WifiPhase::Scan => s.last_time_ms + SCAN_TIMEOUT_MS + 1,
+        WifiPhase::WaitConnected => s.last_time_ms + ASSOCIATE_TIMEOUT_MS + 1,
+        // The 5 s sample can only find the link lost when the cached
+        // state already says so; while it reads up there is nothing to
+        // sample, and the event that changes it steps the module.
+        WifiPhase::Monitor => {
+            let st = s.last_netif_state;
+            if st == NETIF_STATE_NO_ADDRESS || st == NETIF_STATE_READY {
+                return;
+            }
+            s.last_time_ms + MONITOR_INTERVAL_MS
+        }
+        WifiPhase::Disconnected => {
+            let delay = if s.retry_count < MAX_QUICK_RETRIES {
+                RECONNECT_DELAY_MS
+            } else {
+                RECONNECT_DELAY_MS * 4
+            };
+            s.last_time_ms + delay
+        }
+        _ => return,
+    };
+    let wait_ms = due.saturating_sub(now).min(ASSOCIATE_TIMEOUT_MS + 1) as u32;
+    dev_wake_in(sys, wait_ms.saturating_mul(1000).max(1));
 }
 
 // Wasm entry-point wrappers — no-op on non-wasm targets. See

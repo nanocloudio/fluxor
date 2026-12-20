@@ -70,8 +70,10 @@ pub struct ConnDemuxState {
     to_lane: [u32; MAX_LANES],
     /// Frames with no conn_id (len == 0) broadcast to every lane.
     broadcast: u32,
-    /// Step counter, drives the distribution heartbeat.
-    step_count: u32,
+    /// Clock (ms) of the last distribution heartbeat.
+    beat_ms: u32,
+    /// Frames counted (routed, broadcast, dropped) at the last heartbeat.
+    beat_total: u32,
     /// Bitmask of lanes that still owe delivery of the frame currently
     /// held in `frame_buf`. Non-zero ⇒ a frame is pending: we retry it
     /// (and read NO new input) until it clears, so downstream backpressure
@@ -180,7 +182,8 @@ pub unsafe extern "C" fn module_new(
     s.lane_chan = [-1; MAX_LANES];
     s.to_lane = [0; MAX_LANES];
     s.broadcast = 0;
-    s.step_count = 0;
+    s.beat_ms = 0;
+    s.beat_total = 0;
     s.pending_mask = 0;
     s.pending_total = 0;
     s.pending_is_bcast = false;
@@ -216,13 +219,37 @@ pub unsafe extern "C" fn module_new(
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut ConnDemuxState);
     let sys = &*s.syscalls;
+    let ret = route(s, sys);
+    heartbeat(s, sys);
+    ret
+}
 
-    // Distribution heartbeat — surfaces the per-lane routed-frame counts so
-    // load can be confirmed even across lanes (helps diagnose whether a
-    // conn_id % lane_count skew is starving a lane). Same ~50k-step cadence
-    // the tls/ip heartbeats use.
-    s.step_count = s.step_count.wrapping_add(1);
-    if s.step_count.is_multiple_of(50_000) {
+/// Heartbeat period: at most one distribution line per this many ms.
+const BEAT_MS: u32 = 5_000;
+
+/// Distribution heartbeat — surfaces the per-lane routed-frame counts so
+/// load can be confirmed even across lanes (helps diagnose whether a
+/// conn_id % lane_count skew is starving a lane). A line is due once per
+/// `BEAT_MS` while the counts move; an idle demux logs nothing and sleeps.
+unsafe fn heartbeat(s: &mut ConnDemuxState, sys: &SyscallTable) {
+    let mut total = s.broadcast.wrapping_add(s.dropped);
+    let mut j = 0usize;
+    while j < MAX_LANES {
+        total = total.wrapping_add(s.to_lane[j]);
+        j += 1;
+    }
+    if total == s.beat_total {
+        return;
+    }
+    let now = dev_millis(sys) as u32;
+    let since = now.wrapping_sub(s.beat_ms);
+    if since < BEAT_MS {
+        dev_wake_in(sys, (BEAT_MS - since).saturating_mul(1000));
+        return;
+    }
+    s.beat_ms = now;
+    s.beat_total = total;
+    {
         let mut line = [0u8; 96];
         let lp = line.as_mut_ptr();
         let cap = line.len();
@@ -252,7 +279,10 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         p += fmt_u32_dec(s.dropped, lp.add(p));
         dev_log(sys, 3, lp, p);
     }
+}
 
+/// Route one held or newly read frame to its lane(s).
+unsafe fn route(s: &mut ConnDemuxState, sys: &SyscallTable) -> StepReturn {
     if s.in_chan < 0 || s.lane_count == 0 {
         return StepReturn::Continue;
     }

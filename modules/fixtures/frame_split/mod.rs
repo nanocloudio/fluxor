@@ -30,8 +30,8 @@ const HDR: usize = 3;
 pub const FRAME_MAX: usize = 16384;
 /// Frames moved per step.
 const FRAMES_PER_STEP: usize = 32;
-/// Steps between heartbeats, at most.
-const LOG_PERIOD: u32 = 4096;
+/// Milliseconds between heartbeats, at most.
+const LOG_MS: u32 = 4096;
 
 #[repr(C)]
 pub struct SplitState {
@@ -45,7 +45,8 @@ pub struct SplitState {
     done: u8,
     /// Bytes of an oversize frame still to skip.
     skip: u32,
-    step_count: u32,
+    /// When the last heartbeat went out, ms on the clock.
+    log_ms: u32,
     logged: [u32; 3],
     pub frames: u32,
     pub dropped: u32,
@@ -250,10 +251,19 @@ pub unsafe extern "C" fn module_new(
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut SplitState);
-    s.step_count = s.step_count.wrapping_add(1);
     service(s);
-    if s.step_count.is_multiple_of(LOG_PERIOD) {
-        heartbeat(s);
+    // A change in the counters is told at most once per `LOG_MS`; one still
+    // untold arms the wake that tells it.
+    if [s.frames, s.dropped, s.oversize] != s.logged {
+        let sys = &*s.syscalls;
+        let now = dev_millis(sys) as u32;
+        let gone = now.wrapping_sub(s.log_ms);
+        if gone >= LOG_MS {
+            s.log_ms = now;
+            heartbeat(s);
+        } else {
+            dev_wake_in(sys, (LOG_MS - gone) * 1000);
+        }
     }
     StepReturn::Continue
 }

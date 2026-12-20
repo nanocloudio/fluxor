@@ -271,7 +271,7 @@ mod scheduler_validation_tests {
         assert!(typo.contains("Did you mean 'node_link'?"), "{typo}");
     }
 
-    // ---- High-1: timer-class admission is fail-closed for mechanism (b) ----
+    // ---- High-1: timer-class admission is fail-closed for adaptive cadence ----
 
     #[test]
     fn a_module_with_no_manifest_is_refused_on_every_domain() {
@@ -298,7 +298,7 @@ mod scheduler_validation_tests {
         let mut manifests = std::collections::HashMap::new();
         manifests.insert("plain".to_string(), Manifest::default()); // timer_class=Unattested
         let cfg = json!({"execution": {"domains": [
-            {"name": "main", "adaptive_flags": 3,
+            {"name": "main", "adaptive_flags": 1,
              "tick_min_us": 100, "tick_max_us": 8000}]}});
         let modules = vec![json!({"name": "plain", "type": "plain"})];
         let names = vec!["main".to_string()];
@@ -326,7 +326,7 @@ mod scheduler_validation_tests {
     #[test]
     fn adaptive_burst_floor_honours_explicit_deadline_override() {
         let cfg = json!({"execution": {"domains": [
-            {"name": "main", "adaptive_flags": 2,
+            {"name": "main", "adaptive_flags": 1,
              "tick_min_us": 1750, "tick_max_us": 3500}
         ]}});
         // The implicit burst (12_000 * 8) exceeds 16 * tick_min, while the
@@ -365,7 +365,7 @@ mod scheduler_validation_tests {
     fn attested_module_passes_on_cadence_b_domain() {
         // wall_clock and explicit agnostic both positively attest → admitted on (b).
         let cfg = json!({"execution": {"domains": [
-            {"name": "main", "adaptive_flags": 3,
+            {"name": "main", "adaptive_flags": 1,
              "tick_min_us": 100, "tick_max_us": 8000}]}});
         let names = vec!["main".to_string()];
         let ticks = vec![100u16];
@@ -394,70 +394,9 @@ mod scheduler_validation_tests {
     }
 
     #[test]
-    fn step_period_ticks_blocked_on_cadence_b_unless_wallclock() {
-        // A non-zero step_period_ticks is tick-counted, so it is blocked on a
-        // (b) domain unless the module is wall_clock (agnostic does NOT
-        // override it).
-        let cfg = json!({"execution": {"domains": [
-            {"name": "main", "adaptive_flags": 3,
-             "tick_min_us": 100, "tick_max_us": 8000}]}});
-        let modules = vec![json!({"name": "periodic", "type": "periodic"})];
-        let names = vec!["main".to_string()];
-        let ticks = vec![100u16];
-
-        // agnostic + step_period_ticks=5 → blocked.
-        let blocked = Manifest {
-            timer_class: TimerClass::Agnostic,
-            step_period_ticks: 5,
-            ..Manifest::default()
-        };
-        let mut m_blocked = std::collections::HashMap::new();
-        m_blocked.insert("periodic".to_string(), blocked);
-        let err = validate_adaptive_tick(
-            &cfg,
-            &modules,
-            &TickDomains {
-                tick_us: 100,
-                names: &names,
-                ticks: &ticks,
-            },
-            &m_blocked,
-            None,
-            fluxor_root(),
-        )
-        .expect_err("step_period_ticks!=0 on (b) must be blocked unless wall_clock");
-        assert!(
-            format!("{err:?}").contains("step_period_ticks"),
-            "expected step_period_ticks diagnostic, got: {err:?}"
-        );
-
-        // wall_clock + step_period_ticks=5 → passes (re-derives from real time).
-        let ok = Manifest {
-            timer_class: TimerClass::WallClock,
-            step_period_ticks: 5,
-            ..Manifest::default()
-        };
-        let mut m_ok = std::collections::HashMap::new();
-        m_ok.insert("periodic".to_string(), ok);
-        validate_adaptive_tick(
-            &cfg,
-            &modules,
-            &TickDomains {
-                tick_us: 100,
-                names: &names,
-                ticks: &ticks,
-            },
-            &m_ok,
-            None,
-            fluxor_root(),
-        )
-        .expect("a wall_clock step-period module must pass on a (b) domain");
-    }
-
-    #[test]
     fn replicated_clock_blocked_on_cadence_b_without_replica_agreement() {
         // A replicated_clock module self-reads wall-clock time
-        // (so it passes the timer-class attestation gate), but mechanism (b) changing
+        // (so it passes the timer-class attestation gate), but adaptive cadence changing
         // the emission cadence shifts replicated expiry. Blocked on (b) unless the
         // domain asserts replica-agreed emission cadence.
         let modules = vec![json!({"name": "ttl", "type": "ttl_scheduler"})];
@@ -470,7 +409,7 @@ mod scheduler_validation_tests {
 
         // Without the assertion → blocked.
         let cfg = json!({"execution": {"domains": [
-            {"name": "main", "adaptive_flags": 2,
+            {"name": "main", "adaptive_flags": 1,
              "tick_min_us": 100, "tick_max_us": 8000}]}});
         let mut manifests = std::collections::HashMap::new();
         manifests.insert("ttl".to_string(), man.clone());
@@ -496,7 +435,7 @@ mod scheduler_validation_tests {
 
         // With replica_agreed_cadence: true → passes (single node).
         let cfg_ok = json!({"execution": {"domains": [
-            {"name": "main", "adaptive_flags": 2,
+            {"name": "main", "adaptive_flags": 1,
              "tick_min_us": 100, "tick_max_us": 8000, "replica_agreed_cadence": true}]}});
         validate_adaptive_tick(
             &cfg_ok,
@@ -525,7 +464,7 @@ mod scheduler_validation_tests {
             ..Manifest::default()
         };
         let cfg = json!({"execution": {"domains": [
-            {"name": "main", "adaptive_flags": 2,
+            {"name": "main", "adaptive_flags": 1,
              "tick_min_us": 100, "tick_max_us": 8000, "replica_agreed_cadence": true}]}});
         let mut manifests = std::collections::HashMap::new();
         manifests.insert("ttl".to_string(), man);
@@ -569,8 +508,6 @@ mod scheduler_validation_tests {
             .collect();
         for domain in [adaptive, fixed] {
             let cfg = json!({"execution": {"domains": [domain]}, "workloads": workloads.clone()});
-            // resolved_target None ⇒ event-driven (a process host): the bcm wake-policy
-            // gate does not apply.
             validate_adaptive_tick(
                 &cfg,
                 &modules,
@@ -684,7 +621,6 @@ mod scheduler_validation_tests {
         let wr: Vec<fluxor_contracts::boot_config::WorkloadRecord<'_>> = records
             .iter()
             .map(|(e, b)| fluxor_contracts::boot_config::WorkloadRecord {
-                idle_safe: false,
                 endpoints: e,
                 blob: b,
             })
@@ -1316,7 +1252,7 @@ mod scheduler_validation_tests {
         assert!(err.contains("must be a non-negative integer"), "{err}");
         // On an adaptive-cadence domain the ceiling follows tick_min_us.
         let adaptive = json!({"name": "coop", "tick_us": 1000,
-                              "adaptive_flags": 2, "tick_min_us": 500, "tick_max_us": 1000});
+                              "adaptive_flags": 1, "tick_min_us": 500, "tick_max_us": 1000});
         let err = build(
             m(json!({"step_deadline_us": 1000, "step_deadline_burst_us": 12000})),
             adaptive.clone(),
@@ -1481,61 +1417,6 @@ mod scheduler_validation_tests {
     }
 
     #[test]
-    fn replicated_clock_idle_clamp_enforced() {
-        // Demand-driven idle must not widen tick_max_us past the
-        // tick emission interval, else committed expiry stalls.
-        let modules = vec![json!({"name": "ttl", "type": "ttl_scheduler", "tick_interval_ms": 50})];
-        let names = vec!["main".to_string()];
-        let ticks = vec![100u16];
-        let man = Manifest {
-            timer_class: TimerClass::ReplicatedClock,
-            ..Manifest::default()
-        };
-        let mut manifests = std::collections::HashMap::new();
-        manifests.insert("ttl".to_string(), man);
-
-        // idle-only (bit 0), tick_max_us=50000 ≥ 50 ms (=50000 us) interval → blocked.
-        let cfg = json!({"execution": {"domains": [
-            {"name": "main", "adaptive_flags": 1,
-             "tick_min_us": 100, "tick_max_us": 50000}]}});
-        let err = validate_adaptive_tick(
-            &cfg,
-            &modules,
-            &TickDomains {
-                tick_us: 100,
-                names: &names,
-                ticks: &ticks,
-            },
-            &manifests,
-            None,
-            fluxor_root(),
-        )
-        .expect_err("idle widen past the emission interval must be blocked");
-        assert!(
-            format!("{err:?}").contains("emission interval"),
-            "expected emission-interval clamp diagnostic, got: {err:?}"
-        );
-
-        // tick_max_us=8000 < 50 ms → passes.
-        let cfg_ok = json!({"execution": {"domains": [
-            {"name": "main", "adaptive_flags": 1,
-             "tick_min_us": 100, "tick_max_us": 8000}]}});
-        validate_adaptive_tick(
-            &cfg_ok,
-            &modules,
-            &TickDomains {
-                tick_us: 100,
-                names: &names,
-                ticks: &ticks,
-            },
-            &manifests,
-            None,
-            fluxor_root(),
-        )
-        .expect("idle within the emission interval must pass");
-    }
-
-    #[test]
     fn guaranteed_blocked_on_cadence_b_unless_revalidated() {
         // A guaranteed-WCET module's budget shrinks when (b)
         // lowers the tick — blocked unless the domain asserts WCET re-validation
@@ -1552,7 +1433,7 @@ mod scheduler_validation_tests {
 
         // Without the assertion → blocked.
         let cfg = json!({"execution": {"domains": [
-            {"name": "main", "adaptive_flags": 2,
+            {"name": "main", "adaptive_flags": 1,
              "tick_min_us": 1000, "tick_max_us": 8000}]}});
         let err = validate_adaptive_tick(
             &cfg,
@@ -1574,7 +1455,7 @@ mod scheduler_validation_tests {
 
         // With the assertion → passes (burst-at-floor still enforced: 50×8=400 ≤ 16×1000).
         let cfg_ok = json!({"execution": {"domains": [
-            {"name": "main", "adaptive_flags": 2, "tick_min_us": 1000,
+            {"name": "main", "adaptive_flags": 1, "tick_min_us": 1000,
              "tick_max_us": 8000, "guaranteed_wcet_revalidated": true}]}});
         validate_adaptive_tick(
             &cfg_ok,
@@ -1602,10 +1483,8 @@ mod scheduler_validation_tests {
         let ticks = vec![100u16, 100u16];
         let manifests = std::collections::HashMap::new();
 
-        // Two domains, domain 0 adaptive with NO tick_max_us. bcm idle still
-        // states its wake policy, which is a rule of its own.
+        // Two domains, domain 0 adaptive with NO tick_max_us.
         let cfg = json!({"execution": {
-            "bcm_wake_policy": "clamp",
             "domains": [
                 {"name": "d0", "adaptive_flags": 1, "tick_min_us": 100},
                 {"name": "d1"}]}});
@@ -1638,7 +1517,6 @@ mod scheduler_validation_tests {
 
         // Bounded tick_max_us on domain 0 → passes.
         let cfg_bounded = json!({"execution": {
-            "bcm_wake_policy": "clamp",
             "domains": [
                 {"name": "d0", "adaptive_flags": 1, "tick_min_us": 100,
                  "tick_max_us": 8000},
@@ -1657,7 +1535,7 @@ mod scheduler_validation_tests {
         )
         .expect("bounded domain-0 adaptive must pass");
 
-        // rp2350, without the bcm wake-policy statement, as before.
+        // rp2350 likewise.
         let cfg_rp = json!({"execution": {"domains": [
             {"name": "d0", "adaptive_flags": 1, "tick_min_us": 100},
             {"name": "d1"}]}});
@@ -1688,7 +1566,7 @@ mod scheduler_validation_tests {
         let manifests = std::collections::HashMap::new();
         let modules = vec![json!({"name": "raft_engine", "type": "raft_engine", "domain": "rt"})];
         let cfg = json!({"execution": {"domains": [
-            {"name": "main", "adaptive_flags": 2, "tick_min_us": 100, "tick_max_us": 8000},
+            {"name": "main", "adaptive_flags": 1, "tick_min_us": 100, "tick_max_us": 8000},
             {"name": "rt"}]}});
 
         // One core for both domains → reject, on rp and with no target.
@@ -5404,6 +5282,8 @@ access = "read"
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            wake_bytes: None,
+            latency_us: None,
         }
     }
 
@@ -6101,6 +5981,8 @@ mod rate_class_resolution_tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            wake_bytes: None,
+            latency_us: None,
         }
     }
 
@@ -7527,6 +7409,8 @@ mod port_capability_tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            wake_bytes: None,
+            latency_us: None,
         }
     }
 
@@ -9286,6 +9170,8 @@ mod framed_edge_tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            wake_bytes: None,
+            latency_us: None,
         }
     }
 
@@ -9398,6 +9284,9 @@ mod config_decode_tests {
                 host_provider: false,
                 step_deadline_us: 1500,
                 burst_us: 9000,
+                cadence_earliest_ms: 250,
+                cadence_latest_ms: 281,
+                every_pass: false,
                 fault_policy: FaultPolicy::Tolerate,
                 params: &params,
             },
@@ -9419,9 +9308,10 @@ mod config_decode_tests {
                 class: EdgeClass::DmaOwned,
                 buffer_group: 3,
                 rate_class: 4,
-                wake_on_write: true,
                 retains_send: false,
                 buffer_bytes: 1024,
+                wake_bytes: 64,
+                latency_us: 500,
             },
             EdgeRecord {
                 from: Endpoint::New(1),
@@ -9434,7 +9324,7 @@ mod config_decode_tests {
             tick_min_us: 250,
             tick_max_us: 8000,
             exec_mode: ExecMode::Tick,
-            adaptive_flags: 3,
+            adaptive_flags: 1,
         }];
         // Hardware header: spi, i2c, gpio, pio, reserved, uart.
         let mut hw = vec![0, 0, 2, 0, 0, 1];
@@ -9451,7 +9341,6 @@ mod config_decode_tests {
             domains: &domains,
             hardware: Some(&hw),
             workloads: Some(&[WorkloadRecord {
-                idle_safe: true,
                 endpoints: &[],
                 blob: &[1, 2, 3, 4],
             }]),
@@ -9476,6 +9365,10 @@ mod config_decode_tests {
         assert_eq!(v["modules"][0]["step_deadline_us"], 1500);
         assert_eq!(v["modules"][0]["step_deadline_burst_us"], 9000);
         assert_eq!(v["modules"][0]["fault_policy"], "tolerate");
+        assert_eq!(
+            v["modules"][0]["cadence_ms"],
+            serde_json::json!({ "earliest": 250, "latest": 281 })
+        );
         assert_eq!(v["modules"][1]["id"], 1);
         assert_eq!(v["modules"][1]["domain_id"], 1);
         assert_eq!(v["modules"][1]["pre_pass"], true);
@@ -9491,7 +9384,10 @@ mod config_decode_tests {
         );
         assert_eq!(e["buffer_bytes"], 1024);
         assert_eq!(e["rate"], "transaction");
-        assert_eq!(e["wake"], true);
+        assert_eq!(
+            (e["wake_bytes"].clone(), e["latency_us"].clone()),
+            (64.into(), 500.into())
+        );
         assert_eq!(v["graph"].as_array().unwrap().len(), 2);
         assert_eq!(v["domains"].as_array().unwrap().len(), 1);
         assert_eq!(v["domains"][0]["tick_us"], 1000);
@@ -9500,7 +9396,6 @@ mod config_decode_tests {
         assert_eq!(v["domains"][0]["exec"], "tick");
         assert_eq!(v["hardware"]["gpio"], 2);
         assert_eq!(v["hardware"]["uart"], 1);
-        assert_eq!(v["workloads"][0]["idle_safe"], true);
         assert_eq!(v["workloads"][0]["blob_bytes"], 4);
         assert_eq!(v["envelope"][0]["pool"], 5);
         assert_eq!(v["envelope"][0]["n"], 40);
@@ -9545,7 +9440,7 @@ mod config_decode_tests {
         let at = 16 + 8 + 8 + 8 + 40;
         assert_eq!(
             u16::from_le_bytes([d[at], d[at + 1]]),
-            23,
+            31,
             "the first record's length"
         );
         d[at..at + 2].copy_from_slice(&u16::MAX.to_le_bytes());
@@ -10060,7 +9955,6 @@ mod boot_plan_tests {
         };
         let blobs = [workload(2), workload(3)].map(|w| encode_workload(&w).expect("blob"));
         let records = blobs.each_ref().map(|blob| WorkloadRecord {
-            idle_safe: false,
             endpoints: &[],
             blob,
         });
@@ -10597,6 +10491,8 @@ mod record_limit_tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            wake_bytes: None,
+            latency_us: None,
         }
     }
 
@@ -10831,6 +10727,8 @@ mod edge_bound_tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            wake_bytes: None,
+            latency_us: None,
         }
     }
 
@@ -11643,6 +11541,7 @@ mod boot_composition_tests {
             host_provider: false,
             budget: Default::default(),
             params: tlv,
+            wake: Default::default(),
         }];
         let names = vec!["p".to_string()];
         let types = vec!["probe_provider".to_string()];
@@ -11997,8 +11896,6 @@ mod pinned_variant_tests {
             export_count: 0,
             schema_size: schema.len() as u16,
             manifest_size: 0,
-            step_period: 0,
-            step_phase: 0,
             name: n,
         };
         let mut out = h.to_bytes().to_vec();

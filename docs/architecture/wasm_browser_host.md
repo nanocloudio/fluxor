@@ -1,5 +1,7 @@
 # WASM Browser Host
 
+<!-- vocabulary-exempt-begin: a platform page: how the browser host realises the wasm runtime -->
+
 The browser host runs the WASM platform target inside a browser tab.
 The platform itself is host-agnostic ([wasm_platform.md](wasm_platform.md)); this doc is
 normative only for browser hosts. It defines the host page that loads
@@ -239,7 +241,7 @@ host_a11y_text_pop(buf, len) -> i32        // text edits, by field
 // WebSocket transport (byte tunnel).
 host_ws_open(url_ptr, url_len) -> i32      // handle; opens asynchronously
 host_ws_send(handle, data, len) -> i32     // bytes accepted (0 until open)
-host_ws_recv(handle, buf, len) -> i32      // bytes written
+host_ws_recv(handle, buf, len) -> i32      // bytes; 0 none; -107 ended
 
 // Addressed WebSocket links (§4.5): message boundaries and opcodes kept,
 // link events reported rather than inferred.
@@ -537,7 +539,10 @@ Source: `modules/platform/wasm/wasm_browser_websocket/mod.rs`.
 a fixed-size retry buffer, so no bytes are dropped under backpressure:
 an unsent tail drains before new input is pulled. The handle opens
 asynchronously; neither direction progresses until the handshake
-completes. Stream-surface semantics live in modules layered above it,
+completes. A socket that cannot be opened, is refused, fails or closes
+ends the stream: every message it received is delivered first, then the
+module's step fails with the host's answer and the graph's fault policy
+decides whether it reconnects. Stream-surface semantics live in modules layered above it,
 the same way `tls` wraps `net_proto` byte streams. It is not a
 remote-channel transport: a remote channel needs a session with a
 beginning, an end and an authenticated peer, which a raw byte stream
@@ -569,7 +574,10 @@ Streams one URL's response body into a `bytes` output port via
 `host_fetch_open` / `host_fetch_recv`. The `host_*` prefix marks it as
 a host-provided capability in the same family as a process host's
 modules. One in-flight request per module instance; for parallel
-fetches, instantiate one module per URL.
+fetches, instantiate one module per URL. The end of the body ends the
+stream (HUP); a request that cannot be made or fails (refused, an HTTP
+error, a body cut short) ends it in error after every byte that did
+arrive. The module finishes either way.
 
 `wasm_browser_http` (`modules/platform/wasm/wasm_browser_http/mod.rs`) is the browser as an
 HTTP exchange provider: a provider of the exchange contract
@@ -984,3 +992,5 @@ A browser-host integration is healthy when:
   browser as a pure-JS endpoint, without a WASM kernel.
 - [endpoint_capability_surface.md](endpoint_capability_surface.md) — the
   generic endpoint surface that path follows.
+
+<!-- vocabulary-exempt-end -->

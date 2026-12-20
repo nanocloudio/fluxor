@@ -76,8 +76,8 @@ its next read. Interrupts are covered by three facts:
 - Core 0 masks its own interrupts from the copy to the free. Every interrupt
   that reaches a table from handler context is delivered there: an event
   binding (which signals its event slot) and the PCIe MSI multiplexer are
-  bound to core 0, and `gic::irq_bind` refuses to bind an SGI or PPI, which
-  is taken on whichever core raises it, to an event.
+  bound to core 0, and the interrupt controller's bind refuses to bind a
+  core-local line, which is taken on whichever core raises it, to an event.
 - A `timer` or `irq` handler may run on another core: an `irq` module's
   IRQ is delivered to its domain's core, which the quiesce parks but does
   not mask. `prepare_graph` closes interrupt-mode dispatch before it sizes

@@ -178,6 +178,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let now = dev_millis(sys);
         if now == 0 {
             dev_log(sys, 1, b"[pdrv] clock_dead".as_ptr(), 17);
+            dev_wake_in(sys, 1000);
             return StepReturn::Continue;
         }
         // Node-graph liveness heartbeat — must keep appearing while the
@@ -214,6 +215,22 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             );
             emit(sys, b"resume", now, rc);
         }
+        // Next window: the heartbeat, or the pause / resume still owed.
+        let mut due = s.last_hb_ms.saturating_add(s.hb_every_ms as u64);
+        if !s.paused {
+            due = due.min(s.pause_at_ms as u64);
+        } else if !s.resumed {
+            due = due.min(s.resume_at_ms as u64);
+        }
+        let left = due.saturating_sub(now);
+        let wait_ms = if left == 0 {
+            1
+        } else if left > 60_000 {
+            60_000
+        } else {
+            left as u32
+        };
+        dev_wake_in(sys, wait_ms * 1000);
         StepReturn::Continue
     }
 }

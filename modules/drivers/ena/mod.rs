@@ -955,6 +955,7 @@ pub unsafe extern "C" fn module_new(
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut EnaState);
+    let entry = s.phase;
     match s.phase {
         Phase::Bind => step_bind(s),
         Phase::Reset => step_reset(s),
@@ -971,6 +972,8 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         }
         Phase::Announce => {
             if step_announce(s) {
+                // The first running step arms the RX interrupt.
+                dev_wake_self(sys(s));
                 return StepReturn::Ready;
             }
         }
@@ -985,11 +988,57 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             step_tx_done(s);
             step_tx(s);
             arm_rx_interrupt(s);
+            run_arm(s);
+            return StepReturn::Continue;
         }
-        Phase::Failed => {}
+        // A device that failed bring-up has nothing to wait for: the fault
+        // policy decides whether the module starts over.
+        Phase::Failed => return StepReturn::error(abi::answer::FAILED),
         _ => step_setup(s),
     }
+    // Bring-up: a phase that moved goes on at once; one waiting on the
+    // device (its reset, an admin completion) looks again shortly, the
+    // admin timeout bounding the wait.
+    if s.phase == Phase::Failed {
+        return StepReturn::error(abi::answer::FAILED);
+    }
+    if s.phase != entry {
+        dev_wake_self(sys(s));
+    } else {
+        dev_wake_in(sys(s), SETUP_POLL_US);
+    }
     StepReturn::Continue
+}
+
+/// How soon a bring-up step waiting on the device looks again.
+const SETUP_POLL_US: u32 = 1_000;
+
+/// Running: the I/O vector's interrupt wakes the step for a received frame,
+/// a write from `ip` for one to send, a drained output for one the channel
+/// refused. The step goes again at once when it stopped at its budget with
+/// a frame received and room for it, when frames wait to be sent behind
+/// transmit completions (which raise no interrupt), and on every pass when
+/// no RX interrupt could be armed.
+unsafe fn run_arm(s: &mut EnaState) {
+    let sys_table = sys(s);
+    let writable = |ch: i32, ev: u32| {
+        let p = (sys_table.channel_poll)(ch, ev);
+        ch >= 0 && p > 0 && (p as u32 & ev) != 0
+    };
+    let rx_irq = s.rx.unmask != 0 && s.msix_vec_handle[0] >= 0;
+    let rx_left = rx_ready(s) && writable(s.out_chan, POLL_OUT);
+    let tx_waits = s.tx_inflight > 0 && writable(s.in_chan, POLL_IN);
+    if !rx_irq || rx_left || tx_waits {
+        dev_wake_self(sys_table);
+    }
+}
+
+/// Whether the RX completion queue holds a completion not yet taken.
+unsafe fn rx_ready(s: &EnaState) -> bool {
+    let index = usize::from(s.rx.cq_head & IO_MASK);
+    let entry = s.rx.cq + (index * RX_CQ_ENTRY) as u64;
+    let phase = u32::from((usize::from(s.rx.cq_head) / IO_DEPTH) & 1 == 0);
+    (get_u32(entry, 0) >> 24) & 1 == phase
 }
 
 fluxor_rt::wasm_entry!();

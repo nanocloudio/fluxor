@@ -63,7 +63,8 @@ becomes timing jitter.
 **Rule:** Any module that schedules events must compute time deltas from a
 monotonic clock, not from "number of steps" or "assumed poll rate".
 
-**Rationale:** Step frequency varies with load and logging.
+**Rationale:** A module is stepped when something it waits on changes, not
+at a rate: how often it steps varies with load, traffic and logging.
 
 **Preferred:**
 - `micros()` monotonic if available.
@@ -182,12 +183,12 @@ immediately before push.
 **Rationale:** Makes composition safe and prevents phase/time corruption.
 
 **Burst stepping:** Returning `2` (Burst) requests immediate re-step within the
-same tick. The scheduler bounds the burst by a time deadline (the module's
+same pass. The scheduler bounds the burst by a time deadline (the module's
 declared burst deadline, or the step deadline times a fixed multiplier) and by
 the domain budget, so each individual burst step must still satisfy all the
 rules above; Burst does not relax the bounded work contract. It is a scheduling
 hint for compute-heavy modules that can productively do multiple chunks per
-tick (see [../guides/compute_heavy_modules.md](../guides/compute_heavy_modules.md)).
+pass (see [../guides/compute_heavy_modules.md](../guides/compute_heavy_modules.md)).
 
 ---
 
@@ -259,8 +260,7 @@ The runtime loader enforces a concrete module binary contract:
   refused at load.
 - The header (`abi::wire::fmod::header`, 56 bytes of named fields) carries
   the module's ABI version and dataflow role, the code, data, export,
-  schema and manifest sizes, the flag byte (below), the step period and
-  phase, and the type name
+  schema and manifest sizes, the flag byte (below), and the type name
 - Parameter schema and manifest payloads are embedded in the `.fmod` image
 - The manifest section (`FXMF`) carries a SHA-256 integrity hash over
   code+data, an Ed25519 signature over that hash, and the signer's
@@ -709,11 +709,18 @@ names holds no program, on which a module refuses to construct.
 
 `module_step` uses a compact result model:
 
-- `0`: Continue (yield, no terminal state)
+- `0`: Continue (waiting, no terminal state)
 - `1`: Done (module reached terminal completion)
-- `2`: Burst (request immediate re-step in the same tick pass)
+- `2`: Burst (request immediate re-step in the same pass)
 - `3`: Ready (initialisation complete, downstream may run)
 - `<0`: Error (answer-style failure)
+
+`Continue` means the module is waiting: it is stepped again only on one of
+its wakes (a write reaching an input, an output it found full draining, a
+provider it was told to call again completing, an owned event or timer, a
+window, `dev_wake_self`; see
+[scheduler.md](scheduler.md#when-a-module-is-stepped)). A module that
+returns `Continue` with nothing armed is faulted as stranded.
 
 `Burst` is a scheduling hint, not a licence for unbounded work. Each step
 call remains bounded and non-blocking.
@@ -734,9 +741,9 @@ Modules that export `module_drain` participate in graceful shutdown
 during a live graph reconfigure. The pack tool sets header flag bit 3
 (`drain_capable`) when the export is present. During the `Draining`
 phase, the scheduler calls `module_drain(state)` once on the module
-(in reverse topological order) to signal "stop accepting new work".
-The module then continues stepping normally until in-flight work is
-complete and it returns `Done` (1) from `module_step`. After all
+(in reverse topological order) to signal "stop accepting new work", and
+latches a wake for it. The module then steps on its wakes as usual until
+in-flight work is complete and it returns `Done` (1) from `module_step`. After all
 drain-capable modules have completed, the phase returns to `Running` and
 the graph is rebuilt.
 
@@ -792,11 +799,17 @@ snapshot through the provider query surface for telemetry.
 Hardware-facing operations use start/poll sequencing:
 
 1. Start an operation (`*_start`).
-2. Return/yield while pending.
-3. Poll for completion (`*_poll`) in subsequent steps.
+2. Return `Continue` while it is pending, with a wake armed for its end:
+   a provider that answered `RETRY`, `BUSY` or `IN_PROGRESS` records the
+   module as a waiter and wakes it when it completes; a device that
+   signals its completion does so through an owned event; a device with no
+   completion signal is polled on a window the module arms (`dev_wake_in`)
+   or declares.
+3. Poll for completion (`*_poll`) in the step that wake brings.
 
-This pattern keeps every module cooperative and preserves predictable
-scheduler latency under load.
+This pattern keeps every module cooperative, preserves predictable
+scheduler latency under load, and leaves a domain asleep while its
+operations are in flight.
 
 ## Ports and Content Contracts
 
@@ -873,7 +886,8 @@ to compatible edges.
 ## Runtime Graph Model
 
 The kernel uses a graph-based execution model. Modules are connected via
-channels, and the domain loop steps every module of its domain each pass.
+channels, and each pass of a domain steps those of its modules that are
+due (see [scheduler.md](scheduler.md#when-a-module-is-stepped)).
 
 ```
 +-------------------------------------------------------------+

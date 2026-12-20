@@ -397,6 +397,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
+        // Bring-up goes a phase a step; running, the step is moved by the
+        // frames `ip` writes.
+        if s.phase != Phase::Running {
+            dev_wake_self(sys);
+        }
         StepReturn::Continue
     }
 }

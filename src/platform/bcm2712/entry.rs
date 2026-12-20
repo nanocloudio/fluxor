@@ -16,7 +16,6 @@
 
 use crate::kernel::sys::hal::Smp;
 use crate::platform::bcm2712::hal::set_absolute_rearm;
-use crate::platform::bcm2712::hal::set_wake_doorbell;
 
 use crate::platform::bcm2712::hal::BCM2712_HAL_OPS;
 
@@ -326,6 +325,8 @@ global_asm!(
 
 #[no_mangle]
 pub extern "C" fn main(dtb_phys: u64) -> ! {
+    crate::kernel::sys::log::set_core_tag(|| crate::arch::aarch64::cpu::current_core_id() as usize);
+    crate::kernel::boot::record::set_writeback(crate::arch::aarch64::cache::clean_to_poc);
     configure_arch();
     // The memory map, from the device tree the firmware handed over: what the boot page tables map as DRAM, and
     // the zone above the firmware image that the kernel's tables are carved from
@@ -505,16 +506,11 @@ pub extern "C" fn main(dtb_phys: u64) -> ! {
     }
     crate::info!("[timer] tick_us={tick_us}");
 
-    // The SGI wake doorbell and the absolute `cval` re-arm are the board's
-    // to turn on (`[kernel.tick]`); both are off unless it does.
-    set_wake_doorbell(board::WAKE_DOORBELL);
+    // The absolute `cval` re-arm is the board's to turn on
+    // (`[kernel.tick]`); it is off unless it does.
     set_absolute_rearm(board::ABSOLUTE_REARM);
-    if board::WAKE_DOORBELL || board::ABSOLUTE_REARM {
-        crate::info!(
-            "[adaptive] wake_doorbell={} absolute_rearm={}",
-            board::WAKE_DOORBELL,
-            board::ABSOLUTE_REARM
-        );
+    if board::ABSOLUTE_REARM {
+        crate::info!("[adaptive] absolute_rearm=true");
     }
 
     crate::info!("[config] {n_modules} modules, {n_edges} edges");
@@ -611,18 +607,25 @@ pub extern "C" fn main(dtb_phys: u64) -> ! {
 /// What this platform does around the shared domain loop.
 pub(super) static SMP: Smp = Smp {
     core_id: crate::arch::aarch64::smp::core_id,
-    signal: crate::arch::aarch64::smp::signal,
-    wait_event: crate::arch::aarch64::smp::wait_event,
-    wait_interrupt: crate::arch::aarch64::smp::wait_interrupt,
     park: crate::arch::aarch64::smp::park,
     watch: || {},
+    mark: |_, _| {},
     counter: crate::arch::aarch64::smp::counter,
     us_to_ticks: crate::arch::aarch64::smp::us_to_ticks,
-    interrupts: crate::arch::aarch64::smp::interrupts,
-    set_tick: crate::arch::aarch64::smp::set_tick,
     has_core: bcm_has_core,
+    upkeep_within: bcm_upkeep_within,
     after_pass: bcm_after_pass,
 };
+
+/// How soon core 0 moves the log to the UART again after a pass of its
+/// domain, µs.
+const LOG_DRAIN_EVERY_US: u32 = 100_000;
+
+/// Core 0's after-pass work is owed again within [`LOG_DRAIN_EVERY_US`]:
+/// the log the other cores write reaches the UART through it.
+fn bcm_upkeep_within(domain_id: usize) -> Option<u32> {
+    (domains::domain_core(domain_id) == 0).then_some(LOG_DRAIN_EVERY_US)
+}
 
 /// The `counters` contract's source: each core's own performance monitors.
 static COUNTERS: crate::kernel::sys::counters::Source = crate::kernel::sys::counters::Source {
@@ -706,12 +709,14 @@ fn secondary_core_main(domain_id: usize) -> ! {
     let core_id = current_core_id();
     crate::info!("[core{core_id}] started, domain={domain_id}");
 
-    let ticks = domains::seed_core_tick(domain_id, &SMP);
+    // The first wake at the domain's rate; each sleep arms its own after.
+    let period_us = scheduler::domain_tick_us(domain_id);
+    crate::arch::aarch64::smp::set_tick(core_id as usize, period_us);
     // SAFETY: once, before the domain loop starts; the GIC CPU interface and
     // the generic timer are this core's own.
     unsafe {
         gic::init_secondary();
-        timer::timer_set(ticks);
+        timer::timer_set(timer::us_to_ticks(period_us));
         core::arch::asm!("msr daifclr, #2");
     }
     domains::run(domain_id, &SMP)

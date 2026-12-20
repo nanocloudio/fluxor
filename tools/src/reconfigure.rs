@@ -256,7 +256,7 @@ impl Composed<'_> {
             // A mailbox's group number is the composer's to give; that the
             // edge is one is the edge's own.
             let edge = format!(
-                "{}.out{} -> {}.{}{} {:?} rate={} mailbox={} wake={} retains={} bytes={}",
+                "{}.out{} -> {}.{}{} {:?} rate={} mailbox={} wake={}/{}us retains={} bytes={}",
                 end(e.from, &names),
                 e.from_port,
                 end(e.to, &names),
@@ -265,7 +265,8 @@ impl Composed<'_> {
                 e.class,
                 e.rate_class,
                 e.buffer_group != 0,
-                e.wake_on_write,
+                e.wake_bytes,
+                e.latency_us,
                 e.retains_send,
                 e.buffer_bytes,
             );

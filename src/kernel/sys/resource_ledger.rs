@@ -39,7 +39,7 @@
 
 use crate::abi::contracts::resource as res;
 use crate::abi::contracts::telemetry as tlm;
-use crate::arch::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use crate::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::kernel::mem::arena;
 
 /// Ledger rows: the kernel pools, then the module-served pools.
@@ -142,8 +142,9 @@ fn sample_cur(pool: u16) -> u64 {
         res::POOL_ELASTIC_GRANTS => arena::STATE.granted_to_modules().1 as u64,
         res::POOL_HANDLES => crate::kernel::module::provider::routed_handles_in_use() as u64,
         res::POOL_LENDS => crate::kernel::ipc::lend::in_use() as u64,
-        #[cfg(feature = "chip-bcm2712")]
-        res::POOL_ISOLATED_SLOTS => crate::arch::aarch64::isolation::slots_in_use() as u64,
+        res::POOL_ISOLATED_SLOTS => {
+            crate::kernel::sys::hal::isolation_slots().map_or(0, |(used, _)| used as u64)
+        }
         res::POOL_STATE_FREE_LIST => arena::STATE.free_list_usage().0 as u64,
         res::POOL_BUFFER_FREE_LIST => arena::BUFFER.free_list_usage().0 as u64,
         _ => 0,
@@ -331,8 +332,8 @@ pub fn pool_domain(pool: u16) -> Option<u64> {
         res::POOL_EVENTS | res::POOL_TIMERS | res::POOL_HANDLES => {
             crate::abi::kernel_abi::handle::INDEX_LIMIT
         }
-        #[cfg(fluxor_process)]
-        res::POOL_SANDBOXES => crate::platform::process::MAX_SANDBOXES,
+        #[cfg(feature = "process-host")]
+        res::POOL_SANDBOXES => crate::kernel::config::MAX_SANDBOXES,
         _ => return None,
     };
     Some(n as u64)
@@ -492,8 +493,8 @@ const REFUSAL_RUNS: usize = 16;
 /// cause, when its last line was said, and the refusals since.
 struct RefusalRun {
     key: AtomicU32,
-    cause_ptr: crate::arch::atomic::AtomicUsize,
-    cause_len: crate::arch::atomic::AtomicUsize,
+    cause_ptr: crate::atomic::AtomicUsize,
+    cause_len: crate::atomic::AtomicUsize,
     said_ms: AtomicU32,
     unsaid: AtomicU32,
 }
@@ -501,8 +502,8 @@ struct RefusalRun {
 static RUNS: [RefusalRun; REFUSAL_RUNS] = [const {
     RefusalRun {
         key: AtomicU32::new(0),
-        cause_ptr: crate::arch::atomic::AtomicUsize::new(0),
-        cause_len: crate::arch::atomic::AtomicUsize::new(0),
+        cause_ptr: crate::atomic::AtomicUsize::new(0),
+        cause_len: crate::atomic::AtomicUsize::new(0),
         said_ms: AtomicU32::new(0),
         unsaid: AtomicU32::new(0),
     }
@@ -781,13 +782,13 @@ fn resident_demand(config: &crate::kernel::boot::config::Config) -> (usize, usiz
 
 /// The cross-core edges of the config last planned ([`plan`]).
 #[cfg(feature = "smp")]
-static CROSSINGS: crate::arch::atomic::AtomicU32 = crate::arch::atomic::AtomicU32::new(0);
+static CROSSINGS: crate::atomic::AtomicU32 = crate::atomic::AtomicU32::new(0);
 
 /// How many edges of the config last planned cross cores: one bridge ring
 /// each.
 #[cfg(feature = "smp")]
 pub fn crossings() -> usize {
-    CROSSINGS.load(crate::arch::atomic::Ordering::Relaxed) as usize
+    CROSSINGS.load(crate::atomic::Ordering::Relaxed) as usize
 }
 
 /// Edges of the node graph that cross cores: their modules sit in domains
@@ -834,7 +835,7 @@ pub fn plan(config: &crate::kernel::boot::config::Config) {
     #[cfg(feature = "smp")]
     let crossings = cross_domain_edges(config);
     #[cfg(feature = "smp")]
-    CROSSINGS.store(crossings as u32, crate::arch::atomic::Ordering::Relaxed);
+    CROSSINGS.store(crossings as u32, crate::atomic::Ordering::Relaxed);
     #[cfg(feature = "smp")]
     let channels = edges + fans + 2 * wl_edges + crossings;
     #[cfg(not(feature = "smp"))]

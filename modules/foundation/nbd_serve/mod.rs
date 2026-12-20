@@ -69,8 +69,10 @@ const STEP_FRAME_BUDGET: usize = 16;
 const STEP_SEND_BUDGET: usize = 16;
 /// Completions reaped per step.
 const STEP_REAP_BUDGET: usize = 16;
-/// Steps between `CMD_BIND` attempts until the transport answers.
-const BIND_RETRY_STEPS: u16 = 256;
+/// Milliseconds between `CMD_BIND` attempts until the transport answers.
+const BIND_RETRY_MS: u32 = 250;
+/// A source that has not answered its geometry is asked again this often.
+const DESCRIBE_RETRY_US: u32 = 100_000;
 /// A client that has not finished the handshake this long after connecting
 /// is dropped, so a silent connection cannot hold the export's one seat.
 pub const HANDSHAKE_DEADLINE_MS: u64 = 10_000;
@@ -252,8 +254,10 @@ pub struct NbdState {
     depth: u8,
     ro: u8,
     tflags: u16,
-    bind_wait: u16,
-    _pad1: [u8; 2],
+    /// A `CMD_BIND` is out and its retry is timed from `bind_next_ms`.
+    bind_armed: u8,
+    _pad1: [u8; 3],
+    bind_next_ms: u32,
 
     // The connection.
     phase: u8,
@@ -1628,18 +1632,21 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if s.ready != 1 {
             // Listen only once the export's size is known.
             if !learn_source(s) {
+                if s.ready == 0 {
+                    dev_wake_in(s.sys(), DESCRIBE_RETRY_US);
+                }
                 return StepReturn::Continue;
             }
         }
+        let now = dev_millis(s.sys()) as u32;
         if s.bound == 0 {
-            if s.bind_wait == 0 {
-                if net_cmd(s, NET_CMD_BIND, &np::bind(s.port, 0)) {
-                    s.bind_wait = BIND_RETRY_STEPS;
-                }
-            } else {
-                s.bind_wait -= 1;
+            let due = s.bind_armed == 0 || now.wrapping_sub(s.bind_next_ms) < 0x8000_0000;
+            if due && net_cmd(s, NET_CMD_BIND, &np::bind(s.port, 0)) {
+                s.bind_armed = 1;
+                s.bind_next_ms = now.wrapping_add(BIND_RETRY_MS);
             }
         }
+        let mark = progress_mark(s);
         service_net(s);
         deadlines(s);
         if s.phase != PH_IDLE {
@@ -1654,6 +1661,80 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             send_replies(s);
             teardown(s);
         }
+        // An accepted submit makes no waiter: with chunks in flight the
+        // step's last block call is one more reap, whose `RETRY` leaves
+        // this module the source's waiter until the next completion lands.
+        // What it collects is progress, and the next step replies to it.
+        if s.phase != PH_IDLE && s.async_src != 0 && in_flight(s) > 0 {
+            reap(s);
+        }
+        arm_window(s, mark);
         StepReturn::Continue
     }
 }
+
+/// A fold of what the pipeline moves: requests, chunks, replies and the
+/// connection's stage. Unchanged across a step, the step made no progress.
+fn progress_mark(s: &NbdState) -> u64 {
+    let mut h = u64::from(s.phase)
+        | u64::from(s.pstate) << 8
+        | u64::from(s.tx_req) << 16
+        | u64::from(s.closing) << 24
+        | u64::from(s.ctrl_len) << 32
+        | u64::from(s.rx_len) << 48;
+    h = h.wrapping_mul(0x100_0000_01B3) ^ s.next_seq;
+    h = h.wrapping_mul(0x100_0000_01B3) ^ s.next_stamp;
+    h = h.wrapping_mul(0x100_0000_01B3) ^ u64::from(s.replies);
+    for sl in s.slots.iter() {
+        h = h.wrapping_mul(0x100_0000_01B3) ^ (u64::from(sl.state) | u64::from(sl.fill) << 8);
+    }
+    for r in s.reqs.iter() {
+        h = h.wrapping_mul(0x100_0000_01B3)
+            ^ (u64::from(r.active) | u64::from(r.sent_chunks) << 8 | u64::from(r.done) << 40);
+    }
+    h
+}
+
+/// What the next step waits for. A step that moved the pipeline runs the
+/// next pass (a freed slot builds the next chunk, a reply the next one);
+/// chunks in flight at a pipelining source wake it as the source's waiter;
+/// a bind retry, the handshake deadline and the idle timeout arm their
+/// clocks. Frames in, a refused write and a source's "not yet" wake the
+/// module through its channels and the kernel.
+unsafe fn arm_window(s: &NbdState, mark: u64) {
+    let sys = s.sys();
+    if progress_mark(s) != mark {
+        dev_wake_self(sys);
+        return;
+    }
+    let now = dev_millis(sys);
+    let mut wait_ms = u64::MAX;
+    if s.bound == 0 && s.bind_armed != 0 {
+        let left = s.bind_next_ms.wrapping_sub(now as u32);
+        wait_ms = if left < 0x8000_0000 {
+            u64::from(left)
+        } else {
+            0
+        };
+    }
+    if s.phase != PH_IDLE && s.closing == 0 {
+        let limit = if s.phase == PH_HANDSHAKE {
+            HANDSHAKE_DEADLINE_MS
+        } else if s.phase == PH_TRANSMIT && s.idle_timeout_s != 0 {
+            u64::from(s.idle_timeout_s) * 1_000
+        } else {
+            u64::MAX
+        };
+        if limit != u64::MAX {
+            let at = s.last_rx_ms.saturating_add(limit);
+            wait_ms = wait_ms.min(at.saturating_sub(now));
+        }
+    }
+    if wait_ms != u64::MAX {
+        let ms = wait_ms.min(WAIT_MAX_MS) as u32;
+        dev_wake_in(sys, ms.saturating_mul(1000).max(1));
+    }
+}
+
+/// Longest single wait armed, in ms; a longer one is re-armed when it fires.
+const WAIT_MAX_MS: u64 = 60_000;

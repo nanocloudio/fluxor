@@ -16,7 +16,8 @@
 //!     6 = panic after N steps (an index out of bounds: the runtime's panic
 //!         handler traps with the location, a `PANIC` fault under the
 //!         module's policy)
-//!   delay_steps (u16, tag 2): steps before triggering fault (default 10)
+//!   delay_steps (u16, tag 2): steps before triggering fault, one a
+//!     millisecond (default 10)
 //!   busy_us (u16, tag 3): microseconds to busy-wait in mode 2 (default 5000)
 //!
 //! **Pipeline:** standalone (no input/output channels needed)
@@ -33,6 +34,9 @@ use fluxor_rt::*;
 // ============================================================================
 // Module State
 // ============================================================================
+
+/// The time between steps.
+const STEP_US: u32 = 1000;
 
 #[repr(C)]
 struct TestFaultState {
@@ -145,6 +149,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut TestFaultState);
         s.step_count += 1;
+        // Every step that returns is a millisecond from the next: the delay
+        // counts them, and the busy-wait and baseline modes repeat on it.
+        dev_wake_in(&*s.syscalls, STEP_US);
 
         // Pre-fault normal operation
         if s.step_count < s.delay_steps as u32 {

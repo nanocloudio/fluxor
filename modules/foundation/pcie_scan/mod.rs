@@ -53,6 +53,8 @@ const MAX_DEVICES: usize = 8;
 /// Rescans asked for while the table is empty, one per interval.
 const MAX_RESCANS: u8 = 5;
 const RESCAN_INTERVAL_MS: u64 = 1000;
+/// How often an unpopulated table is looked at between rescans.
+const POLL_MS: u64 = 100;
 
 /// PCI class 0x01_08_02: mass storage / NVM / NVMe.
 const CLASS_NVME: u32 = 0x01_08_02;
@@ -227,7 +229,8 @@ pub unsafe extern "C" fn module_new(
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut PcieScanState);
     if s.reported != 0 {
-        return StepReturn::Continue;
+        // The table went out once; nothing more to do.
+        return StepReturn::Done;
     }
     let sys = &*s.syscalls;
     if !table_populated(sys) && s.rescans < MAX_RESCANS {
@@ -245,6 +248,10 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             );
         }
         if !table_populated(sys) {
+            // The table fills with no event: look again by the next rescan.
+            let since = dev_millis(sys).wrapping_sub(s.last_rescan_ms);
+            let left = RESCAN_INTERVAL_MS.saturating_sub(since).min(POLL_MS);
+            dev_wake_in(sys, (left.max(1) * 1000) as u32);
             return StepReturn::Continue;
         }
     }

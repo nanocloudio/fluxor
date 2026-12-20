@@ -2268,6 +2268,9 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 spi9_command_held(s, init_seq::CMD_SLEEP_OUT);
                 timer_set(sys, s.timer_handle, 120);
                 s.phase = Phase::SleepOut;
+            } else {
+                // One register word a step.
+                dev_wake_self(sys);
             }
             StepReturn::Continue
         }
@@ -2296,6 +2299,8 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                     Some(next) if !last => s.start_part = next,
                     _ => s.phase = Phase::Run,
                 }
+                // The next part, or the first band, in the next step.
+                dev_wake_self(sys);
                 StepReturn::Continue
             }
             Err(rc) if rc == abi::answer::NO_MEMORY => fail(
@@ -2319,6 +2324,9 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             if more {
                 StepReturn::Burst
             } else {
+                // The list raises no event the step can wait on: the scan
+                // frees a ring slot each band period, so look again then.
+                dev_wake_in(sys, s.band_us.max(1));
                 StepReturn::Continue
             }
         }

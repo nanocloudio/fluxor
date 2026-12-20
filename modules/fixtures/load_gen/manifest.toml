@@ -5,6 +5,9 @@ hardware_targets = ["bcm2712", "rp2350", "process"]
 # variable scheduler cadence only changes when it samples, not its behaviour —
 # safe on an adaptive-tick domain.
 timer_class = "wall_clock"
+# Scheduler measurement: the load is its own stepping (Burst while busy, a
+# step every pass while idle), the pacer's input under test.
+steps = "every_pass"
 
 # Synthetic, self-driven load generator for adaptive-tick (pacer) validation.
 # No I/O ports — it alternates busy/idle on a wall-clock duty cycle and emits

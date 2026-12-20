@@ -82,8 +82,9 @@ fn edge_json(e: &graph::EdgeRecord) -> Value {
     if let Some(rate) = rate {
         edge.insert("rate".into(), json!(rate));
     }
-    if e.wake_on_write {
-        edge.insert("wake".into(), json!(true));
+    edge.insert("wake_bytes".into(), json!(e.wake_bytes));
+    if e.latency_us != 0 {
+        edge.insert("latency_us".into(), json!(e.latency_us));
     }
     if e.retains_send {
         edge.insert("retains_send".into(), json!(true));
@@ -119,6 +120,15 @@ pub fn composed_json(g: &graph::ComposedGraph<'_>) -> Map<String, Value> {
             }
             if m.burst_us != 0 {
                 v.insert("step_deadline_burst_us".into(), json!(m.burst_us));
+            }
+            if m.every_pass {
+                v.insert("steps".into(), json!("every_pass"));
+            }
+            if m.cadence_latest_ms != 0 {
+                v.insert(
+                    "cadence_ms".into(),
+                    json!({ "earliest": m.cadence_earliest_ms, "latest": m.cadence_latest_ms }),
+                );
             }
             let policy = match m.fault_policy {
                 FaultPolicy::Skip => None,
@@ -255,7 +265,6 @@ pub fn decode_config(data: &[u8]) -> Result<Value> {
             .iter()
             .map(|r| {
                 json!({
-                    "idle_safe": r.idle_safe,
                     "endpoints": r
                         .endpoints
                         .chunks_exact(boot_config::WORKLOAD_ENDPOINT_LEN)

@@ -166,7 +166,10 @@ pub struct GuardState {
     /// SYNs dropped by the aggregate budget alone.
     dropped_total: u32,
     dropped_full: u32,
-    step_count: u32,
+    /// Clock (ms) of the last heartbeat line.
+    beat_ms: u32,
+    /// `passed + dropped_syn + dropped_full` at the last heartbeat line.
+    beat_total: u32,
 
     /// Frame staging buffer (length-prefix + frame). Kept in state rather
     /// than on the stack so `module_step` has a tiny frame.
@@ -264,6 +267,9 @@ unsafe fn classify_syn(frame: *const u8, len: usize) -> Option<(Addr, Addr)> {
 // ============================================================================
 // Rate table
 // ============================================================================
+
+/// Heartbeat period in ms.
+const BEAT_MS: u32 = 5_000;
 
 /// SYNs the aggregate budget admits per window.
 fn total_limit(s: &GuardState) -> u16 {
@@ -437,24 +443,30 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut GuardState);
     let sys = &*s.syscalls;
 
-    s.step_count = s.step_count.wrapping_add(1);
     // `[guard] pass=...` heartbeat. `drop_full` non-zero ⇒ IP not draining;
     // `drop_syn` non-zero ⇒ the SYN-rate fuse is tripping. A tripping fuse
     // drops SYNs silently and the peer's retransmit ladder turns that into
-    // downstream latency, so the heartbeat runs 10x faster once the fuse has
-    // tripped at all.
+    // downstream latency.
     //
     // The heartbeat stays one buffer and one `dev_log`: a second log buffer in
     // `module_step` wedges this module — frames stop reaching `ip` and the DUT
     // boots unreachable. The frame buffer lives in `GuardState` to keep this
-    // stack frame tiny; the cadence below is the only thing that varies.
-    // 5_000 unconditionally: that is the cadence `ip`, `tls`, `http` and
-    // `rp1_gem` all emit on, so admission decisions land in the same window
-    // as the byte counts they gate. The previous 50_000 quiet-path value
-    // made a clean run's `[guard] pass=` unalignable with everything else;
-    // the drop path was already at 5_000 and is left as the floor.
-    let cadence: u32 = 5_000;
-    if s.step_count.is_multiple_of(cadence) {
+    // stack frame tiny.
+    // Every 5 s while the counts move: the period `ip`, `tls`, `http` and
+    // `rp1_gem` emit on, so admission decisions land in the same window as
+    // the byte counts they gate. An idle guard logs nothing and sleeps.
+    let total = s
+        .passed
+        .wrapping_add(s.dropped_syn)
+        .wrapping_add(s.dropped_full);
+    let now = dev_millis(sys) as u32;
+    let since = now.wrapping_sub(s.beat_ms);
+    if total != s.beat_total && since < BEAT_MS {
+        dev_wake_in(sys, (BEAT_MS - since).saturating_mul(1000));
+    }
+    if total != s.beat_total && since >= BEAT_MS {
+        s.beat_ms = now;
+        s.beat_total = total;
         let p = s.log_buf.as_mut_ptr();
         let prefix = b"[guard] pass=";
         core::ptr::copy_nonoverlapping(prefix.as_ptr(), p, prefix.len());

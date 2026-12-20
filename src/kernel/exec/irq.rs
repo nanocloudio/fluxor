@@ -2,7 +2,7 @@
 //! `module_isr_entry` run from that interrupt under the interrupt contract
 //! ([`super::interrupt`]).
 
-use crate::arch::atomic::{AtomicU32, Ordering};
+use crate::atomic::{AtomicU32, Ordering};
 
 use super::interrupt::{
     bridge_row, claim_slot, enter, leave, InterruptMetrics, SlotLatch, MAX_BRIDGES,
@@ -179,16 +179,11 @@ pub unsafe fn irq_trampoline(irq_number: u16) -> i32 {
 
         crate::kernel::exec::scheduler::set_current_module(slot.module_index as usize);
         let cycles = hal::cycle_counter();
-        // On AArch64 the entry runs inside the FP/SIMD frame, and the count
-        // takes the frame in with it.
-        #[cfg(target_arch = "aarch64")]
-        let (rc, used) = {
-            let before = cycles();
-            let rc = crate::arch::fp_frame::call_isr_entry(slot.isr_entry, slot.state_ptr);
-            (rc, cycles().wrapping_sub(before))
-        };
-        #[cfg(not(target_arch = "aarch64"))]
-        let (rc, used) = super::interrupt::measured(slot.isr_entry, slot.state_ptr, cycles);
+        // Where the platform keeps the interrupted context's register state
+        // around module code, the entry runs inside that frame, and the
+        // count takes the frame in with it.
+        let (rc, used) =
+            super::interrupt::measured(hal::isr_frame(), slot.isr_entry, slot.state_ptr, cycles);
         let overrun = slot.metrics.record(used);
         if slot.latch.settle(rc, overrun) {
             // The module's dispatch has ended; a level-triggered line would

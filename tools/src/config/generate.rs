@@ -839,55 +839,50 @@ fn generate_config_impl(
     // 0 sizes the ring by the port capacities.
     let edge_buffer_bytes = resolve_edge_buffer_bytes(config)?;
 
-    // Per-edge wake-on-write (`wake: true`):
-    // channel_write on the flagged edge latches the consumer's
-    // event-wake bit and rings the scheduler doorbell, cutting the idle
-    // sleep short. Restricted to control/transaction rate classes as
-    // the intent gate — a bulk or media stream waking the scheduler per
-    // write would defeat demand-driven idle (the ENFORCED bound is the
-    // woken-path domain budget; this gate keeps the intent visible at
-    // config time).
-    let edge_wake_flags: Vec<u8> = {
-        let wiring_arr = config
-            .get("wiring")
-            .and_then(|w| w.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let mut flags = Vec::with_capacity(edges.len());
-        for (i, _) in edges.iter().enumerate() {
-            let wake = match wiring_arr.get(i).and_then(|e| e.get("wake")) {
-                None => false,
-                Some(v) => v.as_bool().ok_or_else(|| {
-                    crate::error::Error::Config(format!(
-                        "wiring[{i}]: `wake:` must be a boolean, got `{v}`"
-                    ))
-                })?,
-            };
-            if wake {
-                let rc = edge_rate_classes.get(i).copied().unwrap_or(0);
-                // 0 = control, 4 = transaction (byte-8 encoding above).
-                if rc != 0 && rc != 4 {
-                    return Err(crate::error::Error::Config(format!(
-                        "wiring[{i}]: `wake: true` is only valid on control/transaction-class \
-                         edges (resolved rate class {rc}) — a bulk/media stream waking the \
-                         scheduler per write defeats demand-driven idle. Reclassify the edge \
-                         (`rate:`) or drop the flag."
-                    )));
-                }
-            }
-            let retains = edges
-                .get(i)
-                .and_then(|&(_, to_id, to_port, _, to_pi)| {
-                    let to_dir = if to_port == 1 { 2u8 } else { 0u8 };
-                    module_names
-                        .get(to_id as usize)
-                        .and_then(|n| manifests.get(n))
-                        .and_then(|m| m.find_port_spec(to_dir, to_pi))
-                })
-                .is_some_and(|p| p.retains_send);
-            flags.push(wake as u8 | (u8::from(retains) << 1));
+    // Per-edge consumer facts: whether the consumer port keeps its own copy
+    // of what it sends (`retains_send`), and the port itself, whose
+    // `wake_bytes` / `latency_us` set when a write wakes it. `wake:` is not
+    // a wiring key: every edge wakes its consumer, at a threshold the port
+    // declares or its rate class gives (`add_subgraph::edge_wake`).
+    let wiring_entries = config
+        .get("wiring")
+        .and_then(|w| w.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if let Some(i) = wiring_entries.iter().position(|e| e.get("wake").is_some()) {
+        return Err(crate::error::Error::Config(format!(
+            "wiring[{i}]: unknown key `wake`; every edge wakes its consumer, once the unread \
+             bytes reach the threshold its input port declares (`wake_bytes`, `latency_us` in \
+             the module's manifest) or its rate class gives"
+        )));
+    }
+    let consumer_port = |i: usize| {
+        edges.get(i).and_then(|&(_, to_id, to_port, _, to_pi)| {
+            let to_dir = if to_port == 1 { 2u8 } else { 0u8 };
+            module_names
+                .get(to_id as usize)
+                .and_then(|n| manifests.get(n))
+                .and_then(|m| m.find_port_spec(to_dir, to_pi))
+        })
+    };
+    let producer_port = |i: usize| {
+        edges.get(i).and_then(|&(from_id, _, _, from_pi, _)| {
+            module_names
+                .get(from_id as usize)
+                .and_then(|n| manifests.get(n))
+                .and_then(|m| m.find_port_spec(1, from_pi))
+        })
+    };
+    // The tick a consumer steps on: its domain's, else the graph's.
+    let tick_of_module = |m: u16| -> u32 {
+        let d = module_entries
+            .get(usize::from(m))
+            .map_or(0, |e| usize::from(e.domain));
+        match domain_tick_us.get(d).copied().unwrap_or(0) {
+            0 if tick_us > 0 => u32::from(tick_us),
+            0 => DEFAULT_TICK_US,
+            t => u32::from(t),
         }
-        flags
     };
 
     let accept_cycles = config
@@ -948,46 +943,67 @@ fn generate_config_impl(
     let edge_records: Vec<graph::EdgeRecord> = edges
         .iter()
         .enumerate()
-        .map(|(i, &(from, to, to_port, from_port, to_port_index))| {
-            let mut record = graph::EdgeRecord {
-                from: graph::Endpoint::New(from),
-                from_port,
-                to: graph::Endpoint::New(to),
-                to_port: to_port_index,
-                to_ctrl: to_port == 1,
-                class: match edge_classes.get(i).copied().unwrap_or(0) {
-                    1 => graph::EdgeClass::DmaOwned,
-                    2 => graph::EdgeClass::CrossCore,
-                    3 => graph::EdgeClass::NicRing,
-                    _ => graph::EdgeClass::Local,
-                },
-                buffer_group: buffer_groups.get(i).copied().unwrap_or(0),
-                rate_class: edge_rate_classes.get(i).copied().unwrap_or(0),
-                wake_on_write: edge_wake_flags.get(i).copied().unwrap_or(0) & 0x01 != 0,
-                retains_send: edge_wake_flags.get(i).copied().unwrap_or(0) & 0x02 != 0,
-                buffer_bytes: edge_buffer_bytes.get(i).copied().unwrap_or(0),
-            };
-            if let Some((l, key)) = lane_of_edge(&node_lanes, i) {
-                let lane = graph::Endpoint::Lane {
-                    key,
-                    target: l.target,
+        .map(
+            |(i, &(from, to, to_port, from_port, to_port_index))| -> Result<graph::EdgeRecord> {
+                let mut record = graph::EdgeRecord {
+                    from: graph::Endpoint::New(from),
+                    from_port,
+                    to: graph::Endpoint::New(to),
+                    to_port: to_port_index,
+                    to_ctrl: to_port == 1,
+                    class: match edge_classes.get(i).copied().unwrap_or(0) {
+                        1 => graph::EdgeClass::DmaOwned,
+                        2 => graph::EdgeClass::CrossCore,
+                        3 => graph::EdgeClass::NicRing,
+                        _ => graph::EdgeClass::Local,
+                    },
+                    buffer_group: buffer_groups.get(i).copied().unwrap_or(0),
+                    rate_class: edge_rate_classes.get(i).copied().unwrap_or(0),
+                    retains_send: consumer_port(i).is_some_and(|p| p.retains_send),
+                    buffer_bytes: edge_buffer_bytes.get(i).copied().unwrap_or(0),
+                    ..graph::EdgeRecord::default()
                 };
-                // A lane carries its own framing: never a mailbox.
-                record.buffer_group = 0;
-                if to == l.module {
-                    record.buffer_bytes = record.buffer_bytes.max(lane_floor(to, 0, to_port_index));
-                    record.to = lane;
-                    record.to_port = 0;
-                    record.to_ctrl = false;
-                } else {
-                    record.buffer_bytes = record.buffer_bytes.max(lane_floor(from, 1, from_port));
-                    record.from = lane;
-                    record.from_port = 0;
+                if let Some((l, key)) = lane_of_edge(&node_lanes, i) {
+                    let lane = graph::Endpoint::Lane {
+                        key,
+                        target: l.target,
+                    };
+                    // A lane carries its own framing: never a mailbox.
+                    record.buffer_group = 0;
+                    if to == l.module {
+                        record.buffer_bytes =
+                            record.buffer_bytes.max(lane_floor(to, 0, to_port_index));
+                        record.to = lane;
+                        record.to_port = 0;
+                        record.to_ctrl = false;
+                    } else {
+                        record.buffer_bytes =
+                            record.buffer_bytes.max(lane_floor(from, 1, from_port));
+                        record.from = lane;
+                        record.from_port = 0;
+                    }
                 }
-            }
-            record
-        })
-        .collect();
+                let ring = fluxor_contracts::ring_size::ring_for(
+                    fluxor_contracts::ring_size::edge_request(
+                        producer_port(i).map_or(0, |p| p.buffer_size),
+                        consumer_port(i).map_or(0, |p| p.buffer_size),
+                        record.buffer_bytes,
+                    ),
+                )
+                .unwrap_or(fluxor_contracts::ring_size::MAX_RING_BYTES);
+                let (wake_bytes, latency_us) = crate::add_subgraph::edge_wake(
+                    record.rate_class,
+                    ring,
+                    consumer_port(i),
+                    tick_of_module(to),
+                )
+                .map_err(|why| Error::Config(format!("wiring[{i}]: {why}")))?;
+                record.wake_bytes = wake_bytes;
+                record.latency_us = latency_us;
+                Ok(record)
+            },
+        )
+        .collect::<Result<_>>()?;
 
     // The composed graph: the declared modules are nodes `0..n` in config
     // order (a module's index is its id), its fans after them.
@@ -1070,20 +1086,14 @@ fn generate_config_impl(
 
     // Resident workloads: each top-level `workloads:` entry is a
     // self-contained composed graph the kernel admits at boot.
-    let workload_blobs: Vec<(bool, Vec<u8>, Vec<u8>)> = workloads
+    let workload_blobs: Vec<(Vec<u8>, Vec<u8>)> = workloads
         .iter()
-        .map(|w| {
-            crate::add_subgraph::encode_workload(w).map(|b| (w.idle_safe, w.endpoints.concat(), b))
-        })
+        .map(|w| crate::add_subgraph::encode_workload(w).map(|b| (w.endpoints.concat(), b)))
         .collect::<std::result::Result<_, String>>()
         .map_err(Error::Config)?;
     let workload_records: Vec<boot_config::WorkloadRecord<'_>> = workload_blobs
         .iter()
-        .map(|(idle_safe, endpoints, blob)| boot_config::WorkloadRecord {
-            idle_safe: *idle_safe,
-            endpoints,
-            blob,
-        })
+        .map(|(endpoints, blob)| boot_config::WorkloadRecord { endpoints, blob })
         .collect();
 
     // The capacity envelope: the optional top-level `capacity:` map, each
@@ -1194,6 +1204,7 @@ fn graph_module(
         host_provider: entry.host_provider,
         budget: entry.budget,
         params: entry.params.clone(),
+        wake: entry.wake,
         ports: loaded
             .map(crate::add_subgraph::plan_ports)
             .unwrap_or_default(),
@@ -2424,6 +2435,7 @@ fn build_workloads_counted(
             // reads them via `params_ptr` exactly the same way.
             let param_schema = schema::entry_schema(m, r)?;
             refuse_workload_node_keys(m, param_schema.as_ref(), pi, mname)?;
+            let wake = module_wake_of(manifest.as_ref(), param_schema.as_ref(), m, mname)?;
             validate_variant_key(m, mname)?;
             let integers = integer_params(param_schema.as_ref());
             let params = if let Some(param_schema) = param_schema {
@@ -2474,6 +2486,7 @@ fn build_workloads_counted(
                 host_provider: false,
                 budget,
                 params,
+                wake,
                 ports: manifest
                     .as_ref()
                     .map(crate::add_subgraph::plan_ports)
@@ -2565,6 +2578,30 @@ fn build_workloads_counted(
             &local_manifests,
             &edges,
         )?);
+        // Every edge wakes its consumer at the threshold the consumer's port
+        // declares; a workload's edges are control edges (rate class 0), so
+        // an undeclared port wakes on any write with no latency bound.
+        for (ei, e) in edges.iter_mut().enumerate() {
+            let port_of = |end: graph::Endpoint, direction: u8, index: u8| {
+                end.new_index()
+                    .and_then(|m| local_names.get(m))
+                    .and_then(|n| local_manifests.get(n))
+                    .and_then(|m| m.find_port_spec(direction, index))
+            };
+            let consumer = port_of(e.to, if e.to_ctrl { 2 } else { 0 }, e.to_port);
+            let ring =
+                fluxor_contracts::ring_size::ring_for(fluxor_contracts::ring_size::edge_request(
+                    port_of(e.from, 1, e.from_port).map_or(0, |p| p.buffer_size),
+                    consumer.map_or(0, |p| p.buffer_size),
+                    e.buffer_bytes,
+                ))
+                .unwrap_or(fluxor_contracts::ring_size::MAX_RING_BYTES);
+            let (wake_bytes, latency_us) =
+                crate::add_subgraph::edge_wake(e.rate_class, ring, consumer, DEFAULT_TICK_US)
+                    .map_err(|why| Error::Config(format!("workload {pi} edge {ei}: {why}")))?;
+            e.wake_bytes = wake_bytes;
+            e.latency_us = latency_us;
+        }
         for e in &edges {
             // The domain check applies between two of the workload's
             // modules; a lane has no domain of its own.
@@ -2603,14 +2640,12 @@ fn build_workloads_counted(
             .get("buffer_cap")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32;
-        // Idle-safe attestation: the operator asserts (workload-level
-        // `idle_safe: true`) that this workload is demand-driven and may be parked when
-        // idle. Absent/false ⇒ fail-closed: the kernel relaxes it to the `tick_max`
-        // backstop cadence rather than parking it.
-        let idle_safe = workload_yaml
-            .get("idle_safe")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        if workload_yaml.get("idle_safe").is_some() {
+            return Err(Error::Config(format!(
+                "workload {pi}: unknown key `idle_safe`; every module is stepped only when \
+                 something it waits on changes, so a workload asserts nothing about idling"
+            )));
+        }
         // Composed as a node graph is, over the workload's own modules. A
         // node steps a workload's cycles in declaration order: a live add
         // carries no `accept_cycles`.
@@ -2645,7 +2680,6 @@ fn build_workloads_counted(
             state_cap,
             buffer_cap,
             graph,
-            idle_safe,
             endpoints,
         });
     }
@@ -2754,6 +2788,13 @@ fn workload_edges(
                      (`from: <module>.<port>`, `to: <module>.<port>`)"
                 )));
             }
+        }
+        if e.get("wake").is_some() {
+            return Err(at(
+                "unknown key `wake`; every edge wakes its consumer, once the unread bytes reach \
+                 the threshold its input port declares (`wake_bytes`, `latency_us`)"
+                    .to_string(),
+            ));
         }
         let end = |key: &str, is_from: bool| -> Result<WireEnd> {
             let caller = |v: &Value| {

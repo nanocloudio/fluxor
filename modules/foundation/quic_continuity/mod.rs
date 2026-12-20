@@ -127,10 +127,12 @@ unsafe fn flush(s: &mut State) {
     }
 }
 
-unsafe fn pump(s: &mut State, k: usize, now: u64) {
+/// Read and apply up to a step's budget of frames from input `k`. True
+/// when the budget ran out before the input did.
+unsafe fn pump(s: &mut State, k: usize, now: u64) -> bool {
     let ch = s.ins[k];
     if ch < 0 {
-        return;
+        return false;
     }
     let sys = &*s.syscalls;
     let mut budget = 64;
@@ -140,7 +142,7 @@ unsafe fn pump(s: &mut State, k: usize, now: u64) {
         if rx.skip > 0 {
             let n = (sys.channel_read)(ch, rx.buf.as_mut_ptr(), rx.skip.min(RX_MAX));
             if n <= 0 {
-                return;
+                return false;
             }
             rx.skip -= n as usize;
             continue;
@@ -152,7 +154,7 @@ unsafe fn pump(s: &mut State, k: usize, now: u64) {
             }
         }
         if rx.len < HDR {
-            return;
+            return false;
         }
         let total = HDR + usize::from(u16::from_le_bytes([rx.buf[1], rx.buf[2]]));
         if total > RX_MAX {
@@ -161,7 +163,7 @@ unsafe fn pump(s: &mut State, k: usize, now: u64) {
             continue;
         }
         if rx.len < total {
-            return;
+            return false;
         }
         s.frame[..total].copy_from_slice(&rx.buf[..total]);
         let rest = rx.len - total;
@@ -187,6 +189,7 @@ unsafe fn pump(s: &mut State, k: usize, now: u64) {
             _ => core.verdict_in(f, now, &mut out),
         }
     }
+    true
 }
 
 mod params_def {
@@ -286,10 +289,11 @@ pub unsafe extern "C" fn module_new(
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut State);
-    let now = dev_millis(&*s.syscalls);
-    pump(s, P_QUIC, now);
-    pump(s, P_AUTH, now);
-    pump(s, P_CTL, now);
+    let sys = &*s.syscalls;
+    let now = dev_millis(sys);
+    let mut more = pump(s, P_QUIC, now);
+    more |= pump(s, P_AUTH, now);
+    more |= pump(s, P_CTL, now);
     {
         let State {
             outs,
@@ -306,7 +310,18 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         core.tick(now, &mut out);
     }
     flush(s);
+    // Frames left past a budget are read at the next step; otherwise the
+    // earliest reply deadline is the only wake the inputs do not give.
+    if more {
+        dev_wake_self(sys);
+    } else if let Some(due) = s.core.next_deadline() {
+        let wait_ms = due.saturating_sub(now).min(WAIT_MAX_MS);
+        dev_wake_in(sys, (wait_ms as u32).saturating_mul(1000).max(1));
+    }
     StepReturn::Continue
 }
+
+/// Longest wait armed at once; a later deadline is re-armed on waking.
+const WAIT_MAX_MS: u64 = 60_000;
 
 fluxor_rt::wasm_entry!();

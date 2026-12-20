@@ -21,9 +21,9 @@ the replacement for each one in the way.
 |---|---|---|
 | **domain** | An execution domain: one exec mode, run on the core its target maps the domain's index to, fixed at boot. A graph declares up to `MAX_DOMAINS` (4), indexed 0..3. | A node runs its domains; every module instance runs in exactly one domain. A domain runs on the core its target maps its index to. |
 | **exec mode** | How a domain runs its modules: `tick` or `poll` (the cooperative family, full syscall surface), or `timer` or `irq` (the interrupt family, bridge-only, admitting only `interrupt_safe` modules). Encoded as `ExecMode` (`Tick` 0, `Poll` 1, `Timer` 2, `Irq` 3). | One per domain ([scheduler.md](scheduler.md#execution-modes)). Cadence belongs to the domain: `tick_us` for `tick`, `rate_hz` for `timer`. |
-| **pre-pass** | A module attribute (`pre_pass = true`): the module runs at the start of every tick pass of its domain, before the exec order. | Legal only in a `tick` domain. Not an exec mode. |
+| **pre-pass** | A module attribute (`pre_pass = true`): the module is stepped, when due, at the start of a pass of its domain, before the exec order. | Legal only in a `tick` domain. Not an exec mode. |
 | **domain loop** | The loop that drives the domains of one core: one per core that runs a domain, passing over that core's domains in index order. | A domain loop runs passes. |
-| **pass** | One iteration of a domain loop over one of its domains: a tick pass or a wake pass. | A pass steps module instances; budgets, wakes and fault windows are per pass. |
+| **pass** | One iteration of a domain loop over one of its domains, run when the domain's deadline comes or a wake ends its sleep. | A pass steps the module instances that are due; budgets and fault windows are wall-clock, not per pass. |
 
 ## Code
 
@@ -92,6 +92,42 @@ node admits.
 | **composition** | An input method's text in progress. Its **preedit** is the text shown while it is composed, carried in `COMPOSE` records and never inserted; what the composition produced arrives as a `COMMIT`. | `TextEvents` ([input_capability_surface.md](input_capability_surface.md)). |
 | **accessibility tree** | The controls an application draws, published as nodes with roles, states, bounds, names and values (`AccessibilityTree`). | A platform's **mirror** presents the tree to assistive technology (in a browser, as page elements over the canvas) and reports what was done to it as `AccessibilityActions`. |
 
+## Power
+
+| Term | Definition | Relations |
+|---|---|---|
+| **island** | Anything a sleep state can stop: a clock, an oscillator, a PLL, a power area, a memory bank, an attached device's supply. A target names at most 64 ([power.md](power.md#1-islands)). | A set of islands is one bit each of a `u64`. A core is never an island: a state of scope `core` stops the core that enters it. |
+| **sleep state** | One rung of a target's power ladder: what it stops, what can end it, how it resumes, what entering and leaving cost. Its name is the target's own, written in the target's `[power]` data. | Ordered shallowest first; state 0 is what a core does when nothing deeper qualifies. |
+| **power ladder** | A target's sleep states, islands and clocks (`[power]`, `fluxor_contracts::power::Ladder`). | Data only: every target shares one selection rule ([power.md](power.md#6-selection)). |
+| **resume kind** | How a core continues after a sleep state: `in_place` (execution continues), `reentry` (the core restarts at a kernel entry with memory intact), `reboot` (only the banks the state retains survive). | `reboot` and `reentry` are never `fault_policy: restart`. |
+| **quiet statement** | What a quiet domain asks of the time until its next work: a deadline window, the islands of its armed wakes, a latency bound, the islands it holds, the banks to retain (`QuietStatement`). | Built at the end of a pass that left nothing to run. |
+| **core statement** | The quiet statements of every domain a core runs, merged: the least deadline, the union of wakes and holds, the least latency. | What selection reads for that core. |
+| **cadence** | A module's static wall-clock window (`cadence_ms`, or `cadence_param` naming a period param). | One source of a module's window; `dev_wake_at` arms a dynamic one ([scheduler.md](scheduler.md#when-a-module-is-stepped)). |
+| **window** | A time range `earliest..latest`: work in it is not useful before `earliest` and is owed by `latest`. | The kernel wakes once for every window it can merge. |
+| **hold** | An island a module keeps running while its core sleeps. A module with a hardware grant (an interrupt, register-window or PIO claim) holds every island; a compute module holds none. | Selection never picks a state that stops a held island. |
+| **wait set** | What a sleeping core's wait can be ended by: interrupt lines on bare metal, handles a host hands the node. Its capacity, where fixed, is the target fact `wait_set_max`. | A graph's host-bound wake sources are admitted against it. |
+| **wake source** | Anything that can end a sleep: a deadline, an interrupt line or handle in the wait set, a core doorbell. | A sleep returns the source that ended it. |
+| **core doorbell** | The signal one core rings to end another core's sleep (`RING_CORE` raises one of its lines for a test). | Its island is in the `wakes_from` of every state it can end. |
+| **completion wake** | A provider's notice that work it answered "call again" about may now succeed (`dev_notify_waiters`); it wakes every module waiting on that provider. | One of the reasons a module is stepped. |
+| **wake threshold** | The unread bytes on an edge that wake its reader (`wake_bytes`), with the edge's latency bound (`latency_us`). | Set per port; defaults by rate class. |
+| **imposed suspension** | Time the platform took from the node while it waited (a host suspending the process or the machine), measured, never assumed. | Deadlines that passed during it are due at once. |
+
+### Words kept apart
+
+- *Parked* is an activation word only (a parked domain, a parked graph); a
+  sleeping core is "asleep in place".
+- *Standby* is only ever an operating-state name; the chip-wide sleep is
+  "chip idle".
+- The wasm sleep states are `timed_wait` and `event_wait`, never `timer` or
+  `event`, which are an exec mode and a kernel object.
+- Memory that survives a sleep is a "memory bank", never a region, which is a
+  `VideoRaster` record.
+- A platform's own words for how it waits stay in its platform files, its
+  platform docs and the state names in its target file: each host's and
+  silicon's `[vocabulary] mechanisms` lists them, and the hygiene scanner
+  refuses them in the portable surface, the kernel, the power surface and
+  these architecture docs.
+
 ## Retired words
 
 The hygiene scanner refuses each of these in the source and the docs,
@@ -104,8 +140,8 @@ naming the term that replaced it; this table is the one place they stand.
 | the workload contract's Tier 1 and Tier 2 | header and options (an options entry) |
 | runner, graph runner, domain runner, shared runner | domain loop |
 | pre-tick (slot, budget, overrun) | pre-pass |
-| `step_modules`, `step_domain_modules`, `step_resident_graphs_*` | a tick pass: `pass::tick_all` (every domain in index order), `pass::run(d, PassKind::Tick)` (one domain) |
-| `step_woken_modules` | a wake pass: `pass::run(d, PassKind::Wake(..))` |
+| `step_modules`, `step_domain_modules`, `step_resident_graphs_*` | a pass: `pass::tick_all` (every domain in index order), `pass::run(d)` (one domain) |
+| `step_woken_modules`, tick pass, wake pass | a pass: there is one kind, which steps the modules that are due, woken ones among them |
 | `exec_order_offset` | `exec_offset`, the domain's rotation of its exec order |
 | kernel fan | a tee or merge module the composer inserts |
 | built-in module, built-ins, all-builtin (of modules) | a module is code (a `.fmod`) or a host-provider module (`[host_provider]`); there is no built-in kind |

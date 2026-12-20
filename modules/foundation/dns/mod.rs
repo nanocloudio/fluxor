@@ -1202,6 +1202,9 @@ struct DnsState {
     // (cadence gated on the wallclock since dns has no per-step counter).
     tlm: TlmCounters,
     tlm_last_ms: u64,
+    /// [`tlm_mark`] when the metrics were last emitted: the next emit is due
+    /// only once it moves.
+    tlm_emitted_mark: u32,
     /// Head-sampling rate (per-mille) for `dns.query` spans. Per-target
     /// default: 50‰ on aarch64 (pi5-class), 0‰ on MCUs. Decided per query
     /// from its minted trace id.
@@ -1316,6 +1319,7 @@ impl DnsState {
         }
         self.tlm = TlmCounters::new();
         self.tlm_last_ms = 0;
+        self.tlm_emitted_mark = 0;
         // `sample_permille` is resolved in `module_new` after param parsing
         // (set_defaults would clobber any value set here), via the
         // `trace_sample_permille` param's `0xFFFF` "unset" sentinel.
@@ -1738,9 +1742,19 @@ unsafe fn dg_send_from(
     n > 0
 }
 
+/// The counters the metrics carry, folded into one value: it moves whenever
+/// one of them does, so an idle resolver has no emit due.
+fn tlm_mark(s: &DnsState) -> u32 {
+    s.tlm
+        .bytes_in
+        .wrapping_add(s.tlm.bytes_out)
+        .wrapping_add(s.upstream_drops)
+        .wrapping_add(s.forward_refusals)
+}
+
 /// Module-scope telemetry: emit cumulative `bytes_in` / `bytes_out` counters to
 /// the `observe` collector when the telemetry port is wired (no-op otherwise),
-/// at a ~5s wallclock cadence. Metric ids follow `[observability].metrics`
+/// at a ~5s wallclock cadence while they move. Metric ids follow `[observability].metrics`
 /// order: 0 = bytes_in, 1 = bytes_out. Counter semantics are monotonic, so the
 /// deltas are NOT reset here. Bytes counted are DNS payload (excluding the
 /// datagram framing) on both directions. Metric ids 2/3 carry the correlation
@@ -1757,6 +1771,7 @@ unsafe fn maybe_emit_telemetry(s: &mut DnsState) {
         return;
     }
     s.tlm_last_ms = now;
+    s.tlm_emitted_mark = tlm_mark(s);
     let me = dev_self_index(sys);
     if me < 0 {
         return;
@@ -1971,6 +1986,9 @@ unsafe fn dot_pump(s: &mut DnsState) {
             _ => {}
         }
     }
+    // The step's frames are taken with the stream still holding more:
+    // they are read at the next step, which no further write would cause.
+    dev_wake_self(sys);
 }
 
 /// Make sure the query in `buf` carries an OPT record with the DO bit.
@@ -6224,6 +6242,9 @@ unsafe fn zone_recover_drive(s: &mut DnsState) -> bool {
             }
         }
     }
+    // The step's calls are spent with recovery under way: it goes on at
+    // the next step.
+    dev_wake_self(s.sys());
     false
 }
 
@@ -6903,7 +6924,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         upstream_endpoints_step(s);
 
         let mut did_work = commit_moved;
-        if let Some(ev) = dg_recv(sys, net_in, buf, NET_BUF_SIZE) {
+        let ev = dg_recv(sys, net_in, buf, NET_BUF_SIZE);
+        // One frame is read a step: any frame read leaves the next to the
+        // next step, which no further write would otherwise cause.
+        let frame_read = ev.is_some();
+        if let Some(ev) = ev {
             match ev {
                 DgEvent::Bound {
                     ep_id,
@@ -6984,10 +7009,74 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         did_work |= dnssec_step(s);
 
         if did_work {
-            StepReturn::Burst
+            return StepReturn::Burst;
+        }
+        if frame_read {
+            dev_wake_self(sys);
         } else {
-            StepReturn::Continue
-        } // burst when work happened, else continue
+            dns_arm(s);
+        }
+        StepReturn::Continue
+    }
+}
+
+/// Longest wait armed at once (ms); a later deadline is re-armed on waking.
+const DNS_WAIT_MAX_MS: u32 = 60_000;
+
+/// Arm the earliest clock this module tests, before a step answers
+/// Continue with nothing of its own left: the telemetry beat (only while
+/// the ring has a subscriber and the counters moved since the last emit),
+/// the stream leg's redial, every pending
+/// query's deadline, a durable commit's deadline, and each endpoint's bind
+/// backoff. Input, drain and the vault's and `fs`'s completions wake it
+/// besides.
+unsafe fn dns_arm(s: &DnsState) {
+    let sys = &*s.syscalls;
+    let now = dev_millis(sys) as u32;
+    let mut wait = u32::MAX;
+    let mut until = |at: u32| {
+        let d = at.wrapping_sub(now);
+        let d = if (d as i32) > 0 { d } else { 0 };
+        wait = wait.min(d.max(1));
+    };
+    if dev_telemetry_enabled(sys) && tlm_mark(s) != s.tlm_emitted_mark {
+        until((s.tlm_last_ms as u32).wrapping_add(5000));
+    }
+    if s.upstream_transport != TRANSPORT_UDP
+        && s.dot_present == 0
+        && s.dot_connecting == 0
+        && s.tls_out_chan >= 0
+        && s.upstream_authority_len != 0
+    {
+        until(s.dot_attempt_ms.wrapping_add(DOT_REDIAL_MS));
+    }
+    let mut i = 0;
+    while i < MAX_PENDING {
+        let slot = &*s.pending.as_ptr().add(i);
+        if slot.active != 0 {
+            until(slot.deadline_ms);
+        }
+        i += 1;
+    }
+    let renaming_taken = s.zio_phase == ZIO_COM_RENAME && s.zio_taken != 0;
+    if s.zio_phase >= ZIO_COM_UNLINK && !renaming_taken {
+        until(s.zio_start_ms.wrapping_add(COMMIT_DEADLINE_MS + 1));
+    }
+    let now_us = dev_micros(sys);
+    let mut backoff = |ep: &DatagramEndpoint| {
+        if !ep.is_ready() && ep.phase == BindPhase::Backoff {
+            let left_us = ep.backoff_until_micros.saturating_sub(now_us);
+            until(now.wrapping_add((left_us / 1000) as u32 + 1));
+        }
+    };
+    backoff(&s.server_ep);
+    let mut e = 0;
+    while e < UPSTREAM_PORTS {
+        backoff(&s.upstream_eps[e]);
+        e += 1;
+    }
+    if wait != u32::MAX {
+        dev_wake_in(sys, wait.min(DNS_WAIT_MAX_MS) * 1000);
     }
 }
 

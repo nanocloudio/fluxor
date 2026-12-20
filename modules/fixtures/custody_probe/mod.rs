@@ -129,14 +129,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             let uses = usage::SIGN | usage::EXPORT_PUBLIC;
             if kc::generate::encode(0x5052_4f42, uses, &[], &mut arg).is_none() {
                 fail(s, b"encode", 22);
-                return StepReturn::Continue;
+                return StepReturn::Done;
             }
             let Some(rc) = call(s, -1, kc::GENERATE, &mut arg) else {
                 return StepReturn::Continue;
             };
             if rc < 0 {
                 fail(s, b"generate", rc);
-                return StepReturn::Continue;
+                return StepReturn::Done;
             }
             s.handle = rc;
             s.phase = SIGN;
@@ -151,14 +151,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             let mut arg = [0u8; kc::sign::ARG_LEN];
             if kc::sign::encode(&digest, &mut arg).is_none() {
                 fail(s, b"encode", 22);
-                return StepReturn::Continue;
+                return StepReturn::Done;
             }
             let Some(rc) = call(s, s.handle, kc::SIGN, &mut arg) else {
                 return StepReturn::Continue;
             };
             if rc != kc::SIG_LEN as i32 {
                 fail(s, b"sign", rc);
-                return StepReturn::Continue;
+                return StepReturn::Done;
             }
             let mut i = 0usize;
             while i < kc::SIG_LEN {
@@ -174,7 +174,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             };
             if rc != kc::PUB_LEN as i32 {
                 fail(s, b"public", rc);
-                return StepReturn::Continue;
+                return StepReturn::Done;
             }
             s.public = arg;
             s.phase = DESTROY;
@@ -186,13 +186,18 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             };
             if rc != 0 {
                 fail(s, b"destroy", rc);
-                return StepReturn::Continue;
+                return StepReturn::Done;
             }
             s.phase = DONE;
             report(s);
         }
         _ => {}
     }
+    if s.phase == DONE {
+        return StepReturn::Done;
+    }
+    // The next call is the next pass's.
+    dev_wake_self(&*s.syscalls);
     StepReturn::Continue
 }
 

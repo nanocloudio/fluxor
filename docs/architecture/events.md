@@ -8,17 +8,22 @@ Source: `src/kernel/ipc/event.rs`
 
 1. **Pure mechanism** — no device semantics. Events are generic flags. The kernel has no knowledge of WiFi, sensors, or any device protocol.
 2. **ISR-safe** — `event_signal_from_isr()` is bounded: one atomic store, one atomic RMW, one Signal. No allocation, no validation, no channel writes.
-3. **Cooperative** — events trigger intra-tick module stepping. No preemption, no blocking, no priority inversion.
+3. **Cooperative** — a signal latches its owner's wake, and the owner's domain steps it in its next pass. No preemption, no blocking, no priority inversion.
 4. **Bounded pool** — event slots are a planned kernel table (32 by default), allocated atomically. No heap. See [limit_register.md](limit_register.md) for how the table is sized.
 
 ## Why Events Exist
 
-A module that polls for a hardware change on every tick pays twice:
+A module is stepped only when something it waits on changes (see
+[scheduler.md](scheduler.md#when-a-module-is-stepped)). A module that waits
+on hardware with no event has to poll it on a window of its own, and pays
+twice:
 
-1. **Latency** — an edge that fires just after a tick pass is not seen until the next one.
-2. **Wasted work** — a module waiting on hardware runs `module_step` on every tick even when nothing happened.
+1. **Latency** — an edge that fires just after a step is not seen until the window comes round again.
+2. **Wasted work** — every window steps the module, and keeps its domain awake, even when nothing happened.
 
-Events remove both: a signal latches the owning module's wake bit, a wake pass steps that module alone, and a wake ends the domain loop's sleep early for a sub-tick response.
+Events remove both: a signal latches the owning module's wake bit and ends
+the domain loop's sleep, and the pass that follows steps that module; a
+domain whose modules wait on events sleeps until one fires.
 
 ## Architecture
 
@@ -36,7 +41,8 @@ poll_gpio_edges()  ──>  doorbell_ring(doorbell)
                     domain loop detects wake
                               |
                               v
-                    wake pass (pass::run, PassKind::Wake) steps only affected modules
+                    pass (pass::run) steps the woken owner and
+                    whatever else is due; nothing else
 ```
 
 For ISR sources (DMA completion, timer expiry):
@@ -52,7 +58,7 @@ event_signal_from_isr(handle)
     wakes the scheduler  ──>  breaks the sleep early
                                       |
                                       v
-                            wake pass runs immediately
+                            the domain's pass runs at once
 ```
 
 ## Event Lifecycle
@@ -75,7 +81,7 @@ The event is owned by the currently executing module. When signaled, the schedul
 let rc = (sys.provider_call)(evt, event::SIGNAL, core::ptr::null_mut(), 0, core::ptr::null_mut(), 0);
 ```
 
-Sets the signaled flag, latches the owning module's wake bit, and wakes the scheduler. The owning module is stepped by the wake pass that follows the current pass, before the domain loop sleeps. Every event op checks that the caller owns the event; an event handle names its slot at a generation, so a handle kept past `DESTROY` names nothing (`BAD_HANDLE`). Another module, a provider or the platform signals a module through a doorbell instead (below).
+Sets the signaled flag, latches the owning module's wake bit, and wakes the scheduler. The owning module is stepped later in the current pass if the walk has not reached it yet, else in the next pass, which runs before the domain loop sleeps. Every event op checks that the caller owns the event; an event handle names its slot at a generation, so a handle kept past `DESTROY` names nothing (`BAD_HANDLE`). Another module, a provider or the platform signals a module through a doorbell instead (below).
 
 ### Poll
 
@@ -120,8 +126,9 @@ let rc = (sys.provider_call)(evt, event::BIND_IRQ, args.as_mut_ptr(), 5, core::p
 After binding, the kernel's interrupt handler signals the event whenever
 the line fires, and the module polls the event rather than the device. The
 line must be a shared peripheral interrupt (INTID 32 or above): an event
-binding is serviced on core 0. An SGI or PPI, or an `ack` the machine has
-no such device behind, is `INVALID`.
+binding is serviced on core 0. A core-local line (a core doorbell line or a
+per-core peripheral line), or an `ack` the machine has no such device
+behind, is `INVALID`.
 
 GPIO edge-triggered wakes go through a doorbell: the GPIO contract's
 `WATCH_EDGE` opcode on a claimed pin mints a watch handle that polls
@@ -153,57 +160,60 @@ a ring after the close rings nothing.
 ## Scheduler Wake Integration
 
 Every loop drives one pass engine (`src/kernel/exec/scheduler/pass.rs`):
-`pass::run(domain, kind)` steps one domain, either a full tick
-(`PassKind::Tick`) or only the woken modules (`PassKind::Wake(&mask)`).
-A loop over every domain of its core (RP core 0, the process host, wasm) runs them in
-order through
-`pass::tick_all()` and `pass::wake_all()`, then sleeps until the
-deadline the tick pass returned or a wake, whichever comes first:
+`pass::run(domain)` steps one domain's modules that are due, a woken
+module among them, and returns the domain's next deadline. A loop over
+every domain of its core (RP core 0, the process host, wasm) runs them in
+order through `pass::tick_all()`, then sleeps until the soonest deadline
+or a wake, whichever comes first:
 
 ```rust
 loop {
-    // 1. Poll GPIO edges (signals events for bound pins)
+    // 1. Poll GPIO edges (rings the doorbells of bound pins)
     poll_gpio_edges();
 
-    // 2. Tick pass over every domain; returns the merged sleep deadline
+    // 2. One pass over every domain: steps what is due, returns the sleep
     let pass = pass::tick_all();
 
-    // 3. Intra-tick wake: events latched during the tick pass
-    pass::wake_all();
-
-    // 4. Sleep for the pass's deadline_us (µs from now) OR until a wake
-    SCHEDULER_WAKE.take();
-    wait_for_wake(&SCHEDULER_WAKE, now_us() + pass.deadline_us, ...);
-
-    // 5. Post-sleep wake: events from ISR during sleep
-    pass::wake_all();
+    // 3. Sleep until the graph's quiet statement falls due OR a wake: the
+    //    pass's window, merged with the kernel's own deadlines (the
+    //    heartbeat). A wake latched during the pass has already marked the
+    //    core's rung word, so the sleep returns at once and the next pass
+    //    steps its module.
+    let quiet = pass::quiet_statement(core_domains(core), &pass, now)
+        .merge(power::heartbeat(now, 1));
+    power::sleep(core, &quiet);
 }
 ```
 
-A domain loop on its own core does the same for its one domain:
-`pass::run(d, PassKind::Tick)`, then `pass::take_domain_wakes(d)` and
-`pass::run(d, PassKind::Wake(&woken))`. A domain loop takes only its own
-domain's wake bits.
+A domain loop on its own core (bcm2712, uefi, RP2350 core 1) does the same
+for its one domain: `pass::run(d)`, then `power::sleep` with that domain's
+statement. A wake for one of its modules from another core marks that
+core's rung word and rings it, which ends its platform `enter`; with no
+wake, it sleeps until its statement's deadline (see
+[scheduler.md](scheduler.md#when-a-module-is-stepped) and
+[power.md](power.md) §8).
 
-### Wake pass
+### Woken modules
 
-`PassKind::Wake` runs the per-graph step of a tick pass for the woken
-modules alone:
-- Only steps modules whose bit is set in the wake mask, each once
-- Bypasses the period gate (`step_period`) — an event-triggered step does
-  not wait for the module's periodic due
-- Preserves the domain's exec order (producer before consumer)
-- Same fault, done and error handling as a tick pass
-- The domain's step budget defers what does not fit
-  (`MON_WAKE_BUDGET_DEFER`); a paused graph's wakes go to the deferred
-  store
+A pass steps a woken module as it reaches the module in the domain's exec
+order:
+- Each module's wake bit is taken as the walk reaches it, so a write to a
+  consumer later in the order is seen in the same sub-pass, and one to a
+  module earlier in the order runs another sub-pass (bounded by
+  `MAX_PIPELINE_PASSES` and the budget)
+- A woken module steps whether or not its cadence window is due; the
+  window keeps its own due time
+- Same fault, done and error handling for every step, whatever made it due
+- Past the domain's runaway budget bound, a due module waits for the next
+  budget window with its wake kept; a paused graph's wakes go to the
+  deferred store
 
 ### Wake Timing
 
 | Source | Latency | Mechanism |
 |--------|---------|-----------|
-| GPIO edge (software polled, RP) | Within one loop iteration | `poll_gpio_edges()` → `doorbell_ring()` → wake pass |
-| Module signal or doorbell ring | Before the loop sleeps | the signal latches a wake → the wake pass after the tick pass |
+| GPIO edge (software polled, RP) | Within one loop iteration | `poll_gpio_edges()` → `doorbell_ring()` → the next pass |
+| Module signal or doorbell ring | The same pass or the next | the signal latches a wake; a pass still walking reaches the owner, else the wait ends at once |
 | Bound IRQ | Sub-tick | interrupt → `event_signal_from_isr()` → the wake ends the sleep |
 
 ### Channel readiness and stream state
@@ -224,9 +234,11 @@ HUP has one source per meaning: the producer's statement, which a
 clears. ERR is the same: a `FLUSH` clears a stated one, and that of a
 producer that failed stays. HUP with ERR is a stream that is not whole,
 whatever was written; without it, HUP with WROTE is a stream that
-ended; HUP without WROTE one that never started. A successful write on a
-`wake: true` edge latches the consumer's wake bit, as an event signal
-does, so data cuts an idle sleep short.
+ended; HUP without WROTE one that never started. A write that brings an
+edge's unread bytes to its threshold (`wake_bytes`, see
+[scheduler.md](scheduler.md#when-a-module-is-stepped)) latches the
+consumer's wake bit, as an event signal does, so data cuts an idle sleep
+short.
 
 ## ISR Safety Contract
 
@@ -237,15 +249,16 @@ does, so data cuts an idle sleep short.
 2. `slot.signaled.store(true, Release)` — one atomic store
 3. A wake-latch RMW into the owner's wake word; if the owning module is
    paused, the wake is deferred and the scheduler wake suppressed
-4. `hal::wake_scheduler()` — on RP this sets the scheduler wake latch and
-   raises `SEV`, so a core parked in `WFE` returns and re-checks
+4. The scheduler wake — sets the scheduler wake latch and rings the owning
+   core's doorbell, so a core asleep in its power state returns and
+   re-checks
 
 No allocation, no table growth, no channel writes, no driver logic.
 
 ## GPIO Event Binding Model
 
 GPIO edge watches on RP targets use software polling via
-`poll_gpio_edges()`, once per loop iteration before the tick pass, which
+`poll_gpio_edges()`, once per loop iteration before the pass, which
 rings each watch's doorbell. This model
 is suitable for buttons, sensors, and most GPIO-driven peripherals.
 
@@ -260,27 +273,28 @@ An interrupt source bound with `BIND_IRQ` signals through `event_signal_from_isr
 A timer is a handle, and it wakes its owner the same way an event does.
 `timer::CREATE` returns the timer's handle, `SET` arms it with a delay in
 milliseconds, and `HANDLE_POLL` reports `POLL_IN` once it has fired. Every
-timer op checks that the caller owns the timer. A module that wants to act in 5 ms arms a timer and waits on it; it
-does not read the clock on a tick it does not control.
+timer op checks that the caller owns the timer. A module that wants to act in 5 ms arms a timer, or its
+dynamic window (`dev_wake_in`), and waits on it; it is not stepped until
+then, so it never reads the clock to find out whether the time has come.
 
 The kernel does two things with the armed timers of a domain each time it
 decides how long to sleep:
 
 - **Fire.** An expired timer latches its owner's wake bit exactly as
-  `event_signal` would, once per arming, so a wake pass runs
+  `event_signal` would, once per arming, so the next pass steps
   that module and it finds `POLL_IN`. The latch is what makes a fire an
   edge rather than a level — an expired-but-unread timer does not wake its
   owner again on every pass. `SET`, `CANCEL` and `DESTROY` clear it.
 - **Bound the sleep.** The earliest armed timer that has not yet fired
-  bounds the pacing deadline the adaptive mechanisms chose, down to the
-  domain's worst-step floor and no further. So a module that arms 5 ms is
-  stepped at ~5 ms even on an idle domain relaxed to a 50 ms backstop,
-  while a heavy domain still never runs faster than its step budget admits.
+  bounds the domain's deadline, down to the domain's worst-step floor and
+  no further. So a module that arms 5 ms is stepped at ~5 ms on a domain
+  that would otherwise sleep until a wake, while a heavy domain still
+  never runs faster than its step budget admits.
 
 Firing is domain-blind and the deadline is not: whichever domain notices an
 expiry latches the owner's wake bit, but only the owner's own domain
-shortens its sleep for it, so a sibling domain's short timer cannot drag
-this one off its backstop.
+shortens its sleep for it, so a sibling domain's short timer does not
+wake this one.
 
 `HANDLE_POLL` is a kernel primitive — a question about the handle rather
 than a request to whatever provider the handle belongs to — so
@@ -312,7 +326,7 @@ a signalling handle's doorbell).
 |------|------|------|
 | `-28` | `NO_SPACE` | No free event slots — an accounted capacity denial (`resource_ledger`, PSTATUS `POOL` records) |
 | `-9` | `BAD_HANDLE` | The handle names no live event of the caller's |
-| `-22` | `INVALID` | `BIND_IRQ`: an argument shorter than 5 bytes, an unknown `ack`, an SGI/PPI line, or an `ack` with no such device behind the line |
+| `-22` | `INVALID` | `BIND_IRQ`: an argument shorter than 5 bytes, an unknown `ack`, a core-local line, or an `ack` with no such device behind the line |
 | `-12` | `NO_MEMORY` | `BIND_IRQ`: the interrupt controller's binding table is full |
 
 ## Driver Pattern: Event-Driven GPIO Module
@@ -369,7 +383,7 @@ fn module_step(state: *mut u8) -> StepReturn {
 ```
 
 The module never runs in interrupt context. The doorbell latches its wake
-when an edge is detected, the wake pass steps it, and it reads the pin level
+when an edge is detected, the next pass steps it, and it reads the pin level
 and processes the change as a normal cooperative step.
 
 ## Litmus Test
@@ -400,7 +414,7 @@ The kernel does NOT provide:
 | `src/kernel/module/syscalls.rs` | Event contract dispatch |
 | `src/platform/rp/io.rs` | `poll_gpio_edges()` and the per-pin edge watches (RP) |
 | `src/arch/aarch64/gic.rs` | `irq_bind`: the `BIND_IRQ` line table (aarch64) |
-| `src/kernel/exec/scheduler/pass.rs` | the pass engine: `pass::run` tick and wake passes, `take_domain_wakes()` |
+| `src/kernel/exec/scheduler/pass.rs` | the pass engine: `pass::run`, `tick_all()`, and which modules a pass steps (`due_now`) |
 
 ## Limits
 

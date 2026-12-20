@@ -30,7 +30,8 @@ use core::ffi::c_void;
 use abi::SyscallTable;
 use fluxor_abi as abi;
 use fluxor_rt::{
-    dev_micros, dev_millis, dev_self_index, dev_telemetry_enabled, dev_telemetry_metric, StepReturn,
+    dev_micros, dev_millis, dev_self_index, dev_telemetry_enabled, dev_telemetry_metric,
+    dev_wake_in, StepReturn,
 };
 
 pub use fluxor_sdk::crypto::sha256::*;
@@ -274,13 +275,19 @@ fn emit_telemetry(s: &mut GpuNullState) {
     // SAFETY: timer and telemetry primitives, called from the step.
     unsafe {
         let now = dev_millis(sys);
-        if now.wrapping_sub(s.last_observe_ms) < OBSERVE_INTERVAL_MS {
+        let since = now.wrapping_sub(s.last_observe_ms);
+        if since < OBSERVE_INTERVAL_MS {
+            if dev_telemetry_enabled(sys) {
+                // Stepped again when the next emit is due.
+                dev_wake_in(sys, ((OBSERVE_INTERVAL_MS - since) * 1000) as u32);
+            }
             return;
         }
         s.last_observe_ms = now;
         if !dev_telemetry_enabled(sys) {
             return;
         }
+        dev_wake_in(sys, (OBSERVE_INTERVAL_MS * 1000) as u32);
         let me = dev_self_index(sys);
         if me < 0 {
             return;

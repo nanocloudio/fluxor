@@ -263,13 +263,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the state `module_new` built, the step's alone for its duration.
     let s = unsafe { &mut *(state as *mut State) };
     if s.in_chan < 0 {
-        return StepReturn::Continue;
+        return StepReturn::Done;
     }
     // SAFETY: the syscall table the kernel handed `module_new`.
     let sys = unsafe { &*s.syscalls };
     // PCM stays in the bounded channels until the AudioContext runs with its
     // worklet connected: draining earlier builds an unbounded backlog on the
     // page that is discarded when the browser finally resumes the ring.
+    // The host wakes it when the context starts running.
     // SAFETY: host imports of the module's binding.
     if unsafe { host_audio_ready() } <= 0 {
         return StepReturn::Continue;
@@ -318,6 +319,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             s.started = 1;
         } else {
             resample(s, n);
+        }
+    }
+    // PCM left waiting on a full ring is due when the ring has played down
+    // to the lead target; an empty input waits on the codec's next write.
+    // SAFETY: host imports of the module's binding; the consumer's op on the
+    // input channel's own handle.
+    unsafe {
+        let lead = host_audio_lead_us();
+        if lead >= s.lead_target_us && dev_channel_record_len(sys, s.in_chan) > 0 {
+            let us = (lead - s.lead_target_us).min(u64::from(u32::MAX)) as u32;
+            dev_wake_in(sys, us.max(1));
         }
     }
     StepReturn::Continue

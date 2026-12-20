@@ -56,9 +56,9 @@ const MAX_CHUNK_SIZE: usize = 32768;
 #[cfg(not(target_arch = "aarch64"))]
 const MAX_CHUNK_SIZE: usize = 4096;
 
-/// Cadence for the `[synth_source] tlm` line (matches the other hot-
-/// path modules so the host parser can reconcile windows).
-const SYNTH_TLM_PERIOD: u32 = 5000;
+/// Milliseconds between `[synth_source] tlm` lines (matches the other
+/// hot-path modules so the host parser can reconcile windows).
+const SYNTH_TLM_MS: u32 = 5000;
 
 // ============================================================================
 // State
@@ -87,7 +87,6 @@ struct SynthState {
     _pad1: u16,
 
     // Telemetry
-    step_count: u32,
     tlm: TlmCounters,
     tlm_scratch: [u8; TLM_LINE_BUF_SIZE],
 
@@ -168,7 +167,6 @@ pub unsafe extern "C" fn module_new(
         s.sent = 0;
         s.streaming = 0;
         s.hup_emitted = 0;
-        s.step_count = 0;
         s.tlm = TlmCounters::new();
 
         if !params.is_null() && params_len > 0 {
@@ -191,7 +189,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::error(abi::answer::FAILED);
         }
 
-        s.step_count = s.step_count.wrapping_add(1);
         let rx_pre = s.tlm.bytes_in;
         let tx_pre = s.tlm.bytes_out;
         let bp_pre = s.tlm.bp_steps;
@@ -202,16 +199,19 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let sys = &*s.syscalls;
         let scratch_ptr = s.tlm_scratch.as_mut_ptr();
         let scratch_len = s.tlm_scratch.len();
-        let tick = s.step_count;
         dev_tlm_maybe_emit(
             sys,
             b"[synth_source]",
             &mut s.tlm,
-            tick,
-            SYNTH_TLM_PERIOD,
+            SYNTH_TLM_MS,
             scratch_ptr,
             scratch_len,
         );
+        // The next tlm line is due on the clock; a stream in progress is
+        // stepped by its burst and by room on `out_chan`.
+        let now_ms = dev_millis(sys) as u32;
+        let due = tlm_due_in_ms(&s.tlm, now_ms, SYNTH_TLM_MS);
+        dev_wake_in(sys, due.max(1) * 1000);
         rc
     }
 }
@@ -316,6 +316,8 @@ pub unsafe extern "C" fn module_provider_dispatch(
             s.sent = 0;
             s.hup_emitted = 0;
             s.streaming = 1;
+            // The stream starts on the provider's next pass.
+            dev_wake_self(&*s.syscalls);
             0
         }
         _ => answer::UNKNOWN_OP,

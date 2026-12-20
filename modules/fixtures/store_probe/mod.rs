@@ -74,6 +74,14 @@ const NS_SUBSCRIBE: u32 = abi::contracts::storage::namespace::SUBSCRIBE;
 const NS_CHANGES: u32 = abi::contracts::storage::namespace::CHANGES;
 
 const PREFIX: &[u8] = b"/probe/";
+/// How long a subscription has to ring before it is judged silent.
+const RING_WAIT_MS: u32 = 2000;
+/// How often it looks for the ring meanwhile.
+const RING_POLL_US: u32 = 1000;
+/// How often the verdict is said again, for a listener that starts late.
+const REEMIT_MS: u32 = 1000;
+/// The longest single wait it arms; a longer hold re-arms on waking.
+const MAX_WAIT_MS: u64 = 60_000;
 const KEY_A: &[u8] = b"/probe/a";
 const KEY_B: &[u8] = b"/probe/b";
 const KEY_C: &[u8] = b"/probe/c";
@@ -86,7 +94,9 @@ struct State {
     /// The subscription handle SUBSCRIBE returned; -1 before.
     sub: i32,
     out_chan: i32,
-    step: u32,
+    /// The clock, in ms, at the subscribing write while the ring is awaited,
+    /// then at the last time the verdict was said.
+    mark_ms: u32,
     state: u32,
     pass: u32,
     put: u32,
@@ -587,7 +597,7 @@ pub unsafe extern "C" fn module_new(
         s.syscalls = syscalls as *const SyscallTable;
         s.sub = -1;
         s.out_chan = out_chan;
-        s.step = 0;
+        s.mark_ms = 0;
         s.state = 0;
         s.pass = 0;
         s.put = 0;
@@ -618,238 +628,289 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::Continue;
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut State);
         if s.syscalls.is_null() {
-            return StepReturn::Continue;
+            return StepReturn::error(abi::answer::FAILED);
         }
         let sys = &*s.syscalls;
-        if s.after_ms != 0 && dev_millis(sys) < u64::from(s.after_ms) {
+        let now = dev_millis(sys);
+        if s.after_ms != 0 && now < u64::from(s.after_ms) {
+            wake_after(sys, u64::from(s.after_ms) - now);
             return StepReturn::Continue;
         }
         if s.op_gap_ms != 0 && s.done == 0 && s.state != 99 {
-            let now = dev_millis(sys);
             if s.next_at == 0 {
                 // Announce the call, then make it once the line is away.
                 emit(s);
                 s.next_at = now + u64::from(s.op_gap_ms);
+                wake_after(sys, u64::from(s.op_gap_ms));
                 return StepReturn::Continue;
             }
             if now < s.next_at {
+                wake_after(sys, s.next_at - now);
                 return StepReturn::Continue;
             }
             s.next_at = 0;
         }
-        s.step = s.step.wrapping_add(1);
+        let now = now as u32;
+        let was_finished = finished(s);
+        let before = progress(s);
+        probe_step(s, sys, now);
+        if finished(s) {
+            if !was_finished {
+                s.mark_ms = now;
+            }
+            let left = REEMIT_MS - now.wrapping_sub(s.mark_ms).min(REEMIT_MS);
+            wake_after(sys, u64::from(left));
+        } else if s.state == 4 {
+            // A ring is a fact to look for, not a call to be woken from.
+            dev_wake_in(sys, RING_POLL_US);
+        } else if progress(s) != before {
+            dev_wake_self(sys);
+        }
+        // Otherwise the store answered "not yet" and wakes it when it has
+        // decided.
+        StepReturn::Continue
+    }
+}
 
-        match s.state {
-            0 if s.cleared == 0 => {
-                // 0. Start from an empty prefix: a store on a disk keeps
-                // whatever an earlier boot left under it. The first key the
-                // LIST returns is deleted, asked again until decided, then
-                // the next, until the LIST is empty.
-                if s.clear_len == 0 {
-                    let mut key = [0u8; MAX_WITNESS];
-                    let n = first_key(sys, PREFIX, &mut s.scratch, &mut key);
-                    if n == answer::RETRY {
-                        return StepReturn::Continue;
-                    }
-                    if n < 0 {
-                        s.err = -10;
-                        s.state = 99;
-                        emit(s);
-                        return StepReturn::Continue;
-                    }
-                    if n == 0 {
-                        s.cleared = 1;
-                        return StepReturn::Continue;
-                    }
-                    s.clear_key = key;
-                    s.clear_len = n as u32;
-                }
-                let key = s.clear_key;
-                match delete(sys, &key[..s.clear_len as usize]) {
-                    WriteAnswer::Pending => {}
-                    // Gone either way: clearing wants the key absent, and a
-                    // DELETE whose answer a fault lost finds it so when asked
-                    // again.
-                    WriteAnswer::Decided(0 | NOT_FOUND) => s.clear_len = 0,
-                    WriteAnswer::Decided(_) => {
-                        s.err = -11;
-                        s.state = 99;
-                        emit(s);
-                    }
-                }
-            }
-            0 => {
-                // 1. PUT two objects. A write the store has not decided yet
-                // is asked again next step, with the same request.
-                let (key, err) = if s.put == 0 { (KEY_A, -1) } else { (KEY_B, -2) };
-                match put(sys, key, VAL_A) {
-                    WriteAnswer::Pending => return StepReturn::Continue,
-                    WriteAnswer::Decided(0) => s.put += 1,
-                    WriteAnswer::Decided(_) => {
-                        s.err = err;
-                        s.state = 99;
-                        emit(s);
-                        return StepReturn::Continue;
-                    }
-                }
-                if s.put == 2 {
-                    s.state = 1;
-                }
-            }
-            1 => {
-                // 2. GET one back and BYTE-COMPARE. A provider that answers a
-                // length without the bytes passes a shallower check than this.
-                let mut buf = [0u8; 256];
-                let n = get(sys, KEY_A, &mut buf);
+/// Whether the verdict is out: passed, or failed with `state=99`.
+fn finished(s: &State) -> bool {
+    s.done == 1 || s.state == 99
+}
+
+/// Everything a step that moved forward changes.
+fn progress(s: &State) -> [u32; 8] {
+    [
+        s.state,
+        s.cleared,
+        s.clear_len,
+        s.put,
+        s.got,
+        s.subscribed,
+        s.del,
+        s.done,
+    ]
+}
+
+/// Step again `ms` from now.
+unsafe fn wake_after(sys: &SyscallTable, ms: u64) {
+    // 1..=MAX_WAIT_MS without `clamp`, whose bounds check is a panic path.
+    let ms = ms.saturating_sub(1).min(MAX_WAIT_MS - 1) + 1;
+    dev_wake_in(sys, (ms as u32) * 1000);
+}
+
+/// One store call of the walk.
+unsafe fn probe_step(s: &mut State, sys: &SyscallTable, now: u32) {
+    match s.state {
+        0 if s.cleared == 0 => {
+            // 0. Start from an empty prefix: a store on a disk keeps
+            // whatever an earlier boot left under it. The first key the
+            // LIST returns is deleted, asked again until decided, then
+            // the next, until the LIST is empty.
+            if s.clear_len == 0 {
+                let mut key = [0u8; MAX_WITNESS];
+                let n = first_key(sys, PREFIX, &mut s.scratch, &mut key);
                 if n == answer::RETRY {
-                    return StepReturn::Continue;
-                }
-                if n as usize != VAL_A.len() || &buf[..VAL_A.len()] != VAL_A {
-                    s.err = -3;
-                    s.state = 99;
-                    emit(s);
-                    return StepReturn::Continue;
-                }
-                s.got = 1;
-                s.state = 2;
-            }
-            2 => {
-                // 3. LIST the prefix.
-                let n = list_count(sys, PREFIX, &mut s.scratch);
-                if n == answer::RETRY {
-                    return StepReturn::Continue;
+                    return;
                 }
                 if n < 0 {
-                    s.err = -4;
+                    s.err = -10;
                     s.state = 99;
                     emit(s);
-                    return StepReturn::Continue;
+                    return;
                 }
-                s.listed = n as u32;
-                if s.listed != 2 {
-                    log_names(sys, PREFIX, &mut s.scratch);
-                    s.err = -5;
-                    s.state = 99;
-                    emit(s);
-                    return StepReturn::Continue;
+                if n == 0 {
+                    s.cleared = 1;
+                    return;
                 }
-                s.state = 3;
+                s.clear_key = key;
+                s.clear_len = n as u32;
             }
-            3 => {
-                // 4. SUBSCRIBE, then write — the wake every source depends on.
-                // A store with no subscriptions writes and moves on.
-                if s.want_ring == 0 {
-                    match put(sys, KEY_C, VAL_C) {
-                        WriteAnswer::Pending => return StepReturn::Continue,
-                        WriteAnswer::Decided(0) => {}
-                        WriteAnswer::Decided(_) => {
-                            s.err = -8;
-                            s.state = 99;
-                            emit(s);
-                            return StepReturn::Continue;
-                        }
-                    }
-                    s.put += 1;
-                    s.state = 5;
-                    return StepReturn::Continue;
+            let key = s.clear_key;
+            match delete(sys, &key[..s.clear_len as usize]) {
+                WriteAnswer::Pending => {}
+                // Gone either way: clearing wants the key absent, and a
+                // DELETE whose answer a fault lost finds it so when asked
+                // again.
+                WriteAnswer::Decided(0 | NOT_FOUND) => s.clear_len = 0,
+                WriteAnswer::Decided(_) => {
+                    s.err = -11;
+                    s.state = 99;
+                    emit(s);
                 }
-                if s.subscribed == 0 {
-                    let h = subscribe(sys, PREFIX);
-                    if h == answer::RETRY {
-                        return StepReturn::Continue;
-                    }
-                    if h < 0 {
-                        s.err = -7;
-                        s.state = 99;
-                        emit(s);
-                        return StepReturn::Continue;
-                    }
-                    s.sub = h;
-                    s.subscribed = 1;
+            }
+        }
+        0 => {
+            // 1. PUT two objects. A write the store has not decided yet
+            // is asked again next step, with the same request.
+            let (key, err) = if s.put == 0 { (KEY_A, -1) } else { (KEY_B, -2) };
+            match put(sys, key, VAL_A) {
+                WriteAnswer::Pending => return,
+                WriteAnswer::Decided(0) => s.put += 1,
+                WriteAnswer::Decided(_) => {
+                    s.err = err;
+                    s.state = 99;
+                    emit(s);
+                    return;
                 }
+            }
+            if s.put == 2 {
+                s.state = 1;
+            }
+        }
+        1 => {
+            // 2. GET one back and BYTE-COMPARE. A provider that answers a
+            // length without the bytes passes a shallower check than this.
+            let mut buf = [0u8; 256];
+            let n = get(sys, KEY_A, &mut buf);
+            if n == answer::RETRY {
+                return;
+            }
+            if n as usize != VAL_A.len() || &buf[..VAL_A.len()] != VAL_A {
+                s.err = -3;
+                s.state = 99;
+                emit(s);
+                return;
+            }
+            s.got = 1;
+            s.state = 2;
+        }
+        2 => {
+            // 3. LIST the prefix.
+            let n = list_count(sys, PREFIX, &mut s.scratch);
+            if n == answer::RETRY {
+                return;
+            }
+            if n < 0 {
+                s.err = -4;
+                s.state = 99;
+                emit(s);
+                return;
+            }
+            s.listed = n as u32;
+            if s.listed != 2 {
+                log_names(sys, PREFIX, &mut s.scratch);
+                s.err = -5;
+                s.state = 99;
+                emit(s);
+                return;
+            }
+            s.state = 3;
+        }
+        3 => {
+            // 4. SUBSCRIBE, then write — the wake every source depends on.
+            // A store with no subscriptions writes and moves on.
+            if s.want_ring == 0 {
                 match put(sys, KEY_C, VAL_C) {
-                    WriteAnswer::Pending => return StepReturn::Continue,
+                    WriteAnswer::Pending => return,
                     WriteAnswer::Decided(0) => {}
                     WriteAnswer::Decided(_) => {
                         s.err = -8;
                         s.state = 99;
                         emit(s);
-                        return StepReturn::Continue;
+                        return;
                     }
                 }
                 s.put += 1;
-                s.state = 4;
+                s.state = 5;
+                return;
             }
-            4 => {
-                // Wait for the ring. It must ARRIVE, not merely have been
-                // accepted: SUBSCRIBE returning a handle proves nothing about
-                // whether a change ever rings it. Once it rings, the
-                // read it asks for must find the write. A read the store
-                // answers "not yet" is asked again next step.
-                if s.subscribed == 1 && rang(sys, s.sub) == 1 {
-                    s.subscribed = 2;
+            if s.subscribed == 0 {
+                let h = subscribe(sys, PREFIX);
+                if h == answer::RETRY {
+                    return;
                 }
-                if s.subscribed == 2 {
-                    match changes_has(sys, PREFIX, s.sub, KEY_C, VAL_C, &mut s.scratch) {
-                        1 => s.rung += 1,
-                        answer::RETRY => {}
-                        _ => s.subscribed = 3, // rang, but the read missed the write
-                    }
-                }
-                // Give the ring a bounded number of steps before judging it.
-                if s.rung > 0 || s.subscribed == 3 || s.step > 2000 {
-                    s.state = 5;
-                }
-            }
-            5 if s.done == 0 => {
-                // 5. DELETE one, LIST again. A LIST the store defers is asked
-                // again without deleting again.
-                if s.del == 0 {
-                    match delete(sys, KEY_B) {
-                        WriteAnswer::Pending => return StepReturn::Continue,
-                        WriteAnswer::Decided(0) => {}
-                        WriteAnswer::Decided(_) => {
-                            s.err = -9;
-                            s.state = 99;
-                            emit(s);
-                            return StepReturn::Continue;
-                        }
-                    }
-                    s.del = 1;
-                }
-                let n = list_count(sys, PREFIX, &mut s.scratch);
-                if n == answer::RETRY {
-                    return StepReturn::Continue;
-                }
-                if n != 2 {
-                    // a and c remain
-                    s.err = -10;
+                if h < 0 {
+                    s.err = -7;
                     s.state = 99;
                     emit(s);
-                    return StepReturn::Continue;
+                    return;
                 }
-                s.listed = n as u32;
-                witness_counts(sys, s);
-                s.pass = u32::from(s.rung > 0 || s.want_ring == 0);
-                s.state = 5;
-                emit(s);
-                s.done = 1;
+                s.sub = h;
+                s.subscribed = 1;
             }
-            _ if s.done == 1 || s.state == 99 => {
-                // Re-emit sparsely so a late UDP listener still catches the
-                // verdict — log_net needs time to warm up. Re-COUNT each time:
-                // the interesting number is produced by another chain, later.
-                if s.step.is_multiple_of(1000) {
-                    witness_counts(sys, s);
+            match put(sys, KEY_C, VAL_C) {
+                WriteAnswer::Pending => return,
+                WriteAnswer::Decided(0) => {}
+                WriteAnswer::Decided(_) => {
+                    s.err = -8;
+                    s.state = 99;
                     emit(s);
+                    return;
                 }
             }
-            _ => {}
+            s.put += 1;
+            s.state = 4;
+            s.mark_ms = now;
         }
-        StepReturn::Continue
+        4 => {
+            // Wait for the ring. It must ARRIVE, not merely have been
+            // accepted: SUBSCRIBE returning a handle proves nothing about
+            // whether a change ever rings it. Once it rings, the
+            // read it asks for must find the write. A read the store
+            // answers "not yet" is asked again next step.
+            if s.subscribed == 1 && rang(sys, s.sub) == 1 {
+                s.subscribed = 2;
+            }
+            if s.subscribed == 2 {
+                match changes_has(sys, PREFIX, s.sub, KEY_C, VAL_C, &mut s.scratch) {
+                    1 => s.rung += 1,
+                    answer::RETRY => {}
+                    _ => s.subscribed = 3, // rang, but the read missed the write
+                }
+            }
+            // Give the ring a bounded time before judging it.
+            if s.rung > 0 || s.subscribed == 3 || now.wrapping_sub(s.mark_ms) > RING_WAIT_MS {
+                s.state = 5;
+            }
+        }
+        5 if s.done == 0 => {
+            // 5. DELETE one, LIST again. A LIST the store defers is asked
+            // again without deleting again.
+            if s.del == 0 {
+                match delete(sys, KEY_B) {
+                    WriteAnswer::Pending => return,
+                    WriteAnswer::Decided(0) => {}
+                    WriteAnswer::Decided(_) => {
+                        s.err = -9;
+                        s.state = 99;
+                        emit(s);
+                        return;
+                    }
+                }
+                s.del = 1;
+            }
+            let n = list_count(sys, PREFIX, &mut s.scratch);
+            if n == answer::RETRY {
+                return;
+            }
+            if n != 2 {
+                // a and c remain
+                s.err = -10;
+                s.state = 99;
+                emit(s);
+                return;
+            }
+            s.listed = n as u32;
+            witness_counts(sys, s);
+            s.pass = u32::from(s.rung > 0 || s.want_ring == 0);
+            s.state = 5;
+            emit(s);
+            s.done = 1;
+        }
+        _ if s.done == 1 || s.state == 99 => {
+            // Re-emit sparsely so a late UDP listener still catches the
+            // verdict — log_net needs time to warm up. Re-COUNT each time:
+            // the interesting number is produced by another chain, later.
+            if now.wrapping_sub(s.mark_ms) >= REEMIT_MS {
+                s.mark_ms = now;
+                witness_counts(sys, s);
+                emit(s);
+            }
+        }
+        _ => {}
     }
 }

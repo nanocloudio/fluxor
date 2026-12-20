@@ -66,4 +66,10 @@ pub trait Module {
     /// The worst-case stack depth the slot's step needs, in bytes, which the
     /// scheduler fences each step at; 0 runs it unfenced.
     fn stack_bytes(&self) -> usize;
+
+    /// Whether the slot has a drain hook: a drain the kernel asks for wakes
+    /// it, so a step that waits on nothing else is not stranded.
+    fn drains(&self) -> bool {
+        false
+    }
 }

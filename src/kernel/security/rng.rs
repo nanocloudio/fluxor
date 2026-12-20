@@ -18,7 +18,7 @@
 use core::cell::UnsafeCell;
 
 use super::crypto::sha256::{wipe_bytes, Sha256};
-use crate::arch::atomic::{AtomicBool, Ordering};
+use crate::atomic::{AtomicBool, Ordering};
 use crate::kernel::sys::answer;
 
 /// The entropy a slow source's samples must be credited with before they are

@@ -7,7 +7,7 @@
 //! counted in passes would stretch and shrink with the adaptive tick and stop
 //! while a domain idles.
 use super::*;
-use crate::arch::atomic::{AtomicU32, Ordering};
+use crate::atomic::{AtomicU32, Ordering};
 use crate::kernel::exec::interrupt::{self, IsrOutcome};
 use crate::kernel::exec::irq;
 use crate::kernel::exec::step_guard::{PanicSite, PostedFault};
@@ -29,6 +29,9 @@ pub(crate) enum FaultKind {
     /// panic slot ([`step_guard::panic_site`]) until the fault is recorded,
     /// so the step path carries a flag, not the site.
     Panic,
+    /// The step returned `Continue` with nothing that could wake the module
+    /// again (`pass::stranded`).
+    Stranded,
 }
 
 /// Where in a pass a module's fault was taken: what its log line says after
@@ -63,6 +66,7 @@ impl FaultKind {
             FaultKind::Error(_) => fault_type::STEP_ERROR,
             FaultKind::Protection => fault_type::MPU_FAULT,
             FaultKind::Panic => fault_type::PANIC,
+            FaultKind::Stranded => fault_type::STRANDED,
         }
     }
 
@@ -73,6 +77,7 @@ impl FaultKind {
             FaultKind::Error(rc) => rc,
             FaultKind::Protection => crate::kernel::sys::answer::BAD_ADDRESS,
             FaultKind::Panic => crate::kernel::sys::answer::FAILED,
+            FaultKind::Stranded => crate::kernel::sys::answer::NOT_CONNECTED,
         }
     }
 
@@ -120,11 +125,11 @@ fn detect_caused_by(sched: &SchedulerState, module_idx: usize, now_ms: u64) -> M
 /// the fault is taken.
 #[inline]
 fn posts_to_primary(domain: usize) -> bool {
-    #[cfg(all(feature = "smp", not(fluxor_process)))]
+    #[cfg(all(feature = "smp", not(feature = "process-host")))]
     {
         crate::kernel::exec::domains::domain_core(domain) != 0
     }
-    #[cfg(not(all(feature = "smp", not(fluxor_process))))]
+    #[cfg(not(all(feature = "smp", not(feature = "process-host"))))]
     {
         let _ = domain;
         false
@@ -134,11 +139,11 @@ fn posts_to_primary(domain: usize) -> bool {
 /// The core that runs `domain`, whose posted panic site the primary takes.
 #[inline]
 fn posting_core(domain: usize) -> usize {
-    #[cfg(all(feature = "smp", not(fluxor_process)))]
+    #[cfg(all(feature = "smp", not(feature = "process-host")))]
     {
         crate::kernel::exec::domains::domain_core(domain)
     }
-    #[cfg(not(all(feature = "smp", not(fluxor_process))))]
+    #[cfg(not(all(feature = "smp", not(feature = "process-host"))))]
     {
         let _ = domain;
         0
@@ -147,7 +152,7 @@ fn posting_core(domain: usize) -> usize {
 
 /// Set once a module has something posted; the primary's pass looks only
 /// then.
-static ANY_POSTED: crate::arch::atomic::AtomicBool = crate::arch::atomic::AtomicBool::new(false);
+static ANY_POSTED: crate::atomic::AtomicBool = crate::atomic::AtomicBool::new(false);
 
 /// Leave `what` on `module_idx` for the primary.
 fn post(sched: &mut SchedulerState, module_idx: usize, what: PostedFault, rc: i32) {
@@ -178,6 +183,7 @@ pub(crate) fn apply_posted(sched: &mut SchedulerState, modules: &mut [ModuleSlot
             PostedFault::Timeout => fault(FaultKind::Timeout, FaultSite::Step),
             PostedFault::ForcedOut => fault(FaultKind::ForcedOut, FaultSite::Step),
             PostedFault::Protection => fault(FaultKind::Protection, FaultSite::Step),
+            PostedFault::Stranded => fault(FaultKind::Stranded, FaultSite::Step),
             PostedFault::Panic => {
                 let core = posting_core(sched.domain_id[idx] as usize);
                 step_guard::stage_panic_site(step_guard::take_posted_panic(core, idx));
@@ -268,6 +274,8 @@ pub(crate) fn fault(
     active_count: &mut usize,
     site: FaultSite,
 ) {
+    // Callers waiting on it ask again, and are told what it answers now.
+    crate::kernel::ipc::event::notify_waiters(module_idx);
     // Taken on the core the step ran on, where the backend recorded it.
     let kind = if kind == FaultKind::Timeout && step_guard::take_forced_out() {
         FaultKind::ForcedOut
@@ -279,6 +287,7 @@ pub(crate) fn fault(
             (FaultKind::Timeout, _) => (PostedFault::Timeout, 0),
             (FaultKind::ForcedOut, _) => (PostedFault::ForcedOut, 0),
             (FaultKind::Protection, _) => (PostedFault::Protection, 0),
+            (FaultKind::Stranded, _) => (PostedFault::Stranded, 0),
             (FaultKind::Panic, _) => {
                 step_guard::post_panic(module_idx);
                 (PostedFault::Panic, 0)
@@ -352,6 +361,11 @@ fn fault_now(
             "[trap] module {module_idx} ({name}) panic (fault #{})",
             fi.fault_count
         ),
+        FaultKind::Stranded => crate::warn!(
+            "[sched] module {module_idx} ({name}) stranded: returned Continue with no input, \
+             owned event or timer, armed window, provider wait or provider role (fault #{})",
+            fi.fault_count
+        ),
         FaultKind::Error(rc) if fi.can_restart() => crate::warn!(
             "[guard] module {module_idx} ({name}) error rc={rc} — will restart (fault #{})",
             fi.fault_count
@@ -382,6 +396,7 @@ fn fault_now(
             FaultKind::Timeout | FaultKind::ForcedOut => " (timeout terminated)",
             FaultKind::Protection => " (mpu terminated)",
             FaultKind::Panic => " (panic terminated)",
+            FaultKind::Stranded => " (stranded terminated)",
             FaultKind::Error(_) => site.suffix(),
         };
         finalize_module(module_idx, Some(kind.rc()), name, suffix);
@@ -509,6 +524,7 @@ pub(crate) fn restart(
     );
 
     syscalls::release_module_handles(module_idx as ModuleId);
+    crate::kernel::ipc::event::clear_waits(module_idx);
 
     let ports = &sched.ports[module_idx];
     for i in 0..ports.in_count as usize {
@@ -530,6 +546,10 @@ pub(crate) fn restart(
     if sched.deferred_ready[module_idx] {
         sched.ready[module_idx] = false;
     }
+
+    // A restarted module is due on its next pass, as at its first step:
+    // whatever it waited on was released with its handles.
+    sched.stepped[module_idx] = false;
 
     // Outstanding telemetry snapshots taken before the restart refer to the
     // pre-restart occupancy.
@@ -692,8 +712,7 @@ static ISR_FAULTED_DOMAINS: AtomicU32 = AtomicU32::new(0);
 /// ([`retire_isr_lines`]).
 static RETIRING: [AtomicU32; irq::MAX_IRQ_MODULES] =
     [const { AtomicU32::new(u32::MAX) }; irq::MAX_IRQ_MODULES];
-static RETIRE_PENDING: crate::arch::atomic::AtomicBool =
-    crate::arch::atomic::AtomicBool::new(false);
+static RETIRE_PENDING: crate::atomic::AtomicBool = crate::atomic::AtomicBool::new(false);
 
 /// Queue `irq` for [`retire_isr_lines`].
 fn retire_line(irq: u16) {

@@ -19,7 +19,7 @@ hardware_targets = ["rp2350", "bcm2712", "process", "wasm"]
 # With `poke: 1` it then reads the first byte it is not granted: the end of
 # its program region under an MPU, the end of the region's last page under
 # a page table. An isolated module must fault there, so `[prog] poked`
-# appearing is the failure a rig scenario looks for. `delay: <steps>` holds
+# appearing is the failure a rig scenario looks for. `delay: <ms>` holds
 # the start, for a board whose log reaches the bench only once its network
 # is up.
 timer_class = "agnostic"

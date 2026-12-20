@@ -42,6 +42,11 @@ const STAT_RFNE: u32 = 1 << 3; // RX FIFO not empty
 const STAT_TFNF: u32 = 1 << 1; // TX FIFO not full
 const STAT_ACTIVITY: u32 = 1 << 0;
 
+/// One byte on the wire at the bus's 100 kHz (9 clocks), in microseconds:
+/// the step moves at most one byte per transfer, so a running transfer is
+/// stepped again after this long.
+const BYTE_US: u32 = 90;
+
 // IC_DATA_CMD bits
 const CMD_READ: u32 = 1 << 8;
 const CMD_STOP: u32 = 1 << 9;
@@ -465,6 +470,8 @@ pub unsafe extern "C" fn i2c_dispatch(
             (*tp).done = 0;
             (*tp).result = 0;
             (*tp).pending = 1;
+            // The transfer starts in the next step.
+            dev_wake_self(&*s.syscalls);
             0
         }
         I2C_POLL => {
@@ -565,6 +572,8 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut I2cState);
     s.step_count = s.step_count.wrapping_add(1);
 
+    let mut running = false;
+    let mut finished = false;
     let mut i = 0usize;
     while i < MAX_HANDLES {
         let tp = s.transfers.as_mut_ptr().add(i);
@@ -573,7 +582,20 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         } else if (*tp).active != 0 {
             poll_i2c_transfer(s, i);
         }
+        if (*tp).pending != 0 || (*tp).active != 0 {
+            running = true;
+        } else if (*tp).done != 0 {
+            finished = true;
+        }
         i += 1;
+    }
+    let sys = &*s.syscalls;
+    if finished {
+        // Callers told RETRY / BUSY on a transfer that has now finished.
+        dev_notify_waiters(sys);
+    }
+    if running {
+        dev_wake_in(sys, BYTE_US);
     }
     // Ready on the first step: nothing is brought up before a consumer's
     // first open, and the scheduler holds this provider's consumers until

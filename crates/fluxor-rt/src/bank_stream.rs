@@ -55,6 +55,17 @@ macro_rules! bank_stream {
 
         pub const MODE_LOOP: u8 = 1;
 
+        /// Heartbeat interval, as `[fat32] hb`'s.
+        pub const HB_INTERVAL_MS: u32 = 5_000;
+        /// How often a decided failure is tried again, so a file or a
+        /// directory that appears later is picked up.
+        pub const FAIL_RETRY_MS: u32 = 50;
+
+        /// Whether the wrapping millisecond deadline `at` has passed at `now`.
+        pub fn ms_due(now: u32, at: u32) -> bool {
+            now.wrapping_sub(at) as i32 >= 0
+        }
+
         // ============================================================================
         // State Machine
         // ============================================================================
@@ -180,8 +191,11 @@ macro_rules! bank_stream {
             pub open_again: u8,
             pub _pad_scan: [u8; 3],
 
-            /// Tick counter for periodic diagnostics. Wraps freely.
-            pub tick_count: u32,
+            /// When the next heartbeat is due (`dev_millis`, wrapping).
+            pub hb_at_ms: u32,
+            /// When a decided failure (a missing file, an empty directory)
+            /// is next tried again (`dev_millis`, wrapping).
+            pub retry_at_ms: u32,
 
             /// Bytes written to `out_chans[0]`. Surfaced in the heartbeat
             /// so an operator can see whether the producer side is flowing.
@@ -302,8 +316,8 @@ macro_rules! bank_stream {
 
                 // Initial paused state. Default 0 = start streaming
                 // immediately. Audio players set this to 1 so the first user
-                // tap unpauses (and, on the wasm target, unlocks the browser
-                // AudioContext) instead of pausing an already-running stream.
+                // tap unpauses (and, on the wasm target, unlocks the browser's
+                // audio output) instead of pausing an already-running stream.
                 28, paused, u8, 0, enum { running=0, paused=1 }
                     => |s, d, len| { s.paused = p_u8(d, len, 0, 0); };
             }
@@ -640,6 +654,7 @@ macro_rules! bank_stream {
                     core::mem::size_of::<BankState>(),
                 );
                 s.syscalls = syscalls as *const SyscallTable;
+                s.hb_at_ms = (dev_millis(&*s.syscalls) as u32).wrapping_add(HB_INTERVAL_MS);
                 s.out_chans[0] = out_chan;
                 s.out_chans[1] = dev_channel_port(&*s.syscalls, 1, 1);
                 s.out_count = if s.out_chans[1] >= 0 { 2 } else { 1 };
@@ -683,309 +698,376 @@ macro_rules! bank_stream {
                     return $crate::abi::answer::INVALID;
                 }
 
-                // Periodic heartbeat (~500 ms at tick_us=100). Surfaces
-                // the player's state to log_net once it starts draining over
-                // UDP, covering the case where `[bank] init` got dropped from
-                // the early-boot ring before DHCP came up. Same cadence +
-                // format as `[fat32] hb`.
-                s.tick_count = s.tick_count.wrapping_add(1);
-                if s.tick_count.is_multiple_of(5000) {
-                    // The labels (75 bytes here, 7 for the backend's
-                    // `stall=` tail) and ten `u32` fields of up to ten digits
-                    // each: 182 bytes at most, written unchecked.
-                    let mut buf = [0u8; 192];
-                    let p = buf.as_mut_ptr();
-                    let pfx = b"[bank] hb phase=";
-                    let mut q = 0usize;
-                    let mut t = 0;
-                    while t < pfx.len() {
-                        *p.add(q) = pfx[t];
-                        q += 1;
-                        t += 1;
+                let code = bank_step(s);
+                bank_arm_wake(s, code);
+                code
+            }
+        }
+
+        /// Arm what a step that answered `code` waits on next: a heartbeat
+        /// window while telemetry is collected, the slow retry of a decided
+        /// failure, the end of an inter-cycle pause. A step that answered
+        /// `Burst` is stepped again anyway.
+        unsafe fn bank_arm_wake(s: &mut BankState, code: i32) {
+            if code != 0 {
+                return;
+            }
+            let sys = &*s.syscalls;
+            let now = dev_millis(sys) as u32;
+            let mut next_ms = u32::MAX;
+            if dev_telemetry_enabled(sys) {
+                next_ms = s.hb_at_ms.wrapping_sub(now).min(HB_INTERVAL_MS);
+            }
+            if bank_failure_owed(s) {
+                let left = if ms_due(now, s.retry_at_ms) {
+                    FAIL_RETRY_MS
+                } else {
+                    s.retry_at_ms.wrapping_sub(now)
+                };
+                next_ms = next_ms.min(left);
+            }
+            if s.paused != 0 && s.next_advance_ms > 0 {
+                let left = s.next_advance_ms.saturating_sub(dev_millis(sys));
+                next_ms = next_ms.min(left.min(u64::from(u32::MAX)) as u32);
+            }
+            if next_ms != u32::MAX {
+                let us = next_ms.max(1).saturating_mul(1000);
+                dev_wake_at(sys, us, us.saturating_add((us >> 3).max(500)));
+            }
+        }
+
+        /// A decided failure the slow retry stands for: a `dir:` scan that
+        /// found nothing, or a selection that would not open while the
+        /// player wants to stream.
+        fn bank_failure_owed(s: &BankState) -> bool {
+            (s.dir_path_len > 0 && s.path_count == 0 && s.dir_scanned != 0)
+                || (s.paused == 0
+                    && s.fs_file < 0
+                    && s.open_again == 0
+                    && s.path_count > 0
+                    && s.count > 0)
+        }
+
+        unsafe fn bank_step(s: &mut BankState) -> i32 {
+            // Periodic heartbeat. Surfaces the player's state to log_net
+            // once it starts draining over UDP, covering the case where
+            // `[bank] init` got dropped from the early-boot ring before
+            // DHCP came up. Same cadence + format as `[fat32] hb`.
+            let now_ms = dev_millis(s.sys()) as u32;
+            if ms_due(now_ms, s.hb_at_ms) {
+                s.hb_at_ms = now_ms.wrapping_add(HB_INTERVAL_MS);
+                // The labels (75 bytes here, 7 for the backend's
+                // `stall=` tail) and ten `u32` fields of up to ten digits
+                // each: 182 bytes at most, written unchecked.
+                let mut buf = [0u8; 192];
+                let p = buf.as_mut_ptr();
+                let pfx = b"[bank] hb phase=";
+                let mut q = 0usize;
+                let mut t = 0;
+                while t < pfx.len() {
+                    *p.add(q) = pfx[t];
+                    q += 1;
+                    t += 1;
+                }
+                q += fmt_u32_raw(p.add(q), s.phase as u32);
+                let pc = b" path_count=";
+                let mut t = 0;
+                while t < pc.len() {
+                    *p.add(q) = pc[t];
+                    q += 1;
+                    t += 1;
+                }
+                q += fmt_u32_raw(p.add(q), s.path_count as u32);
+                let cn = b" count=";
+                let mut t = 0;
+                while t < cn.len() {
+                    *p.add(q) = cn[t];
+                    q += 1;
+                    t += 1;
+                }
+                q += fmt_u32_raw(p.add(q), s.count as u32);
+                let ix = b" idx=";
+                let mut t = 0;
+                while t < ix.len() {
+                    *p.add(q) = ix[t];
+                    q += 1;
+                    t += 1;
+                }
+                q += fmt_u32_raw(p.add(q), s.index as u32);
+                let file = b" file=";
+                let mut t = 0;
+                while t < file.len() {
+                    *p.add(q) = file[t];
+                    q += 1;
+                    t += 1;
+                }
+                q += fmt_u32_raw(p.add(q), s.fs_file as u32);
+                let ps = b" paused=";
+                let mut t = 0;
+                while t < ps.len() {
+                    *p.add(q) = ps[t];
+                    q += 1;
+                    t += 1;
+                }
+                q += fmt_u32_raw(p.add(q), s.paused as u32);
+                let be = b" bytes=";
+                let mut t = 0;
+                while t < be.len() {
+                    *p.add(q) = be[t];
+                    q += 1;
+                    t += 1;
+                }
+                q += fmt_u32_raw(p.add(q), s.total_bytes_emitted);
+                let cm = b" cmd_rx=";
+                let mut t = 0;
+                while t < cm.len() {
+                    *p.add(q) = cm[t];
+                    q += 1;
+                    t += 1;
+                }
+                q += fmt_u32_raw(p.add(q), s.total_cmds_seen as u32);
+                let cc = b" ctrl=";
+                let mut t = 0;
+                while t < cc.len() {
+                    *p.add(q) = cc[t];
+                    q += 1;
+                    t += 1;
+                }
+                q += fmt_u32_raw(p.add(q), s.ctrl_chan as u32);
+                // Backend-specific heartbeat tail (e.g. the `stall=` field).
+                q += hb_extra(s, p, q);
+                dev_log(s.sys(), 3, p, q);
+            }
+
+            // One-shot: scan the configured directory (if any), open the
+            // initial path, emit first status.
+            if s.phase == BankPhase::Init {
+                // `dir:` mode — enumerate the directory and override any
+                // explicit `path_*` entries. Runs once; failure (backend
+                // not ready, missing dir) is silent — `path_count` stays 0
+                // and the consumer just sees EOF.
+                if s.dir_path_len > 0 && s.dir_scanned == 0 && backend_scan(s) {
+                    s.dir_scanned = 1;
+                }
+                if s.path_count > 0 && s.count > 0 {
+                    fs_open_index(s, s.index);
+                }
+                emit_notification(s);
+                log_info(s, b"[bank] init");
+                s.phase = BankPhase::Running;
+                s.retry_at_ms = (dev_millis(s.sys()) as u32).wrapping_add(FAIL_RETRY_MS);
+                // Running starts streaming from the next step.
+                dev_wake_self(s.sys());
+                return 0;
+            }
+
+            // Prompt continuation — on bare-metal targets the provider
+            // (fat32) reads the boot sector + GPT entries + FAT chain before
+            // it can answer, and its directory walks and opens answer
+            // `RETRY` ("not yet, ask again") while their sectors are fetched
+            // between steps. A scan or open answered that way is re-asked on
+            // the very next step; the scan resumes at its cursor.
+            if s.dir_path_len > 0 && s.dir_scanned == 0 && backend_scan(s) {
+                s.dir_scanned = 1;
+                if s.count == 0 && s.path_count > 0 {
+                    s.count = s.path_count as u16;
+                }
+                if s.path_count > 0 && s.count > 0 {
+                    // A scan decided after `Init` opens its first selection
+                    // now, as `Init` would have.
+                    fs_open_index(s, s.index);
+                    emit_notification(s);
+                }
+            }
+            if s.fs_file < 0 && s.open_again != 0 && s.path_count > 0 && s.count > 0 {
+                fs_open_index(s, s.index);
+            }
+
+            // Slow retry for decided failures — a directory that was missing
+            // or empty, a file that did not open — every `FAIL_RETRY_MS`,
+            // so one that appears later is picked up.
+            let now_ms = dev_millis(s.sys()) as u32;
+            if ms_due(now_ms, s.retry_at_ms) {
+                s.retry_at_ms = now_ms.wrapping_add(FAIL_RETRY_MS);
+                // Dir-mode retry: a decided scan that found nothing is run
+                // afresh (the continuation above drives it from next step).
+                if s.dir_path_len > 0 && s.path_count == 0 && s.dir_scanned != 0 {
+                    s.dir_scanned = 0;
+                }
+                // Path-mode retry: re-open the selected index when fs_file
+                // is unset and we have at least one configured path.
+                if s.fs_file < 0 && s.open_again == 0 && s.path_count > 0 && s.count > 0 {
+                    fs_open_index(s, s.index);
+                }
+            }
+
+            // Process FMP commands from ctrl_chan.
+            if s.ctrl_chan >= 0 {
+                let sys = &*s.syscalls;
+                let poll_ctrl = (sys.channel_poll)(s.ctrl_chan, POLL_IN);
+                if poll_ctrl > 0 && (poll_ctrl as u32 & POLL_IN) != 0 {
+                    let (ty, _len) = msg_read(sys, s.ctrl_chan, s.msg_buf.as_mut_ptr(), 16);
+                    s.total_cmds_seen = s.total_cmds_seen.saturating_add(1);
+                    match ty {
+                        MSG_TOGGLE => {
+                            log_info(s, b"[bank] MSG_TOGGLE");
+                            s.paused = if s.paused != 0 { 0 } else { 1 };
+                            emit_notification(s);
+                        }
+                        MSG_NEXT => {
+                            log_info(s, b"[bank] MSG_NEXT");
+                            if navigate(s, 1) {
+                                s.paused = 0;
+                                select_index(s, /*flush=*/ true);
+                            } else {
+                                log_info(s, b"[bank] navigate denied");
+                            }
+                        }
+                        MSG_PREV => {
+                            log_info(s, b"[bank] MSG_PREV");
+                            if navigate(s, -1) {
+                                s.paused = 0;
+                                select_index(s, /*flush=*/ true);
+                            }
+                        }
+                        MSG_SELECT => {
+                            if _len >= 2 {
+                                let target = u16::from_le_bytes([s.msg_buf[0], s.msg_buf[1]]);
+                                if s.count > 0 && target < s.count {
+                                    s.index = target;
+                                    s.paused = 0;
+                                    select_index(s, /*flush=*/ true);
+                                }
+                            }
+                        }
+                        _ => {
+                            // Unknown verb — log the type byte so an
+                            // operator can distinguish a producer error
+                            // (unrecognised verb) from channel-framing
+                            // damage (partial write seen as garbage).
+                            let mut buf = [0u8; 32];
+                            let p = buf.as_mut_ptr();
+                            let pfx = b"[bank] unk ty=";
+                            let mut q = 0usize;
+                            let mut t = 0;
+                            while t < pfx.len() {
+                                *p.add(q) = pfx[t];
+                                q += 1;
+                                t += 1;
+                            }
+                            q += fmt_u32_raw(p.add(q), ty);
+                            dev_log(s.sys(), 3, p, q);
+                        }
                     }
-                    q += fmt_u32_raw(p.add(q), s.phase as u32);
-                    let pc = b" path_count=";
-                    let mut t = 0;
-                    while t < pc.len() {
-                        *p.add(q) = pc[t];
-                        q += 1;
-                        t += 1;
+                    // One command a step: the next waits for the step after.
+                    let more = (sys.channel_poll)(s.ctrl_chan, POLL_IN);
+                    if more > 0 && (more as u32 & POLL_IN) != 0 {
+                        dev_wake_self(sys);
                     }
-                    q += fmt_u32_raw(p.add(q), s.path_count as u32);
-                    let cn = b" count=";
-                    let mut t = 0;
-                    while t < cn.len() {
-                        *p.add(q) = cn[t];
-                        q += 1;
-                        t += 1;
+                }
+            }
+
+            // Wake from inter-cycle pause: if the cooldown deadline has
+            // passed, advance to the next file and resume streaming.
+            // The player stays paused until the deadline so downstream
+            // consumers have unstrained channel time to drain the
+            // previously-buffered bytes.
+            if s.paused != 0 && s.next_advance_ms > 0 {
+                let now = dev_millis(s.sys());
+                if now >= s.next_advance_ms {
+                    s.next_advance_ms = 0;
+                    s.paused = 0;
+                    if navigate(s, 1) {
+                        select_index(s, /*flush=*/ false);
+                        log_info(s, b"[bank] auto (paced)");
                     }
-                    q += fmt_u32_raw(p.add(q), s.count as u32);
-                    let ix = b" idx=";
-                    let mut t = 0;
-                    while t < ix.len() {
-                        *p.add(q) = ix[t];
-                        q += 1;
-                        t += 1;
+                }
+            }
+
+            // Stream bytes: backend chunks → out_chans[0]. Skipped entirely
+            // in preset-selector mode (no paths) or when paused.
+            if s.paused == 0 && s.out_chans[0] >= 0 && s.path_count > 0 {
+                // Hold off until the consumer has acknowledged any
+                // pending stream boundary. HUP is sticky on the shared
+                // channel slot; the consumer clears it with a FLUSH
+                // at the end of its reset path. Skipping this gate
+                // would append the next file's bytes to the previous
+                // stream's tail in the same ring — the consumer (still
+                // bound to the previous stream's sub-decoder) would
+                // then decode them under the wrong format.
+                // The consumer's `FLUSH` that clears `HUP` wakes this
+                // module.
+                if (s.sys().channel_poll)(s.out_chans[0], POLL_HUP) > 0 {
+                    return 0;
+                }
+                // Drain any half-flushed buffer from the previous step
+                // before issuing another read.
+                if s.pending_out > 0 {
+                    let sys = &*s.syscalls;
+                    if !drain_pending(
+                        sys,
+                        s.out_chans[0],
+                        s.buf.as_ptr(),
+                        &mut s.pending_out,
+                        &mut s.pending_offset,
+                    ) {
+                        return 0;
                     }
-                    q += fmt_u32_raw(p.add(q), s.index as u32);
-                    let file = b" file=";
-                    let mut t = 0;
-                    while t < file.len() {
-                        *p.add(q) = file[t];
-                        q += 1;
-                        t += 1;
-                    }
-                    q += fmt_u32_raw(p.add(q), s.fs_file as u32);
-                    let ps = b" paused=";
-                    let mut t = 0;
-                    while t < ps.len() {
-                        *p.add(q) = ps[t];
-                        q += 1;
-                        t += 1;
-                    }
-                    q += fmt_u32_raw(p.add(q), s.paused as u32);
-                    let be = b" bytes=";
-                    let mut t = 0;
-                    while t < be.len() {
-                        *p.add(q) = be[t];
-                        q += 1;
-                        t += 1;
-                    }
-                    q += fmt_u32_raw(p.add(q), s.total_bytes_emitted);
-                    let cm = b" cmd_rx=";
-                    let mut t = 0;
-                    while t < cm.len() {
-                        *p.add(q) = cm[t];
-                        q += 1;
-                        t += 1;
-                    }
-                    q += fmt_u32_raw(p.add(q), s.total_cmds_seen as u32);
-                    let cc = b" ctrl=";
-                    let mut t = 0;
-                    while t < cc.len() {
-                        *p.add(q) = cc[t];
-                        q += 1;
-                        t += 1;
-                    }
-                    q += fmt_u32_raw(p.add(q), s.ctrl_chan as u32);
-                    // Backend-specific heartbeat tail (e.g. the `stall=` field).
-                    q += hb_extra(s, p, q);
-                    dev_log(s.sys(), 3, p, q);
                 }
 
-                // One-shot: scan the configured directory (if any), open the
-                // initial path, emit first status.
-                if s.phase == BankPhase::Init {
-                    // `dir:` mode — enumerate the directory and override any
-                    // explicit `path_*` entries. Runs once; failure (backend
-                    // not ready, missing dir) is silent — `path_count` stays 0
-                    // and the consumer just sees EOF.
-                    if s.dir_path_len > 0 && s.dir_scanned == 0 && backend_scan(s) {
-                        s.dir_scanned = 1;
-                    }
-                    if s.path_count > 0 && s.count > 0 {
-                        fs_open_index(s, s.index);
-                    }
-                    emit_notification(s);
-                    log_info(s, b"[bank] init");
-                    s.phase = BankPhase::Running;
+                if s.fs_file < 0 {
+                    // No file open — most likely paused at EOF in `once`
+                    // mode. Idle until a navigation command opens a fresh
+                    // file (or until pause is toggled off, which still
+                    // requires an open file).
                     return 0;
                 }
 
-                // Prompt continuation — on bare-metal targets the provider
-                // (fat32) reads the boot sector + GPT entries + FAT chain before
-                // it can answer, and its directory walks and opens answer
-                // `RETRY` ("not yet, ask again") while their sectors are fetched
-                // between steps. A scan or open answered that way is re-asked on
-                // the very next step; the scan resumes at its cursor.
-                if s.dir_path_len > 0 && s.dir_scanned == 0 && backend_scan(s) {
-                    s.dir_scanned = 1;
-                    if s.count == 0 && s.path_count > 0 {
-                        s.count = s.path_count as u16;
-                    }
-                    if s.path_count > 0 && s.count > 0 {
-                        // A scan decided after `Init` opens its first selection
-                        // now, as `Init` would have.
-                        fs_open_index(s, s.index);
-                        emit_notification(s);
-                    }
+                // Backend read pump: moves chunks and reports whether to
+                // yield now or run the shared end-of-stream tail.
+                let failed = match backend_stream(s) {
+                    ReadOutcome::Yield(code) => return code,
+                    ReadOutcome::EndOfStream => None,
+                    ReadOutcome::Failed(rc) => Some(rc),
+                };
+
+                // The item is over, whole or not: close and either
+                // auto-advance or pause per policy. A failure is its own
+                // item's alone.
+                backend_close(s);
+                match failed {
+                    Some(rc) => signal_stream_failed(s, rc),
+                    None => signal_stream_eof(s),
                 }
-                if s.fs_file < 0 && s.open_again != 0 && s.path_count > 0 && s.count > 0 {
-                    fs_open_index(s, s.index);
-                }
-
-                // Slow retry for decided failures — a directory that was missing
-                // or empty, a file that did not open — every 500 ticks (~50 ms at
-                // tick_us=100), so one that appears later is picked up.
-                if s.tick_count.is_multiple_of(500) {
-                    // Dir-mode retry: a decided scan that found nothing is run
-                    // afresh (the continuation above drives it from next step).
-                    if s.dir_path_len > 0 && s.path_count == 0 && s.dir_scanned != 0 {
-                        s.dir_scanned = 0;
-                    }
-                    // Path-mode retry: re-open the selected index when fs_file
-                    // is unset and we have at least one configured path.
-                    if s.fs_file < 0 && s.open_again == 0 && s.path_count > 0 && s.count > 0 {
-                        fs_open_index(s, s.index);
-                    }
-                }
-
-                // Process FMP commands from ctrl_chan.
-                if s.ctrl_chan >= 0 {
-                    let sys = &*s.syscalls;
-                    let poll_ctrl = (sys.channel_poll)(s.ctrl_chan, POLL_IN);
-                    if poll_ctrl > 0 && (poll_ctrl as u32 & POLL_IN) != 0 {
-                        let (ty, _len) = msg_read(sys, s.ctrl_chan, s.msg_buf.as_mut_ptr(), 16);
-                        s.total_cmds_seen = s.total_cmds_seen.saturating_add(1);
-                        match ty {
-                            MSG_TOGGLE => {
-                                log_info(s, b"[bank] MSG_TOGGLE");
-                                s.paused = if s.paused != 0 { 0 } else { 1 };
-                                emit_notification(s);
-                            }
-                            MSG_NEXT => {
-                                log_info(s, b"[bank] MSG_NEXT");
-                                if navigate(s, 1) {
-                                    s.paused = 0;
-                                    select_index(s, /*flush=*/ true);
-                                } else {
-                                    log_info(s, b"[bank] navigate denied");
-                                }
-                            }
-                            MSG_PREV => {
-                                log_info(s, b"[bank] MSG_PREV");
-                                if navigate(s, -1) {
-                                    s.paused = 0;
-                                    select_index(s, /*flush=*/ true);
-                                }
-                            }
-                            MSG_SELECT => {
-                                if _len >= 2 {
-                                    let target = u16::from_le_bytes([s.msg_buf[0], s.msg_buf[1]]);
-                                    if s.count > 0 && target < s.count {
-                                        s.index = target;
-                                        s.paused = 0;
-                                        select_index(s, /*flush=*/ true);
-                                    }
-                                }
-                            }
-                            _ => {
-                                // Unknown verb — log the type byte so an
-                                // operator can distinguish a producer error
-                                // (unrecognised verb) from channel-framing
-                                // damage (partial write seen as garbage).
-                                let mut buf = [0u8; 32];
-                                let p = buf.as_mut_ptr();
-                                let pfx = b"[bank] unk ty=";
-                                let mut q = 0usize;
-                                let mut t = 0;
-                                while t < pfx.len() {
-                                    *p.add(q) = pfx[t];
-                                    q += 1;
-                                    t += 1;
-                                }
-                                q += fmt_u32_raw(p.add(q), ty);
-                                dev_log(s.sys(), 3, p, q);
-                            }
-                        }
-                    }
-                }
-
-                // Wake from inter-cycle pause: if the cooldown deadline has
-                // passed, advance to the next file and resume streaming.
-                // The player stays paused until the deadline so downstream
-                // consumers have unstrained channel time to drain the
-                // previously-buffered bytes.
-                if s.paused != 0 && s.next_advance_ms > 0 {
-                    let now = dev_millis(s.sys());
-                    if now >= s.next_advance_ms {
-                        s.next_advance_ms = 0;
-                        s.paused = 0;
-                        if navigate(s, 1) {
-                            select_index(s, /*flush=*/ false);
-                            log_info(s, b"[bank] auto (paced)");
-                        }
-                    }
-                }
-
-                // Stream bytes: backend chunks → out_chans[0]. Skipped entirely
-                // in preset-selector mode (no paths) or when paused.
-                if s.paused == 0 && s.out_chans[0] >= 0 && s.path_count > 0 {
-                    // Hold off until the consumer has acknowledged any
-                    // pending stream boundary. HUP is sticky on the shared
-                    // channel slot; the consumer clears it with a FLUSH
-                    // at the end of its reset path. Skipping this gate
-                    // would append the next file's bytes to the previous
-                    // stream's tail in the same ring — the consumer (still
-                    // bound to the previous stream's sub-decoder) would
-                    // then decode them under the wrong format.
-                    if (s.sys().channel_poll)(s.out_chans[0], POLL_HUP) > 0 {
-                        return 0;
-                    }
-                    // Drain any half-flushed buffer from the previous step
-                    // before issuing another read.
-                    if s.pending_out > 0 {
-                        let sys = &*s.syscalls;
-                        if !drain_pending(
-                            sys,
-                            s.out_chans[0],
-                            s.buf.as_ptr(),
-                            &mut s.pending_out,
-                            &mut s.pending_offset,
-                        ) {
-                            return 0;
-                        }
-                    }
-
-                    if s.fs_file < 0 {
-                        // No file open — most likely paused at EOF in `once`
-                        // mode. Idle until a navigation command opens a fresh
-                        // file (or until pause is toggled off, which still
-                        // requires an open file).
-                        return 0;
-                    }
-
-                    // Backend read pump: moves chunks and reports whether to
-                    // yield now or run the shared end-of-stream tail.
-                    let failed = match backend_stream(s) {
-                        ReadOutcome::Yield(code) => return code,
-                        ReadOutcome::EndOfStream => None,
-                        ReadOutcome::Failed(rc) => Some(rc),
-                    };
-
-                    // The item is over, whole or not: close and either
-                    // auto-advance or pause per policy. A failure is its own
-                    // item's alone.
-                    backend_close(s);
-                    match failed {
-                        Some(rc) => signal_stream_failed(s, rc),
-                        None => signal_stream_eof(s),
-                    }
-                    if s.auto_advance != 0 {
-                        // Optional inter-cycle pause — gives downstream
-                        // consumers (image codec, audio decoder) time to
-                        // drain the buffered file's bytes before the player
-                        // pushes the next file. Without this, the player
-                        // streams at channel-write speed and consumers can
-                        // exceed their max-bytes ceilings (an image
-                        // codec's ingest cap). `interval_ms = 0`
-                        // keeps legacy back-to-back behaviour.
-                        if s.interval_ms > 0 {
-                            let now = dev_millis(s.sys());
-                            s.next_advance_ms = now.saturating_add(s.interval_ms as u64);
-                            s.paused = 1;
-                        } else if navigate(s, 1) {
-                            select_index(s, /*flush=*/ false);
-                            log_info(s, b"[bank] auto");
-                        }
-                    } else {
+                if s.auto_advance != 0 {
+                    // Optional inter-cycle pause — gives downstream
+                    // consumers (image codec, audio decoder) time to
+                    // drain the buffered file's bytes before the player
+                    // pushes the next file. Without this, the player
+                    // streams at channel-write speed and consumers can
+                    // exceed their max-bytes ceilings (an image
+                    // codec's ingest cap). `interval_ms = 0`
+                    // keeps legacy back-to-back behaviour.
+                    if s.interval_ms > 0 {
+                        let now = dev_millis(s.sys());
+                        s.next_advance_ms = now.saturating_add(s.interval_ms as u64);
                         s.paused = 1;
-                        emit_notification(s);
+                    } else if navigate(s, 1) {
+                        select_index(s, /*flush=*/ false);
+                        log_info(s, b"[bank] auto");
                     }
+                } else {
+                    s.paused = 1;
+                    emit_notification(s);
                 }
-
-                0
+                if s.paused == 0 && s.fs_file >= 0 {
+                    // The next selection is open: it streams from the
+                    // next step.
+                    dev_wake_self(s.sys());
+                }
             }
+
+            0
         }
     };
 }

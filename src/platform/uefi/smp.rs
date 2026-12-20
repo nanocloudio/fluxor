@@ -107,9 +107,6 @@ fn secondary_main(n: usize) -> ! {
         unsafe { core::arch::asm!("wfi") };
         if domains::released() && domains::is_active(n) {
             crate::info!("[smp] core={n} running domain={n}");
-            let ticks = domains::seed_core_tick(n, &super::entry::SMP);
-            // SAFETY: this core's timer.
-            unsafe { timer::timer_set(ticks) };
             domains::run(n, &super::entry::SMP)
         }
     }
@@ -145,6 +142,12 @@ impl Watch {
                 self.seen[n] = ticks;
                 self.moved_at_us[n] = now_us;
                 self.reported[n] = false;
+                continue;
+            }
+            // A core asleep in its power table takes no tick until its
+            // wake time: it is waiting, not stalled.
+            if crate::kernel::power::asleep(slot) {
+                self.moved_at_us[n] = now_us;
                 continue;
             }
             if !self.reported[n] && now_us - self.moved_at_us[n] >= STALLED_US {

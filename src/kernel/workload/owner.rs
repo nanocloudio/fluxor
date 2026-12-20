@@ -238,19 +238,19 @@ pub struct OwnerSideTable {
 }
 
 /// The installed side table's address; 0 for none.
-static SIDE_TABLE: crate::arch::atomic::AtomicUsize = crate::arch::atomic::AtomicUsize::new(0);
+static SIDE_TABLE: crate::atomic::AtomicUsize = crate::atomic::AtomicUsize::new(0);
 
 /// Install the platform's side table, before the first graph is prepared.
 pub fn set_side_table(side: &'static OwnerSideTable) {
     SIDE_TABLE.store(
         core::ptr::from_ref(side) as usize,
-        crate::arch::atomic::Ordering::Release,
+        crate::atomic::Ordering::Release,
     );
 }
 
 /// The installed side table.
 pub fn side_table() -> Option<&'static OwnerSideTable> {
-    let addr = SIDE_TABLE.load(crate::arch::atomic::Ordering::Acquire);
+    let addr = SIDE_TABLE.load(crate::atomic::Ordering::Acquire);
     // SAFETY: a non-zero address was stored by `set_side_table` from a
     // `&'static OwnerSideTable`.
     (addr != 0).then(|| unsafe { &*(addr as *const OwnerSideTable) })

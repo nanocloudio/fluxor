@@ -504,7 +504,7 @@ pub struct ModuleHeap {
 /// Bytes the state arena zeroed while a module's step was on the stack, all
 /// modules together: a heap segment carved, or an arena committed, from
 /// memory the arena could not vouch was zero.
-static ZERO_STEP_TOTAL: crate::arch::atomic::AtomicU64 = crate::arch::atomic::AtomicU64::new(0);
+static ZERO_STEP_TOTAL: crate::atomic::AtomicU64 = crate::atomic::AtomicU64::new(0);
 
 /// Account `bytes` the state arena just zeroed: counted when a module's step
 /// is on the stack, and not when the zeroing runs at instantiation or
@@ -513,14 +513,14 @@ pub fn note_zeroed(bytes: usize) {
     if !crate::kernel::exec::scheduler::in_module_step() {
         return;
     }
-    ZERO_STEP_TOTAL.fetch_add(bytes as u64, crate::arch::atomic::Ordering::Relaxed);
+    ZERO_STEP_TOTAL.fetch_add(bytes as u64, crate::atomic::Ordering::Relaxed);
 }
 
 /// Bytes the state arena zeroed on any module's step since boot. Zero on a
 /// process host, where freed memory is returned to zero when it is freed and
 /// nothing is zeroed on allocation.
 pub fn heap_zero_step_bytes_total() -> u64 {
-    ZERO_STEP_TOTAL.load(crate::arch::atomic::Ordering::Relaxed)
+    ZERO_STEP_TOTAL.load(crate::atomic::Ordering::Relaxed)
 }
 
 /// Heap statistics queryable by modules: the ABI record

@@ -22,7 +22,7 @@ use core::ptr::write_volatile;
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
-use fluxor_rt::{dev_nic_ring_info, StepReturn};
+use fluxor_rt::{dev_nic_ring_info, dev_wake_in, StepReturn};
 
 // ============================================================================
 // Intel E810 Register Offsets (BAR0)
@@ -74,7 +74,6 @@ struct E810State {
     link_up: u8,
     ready_signaled: u8,
     _pad: u8,
-    step_count: u32,
     rx_packets: u32,
     tx_packets: u32,
 }
@@ -217,11 +216,13 @@ pub unsafe extern "C" fn module_new(
     s.initialized = 0;
     s.link_up = 0;
     s.ready_signaled = 0;
-    s.step_count = 0;
     s.rx_packets = 0;
     s.tx_packets = 0;
     0
 }
+
+/// How soon a bring-up that found no device tries again.
+const INIT_RETRY_US: u32 = 100_000;
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the instance block this module's
@@ -230,9 +231,10 @@ pub unsafe extern "C" fn module_new(
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut E810State);
-    s.step_count = s.step_count.wrapping_add(1);
 
     if s.initialized == 0 && !init_e810(s) {
+        // The device is asked for again a little later.
+        dev_wake_in(&*s.syscalls, INIT_RETRY_US);
         return StepReturn::Continue;
     }
 

@@ -60,13 +60,13 @@ fluxor_rt::name_table!(
     PHASE_NAMES = [b"create", b"write", b"fsync", b"close", b"publish", b"done"]
 );
 
-/// Steps between heartbeats — roughly five seconds at a 1 ms tick, matching
-/// every other module on the lane.
-const BEAT_STEPS: u32 = 5000;
+/// Milliseconds between heartbeats, matching every other module on the lane.
+const BEAT_MS: u32 = 5000;
 
-/// A provider answering `RETRY` this many steps running is not busy any
-/// more, and saying so beats a scenario timeout with nothing to read.
-const MAX_WAITS: u32 = 200_000;
+/// A provider answering `RETRY` for this many milliseconds running is not
+/// busy any more, and saying so beats a scenario timeout with nothing to
+/// read.
+const MAX_WAIT_MS: u32 = 200_000;
 
 #[repr(C)]
 struct SeedState {
@@ -80,9 +80,10 @@ struct SeedState {
     progress: u32,
     /// Total bytes to write: `size` when set, else the inline length.
     total: u32,
-    /// Consecutive steps spent waiting on `RETRY`.
-    waits: u32,
-    since_beat: u32,
+    /// When the current wait on `RETRY` began, ms on the clock.
+    wait_ms: u32,
+    /// When the verdict was last repeated, ms on the clock.
+    beat_ms: u32,
     verdict_rc: i32,
     verdict_phase: u8,
     path_len: u8,
@@ -244,24 +245,52 @@ pub unsafe extern "C" fn module_new(
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut SeedState);
     let sys = &*s.syscalls;
-
-    s.since_beat += 1;
-    if s.since_beat >= BEAT_STEPS {
-        s.since_beat = 0;
-        if s.finished != 0 {
-            if s.failed != 0 {
-                emit_fail(s, s.verdict_phase, s.verdict_rc);
-            } else if s.path_len != 0 {
-                emit_ok(s);
-            }
+    let now = dev_millis(sys) as u32;
+    if s.finished == 0 {
+        if s.wait_ms == 0 {
+            s.wait_ms = now;
         }
+        let (phase, progress) = (s.phase, s.progress);
+        let out = seed_step(s, sys, now);
+        if s.finished == 0 {
+            if s.phase != phase || s.progress != progress {
+                // Moved on: the next request is the next pass's.
+                s.wait_ms = now;
+                dev_wake_self(sys);
+            } else {
+                // Waiting on the provider, which wakes this module when it
+                // answers; stepped at the give-up time if it never does.
+                let gone = now.wrapping_sub(s.wait_ms).min(MAX_WAIT_MS);
+                dev_wake_in(sys, (MAX_WAIT_MS - gone + 1) * 1000);
+            }
+            return out;
+        }
+        s.beat_ms = now;
+        dev_wake_in(sys, BEAT_MS * 1000);
+        return out;
     }
-    if s.finished != 0 {
+    if s.failed == 0 && s.path_len == 0 {
+        // Nothing was declared, so there is no verdict to repeat.
+        return StepReturn::Done;
+    }
+    let gone = now.wrapping_sub(s.beat_ms);
+    if gone < BEAT_MS {
+        dev_wake_in(sys, (BEAT_MS - gone) * 1000);
         return StepReturn::Continue;
     }
+    s.beat_ms = now;
+    if s.failed != 0 {
+        emit_fail(s, s.verdict_phase, s.verdict_rc);
+    } else if s.path_len != 0 {
+        emit_ok(s);
+    }
+    dev_wake_in(sys, BEAT_MS * 1000);
+    StepReturn::Continue
+}
 
-    s.waits += 1;
-    if s.waits > MAX_WAITS {
+/// One step of the seed: a request of the current phase.
+unsafe fn seed_step(s: &mut SeedState, sys: &SyscallTable, now: u32) -> StepReturn {
+    if now.wrapping_sub(s.wait_ms) > MAX_WAIT_MS {
         return fail(s, -11);
     }
 
@@ -285,7 +314,6 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             }
             s.file = rc;
             s.phase = PH_WRITE;
-            s.waits = 0;
             StepReturn::Continue
         }
 
@@ -330,7 +358,6 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 return fail(s, rc);
             }
             s.progress += rc as u32;
-            s.waits = 0;
             StepReturn::Continue
         }
 
@@ -350,7 +377,6 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 return fail(s, rc);
             }
             s.phase = PH_CLOSE;
-            s.waits = 0;
             StepReturn::Continue
         }
 
@@ -368,7 +394,6 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             }
             s.file = -1;
             s.phase = PH_PUBLISH;
-            s.waits = 0;
             StepReturn::Continue
         }
 

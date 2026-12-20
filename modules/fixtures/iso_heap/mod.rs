@@ -34,6 +34,9 @@ use fluxor_rt::*;
 /// Bytes allocated per cycle. Small + fixed so the freed chunk coalesces back
 /// to the same first-fit slot, making reuse deterministic.
 const CHUNK: usize = 256;
+/// The step period: the module counts its delay and runs its cycles in steps
+/// a millisecond apart.
+const STEP_PERIOD_US: u32 = 1000;
 
 /// Heap arena bytes. Two pages hold one `CHUNK` allocation plus the
 /// allocator's block headers.
@@ -97,6 +100,8 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let s = &mut *(state as *mut IsoHeapState);
         let sys = &*s.syscalls;
         s.step_count += 1;
+        // A step a millisecond: the delay, then one cycle each.
+        dev_wake_in(sys, STEP_PERIOD_US);
         if s.step_count <= s.delay_steps as u32 {
             return StepReturn::Continue;
         }

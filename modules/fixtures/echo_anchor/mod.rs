@@ -1238,6 +1238,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if s.syscalls.is_null() {
             return StepReturn::error(abi::answer::FAILED);
         }
+        let before = s.phase;
 
         match s.phase {
             AnchorPhase::Init => {
@@ -1290,6 +1291,20 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
+        let sys = &*s.syscalls;
+        if s.phase != before {
+            // The new phase's first move is the next pass's.
+            dev_wake_self(sys);
+        }
+        if matches!(
+            s.handoff,
+            HandoffPhase::DrainWait | HandoffPhase::ImportWait | HandoffPhase::ResumeWait
+        ) {
+            // Stepped again when the DRAIN's deadline passes.
+            let gone = dev_millis(sys).saturating_sub(s.handoff_started_ms);
+            let left = (DRAIN_DEADLINE_MS as u64 + 1).saturating_sub(gone);
+            dev_wake_in(sys, (left * 1000).min(u64::from(u32::MAX)) as u32);
+        }
         StepReturn::Continue
     }
 }

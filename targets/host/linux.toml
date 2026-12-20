@@ -114,8 +114,14 @@ workload = ["trust", "workload"]
 
 [kernel]
 # The kernel capacity profile, by shape: a process of a host operating system
-# (`kernel::config::profile_process`, `cfg(fluxor_profile)`).
+# (`kernel::config::profile_process`, which the `process-host` capability
+# selects).
 profile = "process"
+# The step guard's default deadline.
+step_deadline_us = 2000
+# The default budget of one interrupt-mode step, in this target's cycle
+# counter (`hal::read_cycle_count`), which on a host counts microseconds.
+isr_budget_cycles = 2000
 # The kernel log facade's compile-time floor. Every level is compiled in on
 # Linux; `FLUXOR_LOG` filters at run time.
 log_level = "trace"
@@ -210,10 +216,51 @@ syscalls = [
 # portable surface, the kernel and the architecture docs (with the neutral
 # mechanism words it holds itself).
 [vocabulary]
-mechanisms = ["netns", "cgroup", "cgroups", "cgroup2", "unshare", "nftables", "nft", "netlink"]
+mechanisms = [
+    "netns", "cgroup", "cgroups", "cgroup2", "unshare", "nftables", "nft", "netlink",
+    "epoll", "eventfd", "timerfd", "signalfd", "pidfd", "inotify", "io_uring", "timerslack",
+    "ppoll",
+]
 
 # The surface-traits authority of this host: the module a graph presents its
 # surface through (the presentation lint reads its surface from it: no host
 # chrome region, the app owning its framebuffer).
 [surface]
 authority = "linux_surface_traits"
+
+# The power ladder (docs/architecture/power.md): what a sleep state can stop
+# (islands), the clocks that keep counting, and the states shallowest first.
+# A process host has one state, a readiness wait over its wait set: the wake
+# eventfd (the doorbell), the bound host-lane descriptors, the plan watch and
+# the timer. The host OS sleeps the machine. `wait_set_max` is the bound
+# descriptors one wait holds beside the kernel's own; the composer admits a
+# graph's host lanes against it.
+[power]
+islands = ["doorbell", "lanes", "plan_watch", "timer"]
+wake_kinds = ["handle"]
+wait_set_max = 62
+
+# The wait's timeout, on the monotonic clock; the window's width is passed as
+# the thread's timer slack.
+[[power.clocks]]
+name = "monotonic"
+island = "timer"
+resolution_us = 1
+drift_ppm = 500
+alarm_step_us = 1
+alarm_max_us = 4294967295
+provenance = "estimate"
+
+# The readiness wait: it returns at once for a descriptor already ready, so
+# a wake between the last check and the wait is never lost.
+[[power.states]]
+name = "wait"
+scope = "core"
+stops = []
+wakes_from = ["doorbell", "lanes", "plan_watch", "timer"]
+resume = "in_place"
+clock = "monotonic"
+entry_us = 0
+exit_us = 50
+abortable_entry = true
+provenance = "estimate"

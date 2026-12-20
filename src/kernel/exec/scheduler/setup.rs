@@ -23,7 +23,7 @@ pub unsafe fn size_kernel_tables(
     // The platform frames the plan: it may plan its own memory around the
     // kernel's tables, and it sizes the tables it keeps after them.
     // SAFETY: the caller's contract, forwarded to both.
-    unsafe { crate::platform::chip::plan_tables(|| size_tables(config)) }
+    unsafe { crate::kernel::sys::hal::plan_tables(&mut || size_tables(config)) }
 }
 
 /// The kernel's own tables, from the plan `config` derives.
@@ -116,16 +116,13 @@ unsafe fn size_tables(config: &Config) -> Result<(), crate::kernel::sys::resourc
         .map_err(|e| refused(res::POOL_LENDS, e))?;
     // The isolation slots: the node graph's isolated modules, plus the
     // reserve workloads' gated modules take theirs from.
-    #[cfg(feature = "chip-bcm2712")]
-    {
+    if let Some(size_slots) = crate::kernel::sys::hal::isolation_size_slots() {
         ledger::set_derived(
             res::POOL_ISOLATED_SLOTS,
             isolated_node_modules(config) as u32,
         );
         // SAFETY: graph preparation, as the caller's contract.
-        if unsafe { crate::arch::aarch64::isolation::size_slots(whole(res::POOL_ISOLATED_SLOTS)) }
-            .is_err()
-        {
+        if unsafe { size_slots(whole(res::POOL_ISOLATED_SLOTS)) }.is_err() {
             ledger::refuse(
                 res::POOL_ISOLATED_SLOTS,
                 "its tables do not fit the carve zone",
@@ -163,7 +160,6 @@ unsafe fn size_tables(config: &Config) -> Result<(), crate::kernel::sys::resourc
 }
 
 /// Modules of the node graph whose params ask for isolation.
-#[cfg(feature = "chip-bcm2712")]
 fn isolated_node_modules(config: &Config) -> usize {
     (0..usize::from(config.module_count))
         .filter_map(|i| config.modules.get(i).copied().flatten())
@@ -342,6 +338,9 @@ pub fn prepare_graph() -> Result<super::splice::StagedAdd, i32> {
     // Owner-pause wake masking also lives outside `SCHED`; pause is a
     // runtime posture, not desired state, and does not survive a rebuild.
     crate::kernel::ipc::event::reset_pause_masking();
+    // Wakes owed to, and waits held by, the previous graph's modules name
+    // slots the new graph reuses.
+    crate::kernel::ipc::event::reset_wakes();
 
     // Store graph-level sample rate from config header
     sched.graph_sample_rate = config.header.graph_sample_rate;
@@ -478,7 +477,7 @@ pub fn build_graph() -> Result<usize, i32> {
 /// Default cycle budget of an interrupt-mode module when the graph gives
 /// none (YAML `isr_budget_cycles`, params tag 0xFB): the chip's, in its own
 /// cycle counter.
-pub const DEFAULT_ISR_BUDGET_CYCLES: u32 = crate::platform::chip::DEFAULT_ISR_BUDGET_CYCLES;
+pub const DEFAULT_ISR_BUDGET_CYCLES: u32 = crate::kernel::config::DEFAULT_ISR_BUDGET_CYCLES;
 
 /// Read the resolved IRQ for `module_idx`, or `None` when unset.
 pub fn module_irq(module_idx: usize) -> Option<u16> {
@@ -619,8 +618,10 @@ pub(crate) fn wire_isr_bridges(edges: &mut [Edge]) {
 ///   keeps working.
 ///
 /// The drain is bounded — at most `MAX_DRAINS_PER_TICK` slots per
-/// direction per tick — so a hot edge can't monopolise the pump.
-pub fn pump_isr_bridges() {
+/// direction per tick — so a hot edge can't monopolise the pump. Returns
+/// whether it left bytes behind (the bound, a full ring or a back-pressured
+/// pipe): the pass then owes the domain another.
+pub fn pump_isr_bridges() -> bool {
     const MAX_DRAINS_PER_TICK: usize = 8;
 
     // SAFETY: scheduler-thread access during the scheduler tick.
@@ -630,6 +631,7 @@ pub fn pump_isr_bridges() {
     };
     let edge_count = sched.edge_count;
     let mut buf = [0u8; ISR_BRIDGE_ELEM_SIZE];
+    let mut left = false;
 
     for i in 0..edge_count {
         if i >= MAX_CHANNELS {
@@ -656,8 +658,10 @@ pub fn pump_isr_bridges() {
         // payload when `ring.push` fails. Stopping at the source
         // keeps the bytes in the PIPE for the next pump pass.
         if !from_isr && to_isr && edge.channel >= 0 {
+            let mut drained = 0;
             for _ in 0..MAX_DRAINS_PER_TICK {
                 if ring.is_full() {
+                    left |= crate::kernel::ipc::channel::channel_readable_bytes(edge.channel) != 0;
                     break;
                 }
                 // SAFETY: buf is a stack array, len matches.
@@ -671,6 +675,7 @@ pub fn pump_isr_bridges() {
                 if n <= 0 {
                     break;
                 }
+                drained += 1;
                 let len = n as usize;
                 if !ring.push(&buf[..len]) {
                     // Should be unreachable given the `is_full`
@@ -688,6 +693,7 @@ pub fn pump_isr_bridges() {
                     break;
                 }
             }
+            left |= drained == MAX_DRAINS_PER_TICK;
         }
         // ISR → cooperative: peek bridge → PIPE write → commit pop.
         //
@@ -708,8 +714,9 @@ pub fn pump_isr_bridges() {
                 };
                 if written <= 0 {
                     // PIPE back-pressured — leave the element in
-                    // the ring (`peek_one` didn't advance tail).
-                    // Next pump pass retries.
+                    // the ring (`peek_one` didn't advance tail). The
+                    // pipe's drain wakes its consumer, whose pass pumps
+                    // again.
                     break;
                 }
                 // Confirmed write: commit the pop. `dst` slot is
@@ -717,8 +724,10 @@ pub fn pump_isr_bridges() {
                 let mut sink = [0u8; ISR_BRIDGE_ELEM_SIZE];
                 let _ = ring.pop(&mut sink);
             }
+            left |= !ring.is_empty();
         }
     }
+    left
 }
 
 /// Collect the bridge slots whose interrupt-mode endpoint is `module_idx`,

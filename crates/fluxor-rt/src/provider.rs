@@ -324,29 +324,60 @@ pub unsafe fn dev_report_latency(sys: &SyscallTable, frames: u32) {
     );
 }
 
-/// `StepEffect` codes for [`dev_report_step_effect`]. Mirrors
-/// `kernel_abi::step_effect` and the kernel's `step_effect`.
-pub mod step_effect {
-    pub const IDLE: u8 = 0;
-    pub const WAITING: u8 = 1;
-    pub const WORK_DONE: u8 = 2;
-    pub const RUNNABLE_BACKLOG: u8 = 3;
-    pub const BURST: u8 = 4;
-}
-
-/// Report this module's `StepEffect` for the current pass (kernel primitive
-/// `REPORT_STEP_EFFECT`, opcode `kernel::REPORT_STEP_EFFECT`). `WorkDone`/`RunnableBacklog`/`Burst`
-/// keep the adaptive pacer hot without an immediate same-module re-step; the
-/// re-step decision stays with the `StepOutcome::Burst` return value. A module
-/// that never calls this is treated as `Idle`.
+/// Arm this module's one dynamic wake window, relative to now (kernel
+/// primitive `WAKE_AT`, opcode `kernel::WAKE_AT`): the module is stepped no
+/// sooner than `earliest_us` and by `latest_us` from now. Replaces any window
+/// armed before; `(0, 0)` cancels it. A window fires once.
 #[inline(always)]
-pub unsafe fn dev_report_step_effect(sys: &SyscallTable, effect: u8) {
-    let mut buf = [effect];
+pub unsafe fn dev_wake_at(sys: &SyscallTable, earliest_us: u32, latest_us: u32) {
+    let mut buf = [0u8; 8];
+    let window = (u64::from(latest_us) << 32 | u64::from(earliest_us)).to_le_bytes();
+    // Volatile store: PIC aarch64 otherwise dead-stores the buffer and
+    // provider_call sees zeros on entry.
+    core::ptr::write_volatile(buf.as_mut_ptr().cast::<[u8; 8]>(), window);
     (sys.provider_call)(
         -1,
-        abi::registry::kernel::REPORT_STEP_EFFECT,
+        abi::registry::kernel::WAKE_AT,
         buf.as_mut_ptr(),
-        1,
+        8,
+        core::ptr::null_mut(),
+        0,
+    );
+}
+
+/// Arm this module's wake window `us` from now, with an eighth of `us` (at
+/// least 500 us) of slack: [`dev_wake_at`]`(us, us + slack)`.
+#[inline(always)]
+pub unsafe fn dev_wake_in(sys: &SyscallTable, us: u32) {
+    let slack = (us >> 3).max(500);
+    dev_wake_at(sys, us, us.saturating_add(slack));
+}
+
+/// Step this module again in the next pass (kernel primitive `WAKE_SELF`,
+/// opcode `kernel::WAKE_SELF`): work it left for later, or work a caller
+/// handed it that it finishes in its step.
+#[inline(always)]
+pub unsafe fn dev_wake_self(sys: &SyscallTable) {
+    (sys.provider_call)(
+        -1,
+        abi::registry::kernel::WAKE_SELF,
+        core::ptr::null_mut(),
+        0,
+        core::ptr::null_mut(),
+        0,
+    );
+}
+
+/// Tell the kernel that calls this provider answered `RETRY`, `BUSY` or
+/// `IN_PROGRESS` may now succeed (kernel primitive `NOTIFY_WAITERS`, opcode
+/// `kernel::NOTIFY_WAITERS`): the callers waiting on it are stepped.
+#[inline(always)]
+pub unsafe fn dev_notify_waiters(sys: &SyscallTable) {
+    (sys.provider_call)(
+        -1,
+        abi::registry::kernel::NOTIFY_WAITERS,
+        core::ptr::null_mut(),
+        0,
         core::ptr::null_mut(),
         0,
     );

@@ -1128,7 +1128,9 @@ unsafe fn io_advance(s: &mut CryptState, work: &mut u32) -> bool {
                 let mut c = Cpl::bare(0, answer::IO_FAILED);
                 let sys = &*s.syscalls;
                 let rc = s.lower.reap_one(sys, &mut c);
-                if rc == 0 {
+                // `RETRY`: the piece is still on the source, which wakes
+                // this module when it finishes.
+                if rc == 0 || rc == answer::RETRY {
                     return false;
                 }
                 let decoded = if rc == 1 { Some(c) } else { None };
@@ -1270,12 +1272,20 @@ fn push_frame(s: &mut CryptState, f: Frame) -> bool {
     true
 }
 
-/// Run the engine as far as it goes now.
+/// Run the engine as far as it goes now. Stopped by the budget rather than
+/// by the source, it goes on next pass.
 unsafe fn pump(s: &mut CryptState) {
     let mut work = 0u32;
+    pump_run(s, &mut work);
+    if work >= STEP_BUDGET {
+        dev_wake_self(s.sys());
+    }
+}
+
+unsafe fn pump_run(s: &mut CryptState, work: &mut u32) {
     loop {
         if s.io.state != IO_IDLE {
-            if !io_advance(s, &mut work) {
+            if !io_advance(s, work) {
                 return;
             }
             let rc = s.io.status;
@@ -1287,10 +1297,10 @@ unsafe fn pump(s: &mut CryptState) {
         if s.depth == 0 && !start_next(s) {
             return;
         }
-        if work >= STEP_BUDGET {
+        if *work >= STEP_BUDGET {
             return;
         }
-        work += 1;
+        *work += 1;
         let top = s.depth as usize - 1;
         let mut f = s.frames[top];
         s.parked = 0;
@@ -3422,6 +3432,9 @@ pub unsafe extern "C" fn module_provider_dispatch(
             s.exec_live = 0;
             s.exec_buf = 0;
             if s.exec_state != EXEC_DONE {
+                // The engine goes on from the step; the caller is woken to
+                // ask again.
+                dev_wake_self(s.sys());
                 return answer::RETRY;
             }
             let c = s.exec_cpl;
@@ -3464,12 +3477,21 @@ pub unsafe extern "C" fn module_provider_dispatch(
                 _pad: [0; 6],
             };
             pump(s);
+            if s.reqs.iter().any(|q| q.used != 0) {
+                // What the call did not finish goes on from the step.
+                dev_wake_self(s.sys());
+            }
             0
         }
         SB::REAP => {
             pump(s);
             if s.count == 0 {
-                return 0;
+                // Requests still running: the caller waits for one.
+                return if s.reqs.iter().any(|q| q.used != 0) {
+                    answer::RETRY
+                } else {
+                    0
+                };
             }
             let c = s.done[s.head as usize];
             s.head = ((s.head as usize + 1) % QUEUE_DEPTH) as u8;
@@ -3671,11 +3693,31 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut CryptState);
+        let before = upper_mark(s);
         let rc = run_step(s);
+        if upper_mark(s) != before {
+            // A completion is reapable, an `EXEC` is decided or wants its
+            // caller's buffer, or the device came up or failed: callers told
+            // to ask again may now succeed.
+            dev_notify_waiters(s.sys());
+        }
         status_publish(s);
         rc
     }
 }
+
+/// What an upper caller waiting on a "call again" answer can see change.
+fn upper_mark(s: &CryptState) -> u32 {
+    u32::from(s.count)
+        | u32::from(s.exec_state) << 8
+        | u32::from(s.phase) << 16
+        | u32::from(s.parked) << 24
+}
+
+/// How soon a background step that failed is tried again, in microseconds.
+const BG_RETRY_US: u32 = 100_000;
+/// Longest a mount that answered "not yet" waits before starting again.
+const MOUNT_RETRY_US: u32 = 10_000;
 
 /// A mount that failed serves nothing: drop every key handle it holds and
 /// the scratch a replayed unit's plaintext may sit in. Persisted masters are
@@ -3714,8 +3756,13 @@ unsafe fn run_step(s: &mut CryptState) -> StepReturn {
                 dev_log(s.sys(), 3, b"[crypt_block] ready".as_ptr(), 19);
                 StepReturn::Ready
             }
-            // Nothing read or written yet: the next step starts again.
-            answer::RETRY => StepReturn::Continue,
+            // Nothing read or written yet: the next step starts again, once
+            // whatever answered "not yet" wakes this module, or after
+            // `MOUNT_RETRY_US` at the latest.
+            answer::RETRY => {
+                dev_wake_in(s.sys(), MOUNT_RETRY_US);
+                StepReturn::Continue
+            }
             rc => {
                 s.phase = PHASE_FAILED;
                 s.open_err = rc;
@@ -3758,6 +3805,16 @@ unsafe fn run_step(s: &mut CryptState) -> StepReturn {
         }
         if s.depth != 0 {
             pump(s);
+        }
+        // Background work goes a phase per step: a rotation under way, or a
+        // share set or recipient key still owed, takes the next step.
+        let owed = s.sb.rotation != ROT_STEADY || s.share_set_ready != 0 || rot_recipient_owed(s);
+        if s.depth == 0 && owed {
+            if s.bg_err < 0 {
+                dev_wake_in(s.sys(), BG_RETRY_US);
+            } else {
+                dev_wake_self(s.sys());
+            }
         }
     }
     StepReturn::Continue

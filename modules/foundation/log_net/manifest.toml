@@ -3,7 +3,7 @@ hardware_targets = ["bcm2712", "rp2350", "rp2040", "process"]
 grants = ["diag"]
 # Cadence-independent telemetry forwarder (drains the log ring → UDP); its emit
 # cadence is cosmetic, not correctness-bearing. Explicit attestation to run on a
-# mechanism-(b) domain: an absent declaration is treated as unattested and is
+# adaptive-cadence domain: an absent declaration is treated as unattested and is
 # blocked there.
 timer_class = "agnostic"
 

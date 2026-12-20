@@ -164,6 +164,9 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         take(s, &batch[off..off + len]);
         off += len;
     }
+    if n == BATCH {
+        dev_wake_self(&*s.syscalls);
+    }
     StepReturn::Continue
 }
 

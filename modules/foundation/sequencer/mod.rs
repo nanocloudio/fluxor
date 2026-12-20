@@ -149,6 +149,71 @@ pub struct Sequencer {
 // ============================================================================
 
 #[inline(always)]
+/// `n / d` by binary long division (no runtime divide instruction).
+fn udiv(n: u32, d: u32) -> u32 {
+    if d == 0 {
+        return u32::MAX;
+    }
+    let mut q = 0u32;
+    let mut r = 0u64;
+    let mut bit = 32u32;
+    while bit > 0 {
+        bit -= 1;
+        r = (r << 1) | ((n >> bit) & 1) as u64;
+        if r >= d as u64 {
+            r -= d as u64;
+            q |= 1 << bit;
+        }
+    }
+    q
+}
+
+/// Window while running with no step length: stepped about once a
+/// millisecond, as fast as the sequence can usefully advance.
+const FREE_RUN_US: u32 = 1_000;
+
+/// Microseconds until the next step is due (at least 1).
+unsafe fn next_step_us(seq: &Sequencer, sys: &SyscallTable) -> u32 {
+    if seq.step_frames == 0 {
+        return FREE_RUN_US;
+    }
+    let rate = seq.sample_rate.max(1);
+    let left_ms = if seq.hw_synced != 0 {
+        let (consumed, _, _, _) = dev_stream_time(sys);
+        let played = (consumed as u32).wrapping_sub(seq.hw_frame_base as u32);
+        let left = seq.next_change_frame.wrapping_sub(played) as i32;
+        if left <= 0 {
+            0
+        } else {
+            udiv((left as u32).saturating_mul(1000), rate)
+        }
+    } else {
+        let step_ms = udiv(seq.step_frames.saturating_mul(1000), rate);
+        let since = (dev_millis(sys) as u32).wrapping_sub(seq.last_advance_ms);
+        step_ms.saturating_sub(since)
+    };
+    left_ms.saturating_mul(1000).max(1)
+}
+
+/// Arm the next step while the sequence runs: the next pass when an event
+/// waits to go out on a writable output (a full one wakes on its drain),
+/// else when the next step falls due.
+unsafe fn arm_wake(seq: &Sequencer) {
+    if seq.state != SeqState::Running || seq.length == 0 {
+        return;
+    }
+    let sys = &*seq.syscalls;
+    let pending = seq.ratchet_pending > 0 || seq.current_value != seq.last_value_sent;
+    if pending {
+        let poll = (sys.channel_poll)(seq.out_chan, POLL_OUT);
+        if poll > 0 && ((poll as u32) & POLL_OUT) != 0 {
+            dev_wake_self(sys);
+        }
+        return;
+    }
+    dev_wake_in(sys, next_step_us(seq, sys));
+}
+
 fn lfsr_next(lfsr: &mut u32) -> u32 {
     let bit = ((*lfsr) ^ (*lfsr >> 1) ^ (*lfsr >> 21) ^ (*lfsr >> 31)) & 1;
     *lfsr = (*lfsr >> 1) | (bit << 31);
@@ -303,431 +368,432 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if seq.syscalls.is_null() {
             return StepReturn::error(abi::answer::FAILED);
         }
+        let r = step_body(seq);
+        arm_wake(seq);
+        r
+    }
+}
 
-        let sys = &*seq.syscalls;
+unsafe fn step_body(seq: &mut Sequencer) -> StepReturn {
+    let sys = &*seq.syscalls;
 
-        // Process control input events (FMP messages)
-        if seq.in_chan >= 0 {
-            let poll_in = (sys.channel_poll)(seq.in_chan, POLL_IN);
-            if poll_in > 0 && ((poll_in as u32) & POLL_IN) != 0 {
-                let (ty, len) = msg_read(sys, seq.in_chan, seq.msg_buf.as_mut_ptr(), 16);
-                if ty != 0 {
-                    match ty {
-                        MSG_STATUS => {
-                            // Bank status: { index: u16, count: u16, file_type: u8, paused: u8 }
-                            if len >= 2 {
-                                let index = u16::from_le_bytes([seq.msg_buf[0], seq.msg_buf[1]]);
-                                if seq.preset_count > 0
-                                    && (index as usize) < seq.preset_count as usize
-                                {
-                                    presets::load_preset(seq, index as u8);
-                                }
-                            }
-                            if len >= 6 {
-                                let paused = seq.msg_buf[5];
-                                if paused != 0 {
-                                    seq.state = SeqState::Paused;
-                                } else {
-                                    seq.state = SeqState::Running;
-                                }
+    // Process control input events (FMP messages)
+    if seq.in_chan >= 0 {
+        let poll_in = (sys.channel_poll)(seq.in_chan, POLL_IN);
+        if poll_in > 0 && ((poll_in as u32) & POLL_IN) != 0 {
+            let (ty, len) = msg_read(sys, seq.in_chan, seq.msg_buf.as_mut_ptr(), 16);
+            if ty != 0 {
+                match ty {
+                    MSG_STATUS => {
+                        // Bank status: { index: u16, count: u16, file_type: u8, paused: u8 }
+                        if len >= 2 {
+                            let index = u16::from_le_bytes([seq.msg_buf[0], seq.msg_buf[1]]);
+                            if seq.preset_count > 0 && (index as usize) < seq.preset_count as usize
+                            {
+                                presets::load_preset(seq, index as u8);
                             }
                         }
-                        MSG_TOGGLE => {
-                            if seq.state == SeqState::Running {
+                        if len >= 6 {
+                            let paused = seq.msg_buf[5];
+                            if paused != 0 {
                                 seq.state = SeqState::Paused;
-                            } else if seq.state == SeqState::Paused {
+                            } else {
                                 seq.state = SeqState::Running;
                             }
                         }
-                        MSG_SELECT => {
-                            if len >= 2 {
-                                let index = u16::from_le_bytes([seq.msg_buf[0], seq.msg_buf[1]]);
-                                if seq.preset_count > 0
-                                    && (index as usize) < seq.preset_count as usize
-                                {
-                                    presets::load_preset(seq, index as u8);
-                                }
-                            }
-                        }
-                        MSG_NEXT => {
-                            // Advance to the next preset, wrapping at preset_count.
-                            // Mirrors `bank`'s next/prev semantics so any
-                            // gesture or controller emitting FMP `next` /
-                            // `prev` verbs can drive either module.
-                            if seq.preset_count > 0 {
-                                let next = (seq.current_preset + 1) % seq.preset_count;
-                                presets::load_preset(seq, next);
-                            }
-                        }
-                        MSG_PREV => {
-                            if seq.preset_count > 0 {
-                                let prev =
-                                    (seq.current_preset + seq.preset_count - 1) % seq.preset_count;
-                                presets::load_preset(seq, prev);
-                            }
-                        }
-                        _ => {}
                     }
+                    MSG_TOGGLE => {
+                        if seq.state == SeqState::Running {
+                            seq.state = SeqState::Paused;
+                        } else if seq.state == SeqState::Paused {
+                            seq.state = SeqState::Running;
+                        }
+                    }
+                    MSG_SELECT => {
+                        if len >= 2 {
+                            let index = u16::from_le_bytes([seq.msg_buf[0], seq.msg_buf[1]]);
+                            if seq.preset_count > 0 && (index as usize) < seq.preset_count as usize
+                            {
+                                presets::load_preset(seq, index as u8);
+                            }
+                        }
+                    }
+                    MSG_NEXT => {
+                        // Advance to the next preset, wrapping at preset_count.
+                        // Mirrors `bank`'s next/prev semantics so any
+                        // gesture or controller emitting FMP `next` /
+                        // `prev` verbs can drive either module.
+                        if seq.preset_count > 0 {
+                            let next = (seq.current_preset + 1) % seq.preset_count;
+                            presets::load_preset(seq, next);
+                        }
+                    }
+                    MSG_PREV => {
+                        if seq.preset_count > 0 {
+                            let prev =
+                                (seq.current_preset + seq.preset_count - 1) % seq.preset_count;
+                            presets::load_preset(seq, prev);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
+    }
 
-        let out_chan = seq.out_chan;
+    let out_chan = seq.out_chan;
 
-        if seq.state != SeqState::Running || seq.length == 0 {
-            return StepReturn::Continue;
+    if seq.state != SeqState::Running || seq.length == 0 {
+        return StepReturn::Continue;
+    }
+
+    // Timing gate: don't advance until the hardware stream has played past
+    // next_change_frame. Uses the PIO consumed-frame counter for sample-accurate
+    // timing on an absolute grid (no jitter accumulation). Falls back to millis
+    // when hw stream isn't synced yet.
+    if seq.started != 0 && seq.step_frames > 0 {
+        if seq.hw_synced != 0 {
+            let (consumed, _, _, _) = dev_stream_time(sys);
+            let played = (consumed as u32).wrapping_sub(seq.hw_frame_base as u32);
+            if played < seq.next_change_frame {
+                return StepReturn::Continue;
+            }
+        } else {
+            let now_ms = dev_millis(sys) as u32;
+            let step_ms_val = (seq.step_frames * 1000) / seq.sample_rate.max(1);
+            if step_ms_val > 0 && now_ms.wrapping_sub(seq.last_advance_ms) < step_ms_val {
+                return StepReturn::Continue;
+            }
         }
+    }
 
-        // Timing gate: don't advance until the hardware stream has played past
-        // next_change_frame. Uses the PIO consumed-frame counter for sample-accurate
-        // timing on an absolute grid (no jitter accumulation). Falls back to millis
-        // when hw stream isn't synced yet.
-        if seq.started != 0 && seq.step_frames > 0 {
-            if seq.hw_synced != 0 {
-                let (consumed, _, _, _) = dev_stream_time(sys);
-                let played = (consumed as u32).wrapping_sub(seq.hw_frame_base as u32);
-                if played < seq.next_change_frame {
-                    return StepReturn::Continue;
-                }
-            } else {
-                let now_ms = dev_millis(sys) as u32;
-                let step_ms_val = (seq.step_frames * 1000) / seq.sample_rate.max(1);
-                if step_ms_val > 0 && now_ms.wrapping_sub(seq.last_advance_ms) < step_ms_val {
+    // Advance to next note after current event has been sent (and ratchets complete)
+    if seq.started != 0 && seq.current_value == seq.last_value_sent && seq.ratchet_pending == 0 {
+        seq.next_change_frame = seq.next_change_frame.wrapping_add(seq.step_frames);
+        seq.step_count += 1;
+        seq.last_advance_ms = dev_millis(sys) as u32;
+
+        let len = seq.length as i8;
+        let mut new_pos = seq.position as i8 + seq.direction;
+
+        match seq.mode {
+            SeqMode::OneShot => {
+                if new_pos >= len || new_pos < 0 {
+                    seq.state = SeqState::Finished;
                     return StepReturn::Continue;
                 }
             }
-        }
-
-        // Advance to next note after current event has been sent (and ratchets complete)
-        if seq.started != 0 && seq.current_value == seq.last_value_sent && seq.ratchet_pending == 0
-        {
-            seq.next_change_frame = seq.next_change_frame.wrapping_add(seq.step_frames);
-            seq.step_count += 1;
-            seq.last_advance_ms = dev_millis(sys) as u32;
-
-            let len = seq.length as i8;
-            let mut new_pos = seq.position as i8 + seq.direction;
-
-            match seq.mode {
-                SeqMode::OneShot => {
-                    if new_pos >= len || new_pos < 0 {
-                        seq.state = SeqState::Finished;
-                        return StepReturn::Continue;
-                    }
+            SeqMode::Loop => {
+                if new_pos >= len {
+                    new_pos = 0;
+                } else if new_pos < 0 {
+                    new_pos = len - 1;
                 }
-                SeqMode::Loop => {
+            }
+            SeqMode::PingPong => {
+                if new_pos >= len {
+                    seq.direction = -1;
+                    new_pos = len - 2;
+                    if new_pos < 0 {
+                        new_pos = 0;
+                    }
+                } else if new_pos < 0 {
+                    seq.direction = 1;
+                    new_pos = 1;
                     if new_pos >= len {
                         new_pos = 0;
-                    } else if new_pos < 0 {
-                        new_pos = len - 1;
                     }
-                }
-                SeqMode::PingPong => {
-                    if new_pos >= len {
-                        seq.direction = -1;
-                        new_pos = len - 2;
-                        if new_pos < 0 {
-                            new_pos = 0;
-                        }
-                    } else if new_pos < 0 {
-                        seq.direction = 1;
-                        new_pos = 1;
-                        if new_pos >= len {
-                            new_pos = 0;
-                        }
-                    }
-                }
-            }
-
-            seq.position = new_pos as u8;
-            seq.current_value = *seq.values.as_ptr().add(new_pos as usize);
-
-            // Track loop boundary (used by conditional steps + auto-advance)
-            if seq.mode != SeqMode::OneShot && seq.position == 0 && seq.started != 0 {
-                seq.loop_count = seq.loop_count.wrapping_add(1);
-                seq.loop_just_ended = 1;
-                // Auto-advance to next preset on loop boundary
-                if seq.auto_advance_preset != 0 && seq.preset_count > 1 {
-                    let next = seq.current_preset + 1;
-                    let next = if (next as usize) >= seq.preset_count as usize {
-                        0
-                    } else {
-                        next
-                    };
-                    presets::load_preset(seq, next);
                 }
             }
         }
 
-        // Send pending ratchets (if any)
-        if seq.ratchet_pending > 0 {
-            let poll = (sys.channel_poll)(out_chan, POLL_OUT);
-            if poll > 0 && ((poll as u32) & POLL_OUT) != 0 {
-                let idx = seq.ratchet_index;
-                let count = if seq.ratchet_count == 0 {
-                    1
-                } else {
-                    seq.ratchet_count
-                };
+        seq.position = new_pos as u8;
+        seq.current_value = *seq.values.as_ptr().add(new_pos as usize);
 
-                // Compute ratchet offset in frames
-                let step_frames = seq.step_frames.max(1);
-                let offset = if count <= 1 {
+        // Track loop boundary (used by conditional steps + auto-advance)
+        if seq.mode != SeqMode::OneShot && seq.position == 0 && seq.started != 0 {
+            seq.loop_count = seq.loop_count.wrapping_add(1);
+            seq.loop_just_ended = 1;
+            // Auto-advance to next preset on loop boundary
+            if seq.auto_advance_preset != 0 && seq.preset_count > 1 {
+                let next = seq.current_preset + 1;
+                let next = if (next as usize) >= seq.preset_count as usize {
                     0
                 } else {
-                    match seq.ratchet_spacing {
-                        // even
-                        0 => (step_frames * (idx as u32)) / (count as u32),
-                        // accel (early wide, later tight)
-                        1 => {
-                            let n = count as u32;
-                            let sum = n * (n + 1) / 2;
-                            let mut acc = 0u32;
-                            let mut k = 0u32;
-                            while k < idx as u32 {
-                                acc += n - k;
-                                k += 1;
-                            }
-                            (step_frames * acc) / sum.max(1)
-                        }
-                        // decel (early tight, later wide)
-                        _ => {
-                            let n = count as u32;
-                            let sum = n * (n + 1) / 2;
-                            let mut acc = 0u32;
-                            let mut k = 0u32;
-                            while k < idx as u32 {
-                                acc += k + 1;
-                                k += 1;
-                            }
-                            (step_frames * acc) / sum.max(1)
-                        }
-                    }
+                    next
                 };
-
-                let mut abs_frame = if seq.hw_synced != 0 {
-                    let abs = (seq.hw_frame_base as u32)
-                        .wrapping_add(seq.ratchet_base_frame.wrapping_add(offset));
-                    abs.wrapping_sub(seq.downstream_latency_frames)
-                } else {
-                    seq.ratchet_base_frame.wrapping_add(offset)
-                };
-
-                // Apply optional timing jitter (humanize)
-                if seq.humanize_prob > 0 && seq.timing_jitter_ms > 0 {
-                    let roll = (lfsr_next(&mut seq.lfsr) % 100) as u8;
-                    if roll < seq.humanize_prob {
-                        let jitter_frames = (seq.timing_jitter_ms as u32 * seq.sample_rate) / 1000;
-                        if jitter_frames > 0 {
-                            let span = jitter_frames * 2 + 1;
-                            let r = (lfsr_next(&mut seq.lfsr) % span) as i32;
-                            let jitter = r - (jitter_frames as i32);
-                            abs_frame = (abs_frame as i32 + jitter).max(0) as u32;
-                        }
-                    }
-                }
-
-                // Avoid scheduling in the past
-                if seq.hw_synced != 0 {
-                    let (consumed, _, _, _) = dev_stream_time(sys);
-                    if abs_frame < consumed as u32 {
-                        abs_frame = consumed as u32;
-                    }
-                }
-
-                let mut vel = seq.ratchet_vel;
-                if seq.ratchet_vel_falloff > 0 && idx > 0 {
-                    let fall = (seq.ratchet_vel_falloff as u32 * idx as u32) / 100;
-                    let dec = (vel as u32 * fall) / 100;
-                    vel = vel.saturating_sub(dec as u8);
-                }
-
-                let mut msg_buf: [u8; NOTE_EVENT_SIZE] = [0; NOTE_EVENT_SIZE];
-                let frame_bytes = abs_frame.to_le_bytes();
-                msg_buf[0] = frame_bytes[0];
-                msg_buf[1] = frame_bytes[1];
-                msg_buf[2] = frame_bytes[2];
-                msg_buf[3] = frame_bytes[3];
-                let freq_bytes = seq.ratchet_freq.to_le_bytes();
-                msg_buf[4] = freq_bytes[0];
-                msg_buf[5] = freq_bytes[1];
-                msg_buf[6] = vel;
-                let written = (sys.channel_write)(out_chan, msg_buf.as_ptr(), NOTE_EVENT_SIZE);
-                if written == NOTE_EVENT_SIZE as i32 {
-                    seq.ratchet_pending -= 1;
-                    seq.ratchet_index = seq.ratchet_index.wrapping_add(1);
-                    if seq.ratchet_pending == 0 {
-                        seq.last_value_sent = seq.current_value;
-                    }
-                }
+                presets::load_preset(seq, next);
             }
         }
+    }
 
-        // Send event if value has changed, or retrigger mode forces re-send
-        if seq.ratchet_pending == 0
-            && (seq.current_value != seq.last_value_sent || seq.retrigger != 0)
-        {
-            let is_fill = seq.fill_on_loop_end != 0 && seq.loop_just_ended != 0;
-
-            // --- Generative: probability gate ---
-            if !is_fill && seq.probability < 255 {
-                let roll = (lfsr_next(&mut seq.lfsr) & 0xFF) as u8;
-                if roll >= seq.probability {
-                    seq.last_value_sent = seq.current_value;
-                    seq.started = 1; // Enable advancement past gated notes
-                    seq.loop_just_ended = 0;
-                    return StepReturn::Continue;
-                }
-            }
-
-            // --- Conditional: play every N loops ---
-            if !is_fill && seq.play_every_n_loops > 1 {
-                let n = seq.play_every_n_loops as u32;
-                if n > 0 && !seq.loop_count.is_multiple_of(n) {
-                    seq.last_value_sent = seq.current_value;
-                    seq.started = 1;
-                    seq.loop_just_ended = 0;
-                    return StepReturn::Continue;
-                }
-            }
-
-            // --- Conditional: skip probability ---
-            if !is_fill && seq.skip_probability > 0 {
-                let roll = (lfsr_next(&mut seq.lfsr) % 100) as u8;
-                if roll < seq.skip_probability {
-                    seq.last_value_sent = seq.current_value;
-                    seq.started = 1;
-                    seq.loop_just_ended = 0;
-                    return StepReturn::Continue;
-                }
-            }
-
-            // --- Generative: random pitch ---
-            let mut freq = if seq.random_pitch != 0 && seq.length > 0 {
-                let idx = (lfsr_next(&mut seq.lfsr) % seq.length as u32) as usize;
-                *seq.values.as_ptr().add(idx)
+    // Send pending ratchets (if any)
+    if seq.ratchet_pending > 0 {
+        let poll = (sys.channel_poll)(out_chan, POLL_OUT);
+        if poll > 0 && ((poll as u32) & POLL_OUT) != 0 {
+            let idx = seq.ratchet_index;
+            let count = if seq.ratchet_count == 0 {
+                1
             } else {
-                seq.current_value
+                seq.ratchet_count
             };
 
-            // --- Generative: octave shift ---
-            if seq.octave_range > 0 {
-                let range = (seq.octave_range as u32) * 2 + 1;
-                let r = lfsr_next(&mut seq.lfsr) % range;
-                let shift = r as i8 - seq.octave_range as i8;
-                if shift > 0 {
-                    let shifted = (freq as u32) << (shift as u32);
-                    freq = if shifted > 20000 {
-                        20000
-                    } else {
-                        shifted as u16
-                    };
-                } else if shift < 0 {
-                    freq >>= (-shift) as u32;
-                    if freq < 20 {
-                        freq = 20;
+            // Compute ratchet offset in frames
+            let step_frames = seq.step_frames.max(1);
+            let offset = if count <= 1 {
+                0
+            } else {
+                match seq.ratchet_spacing {
+                    // even
+                    0 => (step_frames * (idx as u32)) / (count as u32),
+                    // accel (early wide, later tight)
+                    1 => {
+                        let n = count as u32;
+                        let sum = n * (n + 1) / 2;
+                        let mut acc = 0u32;
+                        let mut k = 0u32;
+                        while k < idx as u32 {
+                            acc += n - k;
+                            k += 1;
+                        }
+                        (step_frames * acc) / sum.max(1)
+                    }
+                    // decel (early tight, later wide)
+                    _ => {
+                        let n = count as u32;
+                        let sum = n * (n + 1) / 2;
+                        let mut acc = 0u32;
+                        let mut k = 0u32;
+                        while k < idx as u32 {
+                            acc += k + 1;
+                            k += 1;
+                        }
+                        (step_frames * acc) / sum.max(1)
                     }
                 }
-            }
-
-            // --- Generative: velocity variation ---
-            let vel = if seq.velocity_min >= seq.velocity_max {
-                seq.velocity_min
-            } else {
-                let range = (seq.velocity_max - seq.velocity_min) as u32 + 1;
-                seq.velocity_min + (lfsr_next(&mut seq.lfsr) % range) as u8
             };
 
-            let mut vel = vel;
-            // --- Humanize: velocity jitter ---
-            if seq.humanize_prob > 0 && seq.velocity_jitter_pct > 0 {
+            let mut abs_frame = if seq.hw_synced != 0 {
+                let abs = (seq.hw_frame_base as u32)
+                    .wrapping_add(seq.ratchet_base_frame.wrapping_add(offset));
+                abs.wrapping_sub(seq.downstream_latency_frames)
+            } else {
+                seq.ratchet_base_frame.wrapping_add(offset)
+            };
+
+            // Apply optional timing jitter (humanize)
+            if seq.humanize_prob > 0 && seq.timing_jitter_ms > 0 {
                 let roll = (lfsr_next(&mut seq.lfsr) % 100) as u8;
                 if roll < seq.humanize_prob {
-                    let span = ((vel as u32 * seq.velocity_jitter_pct as u32) / 100) as i32;
-                    if span > 0 {
-                        let r = (lfsr_next(&mut seq.lfsr) % ((span * 2 + 1) as u32)) as i32;
-                        let jitter = r - span;
-                        vel = (vel as i32 + jitter).clamp(0, 255) as u8;
+                    let jitter_frames = (seq.timing_jitter_ms as u32 * seq.sample_rate) / 1000;
+                    if jitter_frames > 0 {
+                        let span = jitter_frames * 2 + 1;
+                        let r = (lfsr_next(&mut seq.lfsr) % span) as i32;
+                        let jitter = r - (jitter_frames as i32);
+                        abs_frame = (abs_frame as i32 + jitter).max(0) as u32;
                     }
                 }
             }
 
-            seq.output_freq = freq;
-            seq.output_vel = vel;
-
-            let poll = (sys.channel_poll)(out_chan, POLL_OUT);
-            if poll > 0 && ((poll as u32) & POLL_OUT) != 0 {
-                // Compute absolute target frame: hw base + relative position - downstream latency
-                let mut abs_frame = if seq.hw_synced != 0 {
-                    let abs = (seq.hw_frame_base as u32).wrapping_add(seq.next_change_frame);
-                    abs.wrapping_sub(seq.downstream_latency_frames)
-                } else {
-                    seq.next_change_frame
-                };
-
-                // Apply timing jitter to base event
-                if seq.humanize_prob > 0 && seq.timing_jitter_ms > 0 {
-                    let roll = (lfsr_next(&mut seq.lfsr) % 100) as u8;
-                    if roll < seq.humanize_prob {
-                        let jitter_frames = (seq.timing_jitter_ms as u32 * seq.sample_rate) / 1000;
-                        if jitter_frames > 0 {
-                            let span = jitter_frames * 2 + 1;
-                            let r = (lfsr_next(&mut seq.lfsr) % span) as i32;
-                            let jitter = r - (jitter_frames as i32);
-                            abs_frame = (abs_frame as i32 + jitter).max(0) as u32;
-                        }
-                    }
+            // Avoid scheduling in the past
+            if seq.hw_synced != 0 {
+                let (consumed, _, _, _) = dev_stream_time(sys);
+                if abs_frame < consumed as u32 {
+                    abs_frame = consumed as u32;
                 }
+            }
 
-                if seq.hw_synced != 0 {
-                    let (consumed, _, _, _) = dev_stream_time(sys);
-                    if abs_frame < consumed as u32 {
-                        abs_frame = consumed as u32;
-                    }
+            let mut vel = seq.ratchet_vel;
+            if seq.ratchet_vel_falloff > 0 && idx > 0 {
+                let fall = (seq.ratchet_vel_falloff as u32 * idx as u32) / 100;
+                let dec = (vel as u32 * fall) / 100;
+                vel = vel.saturating_sub(dec as u8);
+            }
+
+            let mut msg_buf: [u8; NOTE_EVENT_SIZE] = [0; NOTE_EVENT_SIZE];
+            let frame_bytes = abs_frame.to_le_bytes();
+            msg_buf[0] = frame_bytes[0];
+            msg_buf[1] = frame_bytes[1];
+            msg_buf[2] = frame_bytes[2];
+            msg_buf[3] = frame_bytes[3];
+            let freq_bytes = seq.ratchet_freq.to_le_bytes();
+            msg_buf[4] = freq_bytes[0];
+            msg_buf[5] = freq_bytes[1];
+            msg_buf[6] = vel;
+            let written = (sys.channel_write)(out_chan, msg_buf.as_ptr(), NOTE_EVENT_SIZE);
+            if written == NOTE_EVENT_SIZE as i32 {
+                seq.ratchet_pending -= 1;
+                seq.ratchet_index = seq.ratchet_index.wrapping_add(1);
+                if seq.ratchet_pending == 0 {
+                    seq.last_value_sent = seq.current_value;
                 }
+            }
+        }
+    }
 
-                // Initialize ratchet state (at least one hit)
-                let rc = if seq.ratchet_count == 0 {
-                    1
+    // Send event if value has changed, or retrigger mode forces re-send
+    if seq.ratchet_pending == 0 && (seq.current_value != seq.last_value_sent || seq.retrigger != 0)
+    {
+        let is_fill = seq.fill_on_loop_end != 0 && seq.loop_just_ended != 0;
+
+        // --- Generative: probability gate ---
+        if !is_fill && seq.probability < 255 {
+            let roll = (lfsr_next(&mut seq.lfsr) & 0xFF) as u8;
+            if roll >= seq.probability {
+                seq.last_value_sent = seq.current_value;
+                seq.started = 1; // Enable advancement past gated notes
+                seq.loop_just_ended = 0;
+                return StepReturn::Continue;
+            }
+        }
+
+        // --- Conditional: play every N loops ---
+        if !is_fill && seq.play_every_n_loops > 1 {
+            let n = seq.play_every_n_loops as u32;
+            if n > 0 && !seq.loop_count.is_multiple_of(n) {
+                seq.last_value_sent = seq.current_value;
+                seq.started = 1;
+                seq.loop_just_ended = 0;
+                return StepReturn::Continue;
+            }
+        }
+
+        // --- Conditional: skip probability ---
+        if !is_fill && seq.skip_probability > 0 {
+            let roll = (lfsr_next(&mut seq.lfsr) % 100) as u8;
+            if roll < seq.skip_probability {
+                seq.last_value_sent = seq.current_value;
+                seq.started = 1;
+                seq.loop_just_ended = 0;
+                return StepReturn::Continue;
+            }
+        }
+
+        // --- Generative: random pitch ---
+        let mut freq = if seq.random_pitch != 0 && seq.length > 0 {
+            let idx = (lfsr_next(&mut seq.lfsr) % seq.length as u32) as usize;
+            *seq.values.as_ptr().add(idx)
+        } else {
+            seq.current_value
+        };
+
+        // --- Generative: octave shift ---
+        if seq.octave_range > 0 {
+            let range = (seq.octave_range as u32) * 2 + 1;
+            let r = lfsr_next(&mut seq.lfsr) % range;
+            let shift = r as i8 - seq.octave_range as i8;
+            if shift > 0 {
+                let shifted = (freq as u32) << (shift as u32);
+                freq = if shifted > 20000 {
+                    20000
                 } else {
-                    seq.ratchet_count
+                    shifted as u16
                 };
-                seq.ratchet_pending = rc;
-                seq.ratchet_index = 0;
-                seq.ratchet_base_frame = seq.next_change_frame;
-                seq.ratchet_freq = freq;
-                seq.ratchet_vel = vel;
-
-                let mut msg_buf: [u8; NOTE_EVENT_SIZE] = [0; NOTE_EVENT_SIZE];
-                let frame_bytes = abs_frame.to_le_bytes();
-                msg_buf[0] = frame_bytes[0];
-                msg_buf[1] = frame_bytes[1];
-                msg_buf[2] = frame_bytes[2];
-                msg_buf[3] = frame_bytes[3];
-                let freq_bytes = freq.to_le_bytes();
-                msg_buf[4] = freq_bytes[0];
-                msg_buf[5] = freq_bytes[1];
-                msg_buf[6] = vel;
-
-                let written = (sys.channel_write)(out_chan, msg_buf.as_ptr(), NOTE_EVENT_SIZE);
-                if written == NOTE_EVENT_SIZE as i32 {
-                    seq.ratchet_pending = seq.ratchet_pending.saturating_sub(1);
-                    seq.ratchet_index = seq.ratchet_index.wrapping_add(1);
-                    if seq.ratchet_pending == 0 {
-                        seq.last_value_sent = seq.current_value;
-                    }
-                    if seq.started == 0 {
-                        seq.last_advance_ms = dev_millis(sys) as u32;
-                    }
-                    seq.started = 1;
-                    seq.event_count = seq.event_count.wrapping_add(1);
-                    seq.loop_just_ended = 0;
+            } else if shift < 0 {
+                freq >>= (-shift) as u32;
+                if freq < 20 {
+                    freq = 20;
                 }
             }
         }
 
-        StepReturn::Continue
+        // --- Generative: velocity variation ---
+        let vel = if seq.velocity_min >= seq.velocity_max {
+            seq.velocity_min
+        } else {
+            let range = (seq.velocity_max - seq.velocity_min) as u32 + 1;
+            seq.velocity_min + (lfsr_next(&mut seq.lfsr) % range) as u8
+        };
+
+        let mut vel = vel;
+        // --- Humanize: velocity jitter ---
+        if seq.humanize_prob > 0 && seq.velocity_jitter_pct > 0 {
+            let roll = (lfsr_next(&mut seq.lfsr) % 100) as u8;
+            if roll < seq.humanize_prob {
+                let span = ((vel as u32 * seq.velocity_jitter_pct as u32) / 100) as i32;
+                if span > 0 {
+                    let r = (lfsr_next(&mut seq.lfsr) % ((span * 2 + 1) as u32)) as i32;
+                    let jitter = r - span;
+                    vel = (vel as i32 + jitter).clamp(0, 255) as u8;
+                }
+            }
+        }
+
+        seq.output_freq = freq;
+        seq.output_vel = vel;
+
+        let poll = (sys.channel_poll)(out_chan, POLL_OUT);
+        if poll > 0 && ((poll as u32) & POLL_OUT) != 0 {
+            // Compute absolute target frame: hw base + relative position - downstream latency
+            let mut abs_frame = if seq.hw_synced != 0 {
+                let abs = (seq.hw_frame_base as u32).wrapping_add(seq.next_change_frame);
+                abs.wrapping_sub(seq.downstream_latency_frames)
+            } else {
+                seq.next_change_frame
+            };
+
+            // Apply timing jitter to base event
+            if seq.humanize_prob > 0 && seq.timing_jitter_ms > 0 {
+                let roll = (lfsr_next(&mut seq.lfsr) % 100) as u8;
+                if roll < seq.humanize_prob {
+                    let jitter_frames = (seq.timing_jitter_ms as u32 * seq.sample_rate) / 1000;
+                    if jitter_frames > 0 {
+                        let span = jitter_frames * 2 + 1;
+                        let r = (lfsr_next(&mut seq.lfsr) % span) as i32;
+                        let jitter = r - (jitter_frames as i32);
+                        abs_frame = (abs_frame as i32 + jitter).max(0) as u32;
+                    }
+                }
+            }
+
+            if seq.hw_synced != 0 {
+                let (consumed, _, _, _) = dev_stream_time(sys);
+                if abs_frame < consumed as u32 {
+                    abs_frame = consumed as u32;
+                }
+            }
+
+            // Initialize ratchet state (at least one hit)
+            let rc = if seq.ratchet_count == 0 {
+                1
+            } else {
+                seq.ratchet_count
+            };
+            seq.ratchet_pending = rc;
+            seq.ratchet_index = 0;
+            seq.ratchet_base_frame = seq.next_change_frame;
+            seq.ratchet_freq = freq;
+            seq.ratchet_vel = vel;
+
+            let mut msg_buf: [u8; NOTE_EVENT_SIZE] = [0; NOTE_EVENT_SIZE];
+            let frame_bytes = abs_frame.to_le_bytes();
+            msg_buf[0] = frame_bytes[0];
+            msg_buf[1] = frame_bytes[1];
+            msg_buf[2] = frame_bytes[2];
+            msg_buf[3] = frame_bytes[3];
+            let freq_bytes = freq.to_le_bytes();
+            msg_buf[4] = freq_bytes[0];
+            msg_buf[5] = freq_bytes[1];
+            msg_buf[6] = vel;
+
+            let written = (sys.channel_write)(out_chan, msg_buf.as_ptr(), NOTE_EVENT_SIZE);
+            if written == NOTE_EVENT_SIZE as i32 {
+                seq.ratchet_pending = seq.ratchet_pending.saturating_sub(1);
+                seq.ratchet_index = seq.ratchet_index.wrapping_add(1);
+                if seq.ratchet_pending == 0 {
+                    seq.last_value_sent = seq.current_value;
+                }
+                if seq.started == 0 {
+                    seq.last_advance_ms = dev_millis(sys) as u32;
+                }
+                seq.started = 1;
+                seq.event_count = seq.event_count.wrapping_add(1);
+                seq.loop_just_ended = 0;
+            }
+        }
     }
+
+    StepReturn::Continue
 }
 
 // Wasm entry-point wrappers — no-op on non-wasm targets. See

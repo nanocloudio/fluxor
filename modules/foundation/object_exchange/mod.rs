@@ -137,8 +137,8 @@ const _: () = {
     let listing = (12 + line + 10) + fence + 4 + line + 3 * NAME_MAX;
     assert!(META_LEN >= read && META_LEN >= listing);
 };
-/// Steps between telemetry reports.
-const TLM_PERIOD: u32 = 4096;
+/// Milliseconds between telemetry reports, at least.
+const TLM_PERIOD_MS: u32 = 5_000;
 /// Longest `scope`: a key prefix, bounded as keys are.
 const SCOPE_MAX: usize = obj::grant::SCOPE_MAX;
 /// A `PRESENT` request and its chain, kept together: the `arg` (the refusal
@@ -340,10 +340,16 @@ struct State {
     /// The record staged in `rout`, and the exchange it belongs to.
     outbox: ExchangeOutbox,
     out_id: ExchangeId,
+    /// The answer a record the response port can never carry was refused
+    /// with, 0 while none was: the step that met it fails.
+    refused: i32,
     tlm: [u64; metric::COUNT],
     rin: [u8; RECORD_MAX],
     rout: [u8; RECORD_MAX],
     meta: [u8; META_LEN],
+    /// The counters as last reported, and when (`dev_millis`).
+    tlm_sent: [u64; metric::COUNT],
+    tlm_at_ms: u32,
     // The capability.
     auth: Authority,
     /// The grant every call names: the store's answer to `PRESENT`, or `-1`.
@@ -703,6 +709,7 @@ pub unsafe extern "C" fn module_new(
         s.request_in = in_chan;
         s.response_out = out_chan;
         s.outbox = ExchangeOutbox::new();
+        s.refused = 0;
         for e in s.ex.iter_mut() {
             e.reset();
         }
@@ -854,7 +861,16 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if s.syscalls.is_null() {
         return StepReturn::error(answer::FAILED);
     }
+    // With no request input no exchange can ever open: an unwired front
+    // has nothing to do, now or later.
+    if s.request_in < 0 {
+        return StepReturn::Done;
+    }
     s.steps = s.steps.wrapping_add(1);
+    let mut entry = [Phase::Free; EXCHANGE_SLOTS];
+    for (p, e) in entry.iter_mut().zip(s.ex.iter()) {
+        *p = e.phase;
+    }
     // SAFETY: every syscall below goes through the table set in `module_new`.
     unsafe {
         flush(s);
@@ -863,8 +879,20 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         for i in 0..EXCHANGE_SLOTS {
             drive(s, i);
         }
-        emit(s);
+        let spent = emit(s);
         report(s);
+        // A record the response port can never carry: holding it would wait
+        // for a drain that cannot help.
+        if s.refused != 0 {
+            return StepReturn::error(s.refused);
+        }
+        // An exchange that moved to another phase takes it on the next pass,
+        // as do records the budget left owed. A store's "not yet" wakes the
+        // module when the store moves; a full outbox when it drains.
+        let moved = entry.iter().zip(s.ex.iter()).any(|(p, e)| *p != e.phase);
+        if moved || spent {
+            dev_wake_self(&*s.syscalls);
+        }
     }
     StepReturn::Continue
 }
@@ -894,11 +922,21 @@ pub extern "C" fn module_destroy(state: *mut u8) {
 
 // ── Telemetry ─────────────────────────────────────────────────────────────
 
+/// Report the counters at most once per `TLM_PERIOD_MS`, and only when they
+/// moved: a report that is not yet due arms the window it falls due in.
 unsafe fn report(s: &mut State) {
-    if !s.steps.is_multiple_of(TLM_PERIOD) {
+    if s.tlm == s.tlm_sent {
         return;
     }
     let sys = &*s.syscalls;
+    let now = dev_millis(sys) as u32;
+    let since = now.wrapping_sub(s.tlm_at_ms);
+    if since < TLM_PERIOD_MS {
+        dev_wake_in(sys, (TLM_PERIOD_MS - since).saturating_mul(1000));
+        return;
+    }
+    s.tlm_at_ms = now;
+    s.tlm_sent = s.tlm;
     if !dev_telemetry_enabled(sys) {
         return;
     }
@@ -996,26 +1034,38 @@ fn free(s: &mut State, i: usize) {
 /// Place the held record, if any.
 unsafe fn flush(s: &mut State) {
     let sys = &*s.syscalls;
-    s.outbox.flush(sys, s.response_out, &s.rout);
+    if let Err(rc) = s.outbox.flush(sys, s.response_out, &s.rout) {
+        s.refused = rc;
+    }
 }
 
 /// Send the `len`-byte record staged in `rout` for exchange `id`: placed now,
-/// or held and placed on a later step.
+/// or held and placed on a later step. A record that can never land is
+/// recorded in `refused`, and nothing more is sent this step.
 unsafe fn send(s: &mut State, id: ExchangeId, len: usize) {
+    if s.refused != 0 {
+        return;
+    }
     let sys = &*s.syscalls;
     s.out_id = id;
-    s.outbox.send(sys, s.response_out, &s.rout, len);
+    if let Err(rc) = s.outbox.send(sys, s.response_out, &s.rout, len) {
+        s.refused = rc;
+    }
 }
 
 /// Write every record owed, as far as the outbox and the step's budget allow,
 /// one record per exchange per pass.
-unsafe fn emit(s: &mut State) {
+/// True when the step's record budget ran out with records possibly owed.
+unsafe fn emit(s: &mut State) -> bool {
     let mut sent = 0usize;
     loop {
         let mut progress = false;
         for k in 0..EXCHANGE_SLOTS {
-            if s.outbox.holding() || sent >= STEP_RECORD_BUDGET {
-                return;
+            if s.outbox.holding() {
+                return false;
+            }
+            if sent >= STEP_RECORD_BUDGET {
+                return true;
             }
             let i = (s.rr + k) % EXCHANGE_SLOTS;
             if emit_one(s, i) {
@@ -1025,7 +1075,7 @@ unsafe fn emit(s: &mut State) {
         }
         s.rr = (s.rr + 1) % EXCHANGE_SLOTS;
         if !progress {
-            return;
+            return false;
         }
     }
 }

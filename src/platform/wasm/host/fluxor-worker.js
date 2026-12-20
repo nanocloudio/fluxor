@@ -46,6 +46,7 @@ let cachedAudioPlayed = null; // { frames, rate } played (the A/V present master
 let cachedAudioReady = false; // page AudioContext running + worklet connected
 let booted = false;
 let pump = null;              // the kernel step pump, once booted
+let hostImports = null;       // the host imports, once built
 
 
 function workerErrorText(e) {
@@ -69,7 +70,8 @@ self.addEventListener('unhandledrejection', (e) => {
 self.onmessage = async (e) => {
   const m = e.data;
   if (m.type === 'input') {
-    // Repopulate the queues host_shims' host_*_pop functions drain: `queues`
+    // Repopulate the queues host_shims' host_*_pop functions drain (which
+    // wakes the modules that drain each class that arrived): `queues`
     // holds every per-class queue the page captured (keyboard, pointer, button,
     // gamepad, action, surface traits, text, accessibility actions), which land
     // in the self.__fluxor_*_queue globals host_shims drains (window === self
@@ -80,14 +82,18 @@ self.onmessage = async (e) => {
     if (self.fluxor) {
       self.fluxor.putInputQueues(self, m.queues);
     }
-    // Input ends an idle sleep: a click is answered at once.
+    // Input ends an idle sleep even when no bound module drains its class.
     if (pump) pump.wake();
     return;
   }
   if (m.type === 'audio-lead') {
+    const wasReady = cachedAudioReady;
     cachedAudioLeadUs = BigInt(Math.max(0, Math.floor(m.leadUs || 0)));
     cachedAudioPlayed = m.played || null;
     cachedAudioReady = !!m.ready;
+    // The page's renderer came up: the audio sink holding PCM upstream
+    // until then is woken to send it.
+    if (!wasReady && cachedAudioReady && hostImports) hostImports.wakeModulesNamed('wasm_browser_audio');
     return;
   }
   if (m.type !== 'boot' || booted) return;
@@ -147,6 +153,7 @@ self.onmessage = async (e) => {
       },
     });
 
+    hostImports = imports;
     kernel = await WebAssembly.instantiate(m.module, imports);
     const initRet = kernel.exports.kernel_init();
     postMessage({ type: 'log', level: 2, msg: `[worker] kernel_init() -> ${initRet}` });
@@ -163,8 +170,9 @@ self.onmessage = async (e) => {
 
 // The kernel step pump (`fluxor.makePump`, host_shims.js): time-budgeted
 // bursts that yield between them, so the Worker takes input and audio-lead
-// messages and flushes its postMessages, and that sleep on a timer while the
-// scheduler has nothing due, so an idle page costs no CPU. Input wakes it.
+// messages and flushes its postMessages, and that sleep until the
+// scheduler's next window, or until a host completion wakes a module, so an
+// idle page costs no CPU.
 function runPump() {
   pump = self.fluxor.makePump({
     step: kernel.exports.kernel_step,

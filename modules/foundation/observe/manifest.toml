@@ -7,6 +7,10 @@ grants = ["telemetry"]
 # Ring draining is event/data driven and independent of scheduler step counts;
 # the PSTATUS cadence the collector declares is wall-clock on the kernel side.
 timer_class = "wall_clock"
+# Stepped once per PSTATUS round: the drain runs on the collector's own
+# `interval_ms`, and a drain that took records steps again until the ring
+# answers empty.
+cadence_param = "interval_ms"
 
 # No ports: every signal arrives on the kernel telemetry ring (metrics and
 # spans from modules, PSTATUS step-histogram/arena rounds from the kernel).

@@ -391,7 +391,8 @@ fn fill_edge(edge: &mut Edge, e: &EdgeRecord, map: &[u8; 256]) {
     edge.edge_class = e.class;
     edge.buffer_bytes = e.buffer_bytes;
     edge.rate_class = e.rate_class;
-    edge.wake_on_write = e.wake_on_write;
+    edge.wake_bytes = e.wake_bytes;
+    edge.latency_us = e.latency_us;
     edge.retains_send = e.retains_send;
 }
 
@@ -766,47 +767,36 @@ fn workload_level(
 }
 
 /// This node's [`WorkloadGate`] for `lm`. A kernel that is a process of its
-/// host (`cfg(fluxor_process)`) leaves confinement to the host. A metal node with a protection backend gates at the strongest
+/// host (`cfg(feature = "process-host")`) leaves confinement to the host. A metal node with a protection backend gates at the strongest
 /// level it implements for the module: isolated under an MMU; on an MPU
 /// isolated when the module's code can be drawn as one region, else
 /// contained.
 #[inline(never)]
 fn node_gate(lm: Option<&crate::kernel::module::loader::LoadedModule>) -> WorkloadGate {
-    if cfg!(fluxor_process) {
+    if cfg!(feature = "process-host") {
         return WorkloadGate::Host;
     }
     if crate::kernel::sys::hal::protection_gateway_table().is_null() {
         return WorkloadGate::Unavailable;
     }
-    #[cfg(feature = "kernel-mpu")]
-    {
-        if let Some(lm) = lm {
-            use fluxor_contracts::isolation::{code_region_len, region_plan, Access, Span};
-            let code = Span {
-                base: lm.code_base() as u64,
-                len: code_region_len(u64::from(lm.header.code_size)),
-                access: Access::ReadExec,
-            };
-            if region_plan(&[code], crate::platform::rp::protection::MODEL).is_err() {
-                return WorkloadGate::Backend(Level::Contained);
-            }
+    if let (Some(lm), Some(model)) = (lm, crate::kernel::sys::hal::protection_region_model()) {
+        use fluxor_contracts::isolation::{code_region_len, region_plan, Access, Span};
+        let code = Span {
+            base: lm.code_base() as u64,
+            len: code_region_len(u64::from(lm.header.code_size)),
+            access: Access::ReadExec,
+        };
+        if region_plan(&[code], model).is_err() {
+            return WorkloadGate::Backend(Level::Contained);
         }
     }
-    let _ = lm;
     WorkloadGate::Backend(Level::Isolated)
 }
 
 /// Isolation slots free on this node: what a workload's isolated modules
 /// may take. `usize::MAX` where isolation keeps no slot pool.
 fn isolation_slots_free() -> usize {
-    #[cfg(feature = "chip-bcm2712")]
-    {
-        crate::arch::aarch64::isolation::free_slots()
-    }
-    #[cfg(not(feature = "chip-bcm2712"))]
-    {
-        usize::MAX
-    }
+    crate::kernel::sys::hal::isolation_slots().map_or(usize::MAX, |(_, free)| free)
 }
 
 /// What a loader-resolved module's signature establishes, its bytes
@@ -1086,13 +1076,22 @@ fn stage_add(
             sched().module_signing[st.slot(k)] = signing;
         }
     }
-    // Each slot's domain and pre-pass flag before its edges: an edge with an
-    // interrupt-mode end is bridged by its ends' domains.
+    // Each slot's domain and pre-pass flag before its edges (an edge with an
+    // interrupt-mode end is bridged by its ends' domains), and how it is
+    // stepped besides its wakes.
     for (k, m) in st.graph.modules().enumerate() {
         let slot = st.slot(k);
         let s = sched();
         s.domain_id[slot] = m.domain;
         s.pre_pass[slot] = m.pre_pass;
+        s.every_pass[slot] = m.every_pass;
+        s.cadence_earliest_us[slot] = m.cadence_earliest_ms.saturating_mul(1000);
+        s.cadence_latest_us[slot] = m.cadence_latest_ms.saturating_mul(1000);
+        s.cadence_next_us[slot] = 0;
+        s.busy_us[slot] = 0;
+        s.wake_at_earliest_us[slot] = 0;
+        s.wake_at_latest_us[slot] = 0;
+        s.stepped[slot] = false;
     }
     if let Err(e) = append_edges(&st, map) {
         if authority != AddAuthority::Node {
@@ -1685,13 +1684,6 @@ fn instantiate_native(
     if let Some((_, header)) = loaded {
         s.deferred_ready[slot] =
             header.flags & crate::abi::wire::fmod::header::flag::DEFERRED_READY != 0;
-        let period = header.step_period;
-        s.step_period[slot] = period;
-        s.step_phase[slot] = if period > 0 {
-            header.step_phase % period
-        } else {
-            0
-        };
     }
     Ok(None)
 }
@@ -1871,27 +1863,32 @@ pub fn finish(mut st: StagedAdd) -> Result<OwnerHandle, AddError> {
     // The slots the add holds, a left-out module's empty one among them.
     sched().active_module_count += n;
     super::refresh_domains(affected);
-    // Wake-on-write for the new edges: same domain, direct edges only. An
-    // edge the platform splits across domains wakes at delivery (the
-    // platform's cross-domain bridging binds it there); a live add is not
-    // bridged, and such an edge of its is served by the readable-channel
-    // scan.
+    // Every new edge wakes its consumer at its threshold: a direct edge on
+    // its channel; one the platform splits across domains at delivery (the
+    // cross-domain bridging binds the consumer-local channel).
     {
         let s = sched();
         for edge in s.edges[edge_base..edge_base + e].iter() {
-            if !edge.wake_on_write
-                || !live(edge.to_module)
+            // A bridged edge into an interrupt-mode module is pumped from
+            // its producer's pass; one out of an interrupt-mode module is
+            // written by the pump and wakes its consumer like any other.
+            let into_isr = edge.bridge_slot >= 0 && {
+                let d = s.domain_id[edge.to_module] as usize;
+                d < MAX_DOMAINS && s.domains[d].exec_mode.is_interrupt()
+            };
+            if !live(edge.to_module)
                 || edge.channel < 0
-                || edge.bridge_slot >= 0
+                || into_isr
                 || edge.consumer_channel >= 0
                 || edge.edge_class == crate::kernel::boot::config::EdgeClass::CrossCore
-                || s.domain_id[edge.from_module] != s.domain_id[edge.to_module]
             {
                 continue;
             }
-            crate::kernel::ipc::channel::channel_set_wake_module(
+            crate::kernel::ipc::channel::channel_set_wake(
                 edge.channel,
                 edge.to_module as i32,
+                edge.wake_bytes,
+                edge.latency_us,
             );
         }
     }

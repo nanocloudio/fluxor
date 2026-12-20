@@ -30,15 +30,6 @@ fn restore_interrupts(saved: u32) {
     }
 }
 
-fn wake_scheduler() {
-    // SAFETY: an event hint, and an SGI to this core, since the run loop idles
-    // on WFI, which an event alone does not end.
-    unsafe {
-        core::arch::asm!("sev");
-        gic::send_sgi_self(gic::WAKE_SGI);
-    }
-}
-
 fn read_cycle_count() -> u32 {
     timer::read_timer_count_64() as u32
 }
@@ -143,10 +134,12 @@ pub static HAL_OPS: HalOps = HalOps {
     irq: Irq {
         disable: disable_interrupts,
         restore: restore_interrupts,
-        wake_scheduler,
         bind: gic::irq_bind,
         unbind: gic::irq_unbind,
         mask: gic::irq_mask,
+        isr_frame: crate::arch::fp_frame::call_isr_entry,
+        ring_line: Some(ring_line),
+        in_handler: None,
     },
     // The firmware's clock is not handed over: the wall clock is the
     // anchored one (`sys::clock`).
@@ -154,6 +147,10 @@ pub static HAL_OPS: HalOps = HalOps {
         now_micros: crate::arch::aarch64::guard::now_micros,
         read_cycle_count,
         wall: None,
+    },
+    power: crate::kernel::sys::hal::Power {
+        enter: crate::arch::aarch64::power::enter,
+        ring: crate::arch::aarch64::power::ring,
     },
     mem: Mem {
         flash_base: || 0,
@@ -170,6 +167,9 @@ pub static HAL_OPS: HalOps = HalOps {
             unsafe { core::arch::asm!("dsb sy", "isb") };
         },
         csprng_fill,
+        report_map: None,
+        raw_noise: None,
+        spin_backoff: yield_hint,
     },
     seal: Seal {
         provenance: || crate::kernel::sys::seal_provenance::SealProvenance::None,
@@ -182,9 +182,18 @@ pub static HAL_OPS: HalOps = HalOps {
     boot: Boot {
         init_providers,
         release_module_handles: |_| {},
+        module_wakes: |_| false,
         // No runtime parameter store: compiled params in place, provisioned
         // params written out from the node's record.
         runtime_params: |_, compiled| crate::kernel::boot::provision::runtime_params(compiled),
+        firmware_image: Some(ram_image_window),
+        graph_slot: None,
+        record_sector: None,
+        check_hardware: None,
+        plan_tables: hal_plan_tables,
+        admitted_slots: None,
+        flash_layout: None,
+        ethernet_mac: None,
     },
     guard: Some(&GUARD),
     smp: Some(&super::entry::SMP),
@@ -192,6 +201,7 @@ pub static HAL_OPS: HalOps = HalOps {
     metal_device: Some(&super::metal_device::METAL_DEVICE),
     host_provider: None,
     step_seam: None,
+    host_memory: None,
 };
 
 /// The step guard, advisory on the generic timer. This runtime runs no
@@ -208,3 +218,52 @@ static GUARD: Guard = Guard {
     timer_stop: || {},
     timer_poll: || {},
 };
+
+extern "C" {
+    static __end_data_addr: u8;
+    /// First byte `_start` zeroes on a RAM-loaded image: the end of the
+    /// window the node image after the kernel lies in.
+    static __bss_start: u8;
+}
+
+/// The node image after the kernel: from the end of the file-backed sections
+/// up to `.bss`, which `_start` zeroes before `main`.
+fn ram_image_window() -> (u32, u32) {
+    // SAFETY: linker symbols; only their addresses are taken.
+    let (end, bss) = unsafe {
+        (
+            &__end_data_addr as *const u8 as u32,
+            &__bss_start as *const u8 as usize,
+        )
+    };
+    let at = end.div_ceil(256) * 256;
+    (at, (bss as u32).saturating_sub(at))
+}
+
+/// [`crate::kernel::sys::hal::Boot::plan_tables`]: this platform's plan.
+///
+/// # Safety
+/// As `chip::plan_tables`.
+unsafe fn hal_plan_tables(
+    size: crate::kernel::sys::hal::TableSizing<'_>,
+) -> Result<(), crate::kernel::sys::resource_ledger::Refused> {
+    // SAFETY: the caller's contract, forwarded.
+    unsafe { super::chip::plan_tables(size) }
+}
+
+/// A spin's pause: `YIELD`, a hint, side-effect-free at any privilege level.
+fn yield_hint() {
+    // SAFETY: as above.
+    unsafe { core::arch::asm!("yield", options(nomem, nostack)) };
+}
+
+/// `RING_CORE`: a software-generated interrupt to one core.
+fn ring_line(core: u8, line: u8) -> bool {
+    if usize::from(core) >= crate::arch::aarch64::exception::MAX_CORES || line > 15 {
+        return false;
+    }
+    // SAFETY: the interrupt controller is configured and initialised on
+    // every core before any module runs; `core` and `line` are in range.
+    unsafe { crate::arch::aarch64::gic::send_sgi(u32::from(core), u32::from(line)) };
+    true
+}

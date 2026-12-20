@@ -2895,7 +2895,7 @@ wiring:
                 "include": [include],
                 "modules": [{"name": "fs", "type": "fat32"}],
                 "wiring": [{"from": "data.blocks", "to": "fs.blocks"}],
-                "idle_safe": true,
+                "state_cap": 4096,
             }],
         })
     }
@@ -2913,7 +2913,7 @@ wiring:
             w.get(INCLUDE_KEY).is_none(),
             "the workload's include is consumed"
         );
-        assert_eq!(w["idle_safe"], true, "the workload's own keys stay");
+        assert_eq!(w["state_cap"], 4096, "the workload's own keys stay");
         let names: Vec<&str> = w["modules"]
             .as_array()
             .unwrap()

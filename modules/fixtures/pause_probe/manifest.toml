@@ -8,6 +8,9 @@ hardware_targets = ["bcm2712"]
 # proof that the pause froze it for exactly the driver's window.
 
 timer_class = "wall_clock"
+# Scheduler measurement: a pause shows as the gap between two of its own
+# steps, which is the pause's length only when every pass steps it.
+steps = "every_pass"
 
 [[resources]]
 requires_contract = "timer"

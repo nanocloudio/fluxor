@@ -2,7 +2,7 @@
 //! `POLL_IN` once it has fired, and the kernel steps the owner when it fires
 //! (`timer_pump`).
 
-use crate::arch::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use crate::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 
@@ -235,6 +235,15 @@ fn timer_is_expired(timer: &TimerSlot) -> bool {
     let now = now_ms();
     // Wrapping-safe: (now - deadline) as signed >= 0 means expired
     (now.wrapping_sub(deadline) as i32) >= 0
+}
+
+/// Whether `module_idx` owns an armed timer: its firing wakes the module.
+pub fn owns_armed(module_idx: ModuleId) -> bool {
+    timers().iter().any(|t| {
+        t.allocated.load(Ordering::Acquire)
+            && t.active.load(Ordering::Acquire)
+            && t.owner.load(Ordering::Acquire) == module_idx
+    })
 }
 
 /// Release all timer slots owned by a specific module. Called on module finish.

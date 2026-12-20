@@ -1,5 +1,7 @@
 # Browser Capability Surface
 
+<!-- vocabulary-exempt-begin: a platform page: the browser APIs each concept is bound to -->
+
 The browser is a profile of the endpoint capability surface defined in
 `endpoint_capability_surface.md`. This document specifies the
 browser-specific bindings: which web platform APIs implement each
@@ -218,3 +220,5 @@ the rest of the graph's point of view.
   content types.
 - [wasm_browser_host.md](wasm_browser_host.md) — the browser as a WASM kernel
   host rather than an endpoint.
+
+<!-- vocabulary-exempt-end -->

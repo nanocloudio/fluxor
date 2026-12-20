@@ -4,7 +4,7 @@
 //! echoes its bytes back. One bit of state per connection, so the table
 //! whose ceiling a ladder climbs is the transport's. Logs
 //! `[sink] conns=N peak=P accepted=A bytes=B refused=R bound=0|1` every
-//! `LOG_PERIOD` steps; the listen state rides the heartbeat because the
+//! `LOG_MS` milliseconds; the listen state rides the heartbeat because the
 //! one-off `[sink] bound` line is logged before a network debug stack has
 //! an address to carry it.
 //!
@@ -51,7 +51,10 @@ const HOLD_MAX: usize = 4096;
 #[cfg(not(target_arch = "aarch64"))]
 const HOLD_MAX: usize = 1598;
 
-const LOG_PERIOD: u32 = 5000;
+/// Milliseconds between counter lines.
+const LOG_MS: u32 = 5000;
+/// Milliseconds between bind (or dial) requests until one is answered.
+const BIND_RETRY_MS: u32 = 256;
 /// One bit per possible `conn_id`.
 const OPEN_WORDS: usize = 65536 / 32;
 /// One inbound frame, header included: whatever a transport's `net_out`
@@ -85,7 +88,11 @@ pub struct SinkState {
     cursor: u8,
     consumed: u64,
     ack_cursor: u64,
-    step_count: u32,
+    /// When the last bind (or dial) request and counter line went out, ms
+    /// on the clock; `started` once the first step has run.
+    bind_ms: u32,
+    log_ms: u32,
+    started: u8,
     pub open: u32,
     pub peak: u32,
     pub accepted: u32,
@@ -662,6 +669,10 @@ unsafe fn service(s: &mut SinkState) {
         }
         n += 1;
     }
+    if n >= FRAMES_PER_STEP {
+        // The step's share is read; the rest is the next pass's.
+        dev_wake_self(sys);
+    }
 }
 
 fluxor_rt::module_facts! {
@@ -711,19 +722,51 @@ pub unsafe extern "C" fn module_new(
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut SinkState);
-    s.step_count = s.step_count.wrapping_add(1);
-    if s.dial_port != 0 {
-        if s.dialled == 0 && s.step_count % 256 == 1 {
+    let sys = &*s.syscalls;
+    let now = dev_millis(sys) as u32;
+    if s.started == 0 {
+        s.started = 1;
+        s.log_ms = now;
+        s.bind_ms = now.wrapping_sub(BIND_RETRY_MS);
+    }
+    let owe_bind = if s.dial_port != 0 {
+        s.dialled == 0
+    } else {
+        s.bound == 0
+    };
+    if owe_bind && now.wrapping_sub(s.bind_ms) >= BIND_RETRY_MS {
+        s.bind_ms = now;
+        if s.dial_port != 0 {
             send_dial(s);
+        } else {
+            send_bind(s);
         }
-    } else if s.bound == 0 && s.step_count % 256 == 1 {
-        send_bind(s);
     }
     service(s);
     linger(s);
     abort(s);
-    if s.step_count.is_multiple_of(LOG_PERIOD) {
+    if now.wrapping_sub(s.log_ms) >= LOG_MS {
+        s.log_ms = now;
         log_counters(s);
     }
+    // The next due time: a counter line, a bind retry while unanswered, the
+    // end of a linger.
+    let mut wait_ms = LOG_MS - now.wrapping_sub(s.log_ms).min(LOG_MS);
+    let owe_bind = if s.dial_port != 0 {
+        s.dialled == 0
+    } else {
+        s.bound == 0
+    };
+    if owe_bind {
+        wait_ms = wait_ms.min(BIND_RETRY_MS - now.wrapping_sub(s.bind_ms).min(BIND_RETRY_MS));
+    }
+    if s.lingering != 0 {
+        // Past its end a linger waits on the held echo's drain, not the clock.
+        let left = s.linger_until.saturating_sub(dev_millis(sys));
+        if left > 0 {
+            wait_ms = wait_ms.min(left.min(u64::from(LOG_MS)) as u32);
+        }
+    }
+    dev_wake_in(sys, wait_ms.max(1) * 1000);
     StepReturn::Continue
 }

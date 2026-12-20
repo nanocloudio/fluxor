@@ -47,7 +47,7 @@
 //! from its first whole line, the lines between counted as lost.
 
 use super::ring::{DropUnit, Pushed, Ring, WhenBehind, WhenIdle};
-use crate::arch::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use crate::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use crate::kernel::mem::table::Table;
 
 /// Ring capacity, from the kernel's capacity profile
@@ -117,6 +117,56 @@ unsafe impl Sync for LogRing {}
 
 /// The kernel's log ring.
 pub static LOG: LogRing = LogRing::new();
+
+/// The modules draining the net side (`LOG_RING_DRAIN`), each owed a pass
+/// when a line lands; [`NO_DRAINER`] in a free entry. Two: `log_net` and a
+/// browser terminal may both drain.
+static NET_DRAINERS: [AtomicU32; 2] = [const { AtomicU32::new(NO_DRAINER) }; 2];
+const NO_DRAINER: u32 = u32::MAX;
+
+/// How soon after a line lands its drainer is owed a pass: lines written
+/// together leave in one drain, and an idle node's log costs no wake per
+/// line.
+const NET_DRAIN_LATENCY_US: u32 = 50_000;
+
+/// `module_idx` drains the net side: it is owed a pass when a line lands.
+/// A third drainer takes no entry; it still drains when stepped.
+pub fn set_net_drainer(module_idx: u16) {
+    let m = u32::from(module_idx);
+    if NET_DRAINERS.iter().any(|d| d.load(Ordering::Relaxed) == m) {
+        return;
+    }
+    for d in NET_DRAINERS.iter() {
+        if d.compare_exchange(NO_DRAINER, m, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// `module_idx` is leaving its slot: it drains nothing now.
+pub fn forget_net_drainer(module_idx: u16) {
+    for d in NET_DRAINERS.iter() {
+        let _ = d.compare_exchange(
+            u32::from(module_idx),
+            NO_DRAINER,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// A line landed: owe the net drainers a pass.
+#[inline]
+fn wake_net_drainer() {
+    for d in NET_DRAINERS.iter() {
+        let d = d.load(Ordering::Relaxed);
+        if d != NO_DRAINER {
+            crate::kernel::ipc::event::owe_pass_within(d as usize, NET_DRAIN_LATENCY_US);
+        }
+    }
+}
 
 impl Default for LogRing {
     fn default() -> Self {
@@ -248,6 +298,9 @@ impl LogRing {
     /// A refused record's lines are offered and lost: counted, then the
     /// refusal published, so a drain that sees it sees the count.
     fn after_push(&self, pushed: Pushed, bytes: &[u8]) {
+        if matches!(pushed, Pushed::Written | Pushed::Unread) {
+            wake_net_drainer();
+        }
         if matches!(pushed, Pushed::Dropped | Pushed::NoConsumer) {
             self.offered.fetch_add(lines_in(bytes), Ordering::Relaxed);
             self.refusals.fetch_add(1, Ordering::Release);

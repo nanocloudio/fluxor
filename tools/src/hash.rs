@@ -402,7 +402,7 @@ mod tests {
         );
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
-            hex, "fc356678e3f6412e35a52fceb11bd2cf1fe1dec6113aa59ff0edb4a31534ff0e",
+            hex, "71ce88418f38e0204b342b5386c08dab7be6c8500eb490c839d8e79e7504d248",
             "ABI wire-surface changed — this is a deliberate wire break or it is \
              a mistake; see docs/architecture/abi_surface.md before updating"
         );

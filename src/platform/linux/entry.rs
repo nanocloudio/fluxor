@@ -33,7 +33,6 @@
 )]
 
 use crate::platform::linux::flags;
-use crate::platform::linux::hal::linux_install_wake_thread;
 use crate::platform::linux::hal::start_clock;
 use crate::platform::linux::hal::LINUX_HAL_OPS;
 use crate::platform::linux::owner_log_tee::enable_owner_log_attribution;
@@ -202,6 +201,64 @@ fn build_graph_linux() -> usize {
 /// Modification time of the published plan file, if it exists.
 fn plan_mtime(path: &str) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// When node-agent housekeeping runs: plan re-staging, drain settling, the
+/// owner facts and log rings. A plan change runs it at once; work (a pass
+/// that stepped a module) or a drain under way runs it within
+/// [`Housekeeping::CADENCE`]; an idle node with nothing owed never runs it,
+/// and never wakes for it.
+struct Housekeeping {
+    /// Node-agent mode: without `--plan` there is nothing to keep.
+    enabled: bool,
+    /// The plan's directory changed since the last run.
+    plan_changed: bool,
+    /// A pass stepped a module since the last run.
+    worked: bool,
+    last: Instant,
+}
+
+impl Housekeeping {
+    /// How soon after work the facts and log rings reach their files.
+    const CADENCE: Duration = Duration::from_millis(100);
+
+    fn new(enabled: bool) -> Self {
+        Housekeeping {
+            enabled,
+            plan_changed: false,
+            worked: false,
+            last: Instant::now(),
+        }
+    }
+
+    fn owed(&self) -> bool {
+        self.enabled && (self.worked || crate::kernel::workload::owner_plan::drain_pending())
+    }
+
+    /// Whether to run now; resets what it owes when it says yes.
+    fn take_due(&mut self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let due = self.plan_changed || (self.owed() && self.last.elapsed() >= Self::CADENCE);
+        if due {
+            self.plan_changed = false;
+            self.worked = false;
+            self.last = Instant::now();
+        }
+        due
+    }
+
+    fn after_pass(&mut self, stepped: bool) {
+        self.worked |= stepped;
+    }
+
+    /// How long the loop may wait before housekeeping is owed; `None` when
+    /// nothing is.
+    fn owed_within(&self) -> Option<Duration> {
+        self.owed()
+            .then(|| Self::CADENCE.saturating_sub(self.last.elapsed()))
+    }
 }
 
 /// The plan buffers the kernel may still read: the staged plan, and the
@@ -414,8 +471,9 @@ pub fn main() {
     // republishes the plan, which a live rebuild picks up.
     let plan_path: Option<String> = args.plan.as_ref().map(|p| p.to_string_lossy().into_owned());
     let mut last_plan_mtime = None;
-    let mut last_plan_check = Instant::now();
+    super::wait::install();
     if let Some(path) = plan_path.as_deref() {
+        super::wait::watch_plan(path);
         stage_plan_from(path);
         last_plan_mtime = plan_mtime(path);
     }
@@ -463,25 +521,9 @@ pub fn main() {
     let mut stop: Option<StopDrain> = None;
     install_stop_signals();
     install_module_trap();
-    // Throttle oversleep warnings to once every ~1 s of expected
-    // wall-clock so a chronic oversleep doesn't flood the log.
-    let mut last_oversleep_log_tick: u64 = 0;
-    let oversleep_log_period_ticks: u64 = if tick_us > 0 {
-        (1_000_000 / tick_us as u64).max(1)
-    } else {
-        u64::MAX
-    };
-
-    // Capture the runtime thread so `linux_wake_scheduler` (called via
-    // `hal::wake_scheduler` from `event_signal` / `event_signal_from_isr`)
-    // can `unpark()` us out of `park_timeout` between ticks. Same shape as
-    // RP's wake latch: the producer records the wake and then pokes the
-    // consumer, and the consumer re-checks rather than trusting the poke.
-    linux_install_wake_thread();
+    let mut housekeeping = Housekeeping::new(plan_path.is_some());
 
     loop {
-        let t0 = Instant::now();
-
         if SPAWNER_LOST.load(crate::arch::atomic::Ordering::Acquire) {
             crate::error!(
                 "[spawner] the spawner is gone, and every host provider with it; exiting"
@@ -498,13 +540,11 @@ pub fn main() {
             finish_stop(owner_facts.as_mut(), logs_dir.as_deref());
         }
 
-        // Node-agent generation update: the agent recommits + republishes the
-        // plan file; a changed mtime re-stages it and live-rebuilds ownership.
-        // Time-gated to one stat() per ~100 ms regardless of tick rate (a
-        // busy-loop tick would otherwise stat every spin; an idle 100
-        // ms-per-iteration loop would otherwise check too rarely).
-        if plan_path.is_some() && last_plan_check.elapsed() >= Duration::from_millis(100) {
-            last_plan_check = Instant::now();
+        // Node-agent housekeeping (`Housekeeping`): a republished plan is
+        // re-staged and live-rebuilds ownership, drains settle, and the owner
+        // facts and log rings are written. It runs when the plan's directory
+        // changed, and within a cadence after work, never on an idle node.
+        if housekeeping.take_due() {
             // Settle drains BEFORE consuming a new plan: a drain that already
             // reached quiescence or its deadline frees its owner and records
             // the outcome first, so the plan update never races a finished
@@ -576,7 +616,7 @@ pub fn main() {
         // resident graph stepped independently, idle ones skipped, and the
         // merged sleep deadline returned.
         let pass = scheduler::pass::tick_all();
-        let (result, sleep_us) = (pass.result, pass.deadline_us);
+        let result = pass.result;
 
         if plan_path.is_none() {
             end_if_terminated();
@@ -597,15 +637,10 @@ pub fn main() {
             crate::info!("[stop] drained; exiting");
             finish_stop(owner_facts.as_mut(), logs_dir.as_deref());
         }
-        if cli_done || all_done {
-            // Node-agent mode (`--plan`): the runtime is the node's
-            // persistent substrate — workloads come and go as the plan file
-            // changes (watched above every ~100 ms), so an all-done or empty
-            // graph idles, still watching it, instead of exiting.
-            if plan_path.is_some() {
-                thread::sleep(Duration::from_millis(100));
-                continue;
-            }
+        if (cli_done || all_done) && plan_path.is_none() {
+            // Node-agent mode (`--plan`) never gets here: the runtime is the
+            // node's persistent substrate, and an all-done or empty graph
+            // waits below for the next plan instead of exiting.
             // Plain-run/exec completion: the status the terminal ended the
             // run with (0 when no terminal did). Node-agent mode never
             // reaches here.
@@ -618,92 +653,45 @@ pub fn main() {
             process::exit(code);
         }
 
-        // Wakes latched during the pass (modules signalling their own
-        // events) are stepped now, each domain's from its own mask, rather
-        // than waiting out the next tick.
-        scheduler::pass::wake_all();
-        if plan_path.is_none() {
-            end_if_terminated();
-        }
-
+        housekeeping.after_pass(pass.stepped);
         tick += 1;
 
         scheduler::maybe_emit_alive(tick, None);
 
-        // Tick pacing, against the pacer-chosen `sleep_us` (below).
-        // `thread::sleep` for sub-millisecond targets has a ~50-150 µs floor
-        // on Linux (timer-tick granularity + scheduler wake latency), so for
-        // hot cadences we busy-spin instead and only fall back to sleep at
-        // coarse settings:
-        //
-        //   * sleep_us == 0   → pure busy-loop, no pacing.
-        //   * sleep_us <= 200 → spin until `sleep_duration` elapses,
-        //                       yielding early if a wake bit fires.
-        //   * sleep_us > 200  → `park_timeout` for the remainder; an
-        //                       `unpark` from `linux_wake_scheduler`
-        //                       returns immediately so the next
-        //                       iteration's drain runs the woken module.
-        // `sleep_us` was chosen above by the pass engine. With no
-        // adaptive flag set it returns the domain's nominal tick, so `sleep_us == tick_us`
-        // every iteration and the bands below are byte-identical to the
-        // fixed-tick loop. With mechanism (a) enabled and an idle pass it returns
-        // `tick_max_us`; `park_timeout` stays interruptible by `unpark` from
-        // `linux_wake_scheduler`, so a wake returns immediately.
-        let sleep_duration = Duration::from_micros(sleep_us as u64);
-        let elapsed = t0.elapsed();
-        if sleep_us == 0 {
-            // Pure busy-loop — recheck immediately.
-        } else if sleep_us <= 200 {
-            while t0.elapsed() < sleep_duration {
-                // Yield early on wake so woken modules don't wait out
-                // the remainder of the spin budget. The bit stays
-                // latched in EVENT_WAKE_PENDING for the next iteration.
-                if crate::kernel::ipc::event::wake_pending_nonzero() {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
-        } else if elapsed < sleep_duration {
-            // `park_timeout` is interruptible by `unpark()` and may
-            // return spuriously; either way the next iteration drains
-            // wake bits and steps. The remaining budget is the upper
-            // bound, never a hard sleep. Under mechanism (a) idle this is
-            // the `tick_max_us` backstop — a wake cuts it short.
-            thread::park_timeout(sleep_duration - elapsed);
-        }
+        // A per-sleep record of the last sleep, for a consumer that asks.
+        crate::kernel::power::stats::flush_records(0);
 
-        // Second drain after the wait: an event signalled during the park
-        // (or between the first drain and the spin) is stepped before the
-        // next tick.
-        scheduler::pass::wake_all();
-        if plan_path.is_none() {
-            end_if_terminated();
+        // Sleep until the next thing to do (`kernel::power`): a latched wake
+        // (the eventfd the power table's ring writes), a stop signal, a plan
+        // change, or the pass engine's deadline. A wake latched during the
+        // pass has marked the core rung, so the sleep returns at once and
+        // the next pass steps it. The kernel deadlines this loop owes bound
+        // it: housekeeping still owed, a stop drain's end, and the next
+        // heartbeat (which repeats the boot record).
+        let now = crate::kernel::sys::hal::now_micros();
+        let as_us = |d: Duration| u32::try_from(d.as_micros()).unwrap_or(u32::MAX - 1);
+        let mut quiet = scheduler::pass::quiet_statement(
+            crate::kernel::exec::domains::core_domains(0),
+            &pass,
+            now,
+        )
+        .merge(crate::kernel::power::heartbeat(now, 1));
+        if let Some(due) = housekeeping.owed_within() {
+            quiet = quiet.merge(crate::kernel::power::due_in(now, as_us(due)));
         }
-
-        // Detect chronic host oversleep. `thread::park_timeout`
-        // contracts with the OS scheduler; under `CONFIG_HZ=100` or
-        // load, the wake-up may overshoot by milliseconds. A 1.5×
-        // threshold ignores small-jitter overshoot and only fires on
-        // sustained drift, throttled once per ~second of expected
-        // wall-clock. Operators reading this in the log can correlate
-        // to RT-priority or CFS-bandwidth misconfiguration.
-        // Threshold tracks the ACTUAL chosen deadline (`sleep_duration`), not
-        // the nominal tick — otherwise mechanism (a)'s idle `tick_max_us`
-        // sleeps would trip this every idle pass. A real oversleep is the OS
-        // overshooting the deadline it was given.
-        if sleep_us > 200 {
-            let actual = t0.elapsed();
-            let threshold = sleep_duration + sleep_duration / 2;
-            if actual > threshold && tick - last_oversleep_log_tick >= oversleep_log_period_ticks {
-                crate::warn!(
-                    "MON_HOST_OVERSLEEP tick={} requested_us={} actual_us={} threshold_us={}",
-                    tick,
-                    sleep_us,
-                    actual.as_micros() as u64,
-                    threshold.as_micros() as u64,
-                );
-                last_oversleep_log_tick = tick;
-            }
+        if let Some(d) = stop.as_ref().map(StopDrain::left) {
+            quiet = quiet.merge(crate::kernel::power::due_in(now, as_us(d)));
+        }
+        if crate::kernel::power::sleep(0, &quiet).is_none() {
+            // A wake latched during the pass rang the core, so it never
+            // waited, and the wait is where the wait set's descriptors are
+            // read. Each is read now without waiting, or a graph that is
+            // never quiet would never hear a host lane's doorbell and every
+            // provider behind one would starve while it ran.
+            super::wait::poll_ready();
+        }
+        if super::wait::take_plan_changed() {
+            housekeeping.plan_changed = true;
         }
     }
 }

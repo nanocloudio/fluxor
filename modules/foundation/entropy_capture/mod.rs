@@ -161,6 +161,9 @@ fn tenth(p: u32) -> u32 {
     q
 }
 
+/// How soon a header nobody read is offered again, in microseconds.
+const READER_RETRY_US: u32 = 100_000;
+
 fn nibble(n: u8) -> u8 {
     if n < 10 {
         b'0' + n
@@ -218,11 +221,16 @@ impl State {
         }
         if rc == abi::answer::NOT_CONNECTED {
             if self.heard == 0 {
+                // Nothing reads the ring yet and nothing signals a reader
+                // arriving: offer the header again after a while.
+                dev_wake_in(sys, READER_RETRY_US);
                 return false;
             }
             self.pending_len = 0;
             if self.phase == CAPTURING {
                 self.close(b"gap", None);
+                // The closing line goes in the next step.
+                dev_wake_self(sys);
                 return false;
             }
             return true;
@@ -334,16 +342,20 @@ impl State {
 
     unsafe fn step(&mut self) -> StepReturn {
         if !self.offer() {
+            // Refused for room: the log ring wakes this module when it has
+            // some.
             return StepReturn::Continue;
         }
         match self.phase {
             CAPTURING => {}
-            CLOSING => {
+            // The closing line is out: nothing more to do.
+            _ => {
                 self.phase = FINISHED;
-                return StepReturn::Continue;
+                return StepReturn::Done;
             }
-            _ => return StepReturn::Continue,
         }
+        // Each step below does one piece; the next follows next pass.
+        dev_wake_self(&*self.syscalls);
         if self.announced == 0 {
             self.announced = 1;
             let (regime, total) = (self.regime, self.total);
@@ -383,6 +395,7 @@ impl State {
             self.phase = CLOSING;
             if self.offer() {
                 self.phase = FINISHED;
+                return StepReturn::Done;
             }
             return StepReturn::Continue;
         }

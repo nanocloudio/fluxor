@@ -18,12 +18,23 @@
 //!     direction makes progress; this is the normal
 //!     connection-pending state.
 //!
+//! ## Failure
+//!
+//! A socket that cannot be opened (an empty or malformed URL), is refused,
+//! fails, or closes ends the byte stream: every received message is
+//! delivered first, then the step fails with the host's answer, so the
+//! module faults and the graph's fault policy (restart after its backoff,
+//! or stop) decides whether a new connection is made. Bytes still queued
+//! for sending are lost with the connection.
+//!
 //! Host binding (`wasm_browser_websocket` in `host_shims.js`):
 //! `host_ws_open(url, url_len)` opens the socket and answers a handle;
 //! `host_ws_send(handle, data, len)` sends one binary message and answers
 //! the bytes accepted (0 before the socket is open); `host_ws_recv(handle,
 //! buf, len)` copies the oldest received message and answers its length, 0
-//! when none is waiting.
+//! when none is waiting, `NOT_CONNECTED` once the socket has ended and
+//! every message has been taken. The host wakes the module when the socket
+//! opens, a message arrives, or the socket ends.
 
 #![no_std]
 
@@ -49,7 +60,8 @@ extern "C" {
 
     /// Receive the oldest pending message from the WebSocket into
     /// `buf`. Returns the number of bytes written, 0 if the queue
-    /// is empty, or negative on error / EOF.
+    /// is empty, or `NOT_CONNECTED` once the socket has ended and the
+    /// queue is empty.
     fn host_ws_recv(handle: i32, buf: *mut u8, len: usize) -> i32;
 }
 
@@ -109,6 +121,18 @@ mod params_def {
 
 fluxor_rt::module_facts! { state: WsState }
 
+/// Log `msg` at error level.
+fn log_error(sys: &SyscallTable, msg: &[u8]) {
+    // SAFETY: `msg` is a readable slice.
+    unsafe { dev_log(sys, 1, msg.as_ptr(), msg.len()) };
+}
+
+/// The socket refused a send: the connection is gone.
+fn send_failed(sys: &SyscallTable, answer: i32) -> StepReturn {
+    log_error(sys, b"[ws] send failed");
+    StepReturn::error(answer)
+}
+
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`
@@ -164,12 +188,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // Lazy connect on first step.
         if !st.opened {
             let h = host_ws_open(st.url.as_ptr(), st.url_len as usize);
-            if h >= 0 {
-                st.handle = h;
-                st.opened = true;
-            } else {
-                return StepReturn::Continue;
+            if h < 0 {
+                log_error(sys, b"[ws] open failed");
+                return StepReturn::error(h);
             }
+            st.handle = h;
+            st.opened = true;
         }
 
         // ── TX: in_chan → host_ws_send ──
@@ -177,6 +201,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // Drain pending retry buffer first.
             if st.tx_pending_len > 0 {
                 let sent = host_ws_send(st.handle, st.tx.as_ptr(), st.tx_pending_len);
+                if sent < 0 {
+                    return send_failed(sys, sent);
+                }
                 if sent > 0 {
                     let s = sent as usize;
                     let s = s.min(st.tx_pending_len);
@@ -191,11 +218,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
                 let n = n as usize;
                 let sent = host_ws_send(st.handle, st.tx.as_ptr(), n);
-                // Treat any non-positive return as a 0-byte partial
-                // send and stash the tail — the bytes were already
-                // pulled from `in_chan`, so dropping on back-pressure
-                // would lose stream data.
-                let s = if sent > 0 { (sent as usize).min(n) } else { 0 };
+                if sent < 0 {
+                    return send_failed(sys, sent);
+                }
+                // A short send (0 before the socket opens) stashes the
+                // tail: the bytes were already pulled from `in_chan`, so
+                // dropping them on back-pressure would lose stream data.
+                let s = (sent as usize).min(n);
                 if s < n {
                     st.tx_pending_len = shift_consume(st.tx.as_mut_ptr(), n, s);
                     break;
@@ -217,7 +246,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // Only pull new WS frames if pending drained.
             while st.rx_pending_len == 0 {
                 let n = host_ws_recv(st.handle, st.rx.as_mut_ptr(), st.rx.len());
-                if n <= 0 {
+                if n < 0 {
+                    // Ended, with every received message delivered.
+                    log_error(sys, b"[ws] connection ended");
+                    return StepReturn::error(n);
+                }
+                if n == 0 {
                     break;
                 }
                 let n = n as usize;

@@ -1732,12 +1732,8 @@ struct TlsState {
     /// Decrypt scratch for one inbound application record (sized like
     /// `recv_buf`); lives in module state, not on the kernel stack.
     record_scratch: [u8; RECV_BUF_SIZE],
-    /// Module step counter, incremented at the top of every
-    /// `module_step` (regardless of TCP / DTLS path). Used as the
-    /// monotonic clock source for the DTLS half-open handshake
-    /// idle timeout — DTLS sessions don't have access to
-    /// `dev_get_ticks` and the host syscall surface is the same.
-    step_count: u32,
+    /// When the last `[tls] hb` line went out (`dev_millis`).
+    beat_ms: u32,
 
     // ── Hot-path telemetry ─────────────────────────────────────────────
     //
@@ -1829,12 +1825,12 @@ struct TlsState {
     pend_steps: u32,
 }
 
-/// Cadence for `[tls] tlm` and `[tls] hb`, in module steps. Matches
-/// `IP_TLM_PERIOD` and the http consumer's own cadence, so a window from
+/// Period of `[tls] tlm` and `[tls] hb`, in milliseconds. Matches
+/// `IP_TLM_PERIOD_MS` and the http consumer's own period, so a window from
 /// any of the three modules on the ip→tls→http path covers the same
 /// interval and the byte counts either side of an edge can be differenced
 /// directly.
-const TLS_TLM_PERIOD: u32 = 5000;
+const TLS_TLM_PERIOD_MS: u32 = 5000;
 
 /// Inbound net_proto frames drained per side, per `module_step`.
 ///
@@ -2199,7 +2195,7 @@ pub unsafe extern "C" fn module_new(
     s.dgram_oversize_dropped = 0;
     s.record_size_limit_offer = RECORD_SIZE_LIMIT_OFFER;
     s.max_fragment_length_offer = MAX_FRAGMENT_LENGTH_OFFER;
-    s.step_count = 0;
+    s.beat_ms = 0;
     s.tlm = TlmCounters::new();
     s.clear_in_bytes = 0;
     s.clear_out_bytes = 0;
@@ -2673,7 +2669,6 @@ unsafe fn parse_extended_params(s: &mut TlsState, params: *const u8, params_len:
 #[no_mangle]
 pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     let s = &mut *(state as *mut TlsState);
-    s.step_count = s.step_count.wrapping_add(1);
     s.step_meter = crypto_meter(s);
     s.step_share = s.step_meter.left();
     s.step_mark_us = dev_micros(&*s.syscalls) as u32;
@@ -2718,12 +2713,13 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
     }
     report_write_horizons(s);
 
-    // `[tls] hb` heartbeat. 5000 steps to genuinely match `[ip] tlm` /
-    // `[http] tlm` — the comment here claimed parity while the constant was
-    // 50_000, i.e. a 5 s window against their 0.5 s one at `tick_us: 100`.
-    // Non-alignable windows are why a byte shortfall could never be pinned
-    // to a specific edge: you cannot subtract a 0.5 s delta from a 5 s one.
-    if s.step_count.is_multiple_of(TLS_TLM_PERIOD) {
+    // `[tls] hb` heartbeat, on the period of `[ip] tlm` / `[http] tlm`:
+    // windows that align are what lets a byte shortfall be pinned to a
+    // specific edge. Due once per period of a module that is stepped; a
+    // window is armed for it while traffic is unreported (`tls_arm`).
+    let beat_now = dev_millis(sys) as u32;
+    if beat_now.wrapping_sub(s.beat_ms) >= TLS_TLM_PERIOD_MS {
+        s.beat_ms = beat_now;
         // Module-scope telemetry: emit cumulative crypto-pool / backpressure
         // counters to the `observe` collector (no-op when unwired). ids follow
         // `[observability].metrics`: 0=ecdh_pool_hit, 1=ecdh_fallback_keygen,
@@ -2774,7 +2770,7 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
         pos += fmt_u32_dec(s.txrec_cap_abandoned, buf.add(pos));
         // Clear-side (HTTP seam) byte deltas for this window. The cipher
         // side rides the `[tls] tlm` line at the end of the step; keeping
-        // both on the same 5000-step cadence means a window's four byte
+        // both on the same period means a window's four byte
         // counts describe one interval and the two seams can be differenced
         // against `[ip] tlm` and `[http] tlm` respectively.
         emit(b" clr_rx=", &mut pos);
@@ -4072,8 +4068,7 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
             sys,
             b"[tls]",
             &mut s.tlm,
-            s.step_count,
-            TLS_TLM_PERIOD,
+            TLS_TLM_PERIOD_MS,
             scratch_ptr,
             scratch_len,
         );
@@ -4083,14 +4078,76 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
     if did_work {
         StepReturn::Burst
     } else {
-        // A step opens one record of a session and seals what its share
-        // holds: records still buffered, or clear bytes held at the lane
-        // head, are work for the next step, without an immediate re-step.
-        if s.clear_left > 0 || records_held(s) {
-            dev_report_step_effect(sys, step_effect::RUNNABLE_BACKLOG);
-        }
+        tls_arm(s);
         StepReturn::Continue
     } // Burst or Continue
+}
+
+/// Longest single wait armed, in ms; a longer one is re-armed when it fires.
+const TLS_WAIT_MAX_MS: u64 = 60_000;
+
+/// What a waiting instance is stepped for next. Work left for the next
+/// step runs the next pass: a step opens one record of a session and seals
+/// what its share holds, so records still buffered or clear bytes held at
+/// the lane head are owed; a step whose crypto share ran out may owe a
+/// handshake its next slice; the ECDH pool refills a slot a step; a
+/// credential read spent its slice. Otherwise the earliest clock armed: a
+/// handshake deadline, a credential retry or re-read, the label identity's
+/// request or renewal, the datagram timers, the continuity budgets, and
+/// the heartbeat while traffic is unreported. Frames, drained outputs and
+/// providers' answers wake the instance through the kernel.
+unsafe fn tls_arm(s: &mut TlsState) {
+    let sys = &*s.syscalls;
+    let handshaking = s
+        .sessions
+        .iter()
+        .any(|x| x.state == SessionState::Handshaking);
+    let refill = s.refill_active || s.eph.iter().any(|e| e.used);
+    let cred = if STREAM_CLIENT {
+        None
+    } else {
+        s.creds.next_wake()
+    };
+    if s.clear_left > 0
+        || records_held(s)
+        || refill
+        || (handshaking && s.step_meter.left() == 0)
+        || cred == Some(0)
+    {
+        dev_wake_self(sys);
+        return;
+    }
+    let now = dev_millis(sys);
+    let mut due = u64::MAX;
+    for x in s.sessions.iter() {
+        if x.state == SessionState::Handshaking && x.hs_deadline_ms != 0 {
+            due = due.min(x.hs_deadline_ms);
+        }
+    }
+    for at in [cred, identity_next_wake(s), continuity_next_wake(s, now)]
+        .into_iter()
+        .flatten()
+    {
+        due = due.min(at);
+    }
+    if dgram(s) {
+        if let Some(at) = dgram_next_wake(s, now, dev_micros(sys)) {
+            due = due.min(at);
+        }
+    }
+    let unreported = s.tlm.bytes_in != 0
+        || s.tlm.bytes_out != 0
+        || s.clear_in_bytes != 0
+        || s.clear_out_bytes != 0;
+    if unreported {
+        let since = (now as u32).wrapping_sub(s.beat_ms);
+        due = due.min(now + u64::from(TLS_TLM_PERIOD_MS.saturating_sub(since)));
+    }
+    if due == u64::MAX {
+        return;
+    }
+    let wait_ms = due.saturating_sub(now).min(TLS_WAIT_MAX_MS);
+    dev_wake_in(sys, (wait_ms as u32).saturating_mul(1000).max(1));
 }
 
 /// Whether a live session holds a whole record it has not yet opened.

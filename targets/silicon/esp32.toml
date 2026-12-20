@@ -60,3 +60,64 @@ ram_size = "0x50000"
 # platform answers a workload's modules; absent, the same as `platform`.
 [providers]
 platform = []
+
+# The power ladder (docs/architecture/power.md), data only until the part has
+# a kernel: what a sleep state can stop (islands), the clocks that keep
+# counting, and the states shallowest first. `light_sleep` resumes in place;
+# `deep_sleep` reboots keeping the RTC memories; `hibernation` reboots keeping
+# nothing, woken by the RTC timer and some RTC GPIOs. Every number is an
+# estimate until a rig scenario measures it.
+[power]
+islands = ["cpu", "clk_apb", "pll", "xtal", "sram", "uart", "touch", "ulp", "gpio",
+           "rtc_timer", "rtc_fast_mem", "rtc_slow_mem"]
+wake_kinds = ["interrupt"]
+
+# The RTC timer on the internal 150 kHz RC oscillator: the one clock left in
+# every state.
+[[power.clocks]]
+name = "rtc"
+island = "rtc_timer"
+resolution_us = 7
+drift_ppm = 50000
+alarm_step_us = 7
+alarm_max_us = 4294967295
+provenance = "estimate"
+
+[[power.states]]
+name = "light_sleep"
+scope = "chip"
+stops = ["clk_apb", "pll", "xtal"]
+wakes_from = ["uart", "touch", "ulp", "gpio", "rtc_timer"]
+resume = "in_place"
+clock = "rtc"
+entry_us = 100
+exit_us = 1000
+abortable_entry = false
+provenance = "estimate"
+
+[[power.states]]
+name = "deep_sleep"
+scope = "chip"
+stops = ["cpu", "clk_apb", "pll", "xtal", "sram", "uart"]
+wakes_from = ["touch", "ulp", "gpio", "rtc_timer"]
+resume = "reboot"
+retains = ["rtc_fast_mem", "rtc_slow_mem"]
+clock = "rtc"
+entry_us = 200
+exit_us = 100000
+abortable_entry = false
+provenance = "estimate"
+
+[[power.states]]
+name = "hibernation"
+scope = "chip"
+stops = ["cpu", "clk_apb", "pll", "xtal", "sram", "uart", "touch", "ulp", "rtc_fast_mem",
+         "rtc_slow_mem"]
+wakes_from = ["gpio", "rtc_timer"]
+resume = "reboot"
+retains = []
+clock = "rtc"
+entry_us = 200
+exit_us = 120000
+abortable_entry = false
+provenance = "estimate"

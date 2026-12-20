@@ -222,6 +222,24 @@ pub fn run(project_root: &Path, skip: &SkipSet, verbose: bool) -> Result<Vec<Pha
         run_step("hygiene", verbose, || run_hygiene(project_root))
     });
 
+    // ───── no target branch in the kernel ────────────────────────────────
+    //
+    // src/kernel branches on the capabilities Cargo.toml lists, never on a
+    // chip, board, host or architecture, and reaches platforms only through
+    // the HAL. Omitted for a project with no src/kernel.
+    if project_root
+        .join(crate::target_branch_gate::KERNEL_DIR)
+        .is_dir()
+    {
+        results.push(if skip.hygiene {
+            skipped("target-branch")
+        } else {
+            run_step("target-branch", verbose, || {
+                crate::target_branch_gate::run(project_root)
+            })
+        });
+    }
+
     // ───── observability instrumentation contract ────────────────────────
     //
     // Every data-moving module either declares `[observability]`
@@ -651,6 +669,21 @@ pub fn run(project_root: &Path, skip: &SkipSet, verbose: bool) -> Result<Vec<Pha
         });
     }
 
+    // ───── a node in a browser tab sleeps when it has nothing to do ───────
+    //
+    // Each graph of `tests/host/browser_idle/` runs in headless Chromium on
+    // virtual time and is counted by the kernel's power counters and the
+    // page's host callbacks: an idle node runs no pass and no timer, a
+    // 100 ms cadence runs one pass a window. Skipped, naming what to
+    // install, without a Chromium.
+    if kernel_workspace {
+        results.push(if skip.cargo {
+            skipped(crate::browser_idle::PHASE)
+        } else {
+            run_browser_idle(project_root, verbose)
+        });
+    }
+
     // ───── tracked examples build-check ──────────────────────────────────
     //
     // `examples/` is the front door, and a graph naming a module the repo does
@@ -775,7 +808,7 @@ pub fn run(project_root: &Path, skip: &SkipSet, verbose: bool) -> Result<Vec<Pha
         } else {
             run_step(label, verbose, || {
                 let argv: Vec<&str> = args.clone();
-                cargo_test_in(&dir, &argv)
+                cargo_test_binaries(&dir, &argv)
             })
         });
     }
@@ -1070,6 +1103,46 @@ fn run_gpu_browser(project_root: &Path, verbose: bool) -> PhaseResult {
         );
         Ok(())
     })
+}
+
+/// Run the browser idle cases (`crate::browser_idle`) in headless Chromium.
+/// Skipped without a Chromium, and when the wasm kernel exports no power
+/// counters to count with.
+fn run_browser_idle(project_root: &Path, verbose: bool) -> PhaseResult {
+    const NAME: &str = crate::browser_idle::PHASE;
+    let skip = |message: &str| PhaseResult {
+        name: NAME,
+        status: PhaseStatus::Skipped,
+        elapsed_ms: 0,
+        message: message.to_string(),
+    };
+    if !project_root.join(crate::browser_idle::DIR).is_dir() {
+        return skip("this project has no browser idle graphs");
+    }
+    let Some(browser) = crate::gpu_browser::browser() else {
+        return skip(
+            "no Chromium to run the idle graphs in: set FLUXOR_WEBGPU_BROWSER, or install \
+             Playwright's (`npx playwright install chromium`)",
+        );
+    };
+    let mut uncounted = None;
+    let mut result = run_step(NAME, verbose, || {
+        match crate::browser_idle::run(project_root, &browser, &self_invoke, verbose)? {
+            crate::browser_idle::Outcome::Held(lines) => {
+                for line in lines {
+                    eprintln!("[ci] {NAME}: {line}");
+                }
+            }
+            crate::browser_idle::Outcome::NoCounters(why) => uncounted = Some(why),
+        }
+        Ok(())
+    });
+    if let Some(why) = uncounted {
+        eprintln!("[ci] {NAME}: skipped: {why}");
+        result.status = PhaseStatus::Skipped;
+        result.message = why;
+    }
+    result
 }
 
 fn skipped(name: &'static str) -> PhaseResult {
@@ -2986,27 +3059,37 @@ pub(crate) fn load_setup_scripts(project_root: &Path) -> std::result::Result<Vec
 
 /// `[ci.<table>] scripts` from `fluxor.toml`.
 fn load_scripts(project_root: &Path, table: &str) -> std::result::Result<Vec<String>, String> {
+    Ok(load_section(project_root, table)?
+        .scripts
+        .unwrap_or_default())
+}
+
+/// A `[ci.<table>]` section of scripts.
+#[derive(Default, serde::Deserialize)]
+struct ScriptSection {
+    scripts: Option<Vec<String>>,
+    /// The project's scripts keep to their own work directories, namespaces
+    /// and ephemeral ports, so they may run beside each other.
+    parallel: Option<bool>,
+}
+
+fn load_section(project_root: &Path, table: &str) -> std::result::Result<ScriptSection, String> {
     let fp = project_root.join("fluxor.toml");
     if !fp.exists() {
-        return Ok(Vec::new());
+        return Ok(ScriptSection::default());
     }
     #[derive(serde::Deserialize)]
     struct Top {
         ci: Option<std::collections::BTreeMap<String, toml::Value>>,
     }
-    #[derive(serde::Deserialize)]
-    struct Scripts {
-        scripts: Option<Vec<String>>,
-    }
     let raw = std::fs::read_to_string(&fp).map_err(|e| format!("{}: {e}", fp.display()))?;
     let top: Top = toml::from_str(&raw).map_err(|e| format!("parsing fluxor.toml: {e}"))?;
     let Some(value) = top.ci.and_then(|mut c| c.remove(table)) else {
-        return Ok(Vec::new());
+        return Ok(ScriptSection::default());
     };
-    let section: Scripts = value
+    value
         .try_into()
-        .map_err(|e| format!("parsing fluxor.toml [ci.{table}]: {e}"))?;
-    Ok(section.scripts.unwrap_or_default())
+        .map_err(|e| format!("parsing fluxor.toml [ci.{table}]: {e}"))
 }
 
 /// Expand a `dir/pattern` glob (single `*` wildcard in the filename
@@ -3056,7 +3139,20 @@ pub(crate) fn run_test_scripts(
     globs: &[String],
     verbose: bool,
 ) -> std::result::Result<(), String> {
-    run_scripts(project_root, "test", "project-e2e", "e2e", globs, verbose)
+    // A broken section was already refused where the scripts were read.
+    let parallel = load_section(project_root, "test")
+        .ok()
+        .and_then(|s| s.parallel)
+        .unwrap_or(false);
+    run_scripts(
+        project_root,
+        "test",
+        "project-e2e",
+        "e2e",
+        globs,
+        parallel,
+        verbose,
+    )
 }
 
 /// Run each configured setup script, as [`run_test_scripts`] runs the
@@ -3066,7 +3162,15 @@ pub(crate) fn run_setup_scripts(
     globs: &[String],
     verbose: bool,
 ) -> std::result::Result<(), String> {
-    run_scripts(project_root, "setup", "setup", "setup", globs, verbose)
+    run_scripts(
+        project_root,
+        "setup",
+        "setup",
+        "setup",
+        globs,
+        false,
+        verbose,
+    )
 }
 
 /// Run the `[ci.<table>] scripts` globs as phase `phase`; `what` names the
@@ -3077,6 +3181,7 @@ fn run_scripts(
     phase: &str,
     what: &str,
     globs: &[String],
+    parallel: bool,
     verbose: bool,
 ) -> std::result::Result<(), String> {
     let mut scripts = Vec::new();
@@ -3107,37 +3212,45 @@ fn run_scripts(
         "every glob expanded to nothing — the scripts were moved, renamed, or are not in \
          this checkout",
     )?;
-    let mut failed = Vec::new();
-    for script in &scripts {
-        let name = script
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("?")
-            .to_string();
-        if verbose {
-            eprintln!("[ci] {phase}: {name}");
+    // Scripts run in their order, unless the project says they may run
+    // beside each other (`[ci.test] parallel = true`): then as many at once
+    // as the machine has cores, and one whose header says `# ci: alone` (it
+    // holds a fixed host port, or measures under load) by itself once they
+    // are done.
+    let (alone, pooled): (Vec<&PathBuf>, Vec<&PathBuf>) = if parallel {
+        scripts.iter().partition(|s| runs_alone(s))
+    } else {
+        (scripts.iter().collect(), Vec::new())
+    };
+    let jobs = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::Mutex::new(Vec::new());
+    let note = |f: Option<String>| {
+        if let Some(f) = f {
+            failed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(f);
         }
-        // The script runs against the CLI running this gate, so it exercises
-        // the tree under test rather than whatever `fluxor` is on PATH.
-        let mut cmd = Command::new("bash");
-        cmd.arg(script).current_dir(project_root);
-        with_running_cli(&mut cmd);
-        match cmd.output() {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                failed.push(name.clone());
-                // Dump a tail so the failure is diagnosable from the CI log.
-                let mut combined = String::from_utf8_lossy(&o.stdout).into_owned();
-                combined.push_str(&String::from_utf8_lossy(&o.stderr));
-                let tail: Vec<&str> = combined.lines().rev().take(20).collect();
-                eprintln!("== {phase} FAIL: {name} ==");
-                for line in tail.into_iter().rev() {
-                    eprintln!("  {line}");
+    };
+    std::thread::scope(|s| {
+        for _ in 0..jobs.min(pooled.len()) {
+            s.spawn(|| {
+                while let Some(script) =
+                    pooled.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    note(run_script(project_root, script, phase, verbose));
                 }
-            }
-            Err(e) => failed.push(format!("{name} ({e})")),
+            });
         }
+    });
+    for script in alone {
+        note(run_script(project_root, script, phase, verbose));
     }
+    let mut failed = failed
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    failed.sort();
     if failed.is_empty() {
         Ok(())
     } else {
@@ -3148,6 +3261,60 @@ fn run_scripts(
             failed.join(", ")
         ))
     }
+}
+
+/// Run one script (via `bash`, cwd = project root): `None` when it
+/// passed, else the name the verdict lists it under. A failure's output tail
+/// is printed as one block, so scripts running beside it do not interleave
+/// with it.
+fn run_script(project_root: &Path, script: &Path, phase: &str, verbose: bool) -> Option<String> {
+    let name = script
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("?")
+        .to_string();
+    if verbose {
+        eprintln!("[ci] {phase}: {name}");
+    }
+    // The script runs against the CLI running this gate, so it exercises
+    // the tree under test rather than whatever `fluxor` is on PATH.
+    let mut cmd = Command::new("bash");
+    cmd.arg(script).current_dir(project_root);
+    with_running_cli(&mut cmd);
+    match cmd.output() {
+        Ok(o) if o.status.success() => None,
+        Ok(o) => {
+            // A tail, so the failure is diagnosable from the CI log.
+            let mut combined = String::from_utf8_lossy(&o.stdout).into_owned();
+            combined.push_str(&String::from_utf8_lossy(&o.stderr));
+            let tail: Vec<&str> = combined.lines().rev().take(20).collect();
+            let mut block = format!("== {phase} FAIL: {name} ==\n");
+            for line in tail.into_iter().rev() {
+                block.push_str("  ");
+                block.push_str(line);
+                block.push('\n');
+            }
+            eprint!("{block}");
+            Some(name)
+        }
+        Err(e) => Some(format!("{name} ({e})")),
+    }
+}
+
+/// Whether `script` says, in the comment block that opens it, that it runs
+/// with no other script beside it: a line `# ci: alone`.
+fn runs_alone(script: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(script) else {
+        return false;
+    };
+    header_says_alone(&text)
+}
+
+fn header_says_alone(text: &str) -> bool {
+    text.lines()
+        .skip_while(|l| l.starts_with("#!"))
+        .take_while(|l| l.starts_with('#'))
+        .any(|l| l.trim_end() == "# ci: alone")
 }
 
 /// The script the kernel-link phase builds each RP board's image with.
@@ -3462,6 +3629,174 @@ fn cargo_test_in(dir: &Path, args: &[&str]) -> std::result::Result<(), String> {
     ))
 }
 
+/// `cargo <args>` for a site of integration tests, its binaries run beside
+/// each other: built once (`--no-run`), then as many at once as the machine
+/// has cores, each from its package's directory with the variables `cargo
+/// test` gives it. Cargo runs them one after another, and a tree of hundreds
+/// spends most of its run waiting on one core. Each binary's output is
+/// printed whole when it ends; the verdict names the failed cases, or the
+/// binary that failed without naming one.
+fn cargo_test_binaries(dir: &Path, args: &[&str]) -> std::result::Result<(), String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    // Arguments after `--` are the test binaries' own.
+    let split = args.iter().position(|a| *a == "--");
+    let (cargo_args, test_args) = match split {
+        Some(i) => (&args[..i], &args[i + 1..]),
+        None => (args, &[][..]),
+    };
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(dir)
+        .args(cargo_args)
+        .args(["--no-run", "--message-format=json-render-diagnostics"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    with_running_cli(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("cargo: spawn failed: {e}"))?;
+    // (executable, its package's directory, its package's name)
+    let mut bins: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        for line in BufReader::new(out)
+            .lines()
+            .map_while(std::result::Result::ok)
+        {
+            let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if msg["reason"] != "compiler-artifact" || msg["profile"]["test"] != true {
+                continue;
+            }
+            let (Some(exe), Some(manifest)) =
+                (msg["executable"].as_str(), msg["manifest_path"].as_str())
+            else {
+                continue;
+            };
+            let pkg_dir = Path::new(manifest)
+                .parent()
+                .map_or_else(|| dir.to_path_buf(), Path::to_path_buf);
+            let name = msg["target"]["name"].as_str().unwrap_or("?").to_string();
+            let pkg = msg["package_id"]
+                .as_str()
+                .and_then(package_name_of)
+                .unwrap_or(name);
+            bins.push((PathBuf::from(exe), pkg_dir, pkg));
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("cargo: wait failed: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "cargo {} --no-run exited {}: the tests did not build; the compiler output \
+             above is the diagnostic",
+            cargo_args.join(" "),
+            status.code().unwrap_or(-1)
+        ));
+    }
+    bins.sort();
+    bins.dedup();
+
+    let jobs = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::Mutex::new(Vec::<String>::new());
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(bins.len()) {
+            scope.spawn(|| {
+                while let Some((exe, pkg_dir, pkg)) =
+                    bins.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    let shown = exe
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("?")
+                        .to_string();
+                    let mut run = Command::new(exe);
+                    run.current_dir(pkg_dir)
+                        .args(test_args)
+                        .env("CARGO", &cargo)
+                        .env("CARGO_MANIFEST_DIR", pkg_dir)
+                        .env("CARGO_PKG_NAME", pkg);
+                    with_running_cli(&mut run);
+                    let mine: Vec<String> = match run.output() {
+                        Ok(o) => {
+                            let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+                            text.push_str(&String::from_utf8_lossy(&o.stderr));
+                            // libtest's per-case line: `test some::name ... FAILED`.
+                            let mut cases: Vec<String> = text
+                                .lines()
+                                .filter_map(|l| l.strip_prefix("test "))
+                                .filter_map(|l| l.strip_suffix(" ... FAILED"))
+                                .map(|n| format!("{shown}: {}", n.trim()))
+                                .collect();
+                            if !o.status.success() && cases.is_empty() {
+                                cases.push(format!(
+                                    "{shown} (exited {} without naming a case)",
+                                    o.status.code().unwrap_or(-1)
+                                ));
+                            }
+                            print!("     Running {}\n{text}", exe.display());
+                            cases
+                        }
+                        Err(e) => vec![format!("{shown} (did not start: {e})")],
+                    };
+                    if !mine.is_empty() {
+                        failed
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .extend(mine);
+                    }
+                }
+            });
+        }
+    });
+    let mut failed = failed
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // `cargo test` ends with the doc tests; so does this, where the site
+    // selects no targets of its own (`--doc` takes none beside it).
+    let selects = cargo_args.iter().any(|a| {
+        matches!(
+            *a,
+            "--test" | "--tests" | "--lib" | "--bins" | "--bin" | "--examples"
+        )
+    });
+    if !selects {
+        let mut doc: Vec<&str> = cargo_args.to_vec();
+        doc.push("--doc");
+        if !test_args.is_empty() {
+            doc.push("--");
+            doc.extend_from_slice(test_args);
+        }
+        if let Err(e) = cargo_test_in(dir, &doc) {
+            failed.push(e);
+        }
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    failed.sort();
+    Err(format!(
+        "cargo {}: {} case(s) failed: {}",
+        args.join(" "),
+        failed.len(),
+        failed.join(", ")
+    ))
+}
+
+/// The package name in a cargo `package_id`: `path+file:///…/name#0.1.0` or
+/// `registry+…#name@0.1.0`, as cargo writes it.
+fn package_name_of(id: &str) -> Option<String> {
+    let (head, tail) = id.rsplit_once('#')?;
+    if let Some((name, _version)) = tail.split_once('@') {
+        return Some(name.to_string());
+    }
+    head.rsplit('/').next().map(str::to_string)
+}
+
 /// `forbidden` is the `[ci.hygiene] forbid_inline_tests` directories (relative to
 /// `project_root`) when the integration sweep runs this same tree, else
 /// empty: a tree whose every lib and bin source lies under them can hold no
@@ -3672,12 +4007,43 @@ fn preview(items: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_staleness, cli_dir_for, host_binary_build_args, host_provider_build_args,
-        inline_tests_forbidden_for, live_staleness_scope, load_setup_scripts, path_with_first,
-        release_cli_dir, run, run_setup_scripts, shim_dir, with_running_cli, PhaseStatus,
-        RunningCli, SkipSet, HARNESS_TARGET,
+        classify_staleness, cli_dir_for, header_says_alone, host_binary_build_args,
+        host_provider_build_args, inline_tests_forbidden_for, live_staleness_scope,
+        load_setup_scripts, package_name_of, path_with_first, release_cli_dir, run,
+        run_setup_scripts, shim_dir, with_running_cli, PhaseStatus, RunningCli, SkipSet,
+        HARNESS_TARGET,
     };
+
     use crate::store_sync::StalenessScope;
+
+    #[test]
+    fn a_package_id_names_its_package_in_either_form() {
+        assert_eq!(
+            package_name_of("path+file:///home/x/fluxor/tests/harness#0.1.0").as_deref(),
+            Some("harness")
+        );
+        assert_eq!(
+            package_name_of("path+file:///home/x/mods/nvme#fx-mod-nvme@0.1.0").as_deref(),
+            Some("fx-mod-nvme")
+        );
+        assert_eq!(
+            package_name_of("registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0")
+                .as_deref(),
+            Some("serde")
+        );
+        assert_eq!(package_name_of("no-hash"), None);
+    }
+
+    #[test]
+    fn a_script_runs_alone_only_when_its_opening_comments_say_so() {
+        assert!(header_says_alone(
+            "#!/usr/bin/env bash\n# Holds a port.\n# ci: alone\nset -e\n"
+        ));
+        assert!(header_says_alone("# ci: alone\n"));
+        assert!(!header_says_alone("#!/bin/bash\n# A test.\nset -e\n"));
+        assert!(!header_says_alone("#!/bin/bash\nset -e\n# ci: alone\n"));
+        assert!(!header_says_alone("# ci: alone, mostly\n"));
+    }
 
     fn findings(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|s| (*s).to_string()).collect()

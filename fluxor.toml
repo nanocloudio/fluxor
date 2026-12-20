@@ -38,7 +38,11 @@ targets = ["bcm2712", "rp2350", "rp2040", "wasm"]
 limit_register_coverage = "fail"
 
 [ci.test]
-# The project's runtime gate. `tools/ci/deps_budget.sh` holds each build
+# The project's runtime gate. Its scripts keep to their own work
+# directories, namespaces and ephemeral ports, so they run beside each other
+# (`parallel`), as many at once as the machine has cores; a script whose
+# opening comments carry the line `# ci: alone` (a fixed host port, a load of
+# its own) runs by itself once the others are done. `tools/ci/deps_budget.sh` holds each build
 # configuration to a declared package ceiling, so that the external dependency
 # count moves when someone decides it should rather than drifting; the
 # script's header says why it is not a limit-register family.
@@ -158,6 +162,7 @@ limit_register_coverage = "fail"
 # to the silicon and board TOMLs and the vault's shortest caller deadline
 # to its manifest. Each of these fails, not skips, without its engine
 # (`node`, QEMU): a script that exits 0 without running reads as a pass.
+parallel = true
 scripts = ["tools/ci/deps_budget.sh", "tests/host/workload_package_e2e.sh", "tests/host/program_section.sh", "tests/host/state_budget_paths.sh", "tests/host/large_params.sh", "tests/host/large_params_override.sh", "tests/host/boot_leave_out.sh", "tools/ci/premmu_atomics.sh", "tests/host/transport_continuity_move.sh", "tests/host/transport_continuity_crash.sh", "tests/host/transport_continuity_horizon.sh", "tests/host/transport_continuity_halfclose.sh", "tests/host/transport_continuity_crash_halfclose.sh", "tests/host/packet_seam_v6.sh", "tests/host/packet_seam_sharded.sh", "tests/host/quic_v6.sh", "tests/host/dtls_loopback.sh", "tests/host/transport_continuity_own_close.sh", "tests/host/transport_continuity_v6.sh", "tests/host/transport_continuity_unconsumed.sh", "tests/host/transport_continuity_resumed.sh", "tests/host/transport_continuity_pipelined.sh", "tests/host/transport_continuity_capsfull.sh", "tests/host/transport_continuity_smallrecords.sh", "tests/host/transport_continuity_owed_key_update.sh", "tests/host/transport_continuity_client.sh", "tests/host/transport_continuity_rst_in.sh", "tests/host/transport_continuity_rst_out.sh", "tests/host/transport_continuity_timewait.sh", "tests/host/transport_continuity_timers.sh", "tests/host/quic_continuity_move.sh", "tests/host/rescue_tunnel.sh", "tests/host/remote_channel_mux.sh", "tests/host/cli_out_drain.sh", "tests/host/agent_remote.sh", "examples/dns_server/linux_e2e.sh", "tests/host/linux_drawn_ui_e2e.sh", "tests/host/linux_headless_input_e2e.sh", "tests/host/linux_audio_wav_e2e.sh", "tests/host/wasm_raster_mirror_e2e.sh", "tests/host/wasm_a11y_fixture_e2e.sh", "tests/host/wasm_draw_vectors_e2e.sh", "tests/host/wasm_input_e2e.sh", "tests/host/wasm_audio_format_e2e.sh", "tests/host/wasm_provider_e2e.sh", "tests/host/wasm_host_files_e2e.sh", "tests/host/raster_vectors_cortex_m.sh", "tests/host/key_vault_pace_cortex_m.sh"]
 
 [ci.cargo]

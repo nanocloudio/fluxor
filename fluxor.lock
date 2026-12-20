@@ -2,6 +2,3 @@
 # Pinned store artifacts: one [[artifact]] entry per resolved digest.
 
 artifact = []
-
-[catalog]
-digest = "sha256:956aa6942056e425498245278b1a8eca5f11a9256c58b4545503472021dee2a8"

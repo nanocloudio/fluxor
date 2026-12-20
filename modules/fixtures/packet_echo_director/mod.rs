@@ -39,7 +39,8 @@ use abi::contracts::net::packet as pkt;
 
 const FWD_IN_PORT: u8 = 1;
 const FRAMES_OUT_PORT: u8 = 1;
-const LOG_PERIOD: u32 = 5000;
+/// Milliseconds between counter log lines.
+const LOG_MS: u32 = 5000;
 /// Largest frame the forward port can carry, plus its record prefix.
 const FWD_BUF: usize = FWD_IN_ACCEPTS_RECORD;
 
@@ -61,7 +62,7 @@ pub struct DirectorState {
     reject_kind: u8,
     reflect: u8,
 
-    step_count: u32,
+    log_ms: u32,
     pub decided: u32,
     pub local: u32,
     pub dropped: u32,
@@ -430,12 +431,16 @@ pub unsafe extern "C" fn module_new(
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut DirectorState);
-    s.step_count = s.step_count.wrapping_add(1);
     service_decide(s);
     service_fwd(s);
-    if s.step_count.is_multiple_of(LOG_PERIOD) {
+    let sys = &*s.syscalls;
+    let now = dev_millis(sys) as u32;
+    if now.wrapping_sub(s.log_ms) >= LOG_MS {
+        s.log_ms = now;
         log_counts(s);
     }
+    let left = LOG_MS - now.wrapping_sub(s.log_ms).min(LOG_MS);
+    dev_wake_in(&*s.syscalls, left.max(1) * 1000);
     StepReturn::Continue
 }
 

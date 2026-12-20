@@ -2077,6 +2077,26 @@ unsafe fn resume_after_commit(s: &mut IpState, mi: usize) {
 
 /// Per-step continuation: pending reply, an export in progress, pending
 /// receive deltas, quiesce deadlines.
+/// What the mirrors' per-step service waits for: `true` while an export
+/// is under way (it goes a slice a step); each quiesce deadline still to
+/// answer (`dev_millis`, low 32 bits) is handed to `until`.
+pub(super) fn next_wake(s: &IpState, mut until: impl FnMut(u32)) -> bool {
+    if s.cont.out_chan < 0 {
+        return false;
+    }
+    let mut more = false;
+    for m in s.cont.mirrors.iter() {
+        if m.in_use == 0 {
+            continue;
+        }
+        more |= m.export_active != 0;
+        if m.quiescing != 0 && m.quiesce_deadline_ms != 0 {
+            until(m.quiesce_deadline_ms);
+        }
+    }
+    more
+}
+
 pub(super) unsafe fn step(s: &mut IpState) {
     if s.cont.out_chan < 0 {
         return;

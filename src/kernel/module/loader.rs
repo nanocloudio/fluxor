@@ -1537,7 +1537,7 @@ pub enum Signing {
 /// `[target] runtime`. Module ABIs are shared between runtimes (a hosted
 /// aarch64 kernel loads the bytes bcm2712 and uefi run), so the ABI alone
 /// does not say a module may run here.
-pub const OWN_RUNTIME_BIT: u16 = crate::platform::chip::RUNTIME_BIT;
+pub const OWN_RUNTIME_BIT: u16 = crate::kernel::config::RUNTIME_BIT;
 
 /// Validate a loaded module's base address and header, and report what its
 /// signature establishes.
@@ -2450,7 +2450,7 @@ impl DynamicModule {
         #[cfg(feature = "kernel-vm")]
         if iso_requested {
             let declared = module.manifest_stack_bytes();
-            let available = crate::arch::aarch64::isolation::ISOLATED_STACK_BYTES as u32;
+            let available = crate::kernel::config::ISOLATED_STACK_BYTES as u32;
             if declared > available {
                 return Err(LoaderError::StackTooSmall {
                     declared,
@@ -2474,17 +2474,16 @@ impl DynamicModule {
             if module.manifest_stack_bytes() == 0 {
                 return Err(LoaderError::Undeclared("stack depth"));
             }
+            let model = crate::kernel::sys::hal::protection_region_model()
+                .ok_or(LoaderError::IsolationUnavailable)?;
             let stack = (module.manifest_stack_bytes() as usize).next_multiple_of(8)
-                + crate::platform::rp::protection::EXCEPTION_FRAME_BYTES
+                + crate::kernel::sys::hal::protection_exception_frame_bytes()
                 + params.len.next_multiple_of(8)
                 + 64;
             let state = fluxor_contracts::state_arena::carve_bytes(required_size)
                 .ok_or(LoaderError::StatePoolExhausted)?;
             let total = (stack + state + arena.next_multiple_of(8)) as u64;
-            let (size, align) = fluxor_contracts::isolation::private_region_shape(
-                total,
-                crate::platform::rp::protection::MODEL,
-            );
+            let (size, align) = fluxor_contracts::isolation::private_region_shape(total, model);
             let base = alloc_private(size as usize, align as usize)?;
             let heap = if arena > 0 {
                 // SAFETY: inside the region just allocated.
@@ -2946,6 +2945,10 @@ impl Module for DynamicModule {
     }
     fn stack_bytes(&self) -> usize {
         self.stack_bytes as usize
+    }
+
+    fn drains(&self) -> bool {
+        self.has_drain()
     }
 }
 // ============================================================================

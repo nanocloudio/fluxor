@@ -912,6 +912,22 @@ unsafe fn identity_step(s: &mut TlsState) -> bool {
     did
 }
 
+/// The clock (`dev_millis`) the label identity next acts on: an open or a
+/// request due, or the held certificate's renewal. `None` while it waits
+/// on its instance's files, an issuer's chain, or nothing.
+fn identity_next_wake(s: &TlsState) -> Option<u64> {
+    if s.label_id.state == ID_NONE || !s.creds.ready() {
+        return None;
+    }
+    match s.label_id.state {
+        ID_OPENING | ID_UNCERTIFIED => Some(s.label_id.next_at),
+        ID_CERTIFIED if s.label_id.renew_at != 0 => {
+            Some(s.label_id.renew_at.max(s.label_id.next_at))
+        }
+        _ => None,
+    }
+}
+
 /// Construction-time admission of a label identity. `None` when admitted.
 unsafe fn identity_admit(s: &mut TlsState) -> Option<&'static [u8]> {
     if s.label_id.overflow != 0 {

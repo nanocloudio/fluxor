@@ -255,13 +255,15 @@ struct GemState {
     /// Negotiated speed (`SPEED_*`) and duplex, as last programmed.
     speed: u8,
     full_duplex: u8,
-    _pad: u8,
+    /// A `DRAINED` caller was answered `RETRY` and is owed a notice.
+    drain_owed: u8,
     /// The partner's 1000BASE-T status word, kept between the two reads
     /// that resolve a speed.
     lp_1000: u16,
     /// Link transitions seen while running; `lnk=` on the heartbeat.
     link_changes: u16,
-    step_count: u32,
+    /// When the last heartbeat went (`dev_millis`, low 32 bits).
+    beat_ms: u32,
     rx_packets: u32,
     /// Frames received but dropped because `out_chan` (→ conn_guard)
     /// was full. Surfaced as `cdr=N` on the heartbeat.
@@ -1262,7 +1264,8 @@ pub unsafe extern "C" fn module_new(
     s.tx_head = 0;
     s.tx_tail = 0;
     s.phase = 0;
-    s.step_count = 0;
+    s.beat_ms = 0;
+    s.drain_owed = 0;
     s.rx_packets = 0;
     s.tx_packets = 0;
     s.tx_completed = 0;
@@ -1281,6 +1284,35 @@ pub unsafe extern "C" fn module_new(
     s.tx_stall_steps = 0;
     s.tx_restarts = 0;
     0
+}
+
+/// Milliseconds between heartbeats.
+const HEARTBEAT_MS: u32 = 500;
+
+/// A `DRAINED` caller told to ask again is told the wire is quiet: no frame
+/// unread on the edge and every submitted descriptor used by the GEM.
+unsafe fn notify_drained(s: &mut GemState) {
+    if s.drain_owed == 0 {
+        return;
+    }
+    let sys = &*s.syscalls;
+    let unread = (sys.channel_poll)(s.in_chan, POLL_IN);
+    if unread > 0 && (unread as u32 & POLL_IN) != 0 {
+        return;
+    }
+    // Descriptors the GEM has used but this side has not reclaimed still
+    // count as quiet: the call reclaims them before it answers.
+    let mut t = s.tx_tail;
+    while t != s.tx_head && s.tx_desc_count != 0 {
+        let idx = ring::index(t, s.tx_desc_count);
+        let desc_base = s.tx_desc_addr as usize + idx * 16;
+        if read_volatile((desc_base + 4) as *const u32) & TX_DESC_USED == 0 {
+            return;
+        }
+        t = ring::next(t, s.tx_desc_count);
+    }
+    s.drain_owed = 0;
+    dev_notify_waiters(sys);
 }
 
 /// Serves the edge contract `net_tx_drain` on the frames input (the edge
@@ -1329,6 +1361,8 @@ pub unsafe extern "C" fn module_provider_dispatch(
     core::slice::from_raw_parts_mut(arg, 4).copy_from_slice(&s.tx_completed.to_le_bytes());
     let unread = (sys.channel_poll)(s.in_chan, POLL_IN);
     if (unread > 0 && (unread as u32 & POLL_IN) != 0) || s.tx_tail != s.tx_head {
+        // The step that finds the wire quiet tells the caller to ask again.
+        s.drain_owed = 1;
         return answer::RETRY;
     }
     0
@@ -1341,7 +1375,6 @@ pub unsafe extern "C" fn module_provider_dispatch(
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut GemState);
-    s.step_count = s.step_count.wrapping_add(1);
 
     match s.phase {
         0 => {
@@ -1385,15 +1418,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             let _ = poll_rx(s);
             poll_tx(s);
             watch_link(s);
+            notify_drained(s);
 
-            // Heartbeat cadence = 5_000 ticks. At tick_us=100 that's every
-            // 0.5 s, matching `[ip] tlm` / `[tls] tlm` / `[http] tlm` so the
-            // NIC's drop counters (bna/ovr/cdr) fall in the same window as
-            // the byte counts of the modules above it. At 50_000 the driver
-            // reported once per 5 s against their 0.5 s, so a drop could not
-            // be attributed to the burst that caused it. Stat-counter reads
-            // are cheap (one MMIO word each) and touch no scheduler state.
-            if s.step_count.is_multiple_of(5_000) {
+            // Heartbeat every `HEARTBEAT_MS` on the clock. Stat-counter
+            // reads are cheap (one MMIO word each) and touch no scheduler
+            // state.
+            let now = dev_millis(&*s.syscalls) as u32;
+            if now.wrapping_sub(s.beat_ms) >= HEARTBEAT_MS {
+                s.beat_ms = now;
                 heartbeat(s);
             }
             StepReturn::Continue

@@ -17,7 +17,7 @@
 //! `CURRENT_MODULE_PER_CORE[c]` is an atomic array indexed by
 //! `hal::core_id()`. See `docs/architecture/concurrency.md`.
 
-use crate::arch::atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::kernel::boot::config::{
     read_config_into, Config, ModuleEntry, MAX_GRAPH_EDGES, MAX_MODULES as CONFIG_MAX_MODULES,
@@ -214,14 +214,13 @@ pub struct Edge {
     /// Rate class: 0=control, 1=audio, 2=video, 3=bulk, 4=transaction.
     /// Drives MODULE_FLOW_BUDGET grants.
     pub rate_class: u8,
-    /// `wake: true` on the wiring entry: a successful write on this
-    /// edge latches the consumer's event-wake bit and rings the
-    /// scheduler doorbell. Wired into the channel slot's
-    /// `wake_module` by `prepare_graph` for same-domain direct edges;
-    /// cross-domain edges are bound to the consumer-local delivery
-    /// channel by the platform's cross-domain bridging instead
-    /// (delivery-side wake).
-    pub wake_on_write: bool,
+    /// Unread bytes on the edge at which a write wakes its consumer (at
+    /// least 1), and how long fewer may wait before it is woken anyway (µs,
+    /// 0 = until the threshold). Bound into the consumer's channel at splice
+    /// (`channel_set_wake`); a cross-domain edge's on the consumer-local
+    /// delivery channel.
+    pub wake_bytes: u32,
+    pub latency_us: u32,
     /// The consumer port declares `retains_send` (`GraphEdge::retains_send`).
     /// A fan's bridge edge out of the fanned producer carries it only when
     /// every fanned edge does, so `channel::FACTS` on the producer's channel
@@ -290,7 +289,8 @@ impl Edge {
             buffer_bytes: 0,
             rate_class: 0,
             bridge_slot: -1,
-            wake_on_write: false,
+            wake_bytes: 1,
+            latency_us: 0,
             retains_send: false,
             tap: false,
             tap_source: -1,
@@ -322,7 +322,8 @@ impl Edge {
             buffer_bytes: 0,
             rate_class: 0,
             bridge_slot: -1,
-            wake_on_write: false,
+            wake_bytes: 1,
+            latency_us: 0,
             retains_send: false,
             tap: false,
             tap_source: -1,
@@ -671,13 +672,14 @@ pub use exec_order::log_dma_owned_edges;
 pub(crate) use exec_order::{
     gate_contract_consumers, refresh_domains, splice_into_order, unsplice_from_orders,
 };
-pub(crate) use instantiation::{collect_one_module_hints, finalize_module};
 pub use instantiation::{
-    is_node_param_tag, maybe_emit_alive, module_device_window, module_guard_deadline_us,
-    module_level, module_step_deadline_us, params_carry_tag, params_heap_arena_bytes, params_level,
-    params_node_tag, params_raw_arena, params_u8, parse_protection_config, sample_flow_stalls,
-    sample_pstatus, set_pstatus_interval_ms, DBG_STEP_MODULE, HEAP_ARENA_TAG, HEAP_RAW_ARENA_TAG,
+    alive_due_in_us, is_node_param_tag, maybe_emit_alive, module_device_window,
+    module_guard_deadline_us, module_level, module_step_deadline_us, params_carry_tag,
+    params_heap_arena_bytes, params_level, params_node_tag, params_raw_arena, params_u8,
+    parse_protection_config, sample_flow_stalls, sample_pstatus, set_pstatus_interval_ms,
+    DBG_STEP_MODULE, HEAP_ARENA_TAG, HEAP_RAW_ARENA_TAG,
 };
+pub(crate) use instantiation::{collect_one_module_hints, finalize_module};
 pub use live_reconfig::{
     active_module_count, begin_stop_drain, call_module_drain, hold_idle, mark_module_finished,
     module_completion_predecessors_finished, module_info_flags, module_upstream_words,
@@ -694,8 +696,7 @@ pub use multigraph::{
     SyscallCaller, PACER_LOG_INTERVAL_US,
 };
 pub(crate) use multigraph::{
-    graph_inbound_readable, log_pacer_line, mark_graph_stepped, owner_graph_paused, resident_graph,
-    slot_resident, ResidentGraph,
+    log_pacer_line, owner_graph_paused, resident_graph, slot_resident, ResidentGraph,
 };
 pub use ownership::{
     caller_authority, caller_owner, channel_facts, channel_producer_owner, free_module_state,
@@ -707,16 +708,11 @@ pub use ownership::{
 pub use pacer::{
     graph_pacer_deadline, graph_pacer_reset_all, graph_pacer_set_signals, pacer_bounds,
     pacer_current_period_us, pacer_domain_floor_us, DeadlineMerge, PacerBounds,
-    ADAPTIVE_FLAG_CADENCE, ADAPTIVE_FLAG_IDLE,
+    ADAPTIVE_FLAG_CADENCE, NO_DEADLINE_US,
 };
-pub(crate) use pacer::{
-    graph_pacer_retain, graph_pacer_runnable, pacer_reset_all, settle_deadline,
-};
+pub(crate) use pacer::{graph_pacer_retain, pacer_reset_all, settle_deadline};
 pub(crate) use pass::MAX_PIPELINE_PASSES;
-pub use pass::{
-    domain_budget_overruns, pass_count, report_step_effect, run, step_effect, take_domain_wakes,
-    tick_all, wake_all, PassKind, PassResult,
-};
+pub use pass::{domain_budget_overruns, pass_count, run, tick_all, PassResult};
 pub use setup::{
     build_graph, instantiate_graph, log_arena_usage, module_irq, prepare_graph, pump_isr_bridges,
     setup, size_kernel_tables, DEFAULT_ISR_BUDGET_CYCLES,
@@ -725,23 +721,23 @@ pub(crate) use setup::{
     register_isr_module, resolved_isr_budget_cycles, set_module_irq, set_module_isr_budget_cycles,
     wire_isr_bridges, IsrRegistration,
 };
-#[cfg(fluxor_process)]
+#[cfg(feature = "process-host")]
 pub use state::caller_serving_index;
-#[cfg(fluxor_process)]
+#[cfg(feature = "process-host")]
 pub(crate) use state::swap_caller_serving;
-pub(crate) use state::{as_module_step, ArenaInfo, MonLine, SCHED};
 pub use state::{
-    caller_module_index, clear_instantiation_state, copy_module_params, current_module_grants,
-    current_module_id, current_module_index, domain_adaptive_flags, domain_tick_max_us,
-    domain_tick_min_us, domain_tick_us, domain_worst_step_us, edge_peer, get_module_port,
-    graph_sample_rate, in_module_step, module_code_region, module_params, module_port,
-    module_program, module_program_region, module_slot_generation, module_state_footprint,
-    module_type_hash, module_type_name, sched_mut, set_caller_module, set_current_module,
-    set_instantiation_state, set_module_arena, set_module_grants, set_module_params,
-    set_module_type_hash, set_owner_idle_safe, store_dynamic_module, syscall_flow_budget,
-    syscall_input_flow_budget, take_module_arena, take_step_peaks, tick_us, with_module_context,
-    SchedulerState, StepPeak, StepPeaks,
+    arm_retry, caller_module_index, clear_instantiation_state, copy_module_params,
+    current_module_grants, current_module_id, current_module_index, domain_adaptive_flags,
+    domain_tick_max_us, domain_tick_min_us, domain_tick_us, domain_worst_step_us, edge_peer,
+    get_module_port, graph_sample_rate, in_module_step, module_code_region, module_params,
+    module_port, module_program, module_program_region, module_slot_generation,
+    module_state_footprint, module_type_hash, module_type_name, sched_mut, set_caller_module,
+    set_current_module, set_instantiation_state, set_module_arena, set_module_grants,
+    set_module_params, set_module_type_hash, set_wake_at, store_dynamic_module,
+    syscall_flow_budget, syscall_input_flow_budget, take_module_arena, take_step_peaks, tick_us,
+    with_module_context, SchedulerState, StepPeak, StepPeaks,
 };
+pub(crate) use state::{as_module_step, ArenaInfo, MonLine, SCHED};
 use static_storage::MAX_PORTS;
 pub use static_storage::{
     populate_static_state, populate_static_state_with_len, static_config, static_config_mut,

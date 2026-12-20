@@ -87,6 +87,14 @@ const TOKEN_DATA: u8 = 0xFE;
 /// Timeout for SPI bus claim
 const CLAIM_TIMEOUT_MS: u64 = 50;
 
+/// Window while the card is worked: neither the SPI transfer poll nor the
+/// card's busy and response bytes raise an event, so the step polls them
+/// again after this long.
+const CARD_POLL_US: u32 = 250;
+
+/// Telemetry emit period.
+const OBS_INTERVAL_MS: u32 = 5_000;
+
 // SD Commands
 const CMD0: u8 = 0; // GO_IDLE_STATE
 const CMD8: u8 = 8; // SEND_IF_COND
@@ -338,10 +346,10 @@ struct SdState {
     /// Pending write offset into block_buf
     pending_offset: u16,
     out_chan: i32,
-    /// Cumulative full blocks delivered, emitted on the step cadence.
+    /// Cumulative full blocks delivered, emitted every `OBS_INTERVAL_MS`.
     blocks_read: u32,
-    /// Step counter feeding the telemetry cadence.
-    obs_step: u32,
+    /// When the telemetry was last emitted (low 32 bits of the ms clock).
+    obs_at_ms: u32,
     start_block: u32,
     block_count: u32,
     current_block: u32,
@@ -352,7 +360,9 @@ struct SdState {
     cs_pin: u8,
     /// A `READ_STREAM` is waiting for the stream to take it.
     seek_pending: u8,
-    _pad5: [u8; 2],
+    /// 1 when this step found the output full: its drain wakes the step.
+    out_blocked: u8,
+    _pad5: u8,
     /// Timer handle for init retry delays (handle-based timer API)
     timer_handle: i32,
 
@@ -461,11 +471,12 @@ impl SdState {
         self.pending_offset = 0;
         self.cs_pin = 5; // default CS pin
         self.seek_pending = 0;
-        self._pad5 = [0; 2];
+        self.out_blocked = 0;
+        self._pad5 = 0;
         self.timer_handle = -1;
         self.out_chan = -1;
         self.blocks_read = 0;
-        self.obs_step = 0;
+        self.obs_at_ms = 0;
         self.start_block = 0;
         self.block_count = 0;
         self.current_block = 0;
@@ -1569,6 +1580,8 @@ unsafe fn request_finish(s: &mut SdState, res: i32) {
         s.req_buf = ptr::null_mut();
     }
     s.req_state = ReqState::Done;
+    // The completion is reapable.
+    dev_notify_waiters(s.sys());
 }
 
 /// Advance the queued request by one bounded poll of the read machine.
@@ -1662,6 +1675,8 @@ unsafe fn request_submit(s: &mut SdState, handle: i32, arg: &[u8]) -> i32 {
     // A read or a write touches the card. A write completes on the card,
     // so a flush has nothing to wait for.
     s.req_state = if r.op == blk::op::READ || r.op == blk::op::WRITE {
+        // The step runs it.
+        dev_wake_self(s.sys());
         ReqState::Queued
     } else {
         ReqState::Done
@@ -1673,7 +1688,12 @@ unsafe fn request_submit(s: &mut SdState, handle: i32, arg: &[u8]) -> i32 {
 /// 0 when none is ready.
 unsafe fn request_reap(s: &mut SdState, arg: &mut [u8]) -> i32 {
     if s.req_state != ReqState::Done {
-        return 0;
+        // A request still on the card: the caller waits for it.
+        return if s.req_state == ReqState::Empty {
+            0
+        } else {
+            answer::RETRY
+        };
     }
     let tag = u64::from(s.req_tag_lo) | (u64::from(s.req_tag_hi) << 32);
     let mut cpl = Cpl::bare(tag, s.req_status);
@@ -1728,7 +1748,14 @@ pub unsafe extern "C" fn module_provider_dispatch(
         },
         SB::SUBMIT => request_submit(s, handle, arg),
         SB::REAP => request_reap(s, arg),
-        SB::READ_STREAM => stream_request(s, arg),
+        SB::READ_STREAM => {
+            let rc = stream_request(s, arg);
+            if rc == 0 {
+                // The step restarts the stream.
+                dev_wake_self(s.sys());
+            }
+            rc
+        }
         _ => answer::UNKNOWN_OP,
     }
 }
@@ -2262,176 +2289,227 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if s.syscalls.is_null() {
             return StepReturn::error(abi::answer::FAILED);
         }
-
-        // Module-scope telemetry: emit cumulative blocks delivered on a slow
-        // cadence (no-op when the telemetry port is unwired). id 0 = blocks_read.
-        s.obs_step = s.obs_step.wrapping_add(1);
-        if dev_telemetry_enabled(&*s.syscalls) && s.obs_step.is_multiple_of(5000) {
-            let tsys = &*s.syscalls;
-            let me = dev_self_index(tsys);
-            if me >= 0 {
-                dev_telemetry_metric(
-                    tsys,
-                    -1,
-                    me as u16,
-                    dev_micros(tsys),
-                    abi::contracts::telemetry::METRIC_COUNTER,
-                    0,
-                    s.blocks_read as u64,
-                );
-            }
+        let was_ready = s.init_state == SdInitPhase::Done;
+        let rc = step_body(s);
+        if !was_ready && s.init_state == SdInitPhase::Done {
+            // Callers told RETRY while the card attached may proceed.
+            dev_notify_waiters(s.sys());
         }
+        arm_wake(s);
+        rc
+    }
+}
 
-        // Run init if not done
-        if s.init_state != SdInitPhase::Done {
-            if s.init_state == SdInitPhase::Idle {
-                init_start(s);
-            }
-            let res = init_poll(s);
-            if res < 0 {
-                log_info(s, b"[sd] init failed");
-                return StepReturn::error(abi::answer::IO_FAILED);
-            }
-            if res == 0 {
-                return StepReturn::Continue;
-            }
-            log_info(s, b"[sd] init done");
+/// Whether the step has card work it must poll for: an init stage that is
+/// not a timer wait, a request on the card, a stream block in flight, or a
+/// stream about to start its next block.
+unsafe fn card_busy(s: &SdState) -> bool {
+    match s.init_state {
+        SdInitPhase::Done => {}
+        SdInitPhase::Idle => return false,
+        // The timer handle steps this module when the delay ends.
+        SdInitPhase::Cmd0Timer | SdInitPhase::Acmd41v2Timer | SdInitPhase::Acmd41v1Timer => {
+            return false
         }
+        _ => return true,
+    }
+    if s.req_state == ReqState::Queued || s.req_state == ReqState::Running {
+        return true;
+    }
+    if s.rb_state != BlockReadState::Idle {
+        return true;
+    }
+    s.mod_state == SdModPhase::Reading && s.out_blocked == 0
+}
 
-        // A `storage.block` request runs between the stream's blocks.
-        if request_step(s) {
+/// Arm the next step: the card poll window while the card is worked, else
+/// the telemetry period when telemetry is collected. A full output arms its
+/// own drain wake.
+unsafe fn arm_wake(s: &mut SdState) {
+    let sys = s.sys();
+    if card_busy(s) {
+        dev_wake_in(sys, CARD_POLL_US);
+    } else if dev_telemetry_enabled(sys) {
+        let since = (dev_millis(sys) as u32).wrapping_sub(s.obs_at_ms);
+        let left = OBS_INTERVAL_MS.saturating_sub(since);
+        dev_wake_in(sys, left.max(1) * 1000);
+    }
+}
+
+unsafe fn step_body(s: &mut SdState) -> StepReturn {
+    s.out_blocked = 0;
+
+    // Module-scope telemetry: emit cumulative blocks delivered on a slow
+    // cadence (no-op when the telemetry port is unwired). id 0 = blocks_read.
+    let now_ms = dev_millis(&*s.syscalls) as u32;
+    if dev_telemetry_enabled(&*s.syscalls) && now_ms.wrapping_sub(s.obs_at_ms) >= OBS_INTERVAL_MS {
+        s.obs_at_ms = now_ms;
+        let tsys = &*s.syscalls;
+        let me = dev_self_index(tsys);
+        if me >= 0 {
+            dev_telemetry_metric(
+                tsys,
+                -1,
+                me as u16,
+                dev_micros(tsys),
+                abi::contracts::telemetry::METRIC_COUNTER,
+                0,
+                s.blocks_read as u64,
+            );
+        }
+    }
+
+    // Run init if not done
+    if s.init_state != SdInitPhase::Done {
+        if s.init_state == SdInitPhase::Idle {
+            init_start(s);
+        }
+        let res = init_poll(s);
+        if res < 0 {
+            log_info(s, b"[sd] init failed");
+            return StepReturn::error(abi::answer::IO_FAILED);
+        }
+        if res == 0 {
             return StepReturn::Continue;
         }
+        log_info(s, b"[sd] init done");
+    }
 
-        // A restart takes effect between reads (when not mid-SPI-read).
-        if s.rb_state == BlockReadState::Idle {
-            if let Some(seek_pos) = take_seek(s) {
-                // Seek to the requested block — discard any pending write
-                s.current_block = seek_pos;
-                s.pending_offset = 0;
-                s.mod_state = SdModPhase::Reading;
-            }
+    // A `storage.block` request runs between the stream's blocks.
+    if request_step(s) {
+        return StepReturn::Continue;
+    }
+
+    // A restart takes effect between reads (when not mid-SPI-read).
+    if s.rb_state == BlockReadState::Idle {
+        if let Some(seek_pos) = take_seek(s) {
+            // Seek to the requested block — discard any pending write
+            s.current_block = seek_pos;
+            s.pending_offset = 0;
+            s.mod_state = SdModPhase::Reading;
         }
+    }
 
-        // Read blocks
-        match s.mod_state {
-            SdModPhase::Reading => {
-                let mut res = 0;
-                // Check if we've read all blocks (block_count=0 means unlimited)
-                if s.block_count > 0 && s.current_block >= s.start_block + s.block_count {
-                    s.mod_state = SdModPhase::Done;
-                    log_info(s, b"[sd] all read");
-                    end_stream(s);
-                    return StepReturn::Continue;
-                }
+    // Read blocks
+    match s.mod_state {
+        SdModPhase::Reading => {
+            let mut res = 0;
+            // Check if we've read all blocks (block_count=0 means unlimited)
+            if s.block_count > 0 && s.current_block >= s.start_block + s.block_count {
+                s.mod_state = SdModPhase::Done;
+                log_info(s, b"[sd] all read");
+                end_stream(s);
+                return StepReturn::Continue;
+            }
 
-                // Start a new read if idle (with backpressure check)
-                if s.rb_state == BlockReadState::Idle {
-                    if s.out_chan >= 0 {
-                        let poll = (s.sys().channel_poll)(s.out_chan, POLL_OUT);
-                        if poll <= 0 || (poll as u32 & POLL_OUT) == 0 {
-                            return StepReturn::Continue; // Channel not ready
-                        }
-                    }
-                    let buf = s.block_buf.as_mut_ptr();
-                    if !read_block_start(s, u64::from(s.current_block), buf) {
-                        res = abi::answer::INVALID; // a block the card cannot address
+            // Start a new read if idle (with backpressure check)
+            if s.rb_state == BlockReadState::Idle {
+                if s.out_chan >= 0 {
+                    let poll = (s.sys().channel_poll)(s.out_chan, POLL_OUT);
+                    if poll <= 0 || (poll as u32 & POLL_OUT) == 0 {
+                        // Channel not ready: its drain wakes the step.
+                        s.out_blocked = 1;
+                        return StepReturn::Continue;
                     }
                 }
-
-                // Poll the read
-                if res == 0 {
-                    res = read_block_poll(s);
+                let buf = s.block_buf.as_mut_ptr();
+                if !read_block_start(s, u64::from(s.current_block), buf) {
+                    res = abi::answer::INVALID; // a block the card cannot address
                 }
-                if res < 0 {
-                    // Log: [sd] E<code> @<block>
-                    let mut lb = [0u8; 40];
-                    let tag = b"[sd] E";
-                    let mut p = 0usize;
-                    let mut t = 0usize;
-                    while t < tag.len() {
-                        *lb.as_mut_ptr().add(p) = *tag.as_ptr().add(t);
-                        p += 1;
-                        t += 1;
-                    }
-                    // Error code (negate to get positive)
-                    let ecode = (0i32.wrapping_sub(res)) as u32;
-                    p += fmt_u32_raw(lb.as_mut_ptr().add(p), ecode);
-                    let at = b" @";
+            }
+
+            // Poll the read
+            if res == 0 {
+                res = read_block_poll(s);
+            }
+            if res < 0 {
+                // Log: [sd] E<code> @<block>
+                let mut lb = [0u8; 40];
+                let tag = b"[sd] E";
+                let mut p = 0usize;
+                let mut t = 0usize;
+                while t < tag.len() {
+                    *lb.as_mut_ptr().add(p) = *tag.as_ptr().add(t);
+                    p += 1;
+                    t += 1;
+                }
+                // Error code (negate to get positive)
+                let ecode = (0i32.wrapping_sub(res)) as u32;
+                p += fmt_u32_raw(lb.as_mut_ptr().add(p), ecode);
+                let at = b" @";
+                t = 0;
+                while t < at.len() {
+                    *lb.as_mut_ptr().add(p) = *at.as_ptr().add(t);
+                    p += 1;
+                    t += 1;
+                }
+                p += fmt_u32_raw(lb.as_mut_ptr().add(p), s.current_block);
+                if s.rb_r1 != 0 {
+                    // Also log R1 response byte
+                    let r1t = b" R1=";
                     t = 0;
-                    while t < at.len() {
-                        *lb.as_mut_ptr().add(p) = *at.as_ptr().add(t);
+                    while t < r1t.len() {
+                        *lb.as_mut_ptr().add(p) = *r1t.as_ptr().add(t);
                         p += 1;
                         t += 1;
                     }
-                    p += fmt_u32_raw(lb.as_mut_ptr().add(p), s.current_block);
-                    if s.rb_r1 != 0 {
-                        // Also log R1 response byte
-                        let r1t = b" R1=";
-                        t = 0;
-                        while t < r1t.len() {
-                            *lb.as_mut_ptr().add(p) = *r1t.as_ptr().add(t);
-                            p += 1;
-                            t += 1;
-                        }
-                        p += fmt_u32_raw(lb.as_mut_ptr().add(p), s.rb_attempts as u32);
-                    }
-                    dev_log(s.sys(), 3, lb.as_ptr(), p);
-                    return StepReturn::error(abi::answer::IO_FAILED);
+                    p += fmt_u32_raw(lb.as_mut_ptr().add(p), s.rb_attempts as u32);
                 }
-                if res > 0 {
-                    // Block read complete — a restart that arrived during
-                    // the read makes this block stale.
-                    if let Some(seek_pos) = take_seek(s) {
-                        // Discard this stale block — the restart overrides
-                        s.current_block = seek_pos;
-                        s.pending_offset = 0;
-                    } else {
-                        // No seek — write the block normally
-                        s.pending_offset = 0;
-                        match try_write_block(s) {
-                            WriteResult::Complete => s.current_block += 1,
-                            WriteResult::Partial => s.mod_state = SdModPhase::WritingPending,
-                            WriteResult::WouldBlock => s.mod_state = SdModPhase::Writing,
-                            WriteResult::Error(e) => return StepReturn::error(e),
-                        }
-                    }
-                }
-                StepReturn::Continue
+                dev_log(s.sys(), 3, lb.as_ptr(), p);
+                return StepReturn::error(abi::answer::IO_FAILED);
             }
-
-            SdModPhase::Writing => {
-                // Retry writing the full block (nothing written yet)
-                match try_write_block(s) {
-                    WriteResult::Complete => {
-                        s.current_block += 1;
-                        s.mod_state = SdModPhase::Reading;
+            if res > 0 {
+                // Block read complete — a restart that arrived during
+                // the read makes this block stale.
+                if let Some(seek_pos) = take_seek(s) {
+                    // Discard this stale block — the restart overrides
+                    s.current_block = seek_pos;
+                    s.pending_offset = 0;
+                } else {
+                    // No seek — write the block normally
+                    s.pending_offset = 0;
+                    match try_write_block(s) {
+                        WriteResult::Complete => s.current_block += 1,
+                        WriteResult::Partial => s.mod_state = SdModPhase::WritingPending,
+                        WriteResult::WouldBlock => s.mod_state = SdModPhase::Writing,
+                        WriteResult::Error(e) => return StepReturn::error(e),
                     }
-                    WriteResult::Partial => s.mod_state = SdModPhase::WritingPending,
-                    WriteResult::WouldBlock => {}
-                    WriteResult::Error(e) => return StepReturn::error(e),
                 }
-                StepReturn::Continue
             }
-
-            SdModPhase::WritingPending => {
-                // Retry writing remaining portion of partial write
-                match try_write_block(s) {
-                    WriteResult::Complete => {
-                        s.current_block += 1;
-                        s.mod_state = SdModPhase::Reading;
-                    }
-                    WriteResult::Partial => {} // Still more to write
-                    WriteResult::WouldBlock => {}
-                    WriteResult::Error(e) => return StepReturn::error(e),
-                }
-                StepReturn::Continue
-            }
-
-            // The stream is over but the source stays alive: a finished module
-            // is no longer stepped, and requests are served from the step.
-            SdModPhase::Done => StepReturn::Continue,
+            StepReturn::Continue
         }
+
+        SdModPhase::Writing => {
+            // Retry writing the full block (nothing written yet)
+            match try_write_block(s) {
+                WriteResult::Complete => {
+                    s.current_block += 1;
+                    s.mod_state = SdModPhase::Reading;
+                }
+                WriteResult::Partial => s.mod_state = SdModPhase::WritingPending,
+                WriteResult::WouldBlock => {}
+                WriteResult::Error(e) => return StepReturn::error(e),
+            }
+            StepReturn::Continue
+        }
+
+        SdModPhase::WritingPending => {
+            // Retry writing remaining portion of partial write
+            match try_write_block(s) {
+                WriteResult::Complete => {
+                    s.current_block += 1;
+                    s.mod_state = SdModPhase::Reading;
+                }
+                WriteResult::Partial => {} // Still more to write
+                WriteResult::WouldBlock => {}
+                WriteResult::Error(e) => return StepReturn::error(e),
+            }
+            StepReturn::Continue
+        }
+
+        // The stream is over but the source stays alive: a finished module
+        // is no longer stepped, and requests are served from the step.
+        SdModPhase::Done => StepReturn::Continue,
     }
 }
 

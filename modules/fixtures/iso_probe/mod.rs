@@ -82,6 +82,9 @@ use abi::answer;
 /// scenarios read, and the step's error status. A refusal the probe expected
 /// answers the refusal's status; a breach (the probed access went through)
 /// answers `FAILED`, the line saying which.
+/// The period of its steps.
+const STEP_PERIOD_US: u32 = 1000;
+
 unsafe fn verdict(s: &IsoProbeState, line: &[u8], status: i32) -> StepReturn {
     unsafe { dev_log(&*s.syscalls, 1, line.as_ptr(), line.len()) };
     StepReturn::error(status)
@@ -175,6 +178,9 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut IsoProbeState);
         s.step_count += 1;
+        // A step a millisecond: the warm-up round trips, then the probe (a
+        // probe that keeps running steps on the same period).
+        dev_wake_in(&*s.syscalls, STEP_PERIOD_US);
 
         // A few clean round-trips first so the fixture observes healthy EL0
         // execution before any probed access.

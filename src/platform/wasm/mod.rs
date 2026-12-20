@@ -254,24 +254,83 @@ pub extern "C" fn kernel_init() -> i32 {
     0
 }
 
-/// Drive one scheduler tick, then the wakes it latched. Returns how long the
-/// host may wait before the next call, µs: 0 while work is pending (a module
-/// still bursting, a wake latched), else the pass engine's merged deadline,
-/// which a domain's adaptive idle relaxes to its `tick_max_us`. The host
-/// ends a wait early when it hands the kernel something (input).
+/// Drive one scheduler pass and sleep (`kernel::power`). Returns how long
+/// the host may wait before the next call, µs: 0 while work is pending (a
+/// module still bursting, a wake latched or rung), `u32::MAX` when the
+/// selected state has no clock (`event_wait`: only a host event ends it),
+/// else the time to the state's wake (`timed_wait`). The host ends a wait
+/// early when it hands a module something (`kernel_host_event`) and when
+/// the kernel rings it (`host_wake_scheduler`).
 ///
 /// Uses the one pass engine (`pass::tick_all`), as RP and the process hosts do, so
 /// execution order, every `StepOutcome` (including `Burst`'s cap and
-/// `Ready` propagation), fault transitions, step-period gating and
-/// diagnostics are identical across platforms.
+/// `Ready` propagation), fault transitions, windows and diagnostics are
+/// identical across platforms.
 #[no_mangle]
 pub extern "C" fn kernel_step() -> u32 {
+    // The wait the last call asked for has ended: the rung word names a
+    // ring, otherwise the wake time came (or the host called early).
+    crate::kernel::power::resumed(0, crate::kernel::power::Woke::Deferred);
     let pass = scheduler::pass::tick_all();
-    scheduler::pass::wake_all();
+    crate::kernel::power::stats::flush_records(0);
     if pass.burst || crate::kernel::ipc::event::wake_pending_nonzero() {
-        0
+        return 0;
+    }
+    let now = crate::kernel::sys::hal::now_micros();
+    let quiet =
+        scheduler::pass::quiet_statement(crate::kernel::exec::domains::core_domains(0), &pass, now);
+    crate::kernel::power::sleep(0, &quiet);
+    match crate::kernel::power::deferred(0) {
+        // Rung before it could sleep: the next pass runs at once.
+        None => 0,
+        Some(d) => match d.wake_at {
+            None => u32::MAX,
+            Some(at) => u32::try_from(at.saturating_sub(now)).unwrap_or(u32::MAX - 1),
+        },
+    }
+}
+
+/// The state the last `kernel_step` slept in, as an index of the target's
+/// ladder (`timed_wait` 0, `event_wait` 1); `u32::MAX` when it did not
+/// sleep.
+#[no_mangle]
+pub extern "C" fn kernel_sleep_state() -> u32 {
+    crate::kernel::power::deferred(0).map_or(u32::MAX, |d| u32::from(d.state))
+}
+
+/// Where the kernel's power counts are: a record of little-endian `u32`s,
+/// `[passes, state_count, reason_count, sleeps[state_count],
+/// wakes[reason_count]]`, counted since boot and wrapping, filled on each
+/// call. Per state, the sleeps entered in it; per wake reason
+/// (`deadline, source, doorbell, imposed, early`), the wakes.
+#[no_mangle]
+pub extern "C" fn kernel_power_counts() -> u32 {
+    crate::kernel::power::stats::counts_record() as u32
+}
+
+/// The host queued something for module `module_index` (input records,
+/// socket or fetch data, a decode or GPU completion, a frame, a change in
+/// the audio lead): latch its wake so the next pass steps it, and mark the
+/// sleep it ends as its. The host then ends its pump's wait. An index past
+/// the graph is ignored.
+#[no_mangle]
+pub extern "C" fn kernel_host_event(module_index: u32) {
+    if crate::kernel::ipc::event::latch_module_wake(module_index as usize) {
+        crate::kernel::power::wake_for(module_index as u16);
+    }
+}
+
+/// The module the kernel is stepping, instantiating or serving a provider
+/// call for, as the index `kernel_host_event` takes; `u32::MAX` in kernel
+/// context. The host reads it when it opens something on a module's behalf,
+/// to know whom its completion wakes.
+#[no_mangle]
+pub extern "C" fn kernel_current_module() -> u32 {
+    let idx = scheduler::current_module_index();
+    if idx < scheduler::committed_module_slots() {
+        idx as u32
     } else {
-        pass.deadline_us
+        u32::MAX
     }
 }
 

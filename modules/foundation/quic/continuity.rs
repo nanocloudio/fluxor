@@ -3134,4 +3134,12 @@ unsafe fn cont_pump(s: &mut QuicState) {
         cont_apply(s, mt, payload);
         budget += 1;
     }
+    // The step's budget is spent with commands still unread: they are
+    // read at the next step, which no further write would otherwise cause.
+    if budget == 8 && s.continuity.attest_held_len == 0 && s.continuity.vault_held_len == 0 {
+        let poll = (sys.channel_poll)(s.cont_in, POLL_IN);
+        if poll > 0 && (poll as u32 & POLL_IN) != 0 {
+            dev_wake_self(sys);
+        }
+    }
 }

@@ -42,9 +42,7 @@
 //! module runs per alias chain. See `docs/architecture/pipeline.md`
 //! §FIFO→Mailbox for mixing the modes in a pipeline.
 
-use crate::arch::atomic::{
-    AtomicBool, AtomicI16, AtomicI32, AtomicU16, AtomicU32, AtomicU8, Ordering,
-};
+use crate::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicU16, AtomicU32, AtomicU8, Ordering};
 use core::cell::UnsafeCell;
 
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
@@ -147,9 +145,19 @@ struct ChannelSlot {
     discard_owed: AtomicU32,
     /// Index into buffer registry (-1 if no buffer allocated).
     buffer_slot: AtomicI16,
-    /// Consumer module to event-wake on a successful write (`wake: true`
-    /// edges), -1 for none. Bound via `channel_set_wake_module`.
+    /// The module a write wakes when the unread bytes reach `wake_bytes`:
+    /// the edge's consumer, bound via `channel_set_wake`; -1 for none.
     wake_module: AtomicI16,
+    /// Unread bytes at which a write wakes `wake_module` (at least 1).
+    wake_bytes: AtomicU32,
+    /// How long bytes below `wake_bytes` may wait unread before the
+    /// consumer is woken anyway, µs; 0 = until the threshold or the stream's
+    /// end.
+    latency_us: AtomicU32,
+    /// Bytes the producer was refused room for (a write that did not fit, a
+    /// mailbox record still held, a `POLL_OUT` that was not writable): a
+    /// read that frees that much wakes it. 0 = none waiting.
+    writer_waits: AtomicU32,
     /// FIFO state for circular buffer operations
     fifo: UnsafeCell<FifoState>,
     /// A tap: the channel every successful write here is also copied into,
@@ -200,6 +208,9 @@ impl ChannelSlot {
             discard_owed: AtomicU32::new(0),
             buffer_slot: AtomicI16::new(-1),
             wake_module: AtomicI16::new(NO_WAKE),
+            wake_bytes: AtomicU32::new(1),
+            latency_us: AtomicU32::new(0),
+            writer_waits: AtomicU32::new(0),
             fifo: UnsafeCell::new(FifoState::new()),
             mirror: AtomicI32::new(-1),
             generation: AtomicU16::new(0),
@@ -272,6 +283,9 @@ impl ChannelSlot {
         self.reader_gone.store(false, Ordering::Release);
         self.mailbox.store(false, Ordering::Release);
         self.wake_module.store(NO_WAKE, Ordering::Release);
+        self.wake_bytes.store(1, Ordering::Release);
+        self.latency_us.store(0, Ordering::Release);
+        self.writer_waits.store(0, Ordering::Release);
         self.mirror.store(-1, Ordering::Release);
         self.producer.store(NO_MODULE, Ordering::Release);
         self.consumer.store(NO_MODULE, Ordering::Release);
@@ -337,12 +351,7 @@ impl ChannelSlot {
         {
             spins += 1;
             if spins > 256 {
-                // SAFETY: aarch64 `YIELD` is a hint, side-effect-free,
-                // safe to issue from any privilege level.
-                #[cfg(target_arch = "aarch64")]
-                unsafe {
-                    core::arch::asm!("yield", options(nomem, nostack));
-                }
+                crate::kernel::sys::hal::spin_backoff();
                 spins = 0;
             }
             core::hint::spin_loop();
@@ -620,13 +629,14 @@ pub fn reset_all() {
 /// Every successful write ends here, ring or mailbox, copied or lent, its
 /// reader gone or not: the channel has carried bytes (WROTE), the tap gets
 /// its copy, `visible` makes the write readable (a mailbox's publish; the
-/// ring's bytes already landed), and the consumer is woken.
+/// ring's bytes already landed), and the consumer is woken by the `unread`
+/// bytes it now holds.
 #[inline]
-fn committed(slot: &ChannelSlot, bytes: &[u8], visible: impl FnOnce()) {
+fn committed(slot: &ChannelSlot, bytes: &[u8], unread: usize, visible: impl FnOnce()) {
     slot.ever_written.store(true, Ordering::Release);
     mirror_write(slot, bytes);
     visible();
-    wake_consumer_if_flagged(slot);
+    wake_consumer(slot, unread);
 }
 
 /// The only exit from WRITING: `caller`'s lend of the mailbox record ends
@@ -651,9 +661,15 @@ fn publish(slot: &ChannelSlot, len: u32, caller: ModuleId) -> i32 {
     // one else writes `[ptr, ptr + len)`, which is inside the buffer.
     let bytes = unsafe { core::slice::from_raw_parts(ptr, len as usize) };
     let gone = slot.reader_gone.load(Ordering::Acquire);
-    committed(slot, bytes, || {
-        buffer_pool::finish_write(buf_slot, len, gone)
-    });
+    if gone {
+        committed(slot, bytes, 0, || {
+            buffer_pool::finish_write(buf_slot, len, true)
+        });
+    } else {
+        committed(slot, bytes, len as usize, || {
+            buffer_pool::finish_write(buf_slot, len, false)
+        });
+    }
     len as i32
 }
 
@@ -689,19 +705,24 @@ pub unsafe fn read_as(handle: i32, caller: ModuleId, buf: *mut u8, len: usize) -
         }
         core::ptr::copy_nonoverlapping(rec, buf, rec_len as usize);
         buffer_pool::release_read(buf_slot, caller);
+        wake_writer(slot, usize::MAX, 0);
         return rec_len as i32;
     }
     let out = core::slice::from_raw_parts_mut(buf, len);
-    let read = slot.with_lock(|fifo, storage| {
+    let (read, space, left) = slot.with_lock(|fifo, storage| {
         let Some(storage) = storage else {
-            return answer::INVALID;
+            return (answer::INVALID, 0, 0);
         };
-        fifo.read(storage, out) as i32
+        let r = fifo.read(storage, out) as i32;
+        (r, fifo.space(), fifo.len())
     });
     match read {
         r if r < 0 => CHAN_EINVAL,
         0 => CHAN_EAGAIN,
-        r => r,
+        r => {
+            wake_writer(slot, space, left);
+            r
+        }
     }
 }
 
@@ -796,28 +817,25 @@ pub fn discard_as(handle: i32, caller: ModuleId, len: usize) -> i32 {
             return CHAN_EINVAL;
         }
         buffer_pool::release_read(buf_slot, caller);
+        wake_writer(slot, usize::MAX, 0);
         return rec_len as i32;
     }
     let ok = slot.with_lock(|fifo, storage| {
-        let Some(storage) = storage else {
-            return false;
-        };
+        let storage = storage?;
         let now = len.min(fifo.len());
         let owed = slot.discard_owed.load(Ordering::Relaxed) as usize;
-        let Some(total_owed) = owed.checked_add(len - now) else {
-            return false;
-        };
-        let Ok(total_owed) = u32::try_from(total_owed) else {
-            return false;
-        };
+        let total_owed = owed.checked_add(len - now)?;
+        let total_owed = u32::try_from(total_owed).ok()?;
         fifo.skip(storage, now);
         slot.discard_owed.store(total_owed, Ordering::Relaxed);
-        true
+        Some((fifo.space(), fifo.len()))
     });
-    if ok {
-        len as i32
-    } else {
-        CHAN_EINVAL
+    match ok {
+        Some((space, left)) => {
+            wake_writer(slot, space, left);
+            len as i32
+        }
+        None => CHAN_EINVAL,
     }
 }
 
@@ -828,8 +846,10 @@ pub fn channel_discard(handle: i32, len: usize) -> i32 {
 
 /// Write `len` bytes from `data` as one record, as `caller` (the producer):
 /// whole or not at all. Returns `len`, `CHAN_EAGAIN` when it does not fit
-/// now, or 0 for `len == 0`, which publishes nothing. With the reader gone a
-/// write is committed and kept nowhere.
+/// now, `CHAN_EINVAL` when it could never fit (larger than the ring, prefixes
+/// included, or than the mailbox record), or 0 for `len == 0`, which
+/// publishes nothing. With the reader gone a write is committed and kept
+/// nowhere.
 ///
 /// # Safety
 /// `data` must be valid for reads of `len` bytes (or null, which is
@@ -849,6 +869,7 @@ pub unsafe fn write_as(handle: i32, caller: ModuleId, data: *const u8, len: usiz
     if slot.mailbox.load(Ordering::Acquire) {
         let buf_slot = slot.buf();
         let Some((rec, cap)) = buffer_pool::acquire_write(buf_slot, caller) else {
+            writer_refused(slot, 1);
             return CHAN_EAGAIN;
         };
         if len > cap as usize {
@@ -860,22 +881,34 @@ pub unsafe fn write_as(handle: i32, caller: ModuleId, data: *const u8, len: usiz
         trace!("chan_write h={handle} mailbox len={len}");
         return publish(slot, len as u32, caller);
     }
+    // A record the ring cannot hold even empty would wait forever: refuse it.
+    // SAFETY: the ring's capacity is set at claim and fixed while open.
+    let ring = unsafe { (*slot.fifo.get()).capacity() };
+    if crate::kernel::ipc::ringbuf::record_footprint(len) > ring {
+        return CHAN_EINVAL;
+    }
     if slot.reader_gone.load(Ordering::Acquire) {
-        committed(slot, input, || {});
+        committed(slot, input, 0, || {});
         return len as i32;
     }
     let took = slot.with_lock(|fifo, storage| match storage {
-        Some(storage) => land(slot, fifo, storage, input) as i32,
-        None => answer::INVALID,
+        Some(storage) => {
+            let landed = land(slot, fifo, storage, input);
+            (i32::from(landed), fifo.len())
+        }
+        None => (answer::INVALID, 0),
     });
     match took {
         // The tap observes the producer: it is handed the whole write,
         // whatever the consumer had asked to have dropped of it.
-        1 => {
-            committed(slot, input, || {});
+        (1, unread) => {
+            committed(slot, input, unread, || {});
             len as i32
         }
-        0 => CHAN_EAGAIN,
+        (0, _) => {
+            writer_refused(slot, len);
+            CHAN_EAGAIN
+        }
         _ => CHAN_EINVAL,
     }
 }
@@ -925,12 +958,12 @@ fn mirror_write(slot: &ChannelSlot, bytes: &[u8]) {
         return;
     }
     let copied = tap.with_lock(|fifo, storage| match storage {
-        Some(storage) => land(tap, fifo, storage, bytes),
-        None => false,
+        Some(storage) => land(tap, fifo, storage, bytes).then(|| fifo.len()),
+        None => None,
     });
-    if copied {
+    if let Some(unread) = copied {
         tap.ever_written.store(true, Ordering::Release);
-        wake_consumer_if_flagged(tap);
+        wake_consumer(tap, unread);
     }
 }
 
@@ -952,9 +985,10 @@ pub fn channel_set_mirror(source: i32, tap: i32) -> bool {
         .is_ok()
 }
 
-/// Bind a consumer module to be event-woken by successful writes on this
-/// channel. `module_idx < 0` clears the binding.
-pub fn channel_set_wake_module(handle: i32, module_idx: i32) {
+/// Bind the module a write on `handle` wakes (`module_idx < 0` clears it),
+/// the unread bytes that wake it (`wake_bytes`, at least 1) and how long
+/// bytes below that may wait (`latency_us`, 0 = until the threshold).
+pub fn channel_set_wake(handle: i32, module_idx: i32, wake_bytes: u32, latency_us: u32) {
     let Some((_, slot)) = resolve(handle) else {
         return;
     };
@@ -965,23 +999,102 @@ pub fn channel_set_wake_module(handle: i32, module_idx: i32) {
     } else {
         module_idx as i16
     };
+    // A threshold past the ring could never be reached: cap it at the ring
+    // the channel actually has, which the build may have grown past what
+    // the edge asked for.
+    // SAFETY: the ring's capacity is set at claim and fixed while open.
+    let ring = unsafe { (*slot.fifo.get()).capacity() };
+    let ring = u32::try_from(ring).unwrap_or(u32::MAX);
+    slot.wake_bytes
+        .store(wake_bytes.min(ring).max(1), Ordering::Release);
+    slot.latency_us.store(latency_us, Ordering::Release);
     slot.wake_module.store(clamped, Ordering::Release);
 }
 
-/// Wake-on-write: after a successful write on a `wake: true` edge,
-/// latch the consumer's event-wake bit and ring the scheduler doorbell.
-/// No-op for the unflagged default, so unconfigured graphs pay one relaxed
-/// atomic load per write.
+/// Wake `m` (a module index), ringing the scheduler only when its bit was
+/// newly latched. `latch_module_wake` returns false when `m`'s owner is
+/// paused: the wake is deferred (re-latched on `owner_resume`) and nothing
+/// rings, so a write into a paused owner never leaks a cross-domain wake.
 #[inline]
-fn wake_consumer_if_flagged(slot: &ChannelSlot) {
+fn wake_module(m: usize) {
+    if crate::kernel::ipc::event::latch_module_wake_new(m) {
+        crate::kernel::sys::hal::wake_scheduler();
+    }
+}
+
+/// A write left `unread` bytes for the consumer: wake it at its threshold;
+/// below it, owe it a pass within its latency.
+#[inline]
+fn wake_consumer(slot: &ChannelSlot, unread: usize) {
     let m = slot.wake_module.load(Ordering::Relaxed);
-    if m >= 0 {
-        // `latch_module_wake` returns false when the consumer's owner is
-        // paused: the wake is deferred (re-latched on `owner_resume`) and
-        // the doorbell is suppressed, so a write into a paused owner never
-        // leaks a cross-domain wake.
-        if crate::kernel::ipc::event::latch_module_wake(m as usize) {
-            crate::kernel::sys::hal::wake_scheduler();
+    if m < 0 || unread == 0 {
+        return;
+    }
+    let threshold = slot.wake_bytes.load(Ordering::Relaxed) as usize;
+    if unread >= threshold {
+        wake_module(m as usize);
+        return;
+    }
+    let latency = slot.latency_us.load(Ordering::Relaxed);
+    if latency != 0 {
+        crate::kernel::ipc::event::owe_pass_within(m as usize, latency);
+    }
+}
+
+/// Whether a channel can wake `module_idx`: it is the bound consumer of an
+/// open channel, or a producer waiting for room in one.
+pub fn wakes_module(module_idx: usize) -> bool {
+    (0..CHANNELS.len())
+        .filter_map(|i| CHANNELS.get(i))
+        .any(|slot| {
+            slot.state.load(Ordering::Acquire) == ChannelState::Open as u8
+                && (slot.wake_module.load(Ordering::Relaxed) as isize == module_idx as isize
+                    || (slot.producer.load(Ordering::Relaxed) as usize == module_idx
+                        && slot.writer_waits.load(Ordering::Relaxed) != 0))
+        })
+}
+
+/// The producer was refused room for `want` payload bytes: a read that
+/// leaves room for a write that long wakes it.
+#[inline]
+fn writer_refused(slot: &ChannelSlot, want: usize) {
+    let want = u32::try_from(want).unwrap_or(u32::MAX).max(1);
+    slot.writer_waits.store(want, Ordering::Release);
+}
+
+/// A read or discard took data and left `space` ring bytes free and `left`
+/// unread: wake a producer waiting for that much room, and owe the reader
+/// a pass for what it left (the next pass at its threshold, within its
+/// latency below it) or for the stream's end it has yet to read.
+#[inline]
+fn wake_writer(slot: &ChannelSlot, space: usize, left: usize) {
+    let want = slot.writer_waits.load(Ordering::Acquire);
+    if want != 0
+        && crate::kernel::ipc::ringbuf::payload_fits(space) >= want as usize
+        && slot.writer_waits.swap(0, Ordering::AcqRel) != 0
+    {
+        let p = slot.producer.load(Ordering::Relaxed);
+        if p != NO_MODULE {
+            wake_module(p as usize);
+        }
+    }
+    let m = slot.wake_module.load(Ordering::Relaxed);
+    if left == 0 && m >= 0 && slot.producer_gone.load(Ordering::Acquire) {
+        // The read took the last bytes of a stream that has ended: the end
+        // is still news, read in the reader's next step (callers run this
+        // only for a read that took data, so the end read once rings no
+        // more).
+        crate::kernel::ipc::event::wake_next_pass(m as usize);
+    } else if left != 0 && m >= 0 {
+        // What the read left waits as a write would: at its threshold, the
+        // next pass; below it, no longer than its latency.
+        if left >= slot.wake_bytes.load(Ordering::Relaxed) as usize {
+            crate::kernel::ipc::event::wake_next_pass(m as usize);
+        } else {
+            let latency = slot.latency_us.load(Ordering::Relaxed);
+            if latency != 0 {
+                crate::kernel::ipc::event::owe_pass_within(m as usize, latency);
+            }
         }
     }
 }
@@ -1007,8 +1120,12 @@ pub fn poll_as(handle: i32, caller: ModuleId, events: u32) -> i32 {
         if events & POLL_IN != 0 && buffer_pool::mailbox_has_data(buf_slot) {
             ready |= POLL_IN;
         }
-        if events & POLL_OUT != 0 && (gone || buffer_pool::mailbox_can_write(buf_slot)) {
-            ready |= POLL_OUT;
+        if events & POLL_OUT != 0 {
+            if gone || buffer_pool::mailbox_can_write(buf_slot) {
+                ready |= POLL_OUT;
+            } else {
+                writer_refused(slot, 1);
+            }
         }
     } else if events & (POLL_IN | POLL_OUT) != 0 {
         let (readable, writable) =
@@ -1016,8 +1133,12 @@ pub fn poll_as(handle: i32, caller: ModuleId, events: u32) -> i32 {
         if events & POLL_IN != 0 && readable {
             ready |= POLL_IN;
         }
-        if events & POLL_OUT != 0 && (gone || writable) {
-            ready |= POLL_OUT;
+        if events & POLL_OUT != 0 {
+            if gone || writable {
+                ready |= POLL_OUT;
+            } else {
+                writer_refused(slot, 1);
+            }
         }
     }
     let ev = slot.events.load(Ordering::Acquire);
@@ -1090,6 +1211,9 @@ pub fn flush_as(handle: i32, caller: ModuleId) -> i32 {
     }
     slot.events.fetch_and(!(EV_HUP | EV_ERR), Ordering::AcqRel);
     slot.ever_written.store(false, Ordering::Release);
+    // The stream starts over: the other end may be waiting on that (a
+    // producer held at an ended stream, a consumer told it ended).
+    wake_other_ends(slot, caller);
     debug!("chan h={handle} FLUSH");
     CHAN_OK
 }
@@ -1122,23 +1246,51 @@ fn end_as(handle: i32, caller: ModuleId, how: u8) -> i32 {
     if let Some((_, tap)) = resolve(slot.mirror.load(Ordering::Acquire)) {
         tap.events.fetch_or(how, Ordering::AcqRel);
     }
+    // End of stream is a transition the consumer waits on.
+    wake_other_ends(slot, caller);
     CHAN_OK
+}
+
+/// Wake each end of `slot` other than `caller`: its bound consumer and its
+/// producer.
+fn wake_other_ends(slot: &ChannelSlot, caller: ModuleId) {
+    let c = slot.wake_module.load(Ordering::Relaxed);
+    if c >= 0 && c as usize != usize::from(caller) {
+        wake_module(c as usize);
+    }
+    let p = slot.producer.load(Ordering::Relaxed);
+    if p != NO_MODULE && p != caller {
+        wake_module(usize::from(p));
+    }
 }
 
 /// The largest write `handle` takes now, as `caller` (the producer): a
 /// ring's free space less its record prefixes, 0 for a full ring and for a
 /// mailbox. A channel whose reader is gone keeps nothing and never runs out
-/// of room; it answers the ring's capacity, so every caller that sizes a
-/// write by this answer stays inside the bounds it was written for.
+/// of room; it answers the largest write an empty ring takes, so every
+/// caller that sizes a write by this answer writes one the ring accepts.
 pub fn writable_as(handle: i32, caller: ModuleId) -> Result<usize, i32> {
     let slot = resolve_as(handle, caller, End::Producer)?;
     if slot.reader_gone.load(Ordering::Acquire) {
-        return Ok(slot.with_lock(|fifo, _| fifo.capacity()));
+        return Ok(
+            slot.with_lock(|fifo, _| crate::kernel::ipc::ringbuf::payload_fits(fifo.capacity()))
+        );
     }
     if slot.mailbox.load(Ordering::Acquire) {
+        if caller != NO_MODULE {
+            writer_refused(slot, 1);
+        }
         return Ok(0);
     }
-    Ok(slot.with_lock(|fifo, _| fifo.writable()))
+    let (writable, capacity) = slot.with_lock(|fifo, _| (fifo.writable(), fifo.capacity()));
+    // A producer that sizes its write by this answer and finds it short of
+    // what an empty ring takes is waiting for room: a read that frees a
+    // quarter of the ring, or more than it has now, wakes it.
+    let most = crate::kernel::ipc::ringbuf::payload_fits(capacity);
+    if caller != NO_MODULE && writable < most {
+        writer_refused(slot, (writable + 1).max(capacity / 4).min(capacity));
+    }
+    Ok(writable)
 }
 
 /// The ring `handle` was opened with, in bytes: 0 for a handle that names
@@ -1204,6 +1356,11 @@ pub fn channel_producer_gone(handle: i32, errored: bool) {
         slot.events.fetch_or(EV_PRODUCER_FAILED, Ordering::AcqRel);
     }
     slot.producer_gone.store(true, Ordering::Release);
+    // The stream's end is news to the consumer.
+    let m = slot.wake_module.load(Ordering::Relaxed);
+    if m >= 0 {
+        wake_module(m as usize);
+    }
 }
 
 /// Mark a channel as one whose consumer has finished.
@@ -1217,6 +1374,13 @@ pub fn channel_set_reader_gone(handle: i32) {
         slot.reader_gone.store(true, Ordering::Release);
         if slot.mailbox.load(Ordering::Acquire) {
             buffer_pool::flush(slot.buf());
+        }
+        // Every write fits from here on: a producer waiting for room has it.
+        if slot.writer_waits.swap(0, Ordering::AcqRel) != 0 {
+            let p = slot.producer.load(Ordering::Relaxed);
+            if p != NO_MODULE {
+                wake_module(p as usize);
+            }
         }
     }
 }
@@ -1353,7 +1517,12 @@ pub fn buffer_acquire_write(chan: i32, caller: ModuleId) -> Acquired {
         },
         // Busy, not absent: the capacity tells the producer it must not fall
         // back to a ring write, which would corrupt the pending record.
-        None => Acquired::refused(answer::RETRY, buffer_pool::get_capacity(buf_slot)),
+        None => {
+            if let Ok((slot, _)) = mailbox_of(chan, caller, End::Producer) {
+                writer_refused(slot, 1);
+            }
+            Acquired::refused(answer::RETRY, buffer_pool::get_capacity(buf_slot))
+        }
     }
 }
 
@@ -1388,7 +1557,13 @@ pub fn buffer_acquire_read(chan: i32, caller: ModuleId) -> Acquired {
 /// IDLE).
 pub fn buffer_release_read(chan: i32, caller: ModuleId) -> i32 {
     match mailbox_of(chan, caller, End::Consumer) {
-        Ok((_, buf_slot)) => buffer_pool::release_read(buf_slot, caller),
+        Ok((slot, buf_slot)) => {
+            let rc = buffer_pool::release_read(buf_slot, caller);
+            if rc >= 0 {
+                wake_writer(slot, usize::MAX, 0);
+            }
+            rc
+        }
         Err(refused) => refused.status,
     }
 }

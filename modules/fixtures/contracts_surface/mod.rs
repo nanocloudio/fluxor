@@ -141,6 +141,63 @@ fn cores(acc: &mut u32, b: &[u8]) {
     );
 }
 
+fn power(acc: &mut u32, b: &[u8]) {
+    use c::power::{
+        self, wake_kind, Clock, Islands, Ladder, Provenance, QuietStatement, Resume, Scope,
+        SleepState, Window,
+    };
+    let a = Islands::one(usize::from(byte(b, 0) & 7));
+    let all = Islands::first(usize::from(byte(b, 1) & 7));
+    fold(acc, u64::from(Islands::contains(all, a)));
+    fold(acc, u64::from(Islands::intersects(all, a)));
+    fold(acc, u64::from(Islands::is_empty(Islands::union(all, a))));
+    some(acc, wake_kind::of(text(b, 2, 9)));
+    let clock = Clock {
+        island: 0,
+        resolution_us: word(b, 8) as u32,
+        drift_ppm: word(b, 12) as u32,
+        alarm_step_us: 1,
+        alarm_max_us: u32::MAX,
+        provenance: Provenance::Datasheet,
+    };
+    fold(acc, power::margin_us(&clock, word(b, 16)));
+    let idle = SleepState {
+        scope: Scope::Core,
+        stops: Islands::NONE,
+        wakes_from: Islands::one(0),
+        resume: Resume::InPlace,
+        retains: Islands::NONE,
+        clock: Some(0),
+        entry_us: 0,
+        exit_us: 0,
+        abortable_entry: true,
+        break_even_us: 0,
+        current_ua: None,
+        provenance: Provenance::Estimate,
+    };
+    let clocks = [clock];
+    let states = [idle];
+    let ladder = Ladder {
+        islands: 1,
+        clocks: &clocks,
+        states: &states,
+        wake_kinds: wake_kind::ALL,
+        wait_set_max: None,
+    };
+    ok(acc, power::validate(&ladder));
+    let due = QuietStatement {
+        deadline: Some(Window {
+            earliest: word(b, 24),
+            latest: word(b, 32),
+        }),
+        ..QuietStatement::IDLE
+    };
+    let q = QuietStatement::merge(QuietStatement::IDLE, due);
+    let chosen = power::select(&ladder, &q, Scope::Core, word(b, 40), word(b, 48));
+    fold(acc, u64::from(chosen.state));
+    some(acc, chosen.wake_at);
+}
+
 fn checks(acc: &mut u32, b: &[u8]) {
     use c::checksum::{self, Crc32};
     fold(acc, u64::from(checksum::crc32(b)));
@@ -227,6 +284,9 @@ fn graphs(acc: &mut u32, b: &[u8], out: &mut [u8]) {
         host_provider: false,
         step_deadline_us: 0,
         burst_us: 0,
+        cadence_earliest_ms: 0,
+        cadence_latest_ms: 0,
+        every_pass: false,
         fault_policy: graph::FaultPolicy::Skip,
         params: b.get(32..32 + usize::from(byte(b, 25) & 63)).unwrap_or(&[]),
     };
@@ -669,6 +729,7 @@ fn probe(s: &mut State) {
     sizes(&mut acc, input);
     cores(&mut acc, input);
     checks(&mut acc, input);
+    power(&mut acc, input);
     params(&mut acc, input, out);
     graphs(&mut acc, input, out);
     binds(&mut acc, input, out);
@@ -725,7 +786,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the loader hands back the block `module_new` initialised.
     let s = unsafe { &mut *(state as *mut State) };
     probe(s);
-    StepReturn::Continue
+    // One pass over the surface is the whole proof.
+    StepReturn::Done
 }
 
 fluxor_rt::wasm_entry!();

@@ -423,6 +423,24 @@ pub fn begin_staged_revocation_drains() -> usize {
     begin_revocation_drains(&plan)
 }
 
+/// Whether a drain the retained plan states is still under way: its owner
+/// is installed and draining. The platform drives [`drain_tick`] while one
+/// is. Scheduler thread only.
+pub fn drain_pending() -> bool {
+    let Some(plan) = retained() else {
+        return false;
+    };
+    plan.revocations().any(|rev| {
+        let handle = OwnerHandle {
+            slot: rev.assignment.slot,
+            generation: rev.assignment.generation,
+        };
+        crate::kernel::exec::scheduler::owners()
+            .lookup(handle)
+            .is_some_and(|e| matches!(e.state, OwnerState::Draining))
+    })
+}
+
 /// Drive every drain the retained plan's revocations state: an owner still
 /// draining is freed (`scheduler::free_owner`: drain hooks, stop, unsplice,
 /// close edges, reclaim, revoke) once every module it stamps ended and its

@@ -197,10 +197,7 @@ fn write_record_into(challenge: &[u8; 32], custody: u8, e: &mut dyn FnMut(&[u8])
 /// Blob digests cached per loader-table index: a blob is hashed once per
 /// loaded table, not inside every caller's step that asks for the record.
 /// 128 on a 64-bit machine, 32 on a microcontroller or a 32-bit host.
-#[cfg(target_pointer_width = "64")]
-const DIGEST_CACHE: usize = 128;
-#[cfg(not(target_pointer_width = "64"))]
-const DIGEST_CACHE: usize = 32;
+const DIGEST_CACHE: usize = if usize::BITS == 64 { 128 } else { 32 };
 
 struct DigestCache {
     /// The table the cached digests describe: its base address.

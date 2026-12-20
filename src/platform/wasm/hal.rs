@@ -21,13 +21,33 @@ extern "C" {
     /// test it against 0, so a host returning `len` reads as a failure on
     /// every non-empty fill.
     fn host_csprng_fill(buf: *mut u8, len: usize) -> i32;
+    /// End the host pump's wait: the kernel latched a wake. A host whose
+    /// pump is running a burst ignores it (the burst's next `kernel_step`
+    /// sees the wake).
+    fn host_wake_scheduler();
 }
 
 fn wasm_disable_interrupts() -> u32 {
     0
 }
 fn wasm_restore_interrupts(_state: u32) {}
-fn wasm_wake_scheduler() {}
+/// `hal::Power::enter`: the host waits after `kernel_step` returns, so the
+/// sleep is recorded and handed back (`kernel_step` answers its wake time,
+/// `kernel_sleep_state` its state).
+fn wasm_power_enter(
+    _core: usize,
+    _entry: &crate::kernel::power::Entry,
+    _rung: &crate::atomic::AtomicU32,
+) -> crate::kernel::power::Woke {
+    crate::kernel::power::Woke::Deferred
+}
+
+/// `hal::Power::ring`: end the host pump's wait.
+fn wasm_power_ring(_core: usize) {
+    // SAFETY: a wasm import with no operands; the host only schedules its
+    // pump.
+    unsafe { host_wake_scheduler() }
+}
 
 fn wasm_now_micros() -> u64 {
     // SAFETY: `host_now_us` is a wasm import; the JS shim provides a
@@ -111,6 +131,13 @@ fn wasm_release_module_handles(_id: crate::kernel::exec::scheduler::ModuleId) {
     // See docstring — no kernel-side resources to release on the
     // WASM target. The browser shim owns its own lifetimes.
 }
+/// The browser host runs a module's host calls (a fetch, a socket, a
+/// frame) on its own and reports each with `kernel_host_event`, which wakes
+/// the module; the kernel holds none of them, so any module may be waiting
+/// on one.
+fn wasm_module_wakes(_id: crate::kernel::exec::scheduler::ModuleId) -> bool {
+    true
+}
 fn wasm_runtime_params(
     _module_id: u16,
     _compiled: &[u8],
@@ -147,10 +174,12 @@ pub static WASM_HAL_OPS: HalOps = HalOps {
     irq: Irq {
         disable: wasm_disable_interrupts,
         restore: wasm_restore_interrupts,
-        wake_scheduler: wasm_wake_scheduler,
         bind: wasm_irq_bind,
         unbind: |_| 0,
         mask: |_, _| {},
+        isr_frame: crate::kernel::exec::interrupt::direct,
+        ring_line: None,
+        in_handler: None,
     },
     // No calendar clock from the host: the wall clock is the anchored one
     // (`sys::clock`).
@@ -158,6 +187,10 @@ pub static WASM_HAL_OPS: HalOps = HalOps {
         now_micros: wasm_now_micros,
         read_cycle_count: wasm_read_cycle_count,
         wall: None,
+    },
+    power: crate::kernel::sys::hal::Power {
+        enter: wasm_power_enter,
+        ring: wasm_power_ring,
     },
     mem: Mem {
         flash_base: wasm_flash_base,
@@ -169,6 +202,9 @@ pub static WASM_HAL_OPS: HalOps = HalOps {
         code_region_protect: wasm_code_region_protect,
         pic_barrier: wasm_pic_barrier,
         csprng_fill: wasm_csprng_fill,
+        report_map: None,
+        raw_noise: None,
+        spin_backoff: || {},
     },
     // A browser holds no key it could protect: no sealing key, and a
     // provenance that says so.
@@ -185,7 +221,16 @@ pub static WASM_HAL_OPS: HalOps = HalOps {
     boot: Boot {
         init_providers: wasm_init_providers,
         release_module_handles: wasm_release_module_handles,
+        module_wakes: wasm_module_wakes,
         runtime_params: wasm_runtime_params,
+        firmware_image: None,
+        graph_slot: None,
+        record_sector: None,
+        check_hardware: None,
+        plan_tables: hal_plan_tables,
+        admitted_slots: None,
+        flash_layout: None,
+        ethernet_mac: None,
     },
     guard: None,
     smp: None,
@@ -193,4 +238,16 @@ pub static WASM_HAL_OPS: HalOps = HalOps {
     metal_device: None,
     host_provider: None,
     step_seam: None,
+    host_memory: None,
 };
+
+/// [`crate::kernel::sys::hal::Boot::plan_tables`]: this platform's plan.
+///
+/// # Safety
+/// As `chip::plan_tables`.
+unsafe fn hal_plan_tables(
+    size: crate::kernel::sys::hal::TableSizing<'_>,
+) -> Result<(), crate::kernel::sys::resource_ledger::Refused> {
+    // SAFETY: the caller's contract, forwarded.
+    unsafe { super::chip::plan_tables(size) }
+}

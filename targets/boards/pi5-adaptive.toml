@@ -1,7 +1,7 @@
 # Raspberry Pi 5, rig validation of the adaptive tick's wake mechanisms
 # BCM2712 bare-metal with RP1 peripherals via PCIe. The same board as
-# `pi5.toml` with `[kernel.tick]` turning on the SGI wake doorbell and the
-# absolute timer re-arm, which production boards leave off.
+# `pi5.toml` with `[kernel.tick]` also turning on the absolute timer re-arm,
+# which production boards leave off.
 #
 # Build: make firmware TARGET=pi5-adaptive
 # Boot:  Copy kernel8.img to SD card /boot/firmware/ alongside GPU firmware
@@ -56,11 +56,8 @@ fan = "full"
 uart_base = "0x1c00030000"
 
 # GPIO 14/15 reserved for UART console, activity LED on GPIO 25 (active low via RP1)
-# The bcm2712 tick's optional wake mechanisms (both default false): a wake
-# also raises the doorbell SGI, so a core parked in WFI wakes at once; the
-# per-core timer re-arms to an absolute `cntp_cval` deadline.
+# The per-core timer re-arms to an absolute `cntp_cval` deadline.
 [kernel.tick]
-wake_doorbell = true
 absolute_rearm = true
 
 [gpio]
@@ -120,3 +117,8 @@ observe = ["observe.console_regex", "observe.netboot_fetch", "observe.monitor_st
 # agent cuts the board with `off` and a bench restores it with `on`.
 power = ["power.cycle", "power.off", "power.on"]
 default_timeout_s = 30
+
+# Islands the board attaches, after the silicon's (docs/architecture/power.md):
+# the RP1 I/O controller behind PCIe, which its drivers hold while in use.
+[power]
+islands_add = ["rp1"]

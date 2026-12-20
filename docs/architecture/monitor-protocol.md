@@ -80,7 +80,7 @@ Slots the scheduler holds empty are skipped, so every line is a real
 module.
 
 ```
-MON_STATE mod=<idx> name=<s> state=<s> ready=<0|1> finished=<0|1> restarts=<n> domain=<d> period=<n> inactive=<n> gen=<n> prot=<s>
+MON_STATE mod=<idx> name=<s> state=<s> ready=<0|1> finished=<0|1> restarts=<n> domain=<d> wake=<n> inactive=<n> gen=<n> prot=<s>
 ```
 
 - `name` — the module's type name. Omitted when the caller's buffer had
@@ -88,9 +88,11 @@ MON_STATE mod=<idx> name=<s> state=<s> ready=<0|1> finished=<0|1> restarts=<n> d
 - `state` — `running`, `faulted`, `recovering`, or `terminated`.
 - `ready` — the module has signalled `StepOutcome::Ready`.
 - `finished` — it has finalised, by `Done` or by termination.
-- `period` — ticks between steps; `0` means every tick.
-- `inactive` — consecutive ticks the readiness gate has blocked this
-  module from stepping. Zero after any successful step, so a climbing
+- `wake` — the module's declared windows, a bit each: 1 it is stepped
+  every pass (`steps = "every_pass"`), 2 it has a static cadence. `0`
+  is a module stepped only on its wakes.
+- `inactive` — consecutive times the module was due and the readiness
+  gate held it from stepping. Zero after any successful step, so a climbing
   value is a dead upstream edge and is the field that answers "why is
   this module not running".
 - `gen` — per-slot generation, bumped on reset, restart and replacement.

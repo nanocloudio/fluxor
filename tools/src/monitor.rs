@@ -17,8 +17,20 @@ use crate::error::{Error, Result};
 
 // Fault type codes: the ABI's, which the kernel's step guard uses.
 use fluxor_abi::contracts::workload::owners::{
-    FAULT_DRAIN_TIMEOUT, FAULT_MPU, FAULT_NONE, FAULT_PANIC, FAULT_STEP_ERROR, FAULT_TIMEOUT,
+    FAULT_DRAIN_TIMEOUT, FAULT_MPU, FAULT_NONE, FAULT_PANIC, FAULT_STEP_ERROR, FAULT_STRANDED,
+    FAULT_TIMEOUT,
 };
+
+fn wake_str(w: u32) -> &'static str {
+    use fluxor_abi::internal::monitor::module_state_wake::{CADENCE, EVERY_PASS};
+    if w & u32::from(EVERY_PASS) != 0 {
+        "every"
+    } else if w & u32::from(CADENCE) != 0 {
+        "cadence"
+    } else {
+        "wakes"
+    }
+}
 
 fn fault_kind_str(k: u8) -> &'static str {
     match k {
@@ -28,6 +40,7 @@ fn fault_kind_str(k: u8) -> &'static str {
         FAULT_MPU => "mpu",
         FAULT_PANIC => "panic",
         FAULT_DRAIN_TIMEOUT => "drain",
+        FAULT_STRANDED => "stranded",
         _ => "?",
     }
 }
@@ -40,8 +53,9 @@ struct ModuleRow {
     /// Zero after any successful step, so a climbing value is a dead
     /// upstream edge — the field that says why a module is not running.
     inactive: u32,
-    /// Ticks between steps; `0` means every tick.
-    period: u32,
+    /// How the module is stepped besides its wakes: `every_pass` (1),
+    /// a static cadence (2), neither (0).
+    wake: u32,
     fault_count: u32,
     restart_count: u32,
     last_fault_kind: u8,
@@ -81,8 +95,8 @@ fn apply_line(rows: &mut BTreeMap<u16, ModuleRow>, line: &str) {
             if let Some(v) = kv.get("inactive").and_then(|s| s.parse::<u32>().ok()) {
                 row.inactive = v;
             }
-            if let Some(v) = kv.get("period").and_then(|s| s.parse::<u32>().ok()) {
-                row.period = v;
+            if let Some(v) = kv.get("wake").and_then(|s| s.parse::<u32>().ok()) {
+                row.wake = v;
             }
         }
         "MON_FAULT" => {
@@ -115,7 +129,7 @@ fn render(rows: &BTreeMap<u16, ModuleRow>) {
     println!();
     println!(
         "{:>3}  {:<16} {:<10} {:>8} {:>6} {:>6} {:>7} {:<9}   step-time buckets (us)",
-        "idx", "name", "state", "inactive", "period", "faults", "restart", "last-kind"
+        "idx", "name", "state", "inactive", "wake", "faults", "restart", "last-kind"
     );
     println!("     buckets: <2 <4 <8 <16 <32 <64 <256 >=256");
     for (idx, row) in rows.iter() {
@@ -125,7 +139,7 @@ fn render(rows: &BTreeMap<u16, ModuleRow>) {
             truncate(&row.name, 16),
             row.state,
             row.inactive,
-            row.period,
+            wake_str(row.wake),
             row.fault_count,
             row.restart_count,
             fault_kind_str(row.last_fault_kind),
@@ -323,12 +337,12 @@ mod tests {
         apply_line(
             &mut rows,
             "MON_STATE mod=2 name=audio_out state=running ready=1 finished=0 \
-             restarts=0 domain=0 period=0 inactive=7 gen=1",
+             restarts=0 domain=0 wake=2 inactive=7 gen=1",
         );
         assert_eq!(rows[&2].name, "audio_out");
         assert_eq!(rows[&2].state, "running");
         // The field that distinguishes a blocked module from a busy one.
         assert_eq!(rows[&2].inactive, 7);
-        assert_eq!(rows[&2].period, 0);
+        assert_eq!(rows[&2].wake, 2);
     }
 }

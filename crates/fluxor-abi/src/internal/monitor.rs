@@ -37,7 +37,8 @@ pub use super::super::registry::monitor::FAULT_STATS_QUERY;
 ///   [2]      flags: u8    — bit0 present, bit1 ready, bit2 finished
 ///   [3]      fault_state: u8  — 0 Running, 1 Faulted, 2 Recovering,
 ///                               3 Terminated
-///   [4]      step_period: u8  — ticks between steps, 0 = every tick
+///   [4]      wake_flags: u8   — bit0 stepped every pass, bit1 has a
+///                               static cadence
 ///   [5]      domain_id: u8
 ///   [6]      protection: u8 — the level the kernel enforces: 0
 ///                               privileged, 1 contained, 2 isolated
@@ -77,7 +78,7 @@ pub mod module_state_off {
     pub const IDX: usize = 0;
     pub const FLAGS: usize = 2;
     pub const FAULT_STATE: usize = 3;
-    pub const STEP_PERIOD: usize = 4;
+    pub const WAKE_FLAGS: usize = 4;
     pub const DOMAIN_ID: usize = 5;
     pub const PROTECTION: usize = 6;
     pub const NAME_LEN: usize = 7;
@@ -95,6 +96,14 @@ pub mod module_state_flags {
     pub const READY: u8 = 1 << 1;
     /// The module has finalised (`Done` or terminated).
     pub const FINISHED: u8 = 1 << 2;
+}
+
+/// `MODULE_STATE_QUERY` wake bits in output byte 4.
+pub mod module_state_wake {
+    /// The module is stepped in every pass of its domain.
+    pub const EVERY_PASS: u8 = 1 << 0;
+    /// The module has a static cadence.
+    pub const CADENCE: u8 = 1 << 1;
 }
 
 /// Raise a fault against a module. handle=-1,

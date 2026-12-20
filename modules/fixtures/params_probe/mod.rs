@@ -136,7 +136,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         put_hex32(&mut line, &mut n, s.fnv);
         dev_log(&*s.syscalls, 3, line.as_ptr(), n);
     }
-    StepReturn::Continue
+    StepReturn::Done
 }
 
 fluxor_rt::wasm_entry!();

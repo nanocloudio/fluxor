@@ -20,6 +20,11 @@ use fluxor_rt::*;
 
 /// Maximum line length before forcing a flush.
 const LINE_MAX: usize = 128;
+
+/// Status line period, milliseconds.
+const STATUS_MS: u32 = 5_000;
+/// How soon an open refused for a reason that may pass is asked again.
+const OPEN_RETRY_US: u32 = 100_000;
 /// Maximum path length accepted by the `path` param.
 const MAX_PATH_LEN: usize = 96;
 
@@ -40,7 +45,8 @@ struct FsTapState {
     done: u8,
 
     /// Tick counter for the periodic flush + heartbeat path.
-    step_count: u32,
+    /// When the status line last went out (low 32 bits of the ms clock).
+    status_at_ms: u32,
 
     /// Length of `path` in bytes.
     path_len: u8,
@@ -160,13 +166,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut FsTapState);
     let sys = &*s.syscalls;
 
-    s.step_count = s.step_count.wrapping_add(1);
-
     // Periodic line flush + status — short payloads without a
     // trailing newline would otherwise sit in the line buffer until
     // it filled. The status line doubles as a liveness ping when no
     // data is flowing.
-    if s.step_count.is_multiple_of(5000) {
+    let now_ms = dev_millis(sys) as u32;
+    let since = now_ms.wrapping_sub(s.status_at_ms);
+    if since >= STATUS_MS {
+        s.status_at_ms = now_ms;
         flush_line(s);
         let msg: &[u8] = if s.done != 0 {
             b"[fs_tap] drained"
@@ -183,8 +190,13 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     }
 
     if s.have_path == 0 || s.done != 0 {
-        return StepReturn::Continue;
+        // Nothing more can arrive: the tap is finished.
+        flush_line(s);
+        return StepReturn::Done;
     }
+    // The next status line is due then; earlier wakes re-arm it.
+    let status_us = (STATUS_MS - since.min(STATUS_MS)).max(1) * 1000;
+    dev_wake_in(sys, status_us);
 
     // First step (or until the open is decided): try to open the
     // configured path.
@@ -214,7 +226,9 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 || file == answer::INVALID
             {
                 s.done = 1;
+                return StepReturn::Done;
             }
+            dev_wake_in(sys, OPEN_RETRY_US.min(status_us));
             return StepReturn::Continue;
         }
         s.open_rc = 0;
@@ -226,6 +240,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let space = LINE_MAX - s.fill as usize;
     if space == 0 {
         flush_line(s);
+        dev_wake_self(sys);
         return StepReturn::Continue;
     }
     let dst = s.line_buf.as_mut_ptr().add(s.fill as usize);
@@ -253,7 +268,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         } else {
             report_answer(sys, b"[fs_tap] read failed answer=", n);
         }
-        return StepReturn::Continue;
+        return StepReturn::Done;
     }
 
     s.fill = (s.fill as usize + n as usize) as u16;

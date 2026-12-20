@@ -528,7 +528,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::Ready;
         }
 
-        pump(s, sys)
+        // A state entered this step runs on the next pass: the stream bytes
+        // it reads may have arrived while an answer was awaited.
+        let entry = s.state;
+        let ret = pump(s, sys);
+        if s.state != entry {
+            dev_wake_self(sys);
+        }
+        ret
     }
 }
 

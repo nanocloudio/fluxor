@@ -2,9 +2,9 @@
 //! the providers it registers, device access, the VideoCore mailbox
 //! transport and the OTP seal key.
 
-use crate::arch::aarch64::gic::{self, irq_bind, irq_mask, irq_unbind};
+use crate::arch::aarch64::gic::{irq_bind, irq_mask, irq_unbind};
 use crate::arch::aarch64::{exception, isolation, timer};
-use crate::arch::atomic::{AtomicBool, Ordering};
+use crate::arch::atomic::Ordering;
 use crate::kernel::sys::hal::{Boot, Console, Guard, HalOps, Irq, Mem, Protection, Seal, Time};
 
 use super::entry::{register_pcie1_msi_spi, PCIE1_MSI_SPI_REGISTERED, SMP};
@@ -36,47 +36,10 @@ fn bcm_restore_interrupts(saved: u32) {
     }
 }
 
-/// WFI wake-doorbell toggle. Default OFF: the wake path emits only `SEV`,
-/// paired with the idle-deadline clamp. When ON, the wake path also
-/// broadcasts a GIC SGI so a WFI-parked core wakes immediately rather than
-/// at its next timer tick — at the cost of an MMIO write on the hot
-/// `event_signal` / cross-domain SPSC-push paths. Enable it
-/// only where the clamp's first-request-after-idle latency is measured to be
-/// insufficient.
-static WAKE_DOORBELL: AtomicBool = AtomicBool::new(false);
-
-/// Enable/disable the SGI wake doorbell at runtime (default off).
-pub fn set_wake_doorbell(on: bool) {
-    WAKE_DOORBELL.store(on, Ordering::Relaxed);
-}
-
 /// Enable/disable the absolute (`cval`) timer re-arm at runtime (default
 /// off: the relative `tval` re-arm). See `exception::ABSOLUTE_REARM`.
 pub fn set_absolute_rearm(on: bool) {
     exception::ABSOLUTE_REARM.store(on, Ordering::Relaxed);
-}
-
-/// Broadcast the wake doorbell SGI to all cores, IFF the doorbell is
-/// enabled. Called alongside `SEV` on every wake path so a WFI-parked core
-/// (which `SEV` cannot break) also wakes. No-op (one relaxed load) when off.
-#[inline(always)]
-pub fn wake_doorbell() {
-    if WAKE_DOORBELL.load(Ordering::Relaxed) {
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: single MMIO write to the boot-mapped GIC distributor.
-        unsafe {
-            gic::send_sgi_all(gic::WAKE_SGI);
-        }
-    }
-}
-
-fn bcm_wake_scheduler() {
-    // SAFETY: SEV broadcasts an event to wake WFE-parked cores; hint-only.
-    unsafe { core::arch::asm!("sev") };
-    // SEV does NOT break WFI, which the domain loops idle on. When the
-    // doorbell is enabled, also send an SGI so a WFI-parked core wakes
-    // immediately.
-    wake_doorbell();
 }
 
 fn bcm_flash_base() -> usize {
@@ -419,6 +382,7 @@ unsafe fn msi_alloc(handle: i32, arg: &mut [u8]) -> i32 {
 /// brcmstb scan-before-bind PCI operations.
 static METAL_DEVICE: crate::kernel::module::metal_device::MetalDeviceOps =
     crate::kernel::module::metal_device::MetalDeviceOps {
+        maintain: crate::arch::aarch64::cache::maintain,
         aperture: mmio_aperture,
         dma_alloc: bcm_dma_alloc,
         pci: Some(&METAL_PCI),
@@ -742,16 +706,22 @@ pub(super) static BCM2712_HAL_OPS: HalOps = HalOps {
     irq: Irq {
         disable: bcm_disable_interrupts,
         restore: bcm_restore_interrupts,
-        wake_scheduler: bcm_wake_scheduler,
         bind: irq_bind,
         unbind: irq_unbind,
         mask: irq_mask,
+        isr_frame: crate::arch::fp_frame::call_isr_entry,
+        ring_line: Some(ring_line),
+        in_handler: None,
     },
     // No RTC: the wall clock is the anchored one (`sys::clock`).
     time: Time {
         now_micros: crate::arch::aarch64::guard::now_micros,
         read_cycle_count: bcm_read_cycle_count,
         wall: None,
+    },
+    power: crate::kernel::sys::hal::Power {
+        enter: crate::arch::aarch64::power::enter,
+        ring: crate::arch::aarch64::power::ring,
     },
     mem: Mem {
         flash_base: bcm_flash_base,
@@ -763,6 +733,9 @@ pub(super) static BCM2712_HAL_OPS: HalOps = HalOps {
         code_region_protect: bcm_code_region_protect,
         pic_barrier: bcm_pic_barrier,
         csprng_fill: bcm_csprng_fill,
+        report_map: Some(super::memmap::report),
+        raw_noise: None,
+        spin_backoff: yield_hint,
     },
     // The sealing key derives from the OTP's device key and nothing else: a
     // key stored beside the records it seals protects nothing and would
@@ -781,7 +754,16 @@ pub(super) static BCM2712_HAL_OPS: HalOps = HalOps {
     boot: Boot {
         init_providers: bcm_init_providers,
         release_module_handles: bcm_release_module_handles,
+        module_wakes: |_| false,
         runtime_params: bcm_runtime_params,
+        firmware_image: Some(ram_image_window),
+        graph_slot: None,
+        record_sector: None,
+        check_hardware: None,
+        plan_tables: hal_plan_tables,
+        admitted_slots: None,
+        flash_layout: None,
+        ethernet_mac: Some(super::chip::ethernet_mac),
     },
     guard: Some(&GUARD),
     smp: Some(&SMP),
@@ -789,6 +771,7 @@ pub(super) static BCM2712_HAL_OPS: HalOps = HalOps {
     metal_device: Some(&METAL_DEVICE),
     host_provider: None,
     step_seam: None,
+    host_memory: None,
 };
 
 /// The step guard (advisory, on the generic timer) and the module timer,
@@ -817,7 +800,32 @@ static PROTECTION: Protection = Protection {
     protected_call: isolation::protected_call,
     stack_fence_arm: |_| {},
     stack_fence_intact: || true,
+    region_model: None,
+    exception_frame_bytes: 0,
+    slots: Some(|| (isolation::slots_in_use(), isolation::free_slots())),
+    size_slots: Some(isolation::size_slots),
 };
+
+extern "C" {
+    static __end_data_addr: u8;
+    /// First byte `_start` zeroes on a RAM-loaded image: the end of the
+    /// window the node image after the kernel lies in.
+    static __bss_start: u8;
+}
+
+/// The node image after the kernel: from the end of the file-backed sections
+/// up to `.bss`, which `_start` zeroes before `main`.
+fn ram_image_window() -> (u32, u32) {
+    // SAFETY: linker symbols; only their addresses are taken.
+    let (end, bss) = unsafe {
+        (
+            &__end_data_addr as *const u8 as u32,
+            &__bss_start as *const u8 as usize,
+        )
+    };
+    let at = end.div_ceil(256) * 256;
+    (at, (bss as u32).saturating_sub(at))
+}
 
 // iproc-rng200 registers (BCM2712 / Pi 5). DT: soc@107c000000/rng@7d208000
 // with ranges <0x0 0x10_0000_0000 0x8000_0000>. The block's map, as the
@@ -944,4 +952,32 @@ fn rng200_read(buf: &mut [u8]) -> i32 {
         }
     }
     0
+}
+
+/// [`crate::kernel::sys::hal::Boot::plan_tables`]: this platform's plan.
+///
+/// # Safety
+/// As `chip::plan_tables`.
+unsafe fn hal_plan_tables(
+    size: crate::kernel::sys::hal::TableSizing<'_>,
+) -> Result<(), crate::kernel::sys::resource_ledger::Refused> {
+    // SAFETY: the caller's contract, forwarded.
+    unsafe { super::chip::plan_tables(size) }
+}
+
+/// A spin's pause: `YIELD`, a hint, side-effect-free at any privilege level.
+fn yield_hint() {
+    // SAFETY: as above.
+    unsafe { core::arch::asm!("yield", options(nomem, nostack)) };
+}
+
+/// `RING_CORE`: a software-generated interrupt to one core.
+fn ring_line(core: u8, line: u8) -> bool {
+    if usize::from(core) >= crate::arch::aarch64::exception::MAX_CORES || line > 15 {
+        return false;
+    }
+    // SAFETY: the interrupt controller is configured and initialised on
+    // every core before any module runs; `core` and `line` are in range.
+    unsafe { crate::arch::aarch64::gic::send_sgi(u32::from(core), u32::from(line)) };
+    true
 }

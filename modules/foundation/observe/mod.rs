@@ -19,7 +19,8 @@
 //!   `interval_ms` — the kernel PSTATUS cadence, declared via
 //!                   `TLM_SUBSCRIBE`: how often the kernel pushes its
 //!                   step-histogram / arena round (default 5000 ms). The
-//!                   ring drain itself runs every step.
+//!                   collector is stepped on the same period, and steps
+//!                   again while a drain still takes records.
 
 #![no_std]
 
@@ -228,9 +229,10 @@ fn render_record(rec: &[u8], out: &mut [u8]) -> usize {
 /// Drain the telemetry input port: read whole records (sized from the header)
 /// and emit each as a MON_ line. Bounded so a flooded port can't starve the
 /// tick.
-unsafe fn drain_telemetry(s: &ObserveState) {
+/// Drain one batch; true when it took records (the ring may hold more).
+unsafe fn drain_telemetry(s: &ObserveState) -> bool {
     if s.tlm_slot < 0 {
-        return;
+        return false;
     }
     let sys = &*s.syscalls;
     let mut batch = [0u8; BATCH_BUF];
@@ -245,7 +247,7 @@ unsafe fn drain_telemetry(s: &ObserveState) {
         BATCH_BUF,
     );
     if n <= 0 {
-        return;
+        return false;
     }
     let n = n as usize;
     let mut line = [0u8; LINE_BUF];
@@ -268,6 +270,7 @@ unsafe fn drain_telemetry(s: &ObserveState) {
         }
         off += rlen;
     }
+    true
 }
 
 // ============================================================================
@@ -355,11 +358,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::error(abi::answer::FAILED);
         }
 
-        // Drain the ring every step and render each record as a MON_ line.
-        // The ring carries the whole signal set — metrics, spans, and the
+        // Drain the ring and render each record as a MON_ line. The ring
+        // carries the whole signal set — metrics, spans, and the
         // kernel-pushed PSTATUS step-histogram/arena records
-        // (MON_HIST/MON_RES) — so no separate pull round is needed.
-        drain_telemetry(s);
+        // (MON_HIST/MON_RES) — so no separate pull round is needed. A batch
+        // that took records leaves the rest for the next pass.
+        if drain_telemetry(s) {
+            dev_wake_self(&*s.syscalls);
+        }
 
         StepReturn::Continue
     }

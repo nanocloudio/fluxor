@@ -1,9 +1,14 @@
 version = "1.0.0"
 hardware_targets = ["bcm2712"]
 # Cadence-independent NIC driver: moves frames in/out, no tick-based timekeeping.
-# Explicit attestation so it may run on a mechanism-(b) domain: an absent
+# Explicit attestation so it may run on a adaptive-cadence domain: an absent
 # declaration is treated as unattested and is blocked there.
 timer_class = "agnostic"
+
+# Stepped every pass: no RP1 GEM interrupt reaches the kernel on this
+# target, so the receive ring, transmit completions and the PHY's link
+# state are seen only by polling the descriptors and registers.
+steps = "every_pass"
 
 # Opt rp1_gem into its domain's pre-pass: the scheduler runs
 # every module carrying this flag once at the start of each pass, ahead

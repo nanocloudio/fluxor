@@ -331,6 +331,25 @@ unsafe fn bus_channels(sys: &SyscallTable, bi: &mut BusInfo) -> bool {
 
 /// End handle `idx`'s transfer with `result`: the borrow goes back first,
 /// and the bus's bounce buffer is free again.
+/// Microseconds `bytes` take on the wire at `freq_hz`, never more than the
+/// true figure: bits * 2^20 / 2^(floor(log2 freq) + 1), in shifts only.
+fn wire_us(bytes: u32, freq_hz: u32) -> u32 {
+    let mut log2 = 0u32;
+    let mut f = freq_hz;
+    while f >= 2 {
+        f >>= 1;
+        log2 += 1;
+    }
+    let us = (((bytes as u64) << 3) << 20) >> (log2 + 1);
+    if us == 0 {
+        1
+    } else if us > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        us as u32
+    }
+}
+
 unsafe fn end_transfer(s: &mut SpiState, idx: usize, result: i32) {
     let sys = &*s.syscalls;
     let tp = s.transfers.as_mut_ptr().add(idx);
@@ -721,6 +740,8 @@ pub unsafe extern "C" fn spi_dispatch(
             (*tp).fill = fill;
             (*tp).result = 0;
             (*tp).pending = 1;
+            // The transfer starts in the next step.
+            dev_wake_self(sys);
             0
         }
         SPI_TRANSFER_POLL => {
@@ -854,6 +875,8 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     s.step_count = s.step_count.wrapping_add(1);
 
     // Process pending transfers and poll active ones
+    let mut ended = false;
+    let mut waiting = false;
     let mut i = 0usize;
     while i < MAX_HANDLES {
         let tp = s.transfers.as_mut_ptr().add(i);
@@ -861,8 +884,43 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             start_transfer(s, i);
         } else if (*tp).active != 0 {
             poll_transfer(s, i);
+        } else {
+            i += 1;
+            continue;
+        }
+        if (*tp).pending == 0 && (*tp).active == 0 {
+            ended = true;
+        } else if (*tp).pending != 0 {
+            waiting = true;
         }
         i += 1;
+    }
+
+    // The DMA channel raises no completion event: a chunk in flight is
+    // polled again once its bytes have had time to clock out.
+    let sys = &*s.syscalls;
+    let mut next_us = 0u32;
+    let mut k = 0usize;
+    while k < MAX_HANDLES {
+        let tp = s.transfers.as_ptr().add(k);
+        if (*tp).active != 0 {
+            let freq = (*s.handles.as_ptr().add(k)).freq_hz;
+            let us = wire_us((*tp).chunk, freq);
+            if next_us == 0 || us < next_us {
+                next_us = us;
+            }
+        }
+        k += 1;
+    }
+    if ended {
+        // Callers told BUSY on a transfer that has now ended.
+        dev_notify_waiters(sys);
+    }
+    if next_us != 0 {
+        dev_wake_in(sys, next_us);
+    } else if waiting {
+        // A transfer queued behind one that ended this pass starts next.
+        dev_wake_self(sys);
     }
 
     // Ready on the first step: nothing is brought up before a consumer's

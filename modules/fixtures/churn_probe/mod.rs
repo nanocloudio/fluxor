@@ -1,5 +1,6 @@
-//! Churn workload body. `mode` 0 (source): write a LE u32 step counter on
-//! `data_out` each step. `mode` 1 (relay): copy `data_in` to `data_out`.
+//! Churn workload body. `mode` 0 (source): write a LE u32 counter on
+//! `data_out` once a millisecond. `mode` 1 (relay): copy `data_in` to
+//! `data_out`.
 //! Silent — the workload is created and reaped hundreds of times per run, and
 //! the driver reports what reaches its lane.
 
@@ -11,6 +12,11 @@ use abi::SyscallTable;
 use fluxor_abi as abi;
 
 use fluxor_rt::*;
+
+/// The source's write period.
+const SOURCE_PERIOD_US: u32 = 1000;
+/// Reads a relay takes in one step before it leaves the rest to the next.
+const RELAY_ROUNDS: u32 = 16;
 
 #[repr(C)]
 struct State {
@@ -84,20 +90,42 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut State);
-        if s.syscalls.is_null() || s.out_chan < 0 {
-            return StepReturn::Continue;
+        if s.syscalls.is_null() {
+            return StepReturn::error(abi::answer::FAILED);
         }
         let sys = &*s.syscalls;
         if s.mode == 0 {
+            // A source runs on its period whether or not anything reads it:
+            // a workload of one source with no output is a valid body.
             s.count = s.count.wrapping_add(1);
-            let b = s.count.to_le_bytes();
-            let _ = (sys.channel_write)(s.out_chan, b.as_ptr(), b.len());
-        } else if s.in_chan >= 0 {
-            let mut buf = [0u8; 64];
-            let n = (sys.channel_read)(s.in_chan, buf.as_mut_ptr(), buf.len());
-            if n > 0 {
-                let _ = (sys.channel_write)(s.out_chan, buf.as_ptr(), n as usize);
+            if s.out_chan >= 0 {
+                let b = s.count.to_le_bytes();
+                let _ = (sys.channel_write)(s.out_chan, b.as_ptr(), b.len());
             }
+            dev_wake_in(sys, SOURCE_PERIOD_US);
+        } else if s.in_chan >= 0 {
+            // A relay steps when its input is written; with no output what
+            // it reads is dropped.
+            let mut buf = [0u8; 64];
+            let mut rounds = 0;
+            loop {
+                let n = (sys.channel_read)(s.in_chan, buf.as_mut_ptr(), buf.len());
+                if n <= 0 {
+                    break;
+                }
+                if s.out_chan >= 0 {
+                    let _ = (sys.channel_write)(s.out_chan, buf.as_ptr(), n as usize);
+                }
+                rounds += 1;
+                if rounds == RELAY_ROUNDS {
+                    // Unread bytes wake nothing: the rest is the next step's.
+                    dev_wake_self(sys);
+                    break;
+                }
+            }
+        } else {
+            // A relay with no input has nothing that can ever wake it.
+            return StepReturn::Done;
         }
         StepReturn::Continue
     }

@@ -2,14 +2,14 @@
 //! merge of a domain's instances into the sleep its pass returns.
 //!
 //! An instance reads its graph's signals from the pass that just stepped it
-//! (useful work, a burst, a wake, a due timer) and chooses the graph's next
-//! deadline under the domain's adaptive flags:
+//! (a burst, a wake still latched) and chooses the graph's next deadline
+//! under the domain's adaptive flags:
 //!
-//! - flags `0`: the domain's nominal tick, nothing adaptive;
-//! - (a) demand-driven idle (`ADAPTIVE_FLAG_IDLE`): an idle graph relaxes
-//!   straight to `tick_max_us`, and the pass may skip it while it stays idle;
-//! - (b) adaptive cadence (`ADAPTIVE_FLAG_CADENCE`): AIMD between the floor
-//!   and `tick_max_us` on a discrete ladder (`tick_max >> level`), with
+//! - an idle graph (no burst, no wake) asks for no deadline: the
+//!   domain sleeps until a wake or a window, whatever its flags;
+//! - a busy graph runs at the domain's nominal tick, or under adaptive
+//!   cadence (`ADAPTIVE_FLAG_CADENCE`) by AIMD between the floor and
+//!   `tick_max_us` on a discrete ladder (`tick_max >> level`), with
 //!   run-length hysteresis, a minimum dwell and a deadband; the first busy
 //!   passes after idle run at the floor (hot-start) so a request's return
 //!   hops do not each wait out the ramp.
@@ -25,10 +25,12 @@
 //! index rebuild, which runs with the other domains parked.
 use super::*;
 
-/// Bit 0 of a domain's adaptive flags: (a) demand-driven idle.
-pub const ADAPTIVE_FLAG_IDLE: u8 = 0x01;
-/// Bit 1 of a domain's adaptive flags: (b) adaptive cadence.
-pub const ADAPTIVE_FLAG_CADENCE: u8 = 0x02;
+/// A domain's adaptive flag: adaptive cadence while busy.
+pub const ADAPTIVE_FLAG_CADENCE: u8 = fluxor_contracts::boot_config::ADAPTIVE_CADENCE;
+
+/// A deadline that is no deadline: the domain sleeps until a wake (bounded
+/// by the profile's `LONGEST_SLEEP_US`).
+pub const NO_DEADLINE_US: u32 = u32::MAX;
 
 /// Floor margin: the pacer never drives the tick below `worst_step ×
 /// FLOOR_MARGIN`, so the per-domain budget always fits one heavy step with
@@ -70,14 +72,12 @@ pub(crate) struct Pacer {
     /// Last applied ladder deadline (deadband, `MON_PACER_LEVEL`).
     last_reported_us: u32,
     init: bool,
-    /// The last pass's signals: useful work, a burst, a wake.
-    pub(crate) work: bool,
+    /// The last pass's signals: a burst, a wake still latched.
     pub(crate) burst: bool,
     pub(crate) wake: bool,
     was_idle: bool,
     hotstart: u8,
-    /// In demand-driven idle, so `MON_PACER_IDLE_SLEEP` logs once per
-    /// busy→idle transition.
+    /// Idle, so `MON_PACER_IDLE_SLEEP` logs once per busy→idle transition.
     idle_reported: bool,
 }
 
@@ -94,7 +94,6 @@ impl Pacer {
             last_change_us: 0,
             last_reported_us: 0,
             init: false,
-            work: false,
             burst: false,
             wake: false,
             was_idle: false,
@@ -103,13 +102,13 @@ impl Pacer {
         }
     }
 
-    /// Runnable: the last pass left work, a burst or a wake.
+    /// Runnable: the last pass left a burst or a wake.
     pub(crate) fn runnable(&self) -> bool {
-        self.work || self.burst || self.wake
+        self.burst || self.wake
     }
 
-    /// Drive the ladder to fully relaxed: demand-driven idle bypasses the
-    /// AIMD ladder, and without this the first busy pass after a long idle
+    /// Drive the ladder to fully relaxed: an idle graph bypasses the AIMD
+    /// ladder, and without this the first busy pass after a long idle
     /// would jump back to the pre-idle cadence instead of ramping down.
     fn force_relaxed(&mut self, tick_max: u32, now: u64) {
         if self.level_idx != 0 || !self.init {
@@ -180,35 +179,26 @@ impl Pacer {
 
     /// The instance's next deadline (µs) from the signals last set.
     fn deadline(&mut self, b: &PacerBounds, now: u64) -> u32 {
-        if b.flags == 0 {
-            return b.nominal_us;
-        }
         let idle = !self.runnable();
         let was_idle = self.was_idle;
         self.was_idle = idle;
+        let reported = self.idle_reported;
+        self.idle_reported = idle;
         if idle {
             self.hotstart = 0;
-        }
-        if (b.flags & ADAPTIVE_FLAG_IDLE) != 0 {
-            let reported = self.idle_reported;
-            self.idle_reported = idle;
-            if idle && !reported {
+            if !reported {
                 crate::info!(
-                    "MON_PACER_IDLE_SLEEP domain={} backstop_us={} tick={}",
+                    "MON_PACER_IDLE_SLEEP domain={} tick={}",
                     self.domain,
-                    b.tick_max_us,
                     pass_count(self.domain as usize)
                 );
             }
-            if idle {
-                if (b.flags & ADAPTIVE_FLAG_CADENCE) != 0 {
-                    self.force_relaxed(b.tick_max_us, now);
-                }
-                return b.tick_max_us;
+            if (b.flags & ADAPTIVE_FLAG_CADENCE) != 0 {
+                self.force_relaxed(b.tick_max_us, now);
             }
+            return NO_DEADLINE_US;
         }
         if (b.flags & ADAPTIVE_FLAG_CADENCE) == 0 {
-            // Idle-only: a busy pass keeps the nominal tick.
             return b.nominal_us;
         }
         if was_idle && !idle {
@@ -319,30 +309,21 @@ fn graph_pacer(graph_slot: u16, generation: u32, domain: u8) -> Option<&'static 
     Some(p)
 }
 
-/// Set an instance's signals from the pass that just ran: useful work, a
-/// burst, a wake taken or still latched. `false` for a key no resident graph
-/// can have.
+/// Set an instance's signals from the pass that just ran: a burst, a wake
+/// still latched. `false` for a key no resident graph can have.
 pub fn graph_pacer_set_signals(
     graph_slot: u16,
     generation: u32,
     domain: u8,
-    work: bool,
     burst: bool,
     wake: bool,
 ) -> bool {
     let Some(p) = graph_pacer(graph_slot, generation, domain) else {
         return false;
     };
-    p.work = work;
     p.burst = burst;
     p.wake = wake;
     true
-}
-
-/// Whether the instance's last pass left it runnable. Fail-closed: a key
-/// without an instance is runnable.
-pub(crate) fn graph_pacer_runnable(graph_slot: u16, generation: u32, domain: u8) -> bool {
-    graph_pacer(graph_slot, generation, domain).is_none_or(|p| p.runnable())
 }
 
 /// The instance's next deadline (µs) under `bounds`.
@@ -355,7 +336,7 @@ pub fn graph_pacer_deadline(
 ) -> u32 {
     match graph_pacer(graph_slot, generation, domain) {
         Some(p) => p.deadline(bounds, now_us),
-        None => bounds.tick_max_us,
+        None => bounds.nominal_us,
     }
 }
 
@@ -383,14 +364,11 @@ pub(crate) fn graph_pacer_retain(live: impl Fn(u16, u32, u8) -> bool) {
 }
 
 /// The merge of a domain's instances into one sleep: the soonest deadline
-/// among the runnable graphs (and the periodic, must-tick and backstop terms
-/// the pass adds); with none runnable, the soonest relaxed deadline, so an
-/// idle sibling relaxes without delaying a hot graph.
+/// among the busy graphs and the windows and recovery terms the pass adds;
+/// with none, no deadline.
 #[derive(Clone, Copy, Debug)]
 pub struct DeadlineMerge {
     min_runnable: u32,
-    min_backstop: u32,
-    any_runnable: bool,
 }
 
 impl Default for DeadlineMerge {
@@ -402,38 +380,23 @@ impl Default for DeadlineMerge {
 impl DeadlineMerge {
     pub const fn new() -> Self {
         Self {
-            min_runnable: u32::MAX,
-            min_backstop: u32::MAX,
-            any_runnable: false,
+            min_runnable: NO_DEADLINE_US,
         }
     }
 
-    /// A graph's pacer deadline; `busy` when it was runnable.
-    pub fn graph(&mut self, deadline_us: u32, busy: bool) {
-        self.min_backstop = self.min_backstop.min(deadline_us);
-        if busy {
-            self.runnable(deadline_us);
-        }
+    /// A graph's pacer deadline ([`NO_DEADLINE_US`] when it was idle).
+    pub fn graph(&mut self, deadline_us: u32) {
+        self.runnable(deadline_us);
     }
 
     /// Something that must run within `us`.
     pub fn runnable(&mut self, us: u32) {
-        self.any_runnable = true;
         self.min_runnable = self.min_runnable.min(us);
     }
 
-    /// The merged sleep (µs) under `bounds`.
-    pub fn finish(&self, bounds: &PacerBounds) -> u32 {
-        if bounds.flags == 0 {
-            bounds.nominal_us
-        } else if self.any_runnable {
-            self.min_runnable
-        } else if self.min_backstop == u32::MAX {
-            // No resident graph: nothing to step before the backstop.
-            bounds.tick_max_us
-        } else {
-            self.min_backstop
-        }
+    /// The merged sleep (µs), [`NO_DEADLINE_US`] when nothing is due.
+    pub fn finish(&self) -> u32 {
+        self.min_runnable
     }
 }
 
@@ -455,8 +418,14 @@ pub(crate) fn settle_deadline(domain: usize, merged_us: u32, floor_us: u32) -> u
             deadline = bound;
         }
     }
-    let deadline = deadline.max(1);
-    PACER_CURRENT_PERIOD_US[domain.min(MAX_DOMAINS - 1)].store(deadline, Ordering::Relaxed);
+    let deadline = deadline.clamp(1, crate::kernel::config::LONGEST_SLEEP_US);
+    // Flow budgets pace on the period the domain runs at while it runs.
+    let period = if deadline == crate::kernel::config::LONGEST_SLEEP_US {
+        domain_tick_us(domain)
+    } else {
+        deadline
+    };
+    PACER_CURRENT_PERIOD_US[domain.min(MAX_DOMAINS - 1)].store(period, Ordering::Relaxed);
     deadline
 }
 
@@ -480,6 +449,29 @@ pub fn pacer_domain_floor_us(domain_id: usize) -> u32 {
     domain_tick_min_us(domain_id)
         .max(domain_worst_step_us(domain_id).saturating_mul(FLOOR_MARGIN))
         .min(tick_max)
+}
+
+/// The pass period `domain_id`'s every-pass modules are owed: the nominal
+/// tick, or under adaptive cadence the tightest ladder period among the
+/// domain's live pacer instances (relaxed to `tick_max_us` while idle),
+/// clamped to `[floor, tick_max_us]`. Read from the ladder, never from the
+/// settled deadline, so a short window does not pin the period low.
+pub fn pacer_ladder_period_us(domain_id: usize) -> u32 {
+    if domain_id >= MAX_DOMAINS || domain_adaptive_flags(domain_id) & ADAPTIVE_FLAG_CADENCE == 0 {
+        return domain_tick_us(domain_id);
+    }
+    let tick_max = domain_tick_max_us(domain_id);
+    let gp = &raw const GRAPH_PACERS;
+    // SAFETY: the domain's own loop reads its instances; other domains'
+    // instances are only compared by key, never borrowed mutably here.
+    let t = unsafe { &*gp };
+    let tightest = t
+        .iter()
+        .filter(|p| p.active && p.init && p.domain as usize == domain_id && p.last_reported_us != 0)
+        .map(|p| p.last_reported_us)
+        .min()
+        .unwrap_or(tick_max);
+    tightest.clamp(pacer_domain_floor_us(domain_id), tick_max.max(1))
 }
 
 /// Reset all pacing state for a (re)configured graph, so its first cadence

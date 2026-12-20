@@ -296,12 +296,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let now = dev_micros(sys);
     if s.next_due_us == 0 {
         s.next_due_us = now + u64::from(s.delay_ms) * 1000;
+        wake_when_due(s, sys, now);
         return StepReturn::Continue;
     }
     if now < s.next_due_us {
+        wake_when_due(s, sys, now);
         return StepReturn::Continue;
     }
-    match s.phase {
+    let out = match s.phase {
         PHASE_WAIT => {
             s.phase = PHASE_DESCRIBE;
             StepReturn::Continue
@@ -311,6 +313,19 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             s.next_due_us = now + u64::from(s.period_ms) * 1000;
             measure(s, sys, now)
         }
+    };
+    if s.phase != PHASE_REFUSED {
+        wake_when_due(s, sys, now);
+    }
+    out
+}
+
+/// Arm the wake for `next_due_us`: the next pass when it has passed.
+unsafe fn wake_when_due(s: &State, sys: &SyscallTable, now: u64) {
+    if s.next_due_us <= now {
+        dev_wake_self(sys);
+    } else {
+        dev_wake_in(sys, (s.next_due_us - now).min(u64::from(u32::MAX)) as u32);
     }
 }
 

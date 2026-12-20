@@ -52,12 +52,13 @@
 //! and applies the module's fault policy there. Nothing in interrupt context
 //! logs or touches a scheduler table.
 
-use crate::arch::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
+use crate::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 use fluxor_contracts::boot_config::ExecMode;
 
 use super::{irq, timer};
 use crate::kernel::exec::scheduler::ModuleId;
 use crate::kernel::module::loader::ModuleStepFn;
+use crate::kernel::sys::hal::IsrFrame;
 
 /// Maximum number of bridge connections per interrupt-mode module.
 pub(super) const MAX_BRIDGES: usize = 4;
@@ -134,9 +135,10 @@ impl InterruptMetrics {
     }
 }
 
-/// Call a module's interrupt-mode entry and count the cycles it ran for:
-/// `(answer, cycles)`. `cycles` is the core's cycle counter
-/// ([`hal::cycle_counter`](crate::kernel::sys::hal::cycle_counter)), taken
+/// Call a module's interrupt-mode entry inside `frame` and count the cycles
+/// it ran for: `(answer, cycles)`. `frame` and `cycles` are the platform's
+/// ([`hal::isr_frame`](crate::kernel::sys::hal::isr_frame),
+/// [`hal::cycle_counter`](crate::kernel::sys::hal::cycle_counter)), taken
 /// from the HAL table before the call.
 ///
 /// Between the two reads there is the call and nothing else of the kernel's,
@@ -147,13 +149,29 @@ impl InterruptMetrics {
 /// `entry` is a module's step or interrupt entry and `state` its instance
 /// block, as the dispatcher holds them.
 #[inline(never)]
-#[cfg_attr(feature = "rp", link_section = ".data.ram_func.interrupt_measured")]
-pub unsafe fn measured(entry: ModuleStepFn, state: *mut u8, cycles: fn() -> u32) -> (i32, u32) {
+#[cfg_attr(feature = "xip", link_section = ".data.ram_func.interrupt_measured")]
+pub unsafe fn measured(
+    frame: IsrFrame,
+    entry: ModuleStepFn,
+    state: *mut u8,
+    cycles: fn() -> u32,
+) -> (i32, u32) {
     let before = cycles();
     // SAFETY: the caller's contract.
-    let rc = unsafe { entry(state) };
+    let rc = unsafe { frame(entry, state) };
     let after = cycles();
     (rc, after.wrapping_sub(before))
+}
+
+/// The frame of a platform whose interrupt entry already keeps the
+/// interrupted context's register state: the module's entry, called as is.
+///
+/// # Safety
+/// As [`measured`].
+#[cfg_attr(feature = "xip", link_section = ".data.ram_func.interrupt_direct")]
+pub unsafe fn direct(entry: ModuleStepFn, state: *mut u8) -> i32 {
+    // SAFETY: the caller's contract.
+    unsafe { entry(state) }
 }
 
 // ============================================================================

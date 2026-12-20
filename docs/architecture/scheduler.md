@@ -24,14 +24,14 @@ run on the primary core (`flash`, the `reconfigure` contract and its
 
 | Mode (domain `exec:`, wire byte) | Family | Execution context | Cycle budget | Budget enforcement | Allowed syscalls | Use cases |
 |------|--------|-------------------|--------------|--------------------|------------------|-----------|
-| `tick` (0) | cooperative | The domain loop, one tick pass per tick: the graph's tick, or the domain's own `tick_us` (sub-ms for audio and control loops) | per-module `step_deadline_us` | Overrun is detected by the step guard, never pre-empted — see [Deadline enforcement](#deadline-enforcement) | full (heap, `provider_call`, `channel_*`) | most modules, audio loops, control loops |
-| `poll` (1) | cooperative | The domain loop, passes back to back, WFE on idle | per-pass `domain_budget_us_limit` | The budget is checked between modules, rotating the domain's `exec_offset` rather than interrupting a step | full | tight polling loops |
-| `timer` (2) | interrupt | Stepped at the domain's `rate_hz` under the interrupt contract (RP: a hardware alarm ISR; BCM2712: polled from the domain loop) | `DEFAULT_ISR_BUDGET_CYCLES`, the chip's (2000 counts of its cycle counter) | A step runs to completion; an overrun is counted in the interrupt metrics and, unless the module's policy is `Tolerate`, is a timeout fault — see [Interrupt-mode faults](#interrupt-mode-faults) | bridge ops only — see [Interrupt-mode I/O contract](#interrupt-mode-io-contract) | precise-cadence drivers |
+| `tick` (0) | cooperative | The domain loop: a pass whenever one of its modules is due, asleep when none is; a busy graph's passes are the graph's tick, or the domain's own `tick_us` (sub-ms for audio and control loops), apart | per-module `step_deadline_us` | Overrun is detected by the step guard, never pre-empted — see [Deadline enforcement](#deadline-enforcement) | full (heap, `provider_call`, `channel_*`) | most modules, audio loops, control loops |
+| `poll` (1) | cooperative | The domain loop, passes back to back, sleeping in the power ladder's state 0 when idle | `domain_budget_us_limit` per wall-clock window | The budget is checked between modules, rotating the domain's `exec_offset` rather than interrupting a step | full | tight polling loops |
+| `timer` (2) | interrupt | Stepped at the domain's `rate_hz` under the interrupt contract (RP: a hardware alarm ISR; BCM2712: polled from the domain loop) | `DEFAULT_ISR_BUDGET_CYCLES`, the target TOML's `[kernel] isr_budget_cycles` (2000 counts of its cycle counter) | A step runs to completion; an overrun is counted in the interrupt metrics and, unless the module's policy is `Tolerate`, is a timeout fault — see [Interrupt-mode faults](#interrupt-mode-faults) | bridge ops only — see [Interrupt-mode I/O contract](#interrupt-mode-io-contract) | precise-cadence drivers |
 | `irq` (3) | interrupt | Per-IRQ dispatch (`irq::irq_trampoline`, bound through `hal::irq_bind`) | per-module budget | As `timer` | bridge ops only, from `module_isr_entry` | precise per-IRQ drivers |
 
 **Pre-pass** is a module attribute, not a mode: a module whose manifest
-sets `pre_pass = true` runs at the start of every tick pass of its domain,
-before the domain's exec order. It is legal only in a `tick` domain. At
+sets `pre_pass = true` is stepped, when it is due, at the start of a pass
+of its domain, before the domain's exec order. It is legal only in a `tick` domain. At
 most `MAX_PRE_PASS_PER_DOMAIN` modules per domain take it, and together
 they share `tick_us / PRE_PASS_BUDGET_SHARE` (5 µs of a 100 µs tick); past
 that budget the pre-pass stops after the overrunning module returns and the
@@ -52,14 +52,16 @@ Source: `src/kernel/exec/scheduler/pass.rs`,
 `src/kernel/exec/scheduler/pacer.rs`,
 `src/kernel/exec/scheduler/multigraph.rs`
 
-One pass engine steps every cooperative domain on every target:
-`pass::run(domain, kind)` runs either a tick pass (`PassKind::Tick`) or a
-wake pass over latched wake bits (`PassKind::Wake(&mask)`), and returns
-`PassResult { result, deadline_us, burst }`. A loop that passes over every
-domain of its core (RP core 0, the process host, WASM) runs them in index order through
-`pass::tick_all()` and `pass::wake_all()`; a domain loop with one domain
-(bcm2712, uefi, RP2350 core 1) calls `pass::run` for it and takes only its
-own wakes (`pass::take_domain_wakes`).
+One pass engine steps every cooperative domain on every target. There is
+one kind of pass: `pass::run(domain)` steps the domain's modules that are
+due and returns `PassResult { result, deadline_us, burst, stepped }`, where
+`deadline_us` is the domain's next sleep (`NO_DEADLINE_US` when nothing is
+due before a wake). A loop that passes over every domain of its core (RP
+core 0, the process host, WASM) runs them in index order through
+`pass::tick_all()` when its deadline comes or a wake ends its sleep; a
+domain loop with one domain
+(bcm2712, uefi, RP2350 core 1) calls `pass::run` for it when its deadline
+comes or a wake ends its sleep.
 A graph steps the same way whether it is the only resident graph or one
 of many, admitted at boot or live: the node's graph takes the live add's
 path (`prepare_graph` stages it through `splice::admit_boot`;
@@ -78,38 +80,43 @@ and why, at boot and on every heartbeat (`[boot] left_out`). A module left
 out keeps its slot, empty under a new generation, so nothing that named it
 reaches it.
 
-A tick pass, in order:
+A pass, in order:
 
 1. bumps the domain's pass count (`pass_count(domain)`, the domain's clock
-   for fault records and monitor lines), drains the interrupt-mode fault
-   latch (see [Interrupt-mode faults](#interrupt-mode-faults)) and enforces the drain
+   for fault records and monitor lines), applies the work other contexts
+   posted (faults, calls delegated to the primary), drains the
+   interrupt-mode fault latch (see
+   [Interrupt-mode faults](#interrupt-mode-faults)) and enforces the drain
    ceiling;
 2. walks the modules once for the active count and the not-ready and
-   must-tick sets, and (domain 0) runs the readiness starvation sweep;
-3. resets the domain budget, decays the worst-step figure, and resets the
-   per-pass attribution;
-4. runs the pre-pass once;
-5. for each resident graph of the domain: its pause, its wakes, whether it
-   is runnable, then the bounded multi-pass over the domain's exec order
-   filtered to that graph;
-6. runs the post-tick flush, the bridge pump, the lend pump and the slack
-   donation;
-7. merges the graphs' pacer deadlines into the domain's sleep, bounded by
-   the domain's armed timers (`settle_deadline`).
+   recovering sets, and (domain 0) runs the readiness starvation sweep;
+3. when the domain's wall-clock budget window has elapsed, opens the next
+   one: the budget and the per-module attribution reset and the worst-step
+   figure decays, so a domain is charged per window of time, never per
+   pass;
+4. steps the pre-pass modules that are due, each once;
+5. for each resident graph of the domain: its pause, then the bounded
+   multi-pass over the domain's exec order filtered to that graph,
+   stepping the modules that are due; each module's wake is taken as the
+   walk reaches it, so a write reaches a consumer later in the order within
+   the same sub-pass;
+6. runs the post-pass flush, the bridge pump, the lend pump, the slack
+   donation, and releases the wakes modules asked for in the next pass;
+7. settles the domain's sleep: the soonest of the busy graphs' pacer
+   deadlines, the domain's windows (cadences, dynamic windows, every-pass
+   modules, edge latency bounds), recovery and armed timers
+   (`settle_deadline`); no deadline when nothing is due.
 
-A wake pass is step 5 for the woken modules alone, each once, with the
-domain's budget deferring what does not fit.
-
-A module with `step_period > 1` steps on a wall-clock due of
-`step_period × the domain's nominal tick`; its `step_phase` staggers the first
-due, and the due moves on only when the module actually steps. An event
-wake bypasses the period gate.
+The housekeeping of steps 1, 3 and 6 runs in every pass; a pass steps only
+the modules that are due. See
+[When a module is stepped](#when-a-module-is-stepped).
 
 Each resident `(graph, domain)` has one `Pacer`. It reads the signals of
-the pass that just stepped its graph (work, a burst, a wake) and picks the
-graph's next deadline under the domain's adaptive flags and
-`PacerBounds`; `DeadlineMerge` folds a domain's pacers into the one sleep
-the pass returns.
+the pass that just stepped its graph (a burst, a wake still latched) and
+picks the graph's next deadline under the domain's adaptive flags and
+`PacerBounds`; an idle graph asks for no deadline. `DeadlineMerge` folds a
+domain's pacers, windows and recovery terms into the one sleep the pass
+returns.
 
 ## Deadline enforcement
 
@@ -201,16 +208,19 @@ its resident `workloads:` included) carries them in the module's record of the
 composed graph (`fluxor_contracts::graph`), not in its params:
 
 ```text
-module  entry_len u16 | flags u8 | domain u8 | name_hash u32
-        | step_deadline_us u32 | burst_us u32 | fault_policy u8 | 0 u8 | 0 u8 | 0 u8
-        | params [entry_len - 20]
+module  entry_len u32 | flags u8 | domain u8 | fault_policy u8 | 0 u8
+        | name_hash u32 | step_deadline_us u32 | burst_us u32
+        | cadence_earliest_ms u32 | cadence_latest_ms u32
+        | params [entry_len - 28]
 ```
 
 All fields are little-endian. A deadline of `0` is the node's default
 (`DEFAULT_STEP_DEADLINE_US`), a burst of `0` is `step_deadline_us ×
 BURST_MULTIPLIER`, and the policy byte is `FaultPolicy`'s (0 skip,
 1 restart, 2 tolerate). A policy byte outside that set fails the decode
-with `INVALID`. `fault_policy: restart_graph` names no policy, and the build
+with `INVALID`. A cadence of `0, 0` is none; flag `0x04`
+(`MODULE_FLAG_EVERY_PASS`) steps the module every pass, and never beside a
+cadence (see [When a module is stepped](#when-a-module-is-stepped)). `fault_policy: restart_graph` names no policy, and the build
 refuses it: a module's fault is its own.
 
 The kernel admits a workload's budgets against its own node policy before
@@ -468,6 +478,81 @@ range-checked against the resolved silicon's interrupt controller
 0..=52 on RP2350); the platform `irq_bind` enforces the same bound as
 a runtime backstop.
 
+## When a module is stepped
+
+Source: `fluxor_rt::provider` (`dev_wake_at`, `dev_wake_in`,
+`dev_wake_self`, `dev_notify_waiters`), `tools/src/manifest.rs`
+(`ModuleWake`), `fluxor_contracts::graph` (the module and edge records)
+
+`StepOutcome::Continue` means *waiting*. A module is stepped only when:
+
+1. a write reaches one of its inputs: each edge wakes its consumer once its
+   unread bytes reach the edge's threshold, and end of stream or a close
+   wakes it too;
+2. an output it found full drains (a write that was short or refused, or a
+   `HANDLE_POLL` that answered not writable, arms this);
+3. a provider it called answered `RETRY`, `BUSY` or `IN_PROGRESS`, and that
+   provider later completes (calls `notify_waiters`), answers any call with
+   something else, or faults or finishes;
+4. an event, doorbell or timer handle it owns fires;
+5. its window is due: a static cadence from its manifest, or the one
+   dynamic window it arms (`dev_wake_at` / `dev_wake_in`, kernel op
+   `WAKE_AT`);
+6. it called `dev_wake_self` (kernel op `WAKE_SELF`) in its previous step,
+   or it returned `Burst` and the burst was cut short;
+7. it has never been stepped, or it is in fault recovery;
+8. a module it is readiness-gated on reports `Ready`.
+
+A module that returns `Continue` with none of these armed is faulted as
+stranded. Idle is inherent: a domain with no module due sleeps to its next
+deadline, on every target, the node's graph included. The sleep is bounded
+by the profile's `LONGEST_SLEEP_US` (see the
+[limit register](limit_register.md)); a wake from another core rings the
+sleeping core's doorbell, which ends its sleep on every platform, and the
+state it sleeps in is chosen from the target's power ladder
+([power.md](power.md)). A module that must be stepped while nothing writes
+to it declares or arms a window.
+
+What a module adds, in its manifest:
+
+```toml
+steps = "every_pass"                          # default "on_demand"
+cadence_ms = { earliest = 1000, latest = 1125 } # a static wall-clock window
+cadence_param = "interval_ms"                 # or: the period is this u32 ms param
+
+[[ports]]
+name = "in"
+direction = "input"
+wake_bytes = 512    # unread bytes that wake the module (default by rate class)
+latency_us = 2000   # how long a remainder below it may wait (default by rate class)
+```
+
+`steps = "every_pass"` steps the module in every pass of its domain and
+owes the domain a pass every `tick_us`, so a domain holding one never
+sleeps longer than its tick. It is for scheduler measurement fixtures and
+hardware polled with no interrupt, and the power report names each such
+module. A cadence falls due
+`earliest` after its last due time and is stepped by `latest`; a
+`cadence_param` period `p` is the window `p ..= p + p/8`. The build refuses
+a window whose earliest is past its latest, a window beside `every_pass`,
+and a `cadence_param` naming a param that is not a u32. The composer writes
+the result into the module's graph record (`cadence_earliest_ms`,
+`cadence_latest_ms`, `MODULE_FLAG_EVERY_PASS`).
+
+Every edge carries a threshold and a latency bound (`wake_bytes`,
+`latency_us` in the edge record): what the consumer's input port declares,
+else by the edge's rate class — control and transaction edges wake on any
+write with no latency bound; audio, video and bulk edges at half their ring,
+a remainder waiting at most one tick of the consumer's domain. The build
+refuses a declared threshold larger than the edge's ring.
+
+A module's dynamic window replaces any armed before it and fires once
+(`(0, 0)` cancels it). A provider that accepts work in a call and finishes it
+in its step calls `dev_wake_self` from the call; one whose condition for a
+"call again" answer clears inside its step calls `dev_notify_waiters`.
+`fluxor_rt::telemetry::dev_tlm_maybe_emit` measures its interval on the
+clock; its caller arms a window for the next line.
+
 ## Manifest attestations
 
 Source: `tools/src/manifest.rs`
@@ -603,7 +688,7 @@ slots (up to `MAX_IRQ_MODULES`).
    `timer::handler` whenever the elapsed counter passes the period.
 5. **Domain loop.** The domain loop's (`kernel::exec::domains::run`)
    `timer` arm iterates core parking checks, `timer::poll()`, the
-   cross-domain bridge pump, and WFE. The `tick` arm also calls
+   cross-domain bridge pump, and the core's sleep. The `tick` arm also calls
    `timer::poll()` on every iteration, so a configuration that shares a
    core between cooperative and `timer` work still fires the handler.
 6. **Dispatch.** `timer::handler` walks the `timer` slot table,
@@ -639,7 +724,7 @@ slots (up to `MAX_IRQ_MODULES`).
   none, so the frame is aarch64 only.
 - An `irq` domain that owns its own core runs the dedicated
   `domains::run` arm for `irq`: the cross-domain bridge pump
-  plus WFI, with dispatch driven entirely by the hardware IRQ.
+  plus the core's sleep, with dispatch driven entirely by the hardware IRQ.
 - An `irq` module's state is built through the normal cooperative
   `module_new` at instantiation time (thread context), the same
   construction path a `timer` module uses. There is no interrupt init
@@ -695,8 +780,9 @@ terminated or finished module is never dispatched again.
 
 ## Behavioural invariants
 
-- Cooperative stepping honours per-module period gating, the
-  fault state machine, and `Done` finalisation.
+- Cooperative stepping steps a module only on its wakes (see
+  [When a module is stepped](#when-a-module-is-stepped)), and honours the
+  fault state machine and `Done` finalisation.
 - A step deadline bounds nothing on its own: an overrun is detected,
   recorded, and acted on by fault policy, never pre-empted mid-step.
 - Domains are stepped in isolation: a module only ever runs from its

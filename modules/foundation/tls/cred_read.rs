@@ -15,6 +15,9 @@ const CF_PENDING: u8 = 0;
 const CF_DONE: u8 = 1;
 const CF_UNREADABLE: u8 = 2;
 const CF_MALFORMED: u8 = 3;
+/// The step's reads are spent and the file is not done: the next step
+/// reads on.
+const CF_SLICE: u8 = 4;
 
 /// A streaming PEM / DER decoder writing into a caller's buffer.
 #[derive(Clone, Copy)]
@@ -362,6 +365,6 @@ impl CredFile {
             self.dec.feed(got, out, cap, &mut len);
             self.out_len = len;
         }
-        CF_PENDING
+        CF_SLICE
     }
 }

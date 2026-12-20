@@ -9,16 +9,16 @@
 
 use crate::abi::registry::{self, op_word, OpGrant, CONTRACTS_ASSIGNED, OP_COUNT};
 
-#[cfg_attr(feature = "rp", link_section = ".data.kernel_ro.op_table_class")]
+#[cfg_attr(feature = "xip", link_section = ".data.kernel_ro.op_table_class")]
 static CLASS: registry::OpClassTable = registry::OP_CLASS;
 
-#[cfg_attr(feature = "rp", link_section = ".data.kernel_ro.op_table_low")]
+#[cfg_attr(feature = "xip", link_section = ".data.kernel_ro.op_table_low")]
 static LOW: registry::OpLowTable = registry::OP_LOW;
 
-#[cfg_attr(feature = "rp", link_section = ".data.kernel_ro.op_table_word")]
+#[cfg_attr(feature = "xip", link_section = ".data.kernel_ro.op_table_word")]
 static WORD: [u16; OP_COUNT] = registry::OP_WORD;
 
-#[cfg_attr(feature = "rp", link_section = ".data.kernel_ro.op_table_contract")]
+#[cfg_attr(feature = "xip", link_section = ".data.kernel_ro.op_table_contract")]
 static CONTRACT: [u16; CONTRACTS_ASSIGNED] = registry::CONTRACT_GRANT;
 
 /// `op`'s [`registry::OP_WORD`] entry, or `None` when the registry does not

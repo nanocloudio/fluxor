@@ -280,5 +280,30 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         }
         _ => {}
     }
+    // Stepped again when the install's or the fence's time comes: the
+    // install is tried on each second's boundary until it is answered.
+    let sys = &*s.syscalls;
+    match s.phase {
+        PHASE_WAIT_NET if s.token == [0; 16] => {
+            let gone = now.wrapping_sub(s.boot_ms);
+            let due = s.install_after_s * 1000;
+            let wait_ms = if gone < due {
+                due - gone
+            } else {
+                1000 - now % 1000
+            };
+            dev_wake_in(sys, wait_ms.max(1).saturating_mul(1000));
+        }
+        PHASE_INSTALLED => {
+            let gone = now.wrapping_sub(s.installed_ms);
+            let due = s.fence_after_s * 1000;
+            if gone < due {
+                dev_wake_in(sys, (due - gone).saturating_mul(1000));
+            } else {
+                dev_wake_self(sys);
+            }
+        }
+        _ => {}
+    }
     StepReturn::Continue
 }

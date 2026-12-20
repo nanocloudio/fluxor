@@ -322,6 +322,8 @@ pub struct Lane {
     metrics_asked: bool,
     /// The readings of the last answer, not yet taken.
     metrics: Vec<metrics::Reading>,
+    /// A call was answered since [`Lane::take_answered`] last looked.
+    answered: bool,
 }
 
 /// The table a spec states: its ports both ways, then each contract's call
@@ -435,6 +437,7 @@ impl Lane {
             owner_events: Vec::new(),
             metrics_asked: false,
             metrics: Vec::new(),
+            answered: false,
         };
         let mut at = spec.ports.len();
         for &c in &spec.contracts {
@@ -613,10 +616,60 @@ impl Lane {
         self.child.map(|c| c.child)
     }
 
+    /// The control socket: readable when the provider has said something
+    /// (a doorbell among it), for the caller's readiness wait.
+    pub fn control_fd(&self) -> RawFd {
+        self.ctl.raw()
+    }
+
+    /// Whether a call was answered since this last looked: its caller,
+    /// told to call again, can now collect it.
+    pub fn take_answered(&mut self) -> bool {
+        core::mem::take(&mut self.answered)
+    }
+
+    /// Whether a call was answered since [`Lane::take_answered`] last
+    /// looked, leaving the mark for it.
+    pub fn answered_pending(&self) -> bool {
+        self.answered
+    }
+
+    /// Mark this side asleep on every ring the provider produces into, so
+    /// its next record rings the doorbell, then look at each once more:
+    /// whether a record is already waiting (the caller does not sleep).
+    pub fn arm_doorbells(&mut self) -> bool {
+        if self.closed {
+            return false;
+        }
+        let mut waiting = false;
+        for c in self.up.iter_mut().flatten() {
+            c.set_waiting();
+            if !matches!(c.ready(), Ok(false)) {
+                c.clear_waiting();
+                waiting = true;
+            }
+        }
+        for l in &mut self.lanes {
+            l.up.set_waiting();
+            if !matches!(l.up.ready(), Ok(false)) {
+                l.up.clear_waiting();
+                waiting = true;
+            }
+        }
+        waiting
+    }
+
     /// Whether the lane has closed: the provider exited or broke the
     /// protocol. Reads the control socket.
     pub fn is_closed(&mut self) -> bool {
         self.poll_control();
+        self.closed
+    }
+
+    /// Whether the lane is known closed, without reading the control
+    /// socket: what that socket holds is news for the caller's next read
+    /// (an unread end of file keeps it readable, so a watch on it fires).
+    pub fn closed(&self) -> bool {
         self.closed
     }
 
@@ -799,7 +852,7 @@ impl Lane {
         let Some(Some(p)) = self.down.get_mut(i) else {
             return Err(SendError::NoPort);
         };
-        match p.push(rec) {
+        match push_or_wait(p, rec) {
             Ok(()) => {}
             Err(Push::Full) => return Err(SendError::Full),
             Err(Push::TooBig) => return Err(SendError::TooBig),
@@ -1207,6 +1260,7 @@ impl Lane {
                         self.calls.swap_remove(i);
                     } else if matches!(self.calls[i].state, State::Sent) {
                         self.calls[i].state = answered;
+                        self.answered = true;
                         if self.calls[i].orphan {
                             let p = self.calls.swap_remove(i);
                             self.abandon(p);
@@ -1455,7 +1509,7 @@ impl Lane {
         let Some(l) = self.lanes.iter_mut().find(|l| l.key == key) else {
             return Err(SendError::NoPort);
         };
-        match l.down.push(rec) {
+        match push_or_wait(&mut l.down, rec) {
             Ok(()) => {}
             Err(Push::Full) => return Err(SendError::Full),
             Err(Push::TooBig) => return Err(SendError::TooBig),
@@ -1607,6 +1661,9 @@ impl Restart {
     pub const MAX: Duration = Duration::from_secs(10);
     /// How long a lane runs before its backoff starts over.
     pub const HEALTHY: Duration = Duration::from_secs(30);
+    /// How often a start under way is looked at: it opens on a thread of
+    /// its own, which says nothing when it is done.
+    pub const OPENING_CHECK: Duration = Duration::from_millis(10);
 
     /// Starts again of the lane `spec` opened, which runs from `now`.
     pub fn new(spec: Spec, now: Instant) -> Restart {
@@ -1637,6 +1694,16 @@ impl Restart {
     /// Whether a start is due or under way.
     pub fn pending(&self) -> bool {
         self.not_before.is_some() || self.opening.is_some()
+    }
+
+    /// How long from `now` until [`Restart::poll`] has something to do: the
+    /// start's due time, or [`Restart::OPENING_CHECK`] while a start is under
+    /// way; `None` when none is pending.
+    pub fn next_check(&self, now: Instant) -> Option<Duration> {
+        if self.opening.is_some() {
+            return Some(Self::OPENING_CHECK);
+        }
+        self.not_before.map(|t| t.saturating_duration_since(now))
     }
 
     /// Make the start that is due at `now`, without waiting for it: `None`
@@ -1677,6 +1744,23 @@ impl Restart {
 impl Drop for Lane {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Commit `rec`, or on a full ring mark this side waiting for room (the
+/// provider rings once it frees some) and try once more, so room freed
+/// between the two is not missed.
+fn push_or_wait(p: &mut Producer, rec: &[u8]) -> Result<(), Push> {
+    match p.push(rec) {
+        Err(Push::Full) => {
+            p.set_room_waiting();
+            let again = p.push(rec);
+            if again.is_ok() {
+                p.clear_room_waiting();
+            }
+            again
+        }
+        other => other,
     }
 }
 

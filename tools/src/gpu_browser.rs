@@ -239,7 +239,7 @@ pub fn run_in_browser(
 }
 
 /// End the browser and every process of its group.
-fn stop(child: &mut std::process::Child) {
+pub(crate) fn stop(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let _ = Command::new("kill")
@@ -253,7 +253,7 @@ fn stop(child: &mut std::process::Child) {
 }
 
 /// Run this CLI in the project root, failing with its stderr's tail.
-fn cli(fluxor: &dyn Fn() -> Command, root: &Path, args: &[&str]) -> Result<(), String> {
+pub(crate) fn cli(fluxor: &dyn Fn() -> Command, root: &Path, args: &[&str]) -> Result<(), String> {
     let out = fluxor()
         .args(args)
         .current_dir(root)
@@ -312,14 +312,14 @@ pub fn native_digest(gpu_host: &Path, triple: &str, icd: &Path) -> Result<String
 
 /// A static file server on a loopback port, for one directory, until it is
 /// dropped.
-struct Server {
-    port: u16,
+pub(crate) struct Server {
+    pub(crate) port: u16,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Server {
-    fn start(dir: &Path) -> Result<Server, String> {
+    pub(crate) fn start(dir: &Path) -> Result<Server, String> {
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         listener

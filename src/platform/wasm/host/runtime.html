@@ -1224,10 +1224,14 @@
       // Gate startup on namespace hydration, but bound the wait so a
       // missing/slow manifest degrades to the best-effort tree instead of
       // wedging boot (hydration continues in the background regardless).
+      // The bound is cleared once the race is decided: an idle page runs no
+      // timer it no longer needs.
+      let hydrationBound = 0;
       await Promise.race([
         namespaceReady,
-        new Promise((res) => setTimeout(res, 5000)),
+        new Promise((res) => { hydrationBound = setTimeout(res, 5000); }),
       ]);
+      clearTimeout(hydrationBound);
 
       const instance = await WebAssembly.instantiate(bundleModule, imports);
       kernel = instance;
@@ -1456,7 +1460,8 @@
         if (window.FluxorOverlay && window.FluxorOverlay.installSurfaceTraits) {
           window.__fluxor_surface_traits = window.FluxorOverlay.installSurfaceTraits(window);
         }
-        // Gamepad API producer: one poll per animation frame into
+        // Gamepad API producer: while a pad is connected, one poll per
+        // animation frame into
         // `__fluxor_gamepad_queue`, drained by `wasm_browser_gamepad` wherever
         // the kernel steps. Harmless if no module drains the queue.
         window.__fluxor_gamepads = window.fluxor.installGamepadPoller(window);

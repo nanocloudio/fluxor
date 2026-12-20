@@ -17,8 +17,8 @@ use abi::platform::linux::host_process::{PROC_CLOSE, PROC_READ, PROC_SPAWN, PROC
 const PORT_OUTPUT: u8 = 1;
 const ARGV_CAP: usize = 512;
 const CHUNK: usize = 512;
-/// Steps to wait for argv before running with none.
-const ARGV_WAIT_STEPS: u32 = 2000;
+/// Milliseconds to wait for argv before running with none.
+const ARGV_WAIT_MS: u32 = 2000;
 /// The exit code of a spawn the node refused.
 const EXIT_REFUSED: i32 = 126;
 /// The exit code reported when the process's status could not be read.
@@ -35,9 +35,12 @@ struct State {
     stdout_chan: i32,
     exit_chan: i32,
     process: i32,
-    waited: u32,
+    /// The clock, in ms, at the first step, while argv is awaited.
+    wait_from_ms: u32,
     phase: u8,
-    _pad: [u8; 3],
+    /// Whether `wait_from_ms` is set.
+    waited_once: u8,
+    _pad: [u8; 2],
     /// Output read from the command and not yet written to stdout.
     pending: [u8; CHUNK],
     pending_len: usize,
@@ -125,6 +128,7 @@ unsafe fn start(sys: &SyscallTable, state: &mut State, argv: &[u8]) -> StepRetur
     }
     state.process = rc;
     state.phase = PHASE_RUN;
+    dev_wake_self(sys);
     StepReturn::Continue
 }
 
@@ -150,7 +154,9 @@ unsafe fn run(sys: &SyscallTable, state: &mut State) -> StepReturn {
     }
     let mut code = [0u8; 4];
     let running = call(sys, state.process, PROC_STATUS, &mut code, &mut []);
-    if running > 0 {
+    if running == abi::answer::IN_PROGRESS {
+        // The command runner wakes this module at the command's next
+        // output, its output's end or its exit.
         return StepReturn::Continue;
     }
     let code = if running == 0 {
@@ -211,8 +217,15 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 let mut argv = [0u8; ARGV_CAP];
                 let read = (sys.channel_read)(state.args_chan, argv.as_mut_ptr(), argv.len());
                 if read <= 0 {
-                    state.waited = state.waited.saturating_add(1);
-                    if state.waited < ARGV_WAIT_STEPS {
+                    // argv arriving wakes it; the clock owes the give-up.
+                    let now = dev_millis(sys) as u32;
+                    if state.waited_once == 0 {
+                        state.waited_once = 1;
+                        state.wait_from_ms = now;
+                    }
+                    let waited = now.wrapping_sub(state.wait_from_ms);
+                    if waited < ARGV_WAIT_MS {
+                        dev_wake_in(sys, (ARGV_WAIT_MS - waited) * 1000);
                         return StepReturn::Continue;
                     }
                 }

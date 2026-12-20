@@ -550,11 +550,13 @@ fn record_count(accum: &[u8]) -> u16 {
     n
 }
 
-unsafe fn step_drain(s: &mut OtelState) {
+/// Drain records into `accum`; true when it took some (the ring may hold
+/// more).
+unsafe fn step_drain(s: &mut OtelState) -> bool {
     // In reliable mode, hold the drain while a batch awaits its delivery ack —
     // the retained batch IS `accum`, so it must not grow or be overwritten.
     if s.tlm_slot < 0 || s.awaiting_ack {
-        return;
+        return false;
     }
     let sys = &*s.syscalls;
     let used = s.accum_len as usize;
@@ -577,8 +579,10 @@ unsafe fn step_drain(s: &mut OtelState) {
         );
         if n > 0 {
             s.accum_len += n as u16;
+            return true;
         }
     }
+    false
 }
 
 /// Encode the staged `accum` batch and write it to `export` once, if the carrier
@@ -870,10 +874,43 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // batch whose ack never arrives still clears.
         step_delivery(s);
         step_ack_timeout(s);
-        step_drain(s);
+        let drained = step_drain(s);
         step_flush(s);
+        if drained {
+            // The ring may hold more: keep draining (and flushing when the
+            // accumulator fills) until it answers empty.
+            dev_wake_self(&*s.syscalls);
+        } else {
+            arm_window(s);
+        }
         StepReturn::Continue
     }
+}
+
+/// Longest single wait armed, in microseconds.
+const WAIT_MAX_US: u64 = 60_000_000;
+
+/// Arm the next clock this exporter waits on: a retained batch's ack
+/// deadline, else the flush of the records staged. A flush that is already
+/// due but could not be sent waits one more period (a carrier that refused
+/// it for room wakes this module when it drains). With nothing staged and
+/// nothing awaiting an ack no clock is armed: the kernel steps a ring
+/// consumer within its drain latency of an admitted record, so an idle
+/// exporter sleeps until there is something to export.
+unsafe fn arm_window(s: &OtelState) {
+    if !s.awaiting_ack && s.accum_len == 0 {
+        return;
+    }
+    let sys = &*s.syscalls;
+    let now = dev_micros(sys);
+    let period = ((s.flush_ms as u64) * 1000).max(1000);
+    let target = if s.awaiting_ack {
+        s.ack_deadline_micros
+    } else {
+        s.last_flush_micros.wrapping_add(period)
+    };
+    let wait = if target > now { target - now } else { period };
+    dev_wake_in(sys, wait.min(WAIT_MAX_US) as u32);
 }
 
 fluxor_rt::wasm_entry!();

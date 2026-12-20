@@ -21,8 +21,9 @@
 //!        `storage.namespace` RENAME/DELETE/BIND) must go straight
 //!        into `write_answer(...)`, because the write may answer
 //!        `IN_PROGRESS`. There is no exemption row; classify the answer.
-//!      - Vocabulary rule: the portable surface, the kernel and the
-//!        architecture docs name no Unix credential or host mechanism, and
+//!      - Vocabulary rule: the portable surface, the kernel, the power
+//!        surface and the architecture docs name no Unix credential or
+//!        platform mechanism (a host's or silicon's `[vocabulary]`), and
 //!        no file of the repo names an orchestrator's nouns, outside a
 //!        reasoned `vocabulary-exempt` block.
 //!      - Descriptor-hygiene rule: in every process host's
@@ -1656,15 +1657,19 @@ const MECHANISM_WORDS: &[&str] = &[
     "rp_filter",
 ];
 
-/// The table of a host TOML naming that host's own mechanisms.
+/// The table of a host or silicon TOML naming that platform's own mechanisms.
 const VOCABULARY_TABLE: &str = "vocabulary";
 
 /// The mechanism words the vocabulary rule refuses: [`MECHANISM_WORDS`] and
-/// every catalog host's `[vocabulary] mechanisms`.
-fn mechanism_words() -> Vec<&'static str> {
-    let mut words: Vec<&'static str> = MECHANISM_WORDS.to_vec();
-    for h in crate::target::hosts() {
-        for w in h.strs(VOCABULARY_TABLE, "mechanisms") {
+/// the `[vocabulary] mechanisms` of every catalog host and silicon, each
+/// lowercased (lines are matched lowercased, so `MessageChannel` and `WFE`
+/// are written as their platform spells them). A board adds none of its own:
+/// its mechanisms are its base's.
+fn mechanism_words() -> Vec<String> {
+    let mut words: Vec<String> = MECHANISM_WORDS.iter().map(|w| w.to_string()).collect();
+    for t in crate::target::catalog().iter().filter(|t| !t.is_board()) {
+        for w in t.strs(VOCABULARY_TABLE, "mechanisms") {
+            let w = w.to_ascii_lowercase();
             if !words.contains(&w) {
                 words.push(w);
             }
@@ -1698,11 +1703,25 @@ fn is_architecture_doc(rel: &Path) -> bool {
         .starts_with("docs/architecture/")
 }
 
+/// Whether `rel` states power facts for every target: the tools' ladder
+/// parser and power report (`tools/src/target_power.rs`, `tools/src/power*`)
+/// and the power modules (`modules/power/`). A ladder names its states as
+/// data in the target TOMLs; the code that reads and reports them is portable.
+fn is_power_surface(rel: &Path) -> bool {
+    let p = rel.to_string_lossy().replace('\\', "/");
+    p == "tools/src/target_power.rs"
+        || p.starts_with("tools/src/power")
+        || p.starts_with("modules/power/")
+}
+
 /// Whether `rel` is held to the vocabulary rule: the portable surface, the
-/// portable kernel, and the architecture docs.
+/// portable kernel, the power surface and the architecture docs.
 fn is_vocabulary_scope(rel: &Path) -> bool {
     let p = rel.to_string_lossy().replace('\\', "/");
-    is_portable_surface(rel) || p.starts_with("src/kernel/") || is_architecture_doc(rel)
+    is_portable_surface(rel)
+        || p.starts_with("src/kernel/")
+        || is_power_surface(rel)
+        || is_architecture_doc(rel)
 }
 
 /// How a vocabulary violation names the scope its file is in.
@@ -1711,6 +1730,8 @@ fn vocabulary_scope_name(rel: &Path) -> &'static str {
         "an architecture doc"
     } else if is_portable_surface(rel) {
         "the portable surface"
+    } else if is_power_surface(rel) {
+        "the power surface"
     } else {
         "the portable kernel"
     }
@@ -1794,8 +1815,8 @@ fn scan_tenancy_vocabulary(rel: &Path, src: &str) -> Vec<Violation> {
                 out.push(violation(
                     i + 1,
                     format!(
-                        "names the host mechanism `{word}` in {scope} — say what \
-                         is guaranteed, not which host facility realizes it; mechanisms live in \
+                        "names the platform mechanism `{word}` in {scope} — say what \
+                         is guaranteed, not which platform facility realizes it; mechanisms live in \
                          `src/platform/<p>/` and `crates/fluxor-abi/src/platform/<p>/`, and a ruling that \
                          must name a backend goes inside a `{VOCABULARY_EXEMPT_BEGIN}: <reason>` \
                          … `{VOCABULARY_EXEMPT_END}` block"
@@ -3384,10 +3405,11 @@ mod tests {
     #[test]
     fn mechanism_words_are_refused_in_the_kernel_and_docs_outside_exempt_blocks() {
         // Two of a host's own mechanism words, from its TOML's `[vocabulary]`.
-        let host_words: Vec<&str> = crate::target::hosts()
+        let host_words: Vec<String> = crate::target::hosts()
             .flat_map(|h| h.strs(VOCABULARY_TABLE, "mechanisms"))
+            .map(str::to_ascii_lowercase)
             .collect();
-        let (w0, w1) = (host_words[0], host_words[1]);
+        let (w0, w1) = (host_words[0].as_str(), host_words[1].as_str());
         let src = format!(
             "// the provider renders {w0}\n// vocabulary-exempt-begin: names the host backend\n// veth pairs and {w1}\n// vocabulary-exempt-end\n// a channel bridge, an owner uid\n"
         );
@@ -3424,6 +3446,61 @@ mod tests {
             "a platform names its own mechanisms"
         );
         assert!(scan_tenancy_vocabulary(Path::new("docs/guides/x.md"), md).is_empty());
+    }
+
+    #[test]
+    fn platform_words_load_lowercased_from_hosts_and_silicon() {
+        let words = mechanism_words();
+        assert!(words.iter().all(|w| *w == w.to_ascii_lowercase()));
+        // A silicon's word and a host's mixed-case word, each written as its
+        // platform spells it, are refused in the portable kernel.
+        let silicon = crate::target::catalog()
+            .iter()
+            .filter(|t| !t.is_board() && !t.is_host())
+            .flat_map(|t| t.strs(VOCABULARY_TABLE, "mechanisms"))
+            .next()
+            .expect("a silicon names its mechanisms");
+        let mixed = crate::target::hosts()
+            .flat_map(|h| h.strs(VOCABULARY_TABLE, "mechanisms"))
+            .find(|w| *w != w.to_ascii_lowercase())
+            .expect("a host names a mixed-case mechanism");
+        for word in [silicon, mixed] {
+            let src = format!("// parks the core with {word}\n");
+            let v = scan_tenancy_vocabulary(Path::new("src/kernel/exec/x.rs"), &src);
+            assert_eq!(v.len(), 1, "{word}");
+            assert!(v[0]
+                .message
+                .contains(&format!("`{}`", word.to_ascii_lowercase())));
+        }
+    }
+
+    #[test]
+    fn power_surface_is_held_to_the_vocabulary_rule() {
+        let silicon = crate::target::catalog()
+            .iter()
+            .filter(|t| !t.is_board() && !t.is_host())
+            .flat_map(|t| t.strs(VOCABULARY_TABLE, "mechanisms"))
+            .next()
+            .expect("a silicon names its mechanisms");
+        let src = format!("// state 0 is {silicon}\n");
+        for p in [
+            "tools/src/target_power.rs",
+            "tools/src/power_report.rs",
+            "modules/power/governor/mod.rs",
+        ] {
+            let v = scan_tenancy_vocabulary(Path::new(p), &src);
+            assert_eq!(v.len(), 1, "{p}");
+            assert!(v[0].message.contains("the power surface"), "{p}");
+        }
+        for p in [
+            "modules/drivers/flash_rp/mod.rs",
+            "src/platform/rp/power.rs",
+        ] {
+            assert!(
+                scan_tenancy_vocabulary(Path::new(p), &src).is_empty(),
+                "{p}"
+            );
+        }
     }
 
     #[test]

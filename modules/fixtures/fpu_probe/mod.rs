@@ -93,7 +93,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the scheduler passes the state `module_new` initialised.
     let s = unsafe { &mut *(state as *mut State) };
     if s.done != 0 || s.syscalls.is_null() {
-        return StepReturn::Continue;
+        return StepReturn::Done;
     }
     s.done = 1;
     // SAFETY: `module_new` stored the kernel's syscall table.
@@ -106,7 +106,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // SAFETY: `ran` is a live buffer of the length passed.
         unsafe { dev_log(sys, 3, ran.as_ptr(), ran.len()) };
     }
-    StepReturn::Continue
+    StepReturn::Done
 }
 
 fluxor_rt::wasm_entry!();

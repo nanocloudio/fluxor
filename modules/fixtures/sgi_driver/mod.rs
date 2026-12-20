@@ -1,6 +1,6 @@
 //! sgi_driver — raises a software-generated interrupt on another core.
 //!
-//! Every `every_ticks` of its own steps it issues `SIGNAL_CORE` with
+//! Every `every_ticks` milliseconds it issues `RING_CORE` with
 //! `[core][sgi]`, the interrupt an IRQ-owned module on that core is bound
 //! to. It logs the first answer, and the first refusal after that.
 
@@ -8,7 +8,7 @@
 
 use core::ffi::c_void;
 
-use abi::kernel_abi::SIGNAL_CORE;
+use abi::kernel_abi::RING_CORE;
 use abi::SyscallTable;
 use fluxor_abi as abi;
 
@@ -17,10 +17,10 @@ use fluxor_rt::*;
 #[repr(C)]
 pub struct State {
     syscalls: *const SyscallTable,
-    /// Steps between signals.
+    /// Milliseconds between signals.
     every_ticks: u32,
-    /// Steps since the last signal.
-    ticks: u32,
+    /// Whether the first window is armed.
+    armed: u32,
     /// The core signalled.
     core: u8,
     /// The SGI raised (0..=15).
@@ -125,15 +125,16 @@ pub unsafe extern "C" fn module_new(
 #[cfg_attr(not(feature = "host-test"), link_section = ".text.module_step")]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut State);
-    s.ticks = s.ticks.saturating_add(1);
-    if s.ticks < s.every_ticks {
+    let period_us = s.every_ticks.saturating_mul(1000);
+    if s.armed == 0 {
+        s.armed = 1;
+        dev_wake_in(&*s.syscalls, period_us);
         return StepReturn::Continue;
     }
-    s.ticks = 0;
     let mut arg = [s.core, s.sgi];
     let rc = ((*s.syscalls).provider_call)(
         -1,
-        SIGNAL_CORE,
+        RING_CORE,
         arg.as_mut_ptr(),
         arg.len(),
         core::ptr::null_mut(),
@@ -146,6 +147,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         s.logged_refusal = 1;
         report(s, rc);
     }
+    dev_wake_in(&*s.syscalls, period_us);
     StepReturn::Continue
 }
 

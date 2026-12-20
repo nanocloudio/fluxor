@@ -183,6 +183,9 @@ struct State {
     io_buf: *mut u8,
     inflight: InFlight,
     settled: Settled,
+    /// A caller was told `RETRY` for work its next ask carries on (a held
+    /// check, a lost precondition): the step tells it to ask again.
+    notify_due: u8,
 }
 
 mod params_def {
@@ -549,19 +552,49 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
     // SAFETY: the kernel passes the block `module_new` initialised.
     let s = unsafe { &mut *(state as *mut State) };
+    if s.notify_due != 0 {
+        s.notify_due = 0;
+        // SAFETY: the instance's syscall table.
+        unsafe { dev_notify_waiters(s.sys()) };
+    }
     if s.open.phase != OPEN_READY {
         return match open_step(s) {
             OpenStep::Pending => StepReturn::Continue,
-            OpenStep::Ready => StepReturn::Ready,
+            OpenStep::Ready => {
+                // SAFETY: the instance's syscall table.
+                unsafe { dev_notify_waiters(s.sys()) };
+                StepReturn::Ready
+            }
             OpenStep::Failed(e) => StepReturn::error(e),
         };
     }
     if s.open.announced == 0 {
         s.open.announced = 1;
+        // SAFETY: the instance's syscall table.
+        unsafe { dev_notify_waiters(s.sys()) };
         return StepReturn::Ready;
     }
-    carry_inflight(s);
+    if carry_inflight(s) {
+        // The write is decided: the ask that collects it, and every write
+        // refused `BUSY` meanwhile, may now go on.
+        // SAFETY: the instance's syscall table.
+        unsafe { dev_notify_waiters(s.sys()) };
+    }
+    if s.open.phase != OPEN_READY {
+        // The write failed and the log is rewritten, from the next step.
+        // SAFETY: the instance's syscall table.
+        unsafe { dev_wake_self(s.sys()) };
+    }
     StepReturn::Continue
+}
+
+/// Answer `RETRY` for work the caller's next ask carries on, and have the
+/// step tell it to ask again.
+fn retry_soon(s: &mut State) -> i32 {
+    s.notify_due = 1;
+    // SAFETY: the instance's syscall table.
+    unsafe { dev_wake_self(s.sys()) };
+    RETRY
 }
 
 /// # Safety
@@ -601,7 +634,14 @@ pub unsafe extern "C" fn store_dispatch(
         // from `arg`, for the call.
         unsafe { core::slice::from_raw_parts_mut(data, data_len) }
     };
-    dispatch(s, handle, opcode, a, d)
+    let rc = dispatch(s, handle, opcode, a, d);
+    // An open under way, or a write in flight, is carried on by the step,
+    // which re-asks the filesystem in its own name.
+    if s.open.phase != OPEN_READY || s.inflight.live != 0 {
+        // SAFETY: the instance's syscall table.
+        unsafe { dev_wake_self(s.sys()) };
+    }
+    rc
 }
 
 fn dispatch(s: &mut State, handle: i32, opcode: u32, a: &mut [u8], d: &mut [u8]) -> i32 {

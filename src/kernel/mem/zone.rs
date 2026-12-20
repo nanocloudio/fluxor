@@ -10,7 +10,7 @@
 //!   kernel_pool_kb`, what its static-RAM budget holds beside the kernel's
 //!   fixed statics.
 //! - **A process host**: one mapping of exactly the plan's arenas from the
-//!   host (`platform::process::map_zone`, at a [`CODE_GRAIN`] boundary, so
+//!   host (`hal::map_zone`, at a [`CODE_GRAIN`] boundary, so
 //!   the code region starts at its bottom and nothing is lost to aligning
 //!   it), made when the first plan places them; pages are backed as they are
 //!   written. Its tables come from the host's allocator, not the zone.
@@ -65,7 +65,7 @@
 //! bounded work.
 
 use crate::abi::contracts::resource as res;
-use crate::arch::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use crate::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use crate::kernel::mem::arena::{note, Note, SpinGuard, SpinLock, BUFFER, CODE, STATE};
 use crate::kernel::sys::resource_ledger as ledger;
 
@@ -222,10 +222,10 @@ static SIZED_TAG: AtomicU32 = AtomicU32::new(2);
 /// its arenas. Zero-initialised `.bss`, so the state arena starts known-zero.
 /// Aligned for the MPU's smallest region granule and the channel buffers'
 /// cache-line alignment alike.
-#[cfg(feature = "rp")]
+#[cfg(feature = "pool-zone")]
 #[repr(C, align(256))]
 struct Pool([u8; crate::kernel::config::KERNEL_POOL_SIZE]);
-#[cfg(feature = "rp")]
+#[cfg(feature = "pool-zone")]
 static mut POOL: Pool = Pool([0; crate::kernel::config::KERNEL_POOL_SIZE]);
 
 /// A kernel planned at compile time: the zone, the profile's arenas side by
@@ -241,13 +241,13 @@ struct StaticZone([u8; STATIC_ZONE]);
 static mut ZONE: StaticZone = StaticZone([0; STATIC_ZONE]);
 
 /// aarch64: storage for the zone's free extents, a carve of its own.
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 struct Slots {
     ptr: *mut super::extents::Extent,
     cap: usize,
 }
 
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 impl AsRef<[super::extents::Extent]> for Slots {
     fn as_ref(&self) -> &[super::extents::Extent] {
         if self.cap == 0 {
@@ -259,7 +259,7 @@ impl AsRef<[super::extents::Extent]> for Slots {
     }
 }
 
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 impl AsMut<[super::extents::Extent]> for Slots {
     fn as_mut(&mut self) -> &mut [super::extents::Extent] {
         if self.cap == 0 {
@@ -272,7 +272,7 @@ impl AsMut<[super::extents::Extent]> for Slots {
 
 /// The zone's free extents: blocks tables moved out of ([`retire`]) and
 /// transient blocks given back ([`give`]), touched only under `LOCK`.
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 static mut FREE: super::extents::FreeExtents<Slots> = super::extents::FreeExtents::over(Slots {
     ptr: core::ptr::null_mut(),
     cap: 0,
@@ -280,7 +280,7 @@ static mut FREE: super::extents::FreeExtents<Slots> = super::extents::FreeExtent
 
 /// Granularity of a fresh transient block, so a list that grows by one slot
 /// at a time does not carve once per slot.
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 const TRANSIENT_GRAIN: usize = 4096;
 
 struct Guard;
@@ -316,7 +316,7 @@ pub fn sized_tag() -> u32 {
 
 /// RP: the zone is the static pool. Installed on the first carve, under the
 /// lock, so a table sized before the platform's boot code runs still has it.
-#[cfg(feature = "rp")]
+#[cfg(feature = "pool-zone")]
 fn ensure_zone() {
     if ZONE_HI.load(Ordering::Relaxed) == 0 {
         let lo = core::ptr::addr_of_mut!(POOL).cast::<u8>() as usize;
@@ -338,13 +338,13 @@ pub fn floor() -> usize {
 /// leaves it and a carve that reuses one joins it again. `leaked` is what the
 /// free extents could not keep.
 pub fn stats() -> (usize, usize, usize, usize) {
-    #[cfg(feature = "aarch64-metal")]
+    #[cfg(feature = "boot-zone")]
     let leaked = {
         let _g = Guard::acquire();
         // SAFETY: the free extents are touched only under the lock.
         unsafe { (*core::ptr::addr_of!(FREE)).dropped() }
     };
-    #[cfg(not(feature = "aarch64-metal"))]
+    #[cfg(not(feature = "boot-zone"))]
     let leaked = 0;
     (
         PERMANENT.load(Ordering::Relaxed),
@@ -358,13 +358,13 @@ pub fn stats() -> (usize, usize, usize, usize) {
 /// and transient blocks given back that no carve has taken again. Always 0
 /// off aarch64.
 pub fn reusable() -> usize {
-    #[cfg(feature = "aarch64-metal")]
+    #[cfg(feature = "boot-zone")]
     {
         let _g = Guard::acquire();
         // SAFETY: the free extents are touched only under the lock.
         unsafe { (*core::ptr::addr_of!(FREE)).bytes() }
     }
-    #[cfg(not(feature = "aarch64-metal"))]
+    #[cfg(not(feature = "boot-zone"))]
     {
         0
     }
@@ -374,7 +374,7 @@ pub fn reusable() -> usize {
 /// one more extent: a full list moves to a carve twice its size and hands its
 /// old block back to itself. A zone too full to carve the larger list leaves
 /// it full, and what it cannot hold is counted as dropped.
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 fn free_with_room() -> &'static mut super::extents::FreeExtents<Slots> {
     use super::extents::Extent;
     // SAFETY: the free extents are touched only under the lock, which the
@@ -406,7 +406,7 @@ fn free_with_room() -> &'static mut super::extents::FreeExtents<Slots> {
 }
 
 /// Take `bytes` at `align` from the zone's free extents, under the lock.
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 fn take_free(bytes: usize, align: usize) -> Option<usize> {
     free_with_room().take(bytes, align.max(16))
 }
@@ -420,7 +420,7 @@ fn take_free(bytes: usize, align: usize) -> Option<usize> {
 /// that held it has published its new block, and every reader that could
 /// have loaded the old pointer has finished with it (`Table::reserve`'s
 /// contract, proven where it is called).
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 pub unsafe fn retire(ptr: *mut u8, bytes: usize) {
     if ptr.is_null() || bytes == 0 {
         return;
@@ -433,7 +433,7 @@ pub unsafe fn retire(ptr: *mut u8, bytes: usize) {
 /// Move the floor down by `bytes` at `align`, under the lock. `None` when the
 /// zone cannot hold it or the state arena has handed out the memory below.
 fn lower_floor(bytes: usize, align: usize) -> Option<usize> {
-    #[cfg(feature = "rp")]
+    #[cfg(feature = "pool-zone")]
     ensure_zone();
     let floor = FLOOR.load(Ordering::Relaxed);
     let lo = ZONE_LO.load(Ordering::Relaxed);
@@ -455,9 +455,9 @@ pub fn carve(bytes: usize, align: usize) -> Option<*mut u8> {
     let at = {
         let _g = Guard::acquire();
         // aarch64: a block a table moved out of first, then the floor.
-        #[cfg(feature = "aarch64-metal")]
+        #[cfg(feature = "boot-zone")]
         let reused = take_free(bytes, align);
-        #[cfg(not(feature = "aarch64-metal"))]
+        #[cfg(not(feature = "boot-zone"))]
         let reused = None;
         match reused {
             Some(at) => at,
@@ -472,7 +472,7 @@ pub fn carve(bytes: usize, align: usize) -> Option<*mut u8> {
 }
 
 /// A transient block of at least `bytes` at `align`, zeroed: `(ptr, size)`.
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 pub fn take(bytes: usize, align: usize) -> Option<(*mut u8, usize)> {
     let size = bytes.max(1).div_ceil(TRANSIENT_GRAIN) * TRANSIENT_GRAIN;
     let at = {
@@ -493,7 +493,7 @@ pub fn take(bytes: usize, align: usize) -> Option<(*mut u8, usize)> {
 /// # Safety
 /// `(ptr, size)` is exactly what `take` returned, and nothing references it
 /// any more.
-#[cfg(feature = "aarch64-metal")]
+#[cfg(feature = "boot-zone")]
 pub unsafe fn give(ptr: *mut u8, size: usize) {
     if ptr.is_null() || size == 0 {
         return;
@@ -510,12 +510,12 @@ pub unsafe fn give(ptr: *mut u8, size: usize) {
 /// reserved again, a table an interrupt handler reaches may be one the plan
 /// has not reached yet, and sizing it from the handler would contend for the
 /// carve lock the interrupted plan holds. Dropping it restores them.
-#[cfg(feature = "rp")]
+#[cfg(feature = "pool-zone")]
 pub struct PlanWindow {
     irq: u32,
 }
 
-#[cfg(feature = "rp")]
+#[cfg(feature = "pool-zone")]
 impl Drop for PlanWindow {
     fn drop(&mut self) {
         crate::kernel::sys::hal::restore_interrupts(self.irq);
@@ -524,14 +524,14 @@ impl Drop for PlanWindow {
 
 /// RP: a plan has placed the arenas before, so the pool's memory may be
 /// dirty wherever the next plan puts the state arena.
-#[cfg(feature = "rp")]
+#[cfg(feature = "pool-zone")]
 static REPLANNED: AtomicBool = AtomicBool::new(false);
 
 /// RP: start planning the pool for a graph: every table and arena of the
 /// previous plan is forgotten and the whole pool is free again. Graph
 /// preparation only — no module runs, and nothing the previous graph held is
 /// live (`prepare_graph` resets all of it after the plan).
-#[cfg(feature = "rp")]
+#[cfg(feature = "pool-zone")]
 pub fn begin_plan() -> PlanWindow {
     let irq = crate::kernel::sys::hal::disable_interrupts();
     {
@@ -549,12 +549,12 @@ pub fn begin_plan() -> PlanWindow {
 }
 
 /// A process host: map the zone the plan's arenas need from the host, once.
-#[cfg(fluxor_process)]
+#[cfg(feature = "process-host")]
 fn ensure_zone_for(bytes: usize) -> bool {
     if ZONE_HI.load(Ordering::Relaxed) != 0 {
         return true;
     }
-    let Some(lo) = crate::platform::process::map_zone(bytes, CODE_GRAIN) else {
+    let Some(lo) = crate::kernel::sys::hal::map_zone(bytes, CODE_GRAIN) else {
         return false;
     };
     ZONE_LO.store(lo, Ordering::Relaxed);
@@ -591,7 +591,7 @@ pub fn finish_plan() -> Result<Split, ledger::Refused> {
     let (code, buffer, state_asked) = asks();
     // RP plans its pool afresh every time (`begin_plan`); everywhere else
     // the arenas the boot placed hold every later plan.
-    if !cfg!(feature = "rp") && PLACED.load(Ordering::Acquire) {
+    if !cfg!(feature = "pool-zone") && PLACED.load(Ordering::Acquire) {
         let held = |pool: u16, asked: usize, cap: usize| {
             if asked > cap {
                 ledger::refuse(pool, "past the arena the boot placed");
@@ -646,7 +646,7 @@ fn place(code: usize, buffer: usize, state_asked: Option<usize>) -> Result<Split
     if PLACED.load(Ordering::Acquire) {
         return Ok(placed_split());
     }
-    #[cfg(any(fluxor_process, not(fluxor_planned_tables)))]
+    #[cfg(any(feature = "process-host", not(fluxor_planned_tables)))]
     {
         let state = ledger::ceiling_bytes(res::POOL_STATE_ARENA) as usize;
         let total = zone_bytes(code, buffer, state);
@@ -660,7 +660,7 @@ fn place(code: usize, buffer: usize, state_asked: Option<usize>) -> Result<Split
     }
     let split = {
         let _g = Guard::acquire();
-        #[cfg(feature = "rp")]
+        #[cfg(feature = "pool-zone")]
         ensure_zone();
         let lo = ZONE_LO.load(Ordering::Relaxed);
         let floor = FLOOR.load(Ordering::Relaxed);
@@ -668,13 +668,13 @@ fn place(code: usize, buffer: usize, state_asked: Option<usize>) -> Result<Split
     };
     // RP: after the first plan, the previous one's tables and arenas may
     // have written anywhere the new state arena lies.
-    #[cfg(feature = "rp")]
+    #[cfg(feature = "pool-zone")]
     let dirty_from = if REPLANNED.swap(true, Ordering::AcqRel) {
         0
     } else {
         split.state
     };
-    #[cfg(not(feature = "rp"))]
+    #[cfg(not(feature = "pool-zone"))]
     let dirty_from = split.state;
     STATE.install(split.state_at, split.state, dirty_from);
     CODE.install(split.code_at, split.code, split.code);

@@ -59,6 +59,8 @@ pub(crate) fn finalize_module(
     } else {
         crate::info!("[sched] module {module_idx} ({type_name}) done{context}");
     }
+    // Its own waits end, and every module waiting on it hears so.
+    crate::kernel::ipc::event::clear_waits(module_idx);
 
     let ports = &sched.ports[module_idx];
     let mut p = 0;
@@ -83,6 +85,7 @@ pub(crate) fn finalize_module(
     }
     syscalls::release_module_handles(module_idx as ModuleId);
     sched.finished[module_idx] = true;
+    super::live_reconfig::note_module_finished(module_idx);
 }
 
 /// Wallclock-paced scheduler heartbeat. Platforms call this once per
@@ -111,13 +114,12 @@ pub fn maybe_emit_alive(tick: u64, domain_id: Option<usize>) {
         sample_pstatus();
     }
     let ms = crate::kernel::sys::hal::now_millis();
-    // Wall-clock cadence (~30 s), driven by `now_millis()` rather than a
-    // `30_000_000 / tick_us` tick-count threshold. The tick-count form
-    // silently mis-scales the moment mechanism (b) varies the period away from
-    // 1 ms, and stalls entirely when mechanism (a) idle-sleep stops advancing
-    // the tick — so the heartbeat would not be ~30 s. Diagnostic-cadence
-    // class: best-effort, no correctness impact. `LAST_ALIVE_MS` is 0 at boot,
-    // so the first heartbeat lands ~30 s in.
+    // Wall-clock cadence (~30 s), from `now_millis()`: passes are not a
+    // clock, since a domain passes only when something is due. A platform
+    // whose idle sleep is unbounded wakes for it (`alive_due_in_us`); a
+    // bounded one is late by at most its longest sleep.
+    // Diagnostic-cadence class: best-effort, no correctness impact.
+    // `LAST_ALIVE_MS` is 0 at boot, so the first heartbeat lands ~30 s in.
     let last = LAST_ALIVE_MS[di].load(Ordering::Relaxed);
     if ms.wrapping_sub(last) < ALIVE_INTERVAL_MS {
         return;
@@ -235,15 +237,14 @@ pub fn sample_flow_stalls() {
     }
 }
 
-static LAST_FLOW_SAMPLE_MS: crate::arch::atomic::AtomicU64 = crate::arch::atomic::AtomicU64::new(0);
+static LAST_FLOW_SAMPLE_MS: crate::atomic::AtomicU64 = crate::atomic::AtomicU64::new(0);
 
 /// Wall-clock timestamp (ms) of the last PSTATUS cadence round.
-static LAST_PSTATUS_MS: crate::arch::atomic::AtomicU64 = crate::arch::atomic::AtomicU64::new(0);
+static LAST_PSTATUS_MS: crate::atomic::AtomicU64 = crate::atomic::AtomicU64::new(0);
 /// PSTATUS cadence interval (ms); a subscriber declares its own via the
 /// `TLM_SUBSCRIBE` interval field. Default matches the observe/monitor
 /// console cadence.
-static PSTATUS_INTERVAL_MS: crate::arch::atomic::AtomicU64 =
-    crate::arch::atomic::AtomicU64::new(5_000);
+static PSTATUS_INTERVAL_MS: crate::atomic::AtomicU64 = crate::atomic::AtomicU64::new(5_000);
 
 /// Set the PSTATUS cadence interval, as declared by a `TLM_SUBSCRIBE` caller.
 /// `0` leaves the default in place.
@@ -288,7 +289,10 @@ pub fn sample_pstatus() {
                 step_count = step_count.wrapping_add(*b as u64);
             }
             let mut step = [0u8; tlm::PSTATUS_STEP_SIZE];
-            if let Some(n) = tlm::write_pstatus_step(&mut step, i as u16, t, step_count, &buckets) {
+            let busy = sched.busy_us[i];
+            if let Some(n) =
+                tlm::write_pstatus_step(&mut step, i as u16, t, step_count, busy, &buckets)
+            {
                 crate::kernel::sys::telemetry_ring::emit(i as u16, &step[..n]);
             }
 
@@ -317,10 +321,24 @@ pub fn sample_pstatus() {
 /// Per-domain wall-clock timestamp (ms) of the last `[sched] alive` heartbeat,
 /// so the cadence is driven by `now_millis()` instead of a tick count that
 /// mis-scales under variable/idle pacing.
-static LAST_ALIVE_MS: [crate::arch::atomic::AtomicU64; MAX_DOMAINS] =
-    [const { crate::arch::atomic::AtomicU64::new(0) }; MAX_DOMAINS];
+static LAST_ALIVE_MS: [crate::atomic::AtomicU64; MAX_DOMAINS] =
+    [const { crate::atomic::AtomicU64::new(0) }; MAX_DOMAINS];
 /// Wall-clock heartbeat interval for `maybe_emit_alive` (~30 s).
 const ALIVE_INTERVAL_MS: u64 = 30_000;
+
+/// Microseconds until `domain`'s next heartbeat falls due (at least 1): a
+/// deadline an idle domain sleeps no later than.
+pub fn alive_due_in_us(domain: usize) -> u32 {
+    let last = LAST_ALIVE_MS[domain.min(MAX_DOMAINS - 1)].load(Ordering::Relaxed);
+    let now = crate::kernel::sys::hal::now_millis();
+    let left_ms = last
+        .wrapping_add(ALIVE_INTERVAL_MS)
+        .saturating_sub(now)
+        .min(ALIVE_INTERVAL_MS);
+    u32::try_from(left_ms.saturating_mul(1000))
+        .unwrap_or(u32::MAX)
+        .max(1)
+}
 /// Last module index attempted before a crash — readable by HardFault handler
 #[no_mangle]
 pub static mut DBG_STEP_MODULE: ModuleId = NO_MODULE;

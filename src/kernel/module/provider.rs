@@ -360,7 +360,7 @@ pub fn route_call(
 }
 
 /// An op through `h`, a handle.
-#[cfg_attr(feature = "rp", link_section = ".data.ram_func.call_by_handle")]
+#[cfg_attr(feature = "xip", link_section = ".data.ram_func.call_by_handle")]
 fn call_by_handle(h: i32, op: u32, word: Option<u16>, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
     let class = ((op >> 8) & 0xFF) as ContractId;
     let Some(c) = contract_of(h) else {
@@ -423,7 +423,7 @@ fn foreign_handle_op(op: u32, c: ContractId) -> i32 {
 
 /// An op by its opcode's class: `handle` is `-1`, a value the op takes in
 /// the handle slot, or a handle of another contract the kernel op resolves.
-#[cfg_attr(feature = "rp", link_section = ".data.ram_func.call_by_class")]
+#[cfg_attr(feature = "xip", link_section = ".data.ram_func.call_by_class")]
 fn call_by_class(
     handle: i32,
     op: u32,
@@ -642,17 +642,12 @@ const MAX_PROVIDERS: usize = MAX_CONTRACTS;
 /// carry. `mount`'s `MAX_MOUNTS` bounds mount *prefixes*, which may share a
 /// volume, so it is allowed to exceed that.
 ///
-/// Sized per target: a chain entry is 24 bytes and the table is
-/// `MAX_PROVIDERS × MAX_CHAIN_DEPTH`, so depth 8 costs ~12 KiB where depth 3
-/// costs ~4.6 KiB. An application processor can host a multi-drive carrier and
-/// has the RAM for it; the MCUs cannot and don't (rp2040 shares ~264 KiB with
-/// the USB and network stacks), so they keep the smaller table.
-#[cfg(feature = "chip-rp2040")]
-pub const MAX_CHAIN_DEPTH: usize = 3;
-#[cfg(all(feature = "rp", not(feature = "chip-rp2040")))]
-pub const MAX_CHAIN_DEPTH: usize = 4; // rp2350
-#[cfg(not(feature = "rp"))]
-pub const MAX_CHAIN_DEPTH: usize = 8; // bcm2712 / host
+/// Sized per target (`kernel::config::PROVIDER_CHAIN_DEPTH`): a chain entry
+/// is 24 bytes and the table is `MAX_PROVIDERS × MAX_CHAIN_DEPTH`, so depth 8
+/// costs ~12 KiB where depth 3 costs ~4.6 KiB. An application processor can
+/// host a multi-drive carrier and has the RAM for it; a microcontroller that
+/// shares its RAM with the USB and network stacks keeps the smaller table.
+pub const MAX_CHAIN_DEPTH: usize = crate::kernel::config::PROVIDER_CHAIN_DEPTH;
 
 /// Whom a module provider layer serves.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -790,7 +785,15 @@ fn call_kernel(
     if node_only && !crate::kernel::exec::scheduler::caller_authority().is_node() {
         return answer::DENIED;
     }
-    handler(handle, opcode, arg, data)
+    let caller = crate::kernel::exec::scheduler::current_module_index();
+    let rc = handler(handle, opcode, arg, data);
+    let undertaken = crate::kernel::ipc::event::take_wake_undertaken(caller);
+    if crate::kernel::ipc::event::is_call_again(rc) && !undertaken {
+        // A kernel provider that names no completion of its own: the caller
+        // is owed a pass one tick from now, while it waits.
+        crate::kernel::exec::scheduler::arm_retry(caller);
+    }
+    rc
 }
 
 /// Contracts a PIC module is allowed to provide. The loader calls
@@ -845,9 +848,8 @@ fn dispatch_in_code(module_idx: ModuleId, dispatch: ModuleProviderDispatchFn) ->
         );
         return false;
     }
-    #[cfg(target_arch = "arm")]
-    if fn_addr & 1 == 0 {
-        crate::error!("[provider] module {module_idx} fn_ptr 0x{fn_addr:08x} missing Thumb bit");
+    if crate::kernel::sys::hal::apply_code_bit(fn_addr) != fn_addr {
+        crate::error!("[provider] module {module_idx} fn_ptr 0x{fn_addr:08x} missing its code bit");
         return false;
     }
     true
@@ -858,13 +860,9 @@ fn dispatch_in_code(module_idx: ModuleId, dispatch: ModuleProviderDispatchFn) ->
 // A module serving an edge contract is reached by module index through a
 // handle bound to one of the caller's ports (`bind`), never by class byte.
 
-/// Modules serving edge contracts at once. Sized per target like the chain.
-#[cfg(feature = "chip-rp2040")]
-const MAX_EDGE_SERVERS: usize = 8;
-#[cfg(all(feature = "rp", not(feature = "chip-rp2040")))]
-const MAX_EDGE_SERVERS: usize = 16;
-#[cfg(not(feature = "rp"))]
-const MAX_EDGE_SERVERS: usize = 64;
+/// Modules serving edge contracts at once. Sized per target like the chain
+/// (`kernel::config::EDGE_SERVERS`).
+const MAX_EDGE_SERVERS: usize = crate::kernel::config::EDGE_SERVERS;
 
 #[derive(Clone, Copy)]
 struct EdgeServer {
@@ -1372,6 +1370,19 @@ pub fn sample_module_pool(pool: u16) -> Option<u64> {
     total
 }
 
+/// Whether `module_idx` serves anything: a provider layer or an edge
+/// contract. Calls into it are what it waits for.
+pub(crate) fn serves(module_idx: ModuleId) -> bool {
+    if module_has_provider_layer(module_idx) {
+        return true;
+    }
+    // SAFETY: scheduler-thread read.
+    let servers = unsafe { &*core::ptr::addr_of!(EDGE_SERVERS) };
+    servers
+        .iter()
+        .any(|e| e.is_some_and(|e| e.module_idx == module_idx))
+}
+
 /// Whether `module_idx` holds at least one registered provider layer.
 fn module_has_provider_layer(module_idx: ModuleId) -> bool {
     module_dispatch_entry(module_idx).is_some()
@@ -1562,10 +1573,10 @@ pub(crate) fn in_provider_frame<R>(module_idx: usize, f: impl FnOnce() -> R) -> 
     let saved_caller = scheduler::caller_module_index();
     scheduler::set_caller_module(saved_current);
     scheduler::set_current_module(module_idx);
-    #[cfg(fluxor_process)]
+    #[cfg(feature = "process-host")]
     let saved_serving = scheduler::swap_caller_serving(saved_caller);
     let result = f();
-    #[cfg(fluxor_process)]
+    #[cfg(feature = "process-host")]
     scheduler::swap_caller_serving(saved_serving);
     scheduler::set_current_module(saved_current);
     scheduler::set_caller_module(saved_caller);
@@ -1577,7 +1588,7 @@ pub(crate) fn in_provider_frame<R>(module_idx: usize, f: impl FnOnce() -> R) -> 
 /// The top-most unkeyed module layer takes priority; the kernel provider
 /// answers when none is registered. Returns UNKNOWN_OP if no provider is
 /// registered for this contract.
-#[cfg_attr(feature = "rp", link_section = ".data.ram_func.dispatch")]
+#[cfg_attr(feature = "xip", link_section = ".data.ram_func.dispatch")]
 pub fn dispatch(
     contract: ContractId,
     handle: i32,
@@ -2004,7 +2015,7 @@ fn default_target(contract: ContractId) -> Option<Target> {
 }
 
 /// Deliver one op to `target`. `NO_DEVICE` when the target has gone.
-#[cfg_attr(feature = "rp", link_section = ".data.ram_func.call_target")]
+#[cfg_attr(feature = "xip", link_section = ".data.ram_func.call_target")]
 fn call_target(
     contract: ContractId,
     target: Target,
@@ -2057,21 +2068,37 @@ fn call_module_admitting(
     arg: &mut [u8],
     data: UserSpan<'_>,
 ) -> i32 {
+    let caller = crate::kernel::exec::scheduler::current_module_index();
     if !crate::abi::registry::op_admits_owner(opcode) {
-        return in_provider_frame(midx as usize, || {
+        let rc = in_provider_frame(midx as usize, || {
             call_module(f, state, handle, opcode, arg, data)
         });
+        note_answer(caller, midx as usize, rc);
+        return rc;
     }
     // The identity the record begins with, copied before the provider may
     // answer over it.
     let mut identity = [0u8; 16];
     let n = arg.len().min(16);
     identity[..n].copy_from_slice(&arg[..n]);
-    crate::kernel::workload::admission::deliver(&identity[..n], midx as usize, || {
+    let rc = crate::kernel::workload::admission::deliver(&identity[..n], midx as usize, || {
         in_provider_frame(midx as usize, || {
             call_module(f, state, handle, opcode, arg, data)
         })
-    })
+    });
+    note_answer(caller, midx as usize, rc);
+    rc
+}
+
+/// What module provider `provider` answered `caller`: "call again" makes the
+/// caller its waiter; any other answer may be what its waiters wait for.
+#[inline]
+fn note_answer(caller: usize, provider: usize, rc: i32) {
+    if crate::kernel::ipc::event::is_call_again(rc) {
+        crate::kernel::ipc::event::wait_on(caller, provider);
+    } else {
+        crate::kernel::ipc::event::notify_waiters(provider);
+    }
 }
 
 /// Deliver `op` to route `r`'s provider with `handle` (its inner index, or
@@ -2178,10 +2205,14 @@ fn close_inner(r: &Route) -> i32 {
     }
 }
 
-/// Close route `idx` at its provider and drop it.
+/// Close route `idx` at its provider and drop it, unless the provider
+/// answered "call again": the close has not happened, and the handle stays
+/// for the call that completes it.
 fn close_route(idx: u32, generation: u16, r: &Route) -> i32 {
     let rc = close_inner(r);
-    retire_route(idx, generation);
+    if !crate::kernel::ipc::event::is_call_again(rc) {
+        retire_route(idx, generation);
+    }
     rc
 }
 
@@ -2201,7 +2232,7 @@ fn mint_binding(contract: ContractId, selector: u32, target: Target, inner: i32)
 /// Deliver `op` on live route `idx` to its provider with the provider's own
 /// index (a binding's word for a bound handle), wrap a handle the op mints in
 /// a route to the same provider, and drop the route when the op closes it.
-#[cfg_attr(feature = "rp", link_section = ".data.ram_func.call_route")]
+#[cfg_attr(feature = "xip", link_section = ".data.ram_func.call_route")]
 fn call_route(
     idx: u32,
     generation: u16,
@@ -2223,7 +2254,12 @@ fn call_route(
             signals: op_signals(word),
         });
     }
-    if !r.bound && op_table::rule_flag(word, op_word::CLOSES) {
+    // A close the provider answered "call again" has not happened: the
+    // handle stays, for the call that completes it.
+    if !r.bound
+        && op_table::rule_flag(word, op_word::CLOSES)
+        && !crate::kernel::ipc::event::is_call_again(rc)
+    {
         retire_route(idx, generation);
     }
     rc

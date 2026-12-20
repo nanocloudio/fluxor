@@ -9,14 +9,16 @@
 //! `MON_STATE` reports each module's scheduler-visible state through
 //! `MODULE_STATE_QUERY`: whether the slot is present, whether the module
 //! has signalled ready, whether it has finished, its fault state, its
-//! step period, and how many consecutive ticks the readiness gate has
-//! been blocking it. Together those settle why a module is not being
+//! declared windows (`wake=`), and how many times it was due and held by
+//! the readiness gate. Together those settle why a module is not being
 //! stepped, which absence from `MON_HIST` only ever hinted at.
 //!
 //! Parameters:
 //!   `interval_ms` — how often to emit a round of histograms (default
-//!                   5000 ms). A round is up to 64 modules back to back;
-//!                   a larger graph is covered over successive rounds.
+//!                   5000 ms); the manifest's `cadence_param` steps the
+//!                   module on this period, one round a step. A round is
+//!                   up to 64 modules back to back; a larger graph is
+//!                   covered over successive rounds.
 
 #![no_std]
 
@@ -49,10 +51,6 @@ struct MonitorState {
     syscalls: *const SyscallTable,
     /// User-configurable period between rounds, in milliseconds.
     interval_ms: u32,
-    /// Remaining ticks before next emission round. Counted down by step().
-    countdown_ticks: u32,
-    /// Ticks per round, derived from interval_ms in module_new.
-    round_ticks: u32,
     /// First module the next round reports. A round reports at most
     /// `ROUND_MODULES`, so a graph larger than that is covered over
     /// successive rounds rather than cut off.
@@ -76,8 +74,6 @@ impl MonitorState {
     fn init(&mut self, syscalls: *const SyscallTable) {
         self.syscalls = syscalls;
         self.interval_ms = 5000;
-        self.countdown_ticks = 0;
-        self.round_ticks = 0;
         self.cursor = 0;
         self.slot_capacity = 0;
     }
@@ -249,8 +245,8 @@ unsafe fn build_mon_state(sys: &SyscallTable, mod_idx: u16, out: &mut [u8]) -> u
     emit_decimal(u16_at(o::RESTART_COUNT), out, &mut pos);
     emit_bytes(b" domain=", out, &mut pos);
     emit_decimal(st[o::DOMAIN_ID] as u32, out, &mut pos);
-    emit_bytes(b" period=", out, &mut pos);
-    emit_decimal(st[o::STEP_PERIOD] as u32, out, &mut pos);
+    emit_bytes(b" wake=", out, &mut pos);
+    emit_decimal(st[o::WAKE_FLAGS] as u32, out, &mut pos);
     // The field that answers "why is it not stepping": non-zero means
     // the readiness gate has been refusing it for that many ticks.
     emit_bytes(b" inactive=", out, &mut pos);
@@ -313,17 +309,6 @@ pub unsafe extern "C" fn module_new(
             params_def::set_defaults(s);
         }
 
-        // The scheduler's tick period isn't exposed to PIC modules, so
-        // assume the documented dev default of tick_us=100 when
-        // converting interval_ms to ticks. If your config sets a
-        // different tick_us, interval_ms becomes nominal.
-        const ASSUMED_TICK_US: u32 = 100;
-        let ticks = s.interval_ms.saturating_mul(1000) / ASSUMED_TICK_US;
-        // Floor at 1000 ticks (100 ms) so a tiny interval_ms doesn't
-        // hammer the system.
-        s.round_ticks = if ticks < 1000 { 1000 } else { ticks };
-        s.countdown_ticks = s.round_ticks;
-
         0
     }
 }
@@ -339,12 +324,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if s.syscalls.is_null() {
             return StepReturn::error(abi::answer::FAILED);
         }
-
-        if s.countdown_ticks > 0 {
-            s.countdown_ticks -= 1;
-            return StepReturn::Continue;
-        }
-        s.countdown_ticks = s.round_ticks;
 
         let sys_ptr = s.syscalls;
         if s.slot_capacity == 0 {

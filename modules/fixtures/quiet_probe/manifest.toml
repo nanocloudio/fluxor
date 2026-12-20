@@ -1,0 +1,15 @@
+version = "1.0.0"
+hardware_targets = ["wasm", "process"]
+
+# Fixture for the browser idle gate (`fluxor ci` phase `browser-idle`). On
+# its first step it logs
+#   [quiet_probe] ready period_ms=<p>
+# It is stepped once a period through its cadence and does nothing else, so
+# the passes a node runs for it are the passes its window asks for. With
+# `steps: 1` it is then done, and its graph has nothing left to run: a node
+# that sleeps until something happens.
+timer_class = "wall_clock"
+cadence_param = "period_ms"
+
+[observability]
+exempt = "idle gate fixture; the kernel's pass and sleep counts are the observable"

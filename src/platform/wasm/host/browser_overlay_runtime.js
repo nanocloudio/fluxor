@@ -183,24 +183,27 @@
     const acQ = win.__fluxor_action_queue || (win.__fluxor_action_queue = []);
     const slots = win.__fluxor_gamepad_slots
       || (win.__fluxor_gamepad_slots = new Array(HOST_GAMEPAD_SLOTS).fill(null));
-    const push = (queue, rec) => {
+    // The host that steps the kernel in this realm wakes the module that
+    // drains the class (`fluxor.noteInput`, host_shims.js).
+    const push = (queue, rec, cls) => {
       queue.push(rec);
       if (queue.length > HOST_QUEUE_CAP) queue.splice(0, queue.length - HOST_QUEUE_CAP);
+      if (win.fluxor && typeof win.fluxor.noteInput === 'function') win.fluxor.noteInput(cls);
     };
     return makeSinks((r) => {
       if (r.class === 'gamepad') {
         if (!(r.id >= 0 && r.id < HOST_GAMEPAD_SLOTS)) return;
         slots[r.id] = 'virtual';
         push(gpQ, { kind: 0x01, gamepadId: r.id, connected: 1, buttonBits: r.buttonBits,
-          axisLx: r.axisLx, axisLy: r.axisLy, axisRx: r.axisRx, axisRy: r.axisRy });
+          axisLx: r.axisLx, axisLy: r.axisLy, axisRx: r.axisRx, axisRy: r.axisRy }, 'gamepad');
       } else if (r.class === 'key') {
         push(kbQ, { kind: r.down ? 0x01 : 0x02, modifiers: 0, flags: 0,
-          keyCode: r.keyCode, scanCode: 0 });
+          keyCode: r.keyCode, scanCode: 0 }, 'keyboard');
       } else if (r.class === 'action') {
         // The kernel action queue carries an f32; non-numeric param
         // values (e.g. select option ids) coerce to 0 there but reach
         // the app-level hook intact.
-        push(acQ, { hash: r.hash, value: typeof r.value === 'number' ? r.value : 0 });
+        push(acQ, { hash: r.hash, value: typeof r.value === 'number' ? r.value : 0 }, 'action');
         if (typeof win.__fluxor_action === 'function') win.__fluxor_action(r.actionId, r.value);
       }
     });
@@ -1186,6 +1189,7 @@
       // gets the most recent state, and an unwired one stays bounded.
       const QUEUE_CAP = 64;
       while (queue.length > QUEUE_CAP) queue.shift();
+      if (w.fluxor && typeof w.fluxor.noteInput === 'function') w.fluxor.noteInput('surface_traits');
       return true;
     }
 

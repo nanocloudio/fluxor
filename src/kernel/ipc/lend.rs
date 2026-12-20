@@ -29,7 +29,7 @@
 
 use core::cell::UnsafeCell;
 
-use crate::arch::atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::abi::contracts::resource::POOL_LENDS;
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};

@@ -76,10 +76,6 @@ static WAITING: AtomicU32 = AtomicU32::new(1);
 static HEARTBEAT: AtomicU32 = AtomicU32::new(0);
 /// Interrupts core 1 has taken from its own timer.
 static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
-/// The period of core 1's tick in microseconds: its wake alarm re-arms
-/// itself by it. 0 for a domain that is not paced by a tick, whose waits arm
-/// the alarm once.
-static TICK_PERIOD_US: AtomicU32 = AtomicU32::new(0);
 
 /// The interrupt lines core 1 owns, a bit per line.
 static LINES_OWNED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
@@ -431,12 +427,6 @@ unsafe extern "C" fn core1_entry() -> ! {
 
     let domain = DOMAIN.unwrap_or(1);
     apply();
-    if scheduler::domain_exec_mode(domain) == ExecMode::Tick {
-        let period_us = domains::seed_core_tick(domain, &SMP);
-        SECONDARY.ack(chip::SECONDARY_TIMER_ALARM_SCHEDULER);
-        SECONDARY.set_target_from_now(chip::SECONDARY_TIMER_ALARM_SCHEDULER, period_us);
-        SECONDARY.set_enabled(chip::SECONDARY_TIMER_ALARM_SCHEDULER, true);
-    }
     domains::run(domain, &SMP)
 }
 
@@ -551,27 +541,21 @@ pub fn signal() {
     crate::arch::cortex_m::sev();
 }
 
-/// Core 1's wait: for an event from core 0 or an interrupt of its own, and
-/// no longer than [`IDLE_BOUND_US`] when no tick paces it, so the heartbeat
-/// keeps moving.
-fn wait() {
-    if TICK_PERIOD_US.load(Ordering::Relaxed) == 0 {
-        let idx = chip::SECONDARY_TIMER_ALARM_SCHEDULER;
-        SECONDARY.ack(idx);
-        SECONDARY.set_target_from_now(idx, IDLE_BOUND_US);
-        SECONDARY.set_enabled(idx, true);
-    }
-    trail::mark_on(
-        1,
-        Point::Wait,
-        u32::from(crate::arch::cortex_m::interrupts_masked()),
-    );
-    crate::arch::cortex_m::wfe();
-    trail::mark_on(1, Point::Woke, 0);
+/// Arm core 1's wake alarm at kernel time `at` (`platform::rp::power`), for
+/// a core its tick does not pace.
+pub(super) fn arm_wake(at: u64) {
+    let idx = chip::SECONDARY_TIMER_ALARM_SCHEDULER;
+    let left = at.saturating_sub(crate::platform::rp::timer::now_us());
+    SECONDARY.ack(idx);
+    SECONDARY.set_target_from_now(idx, u32::try_from(left).unwrap_or(u32::MAX).max(1));
+    SECONDARY.set_enabled(idx, true);
 }
 
-fn set_tick(_core_id: usize, period_us: u32) {
-    TICK_PERIOD_US.store(period_us.max(1), Ordering::Relaxed);
+/// Disarm core 1's wake alarm.
+pub(super) fn disarm_wake() {
+    let idx = chip::SECONDARY_TIMER_ALARM_SCHEDULER;
+    SECONDARY.set_enabled(idx, false);
+    SECONDARY.ack(idx);
 }
 
 fn after_pass(_domain_id: usize, _core_id: usize, _mode: ExecMode, _passes: u32) {
@@ -587,46 +571,48 @@ fn after_pass(_domain_id: usize, _core_id: usize, _mode: ExecMode, _passes: u32)
 #[link_section = ".data.kernel_ro.smp_ops"]
 pub static SMP: crate::kernel::sys::hal::Smp = crate::kernel::sys::hal::Smp {
     core_id: chip::core_id,
-    signal,
-    wait_event: wait,
-    // An interrupt taken on this core ends a wait for an event too, and so
-    // does core 0's `sev`: a quiesce reaches a core waiting for its tick.
-    wait_interrupt: wait,
     park,
     watch: super::entry::watch_core1,
+    mark: mark_loop,
     counter: crate::platform::rp::timer::now_us,
     us_to_ticks: |us| us,
-    interrupts: |_| INTERRUPTS.load(Ordering::Relaxed),
-    set_tick,
     has_core: |domain_id| domains::domain_core(domain_id) == 1 && launched(),
+    // Core 0 feeds the watchdog only while core 1's heartbeat moves.
+    upkeep_within: |_| Some(IDLE_BOUND_US),
     after_pass,
 };
 
+/// Where the shared loop is, in the trail a reset leaves in place.
+fn mark_loop(point: crate::kernel::sys::hal::LoopPoint, aux: u32) {
+    use crate::kernel::sys::hal::LoopPoint as L;
+    let point = match point {
+        L::Loop => Point::Loop,
+        L::Step => Point::Step,
+        L::Stepped => Point::Stepped,
+        L::Wait => Point::Wait,
+        L::Woke => Point::Woke,
+        L::Delegate => Point::Delegate,
+        L::Delegated => Point::Delegated,
+        L::Serve => Point::Serve,
+        L::Served => Point::Served,
+        L::Quiesce => Point::Quiesce,
+    };
+    trail::mark(point, aux);
+}
+
 /// # Safety
 /// ISR vector entry — invoked by the NVIC, never directly. Core 1's wake
-/// alarm: a periodic tick for a `tick` domain, a single bounded sleep
-/// otherwise. The waiter re-reads what it waits for.
+/// alarm, armed once per sleep (`platform::rp::power`). The sleeper re-reads
+/// what it waits for.
 #[no_mangle]
 pub unsafe extern "C" fn TIMER0_IRQ_2() {
     let idx = chip::SECONDARY_TIMER_ALARM_SCHEDULER;
     SECONDARY.ack(idx);
     count_interrupt();
     trail::beat(1);
-    let period = TICK_PERIOD_US.load(Ordering::Relaxed);
-    if period != 0 {
-        // From the target that fired, not from the counter: the cadence
-        // does not drift by the handler's latency. A period the counter has
-        // already passed re-arms from the counter.
-        let next = SECONDARY.target(idx).wrapping_add(period);
-        let now = SECONDARY.now_raw_lo();
-        if next.wrapping_sub(now) > i32::MAX as u32 {
-            SECONDARY.set_target(idx, now.wrapping_add(period));
-        } else {
-            SECONDARY.set_target(idx, next);
-        }
-    } else if SECONDARY.now_raw_lo().wrapping_sub(SECONDARY.target(idx)) <= i32::MAX as u32 {
+    if SECONDARY.now_raw_lo().wrapping_sub(SECONDARY.target(idx)) <= i32::MAX as u32 {
         // The bound this wait armed has passed. A pend left from an earlier
-        // wait, taken once interrupts are unmasked after `wait` armed a new
+        // sleep, taken once interrupts are unmasked after a sleep armed a new
         // bound, must not switch the new one off: the core would then sleep
         // with nothing but another core's event to end it.
         SECONDARY.set_enabled(idx, false);
@@ -828,7 +814,7 @@ pub fn park_for_xip_detach() -> Result<bool, ParkError> {
     }
     let bound = u64::from(
         crate::platform::rp::step_guard::armed_deadline_us(1)
-            .unwrap_or(chip::DEFAULT_STEP_DEADLINE_US)
+            .unwrap_or(crate::kernel::config::DEFAULT_STEP_DEADLINE_US)
             .min(scheduler::STEP_BUDGET_HARD_CAP_US),
     ) + 1_000;
     let deadline = crate::platform::rp::timer::now_us() + bound;

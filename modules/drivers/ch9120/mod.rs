@@ -281,7 +281,8 @@ unsafe fn dev_uart_write(sys: &SyscallTable, handle: i32, data: *const u8, len: 
 }
 
 /// Take up to `len` received bytes into `buf`, in the `uart::io` form; the
-/// bytes taken, or the provider's refusal (negative).
+/// bytes taken, `RETRY` when nothing has arrived (the provider wakes this
+/// module when bytes do), or the provider's refusal (negative).
 unsafe fn dev_uart_read(sys: &SyscallTable, handle: i32, buf: *mut u8, len: usize) -> i32 {
     (sys.provider_call)(
         handle,
@@ -515,7 +516,7 @@ unsafe fn step_configure(s: &mut Ch9120State) -> StepReturn {
             let handle = s.uart_handle;
             let sys = &*s.syscalls;
             let result = dev_uart_read(sys, handle, s.resp_buf.as_mut_ptr(), RESP_BUF_SIZE);
-            if result >= 0 {
+            if result >= 0 || result == abi::answer::RETRY {
                 // CH9120 may not echo all commands — advance regardless.
                 s.cmd_substep = CmdSubstep::Next;
             } else {
@@ -747,7 +748,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::error(abi::answer::FAILED);
         }
 
-        match s.phase {
+        let mark = bring_up_mark(s);
+        let ret = match s.phase {
             Ch9120Phase::Init => step_init(s),
             Ch9120Phase::Reset => step_reset(s),
             Ch9120Phase::EnterConfig => step_enter_config(s),
@@ -757,8 +759,53 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             Ch9120Phase::OpenNetif => step_open_netif(s),
             Ch9120Phase::Running => step_running(s),
             Ch9120Phase::Error => StepReturn::error(abi::answer::FAILED),
+        };
+        if s.phase != Ch9120Phase::Error {
+            arm(s, mark);
         }
+        ret
     }
+}
+
+/// How soon a bring-up step waiting on the UART (a command still going
+/// out) looks again.
+const BRING_UP_POLL_US: u32 = 1_000;
+
+/// Where bring-up stands: its phase and every substep.
+fn bring_up_mark(s: &Ch9120State) -> u64 {
+    u64::from(s.phase as u8)
+        | u64::from(s.reset_substep as u8) << 8
+        | u64::from(s.cmd_substep as u8) << 16
+        | u64::from(s.config_step) << 24
+        | u64::from(s.save_step) << 32
+}
+
+/// Arm the next step. Bring-up: a step that moved goes on at once, a reset
+/// pulse or settle waits out its deadline, a UART command still going out
+/// is looked at again shortly. Running: a step that moved data runs again
+/// (it answers `Burst`); otherwise its input, its output draining and the
+/// `uart` provider (which wakes a caller it told `RETRY` once bytes move)
+/// wake it.
+unsafe fn arm(s: &Ch9120State, mark: u64) {
+    let sys = &*s.syscalls;
+    if s.phase == Ch9120Phase::Running {
+        return;
+    }
+    if bring_up_mark(s) != mark {
+        dev_wake_self(sys);
+        return;
+    }
+    if s.phase == Ch9120Phase::Reset
+        && matches!(
+            s.reset_substep,
+            ResetSubstep::WaitPulse | ResetSubstep::WaitSettle
+        )
+    {
+        let left = s.deadline_ms.saturating_sub(dev_millis(sys)).min(1_000) as u32;
+        dev_wake_in(sys, left.saturating_mul(1000).max(1));
+        return;
+    }
+    dev_wake_in(sys, BRING_UP_POLL_US);
 }
 
 #[no_mangle]

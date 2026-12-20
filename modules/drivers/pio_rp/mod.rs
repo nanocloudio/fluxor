@@ -257,6 +257,53 @@ const SHIFTCTRL_FJOIN_RX: u32 = 1 << 31;
 /// millisecond, so this only fires for a transfer that has stopped.
 const XFER_LIMIT_US: u64 = 50_000;
 
+/// Window for a stream DMA whose rate is not yet set, in microseconds.
+const UNRATED_DMA_US: u32 = 1_000;
+
+/// `n / d` by binary long division (no runtime divide instruction).
+fn udiv(n: u32, d: u32) -> u32 {
+    if d == 0 {
+        return u32::MAX;
+    }
+    let mut q = 0u32;
+    let mut r = 0u64;
+    let mut bit = 32u32;
+    while bit > 0 {
+        bit -= 1;
+        r = (r << 1) | ((n >> bit) & 1) as u64;
+        if r >= d as u64 {
+            r -= d as u64;
+            q |= 1 << bit;
+        }
+    }
+    q
+}
+
+/// Microseconds `units` take at a Q16.16 units-per-second rate: when a
+/// stream DMA started now has run its course. The DMA raises no event, so
+/// the step looks again after this long.
+fn dma_us(units: u32, rate_q16: u32) -> u32 {
+    let rate = rate_q16 >> 16;
+    if rate == 0 {
+        return UNRATED_DMA_US;
+    }
+    let us = udiv(units.saturating_mul(1_000_000), rate);
+    if us == 0 {
+        1
+    } else {
+        us
+    }
+}
+
+/// Keep the earliest of two windows (0 = none).
+fn earliest(a: u32, b: u32) -> u32 {
+    if a == 0 || (b != 0 && b < a) {
+        b
+    } else {
+        a
+    }
+}
+
 // ============================================================================
 // RX Stream Slot
 // ============================================================================
@@ -977,6 +1024,8 @@ pub unsafe extern "C" fn pio_dispatch(
                 return abi::answer::INVALID;
             }
             (*sp).program_status = 1; // pending
+                                      // A configured stream loads it in the next step.
+            dev_wake_self(sys);
             0
         }
         STREAM_CONFIGURE => {
@@ -1090,6 +1139,8 @@ pub unsafe extern "C" fn pio_dispatch(
             (*sp).queued_units = (*sp).queued_units.wrapping_add(count as u32);
             (*sp).push_pending = 1;
             (*sp).push_count = count;
+            // The buffer goes to the DMA from the next step.
+            dev_wake_self(sys);
             0
         }
         STREAM_FREE => {
@@ -1280,6 +1331,7 @@ pub unsafe extern "C" fn pio_dispatch(
             // caller's step can hold on an M0+.
             if (*cp).program_status == 1 && (*cp).program.length > 0 {
                 (*cp).setup = SETUP_LOAD;
+                dev_wake_self(sys);
             }
             0
         }
@@ -1358,6 +1410,8 @@ pub unsafe extern "C" fn pio_dispatch(
             (*cp).xfer_rx_words = rx_words as u32;
             (*cp).xfer_total = data_len as u32 + ((rx_words as u32) << 2);
             (*cp).state = SLOT_BUSY;
+            // The step watches the channels and wakes the poller.
+            dev_wake_self(sys);
             0
         }
         CMD_POLL => {
@@ -1812,6 +1866,12 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let sys = &*s.syscalls;
     s.step_count = s.step_count.wrapping_add(1);
     let mut has_work = false;
+    // Something a caller was told to call again about has changed.
+    let mut notify = false;
+    // Step again next pass (a command transfer in flight, a push waiting).
+    let mut again = false;
+    // Earliest stream DMA window, microseconds (0 = none).
+    let mut next_us = 0u32;
 
     // ── Command slot setup, a stage a step ──
     {
@@ -1820,7 +1880,23 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             let cp = s.cmds.as_mut_ptr().add(i);
             if (*cp).state != SLOT_FREE && (*cp).setup != SETUP_DONE {
                 cmd_setup_step(sys, cp);
-                has_work = true;
+                if (*cp).setup == SETUP_DONE {
+                    notify = true;
+                } else {
+                    has_work = true;
+                }
+            }
+            // A transfer in flight: its poller is woken once the RX channel
+            // stops, or once it has been seen moving past the limit so the
+            // poll can give it up.
+            if (*cp).state == SLOT_BUSY && (*cp).dma_h_rx >= 0 {
+                let rx = raw_dma_op(sys, (*cp).dma_h_rx, dma_channel::BUSY);
+                let since = (*cp).xfer_moving_since_us;
+                if rx != 1 || (since != 0 && dev_micros(sys).wrapping_sub(since) > XFER_LIMIT_US) {
+                    notify = true;
+                } else {
+                    again = true;
+                }
             }
             i += 1;
         }
@@ -1852,7 +1928,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                     (*sp).dma_active = 0;
                     (*sp).state = SLOT_READY;
                 } else {
-                    has_work = true;
+                    next_us = earliest(next_us, dma_us((*sp).push_count as u32, (*sp).rate_q16));
                 }
             }
 
@@ -1893,9 +1969,11 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                     if rc >= 0 {
                         (*sp).dma_active = 1;
                         (*sp).state = SLOT_BUSY;
-                        has_work = true;
+                        next_us = earliest(next_us, dma_us(count, (*sp).rate_q16));
                     }
                 }
+                // The back buffer is free again: a refused push may retry.
+                notify = true;
             }
 
             // Try program load if pending and now configured
@@ -1922,6 +2000,11 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 } else {
                     (*sp).program_status = 3;
                 }
+            }
+
+            // A push still waiting (the program just loaded) starts next.
+            if (*sp).push_pending != 0 && (*sp).dma_active == 0 && (*sp).program_loaded != 0 {
+                again = true;
             }
 
             i += 1;
@@ -1954,6 +2037,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 (*rp).pull_ready = 1;
                 (*rp).pull_count = RX_BUF_WORDS as u16;
                 (*rp).dma_active = 0;
+                notify = true;
             }
 
             // Start next DMA capture if idle
@@ -1976,8 +2060,10 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 if rc >= 0 {
                     (*rp).dma_active = 1;
                     (*rp).state = SLOT_BUSY;
-                    has_work = true;
                 }
+            }
+            if (*rp).dma_active != 0 {
+                next_us = earliest(next_us, dma_us(RX_BUF_WORDS as u32, (*rp).rate_q16));
             }
 
             // Try program load if pending
@@ -2006,7 +2092,16 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         }
     }
 
-    // CMD slots are polled by their owners (`CMD_POLL`), not here.
+    // CMD slots are polled by their owners (`CMD_POLL`); the step only
+    // wakes them.
+    if notify {
+        dev_notify_waiters(sys);
+    }
+    if again {
+        dev_wake_self(sys);
+    } else if next_us != 0 {
+        dev_wake_in(sys, next_us);
+    }
 
     // Ready on the first step: nothing is brought up before a consumer's
     // first open, and the scheduler holds this provider's consumers until

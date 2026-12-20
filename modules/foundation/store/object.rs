@@ -479,7 +479,7 @@ fn present(s: &mut State, arg: &mut [u8], chain: &[u8]) -> i32 {
         presents(s)[i].last_ms = unsafe { dev_millis(s.sys()) };
     }
     let g = match verdict {
-        None => return RETRY,
+        None => return retry_soon(s),
         Some(Ok(g)) => g,
         Some(Err(r)) => {
             arg[obj_op::grant::REFUSAL_AT] = r as u8;
@@ -866,7 +866,7 @@ fn put_value(
         return if pre == Precondition::Absent {
             EXISTS
         } else {
-            RETRY
+            retry_soon(s)
         };
     }
     let Ok(vl) = u32::try_from(value.len()) else {
@@ -966,7 +966,7 @@ fn obj_stream_commit(
         return if pre == Precondition::Absent {
             EXISTS
         } else {
-            RETRY
+            retry_soon(s)
         };
     }
     let block = block_alloc(s, key, w.staged);
@@ -1015,7 +1015,7 @@ fn obj_delete(s: &mut State, opcode: u32, a: &mut [u8]) -> i32 {
     key[..kl].copy_from_slice(req.key);
     let existing = get(s, &key[..kl]).map(|(_, r)| r);
     if !pre.passes(existing) {
-        return RETRY;
+        return retry_soon(s);
     }
     let Some(slot) = live_slot(s, &key[..kl]) else {
         // An unconditional delete of an absent key changes nothing, at the

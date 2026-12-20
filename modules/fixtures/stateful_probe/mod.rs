@@ -27,8 +27,8 @@ use fluxor_rt::*;
 
 /// Largest block this fixture handles.
 const BLOCK_MAX: usize = 4096;
-/// Steps between repeats of the verdict.
-const BEAT_STEPS: u32 = 5000;
+/// Milliseconds between repeats of the verdict.
+const BEAT_MS: u32 = 5000;
 /// "STFL"
 const MAGIC: u32 = 0x5354_464C;
 
@@ -46,7 +46,8 @@ struct ProbeState {
     syscalls: *const SyscallTable,
     blk: BlockClient,
     epoch: u32,
-    since_beat: u32,
+    /// The clock, in ms, at the last time the verdict was said.
+    beat_ms: u32,
     phase: u8,
     _pad: [u8; 3],
     rc: i32,
@@ -146,36 +147,54 @@ pub unsafe extern "C" fn module_new(
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut ProbeState);
     let sys = &*s.syscalls;
+    let now = dev_millis(sys) as u32;
     if s.phase >= PH_DONE {
-        s.since_beat += 1;
-        if s.since_beat >= BEAT_STEPS {
-            s.since_beat = 0;
+        if now.wrapping_sub(s.beat_ms) >= BEAT_MS {
+            s.beat_ms = now;
             say(s);
         }
+        let left = BEAT_MS - now.wrapping_sub(s.beat_ms).min(BEAT_MS);
+        dev_wake_in(sys, left.max(1) * 1000);
         return StepReturn::Continue;
     }
+    let before = s.phase;
+    probe_step(s, sys);
+    if s.phase >= PH_DONE {
+        // The verdict was just said: the next repeat is a beat away.
+        s.beat_ms = now;
+        dev_wake_in(sys, BEAT_MS * 1000);
+    } else if s.phase != before {
+        dev_wake_self(sys);
+    }
+    // Otherwise the block source answered RETRY and wakes it when it can
+    // serve.
+    StepReturn::Continue
+}
+
+/// One step of the read, write, flush, verify sequence.
+unsafe fn probe_step(s: &mut ProbeState, sys: &SyscallTable) {
     let rc = s.blk.describe(sys);
     if rc == answer::RETRY {
-        return StepReturn::Continue;
+        return;
     }
     if rc != 0 {
         fail(s, rc);
-        return StepReturn::Continue;
+        return;
     }
     let bs = s.blk.block_size() as usize;
     if bs == 0 || bs > BLOCK_MAX || s.blk.block_count() == 0 {
         fail(s, answer::INVALID);
-        return StepReturn::Continue;
+        return;
     }
     match s.phase {
         PH_READ => {
             let rc = s.blk.read(sys, 0, 1, s.block.as_mut_ptr());
             if rc == answer::RETRY {
-                return StepReturn::Continue;
+                return;
             }
             if rc < 0 {
                 fail(s, rc);
-                return StepReturn::Continue;
+                return;
             }
             let magic = u32::from_le_bytes([s.block[0], s.block[1], s.block[2], s.block[3]]);
             let was = if magic == MAGIC {
@@ -198,52 +217,48 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 i += 1;
             }
             s.phase = PH_WRITE;
-            StepReturn::Continue
         }
         PH_WRITE => {
             let rc = s.blk.write(sys, 0, 1, s.block.as_ptr(), false);
             if rc == answer::RETRY {
-                return StepReturn::Continue;
+                return;
             }
             if rc < 0 {
                 fail(s, rc);
-                return StepReturn::Continue;
+                return;
             }
             s.phase = PH_FLUSH;
-            StepReturn::Continue
         }
         PH_FLUSH => {
             let rc = s.blk.flush(sys);
             if rc == answer::RETRY {
-                return StepReturn::Continue;
+                return;
             }
             if rc < 0 {
                 fail(s, rc);
-                return StepReturn::Continue;
+                return;
             }
             s.phase = PH_VERIFY;
-            StepReturn::Continue
         }
         PH_VERIFY => {
             let rc = s.blk.read(sys, 0, 1, s.block.as_mut_ptr());
             if rc == answer::RETRY {
-                return StepReturn::Continue;
+                return;
             }
             if rc < 0 {
                 fail(s, rc);
-                return StepReturn::Continue;
+                return;
             }
             let magic = u32::from_le_bytes([s.block[0], s.block[1], s.block[2], s.block[3]]);
             let epoch = u32::from_le_bytes([s.block[4], s.block[5], s.block[6], s.block[7]]);
             if magic != MAGIC || epoch != s.epoch {
                 fail(s, answer::IO_FAILED);
-                return StepReturn::Continue;
+                return;
             }
             s.phase = PH_DONE;
             say(s);
-            StepReturn::Continue
         }
-        _ => StepReturn::Continue,
+        _ => {}
     }
 }
 

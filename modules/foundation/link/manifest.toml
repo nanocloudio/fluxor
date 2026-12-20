@@ -2,6 +2,12 @@ version = "1.0.0"
 hardware_targets = ["rp2350"]
 deferred_ready = true
 mailbox_safe = true
+# The UART provider answers reads and writes from its rings and signals
+# neither arrival nor drain, so the link takes received bytes, offers the
+# frame in flight and sends its 10 ms sync beacon on a 1 ms window, the
+# shortest a cadence states (at 3 Mbaud a millisecond carries ~300 bytes,
+# so the provider's receive ring, not this window, bounds the rate).
+cadence_ms = { earliest = 1, latest = 1 }
 
 [[ports]]
 name = "audio_in"

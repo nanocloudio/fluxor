@@ -500,6 +500,8 @@ mod placement_tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            wake_bytes: None,
+            latency_us: None,
         };
         Manifest {
             ports: vec![

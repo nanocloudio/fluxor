@@ -1040,13 +1040,24 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // Units that make no call are bounded too: each moves a decoded
     // window's worth of state forward.
     let mut units = 0u32;
+    let mut waiting = false;
     while calls < s.budget && units < 2 * s.budget + 16 {
         units += 1;
         match work(s) {
             Ok(true) => calls += 1,
             Ok(false) => {}
-            Err(()) => break,
+            Err(()) => {
+                waiting = true;
+                break;
+            }
         }
+    }
+    // A step that spent its budget left work for the next pass; one that
+    // stopped to wait is woken by what it waits on (a request, room for a
+    // verdict, a store that answered "not yet").
+    if !waiting {
+        // SAFETY: the kernel's table.
+        unsafe { dev_wake_self(s.sys()) };
     }
     StepReturn::Continue
 }

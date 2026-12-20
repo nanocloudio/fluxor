@@ -6094,6 +6094,61 @@ unsafe fn lease_renew_step(s: &mut TlsState, idx: usize, now: u64) -> bool {
 
 // ── Step entry ──────────────────────────────────────────────────────
 
+/// How often a budget measured from a moment the clock passed is looked
+/// at again when no exact deadline is known for it: a command held for
+/// the vault, whose limit is its own.
+const CONT_RECHECK_MS: u64 = 1000;
+
+/// The earliest clock (`dev_millis`) a continuity timer falls due on: a
+/// fenced lease lapsing, a horizon, redelivery or record-ceiling budget
+/// running out, a strict lease heartbeat, a vault call given up on. `None`
+/// when nothing of continuity waits on the clock.
+fn continuity_next_wake(s: &TlsState, now: u64) -> Option<u64> {
+    if STREAM_CLIENT {
+        return None;
+    }
+    let mut due = u64::MAX;
+    for sess in s.sessions.iter() {
+        let c = &sess.cont;
+        if c.fenced {
+            let lapse = u64::from(c.lease_ms).saturating_add(CONT_LEASE_SKEW_MS);
+            due = due.min(c.last_ack_ms.saturating_add(lapse));
+        }
+        for since in [c.horizon_since_ms, c.cap_since_ms, c.txrec_since_ms] {
+            if since != 0 {
+                due = due.min(since.saturating_add(CONT_HORIZON_MS + 1));
+            }
+        }
+        if c.mirror
+            && c.strict()
+            && c.lease_ms != 0
+            && !c.cut_pending
+            && !c.abandon_pending
+            && c.renew_delta == 0
+            && c.acked_delta.wrapping_add(1) == c.next_delta
+        {
+            due = due.min(c.last_delta_ms.saturating_add(u64::from(c.lease_ms >> 1)));
+        }
+    }
+    if s.custody_job.phase != ATTEST_IDLE {
+        due = due.min(s.custody_job.since_ms.saturating_add(CUSTODY_VAULT_MS + 1));
+    }
+    if s.vault_held_since != 0 {
+        // Held for at most `CONT_VAULT_MS` or `CUSTODY_VAULT_MS`, by command.
+        let first = s.vault_held_since.saturating_add(CONT_VAULT_MS + 1);
+        due = due.min(if first > now {
+            first
+        } else {
+            now + CONT_RECHECK_MS
+        });
+    }
+    if due == u64::MAX {
+        None
+    } else {
+        Some(due)
+    }
+}
+
 /// Drain cont_in and service outstanding holds. Runs before the data
 /// ports so an acknowledgement releases a horizon in the same step.
 unsafe fn continuity_step(s: &mut TlsState) -> bool {

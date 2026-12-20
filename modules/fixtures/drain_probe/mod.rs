@@ -1,8 +1,8 @@
 //! drain_probe — a module whose drain takes several steps.
 //!
 //! `module_drain` marks it draining and answers 0: it has work in flight.
-//! It then keeps stepping for `finish_after_steps` steps, logs that it has
-//! drained and returns Done. With `hold` set it never finishes, so the
+//! It then takes `finish_after_steps` steps of drain work, one a pass, logs
+//! that it has drained and returns Done. With `hold` set it never finishes, so the
 //! runtime's drain deadline is what ends the stop.
 
 #![no_std]
@@ -96,6 +96,8 @@ pub extern "C" fn module_drain(state: *mut u8) -> i32 {
         let s = &mut *(state as *mut State);
         s.draining = 1;
         s.left = s.finish_after_steps;
+        // No wake is armed here: a drain is a wake, and the kernel steps
+        // this module next pass.
         say(s, b"[drain_probe] draining");
     }
     0
@@ -121,6 +123,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
         if s.left > 0 {
             s.left -= 1;
+            dev_wake_self(&*s.syscalls);
             return StepReturn::Continue;
         }
         say(s, b"[drain_probe] drained");

@@ -111,3 +111,8 @@ observe = ["observe.console_regex", "observe.netboot_fetch", "observe.monitor_st
 # agent cuts the board with `off` and a bench restores it with `on`.
 power = ["power.cycle", "power.off", "power.on"]
 default_timeout_s = 30
+
+# Islands the board attaches, after the silicon's (docs/architecture/power.md):
+# the RP1 I/O controller behind PCIe, which its drivers hold while in use.
+[power]
+islands_add = ["rp1"]

@@ -74,6 +74,40 @@ struct PioConfigureArgs {
 /// in place when the space is too small.
 const IN_BUF_SIZE: usize = abi::CHANNEL_BUFFER_SIZE * 2; // 4096 bytes
 
+/// `n / d` by binary long division (no runtime divide instruction).
+fn udiv(n: u32, d: u32) -> u32 {
+    if d == 0 {
+        return u32::MAX;
+    }
+    let mut q = 0u32;
+    let mut r = 0u64;
+    let mut bit = 32u32;
+    while bit > 0 {
+        bit -= 1;
+        r = (r << 1) | ((n >> bit) & 1) as u64;
+        if r >= d as u64 {
+            r -= d as u64;
+            q |= 1 << bit;
+        }
+    }
+    q
+}
+
+/// Rate assumed while none is known.
+const DEFAULT_RATE: u32 = 44_100;
+
+/// Microseconds for half a PIO buffer to play out at `rate` Hz: the window
+/// after which a full DMA back buffer has room again.
+fn half_buffer_us(rate: u32) -> u32 {
+    let rate = if rate == 0 { DEFAULT_RATE } else { rate };
+    let us = udiv((pio::PIO_BUFFER_WORDS as u32 >> 1) * 1_000_000, rate);
+    if us == 0 {
+        1
+    } else {
+        us
+    }
+}
+
 // ============================================================================
 // Module Parameters
 // ============================================================================
@@ -451,6 +485,9 @@ unsafe fn step_running(s: &mut I2sState) -> StepReturn {
             0,
         );
         if can_push == 0 {
+            // Both DMA buffers are queued: step again once half of one has
+            // played out.
+            dev_wake_in(syscalls, half_buffer_us(s.sample_rate));
             break;
         }
 
@@ -476,7 +513,9 @@ unsafe fn step_running(s: &mut I2sState) -> StepReturn {
         // left, u32 LE) byte for byte: the words go out as they came in.
         let result = pio_push(provider_call, stream_handle, s.in_buf.as_ptr(), used_bytes);
         if result == answer::BUSY {
-            // The last buffer still waits for the DMA — keep these for next tick.
+            // The last buffer still waits for the DMA — keep these until
+            // half a buffer has played out.
+            dev_wake_in(syscalls, half_buffer_us(s.sample_rate));
             break;
         }
         if result < 0 {

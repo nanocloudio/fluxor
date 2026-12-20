@@ -1,51 +1,56 @@
-//! The pass engine: one function steps a domain's modules for one tick, and
-//! the same function steps woken modules between ticks. Every platform loop
-//! calls [`run`] (a loop over all of its core's domains through [`tick_all`]
-//! and [`wake_all`]),
-//! so a graph behaves the same whether it is the only resident graph or one
-//! of many, admitted at boot or live, on any target.
+//! The pass engine: one function steps a domain's modules that are due, and
+//! every platform loop calls it ([`run`], directly or through [`tick_all`]
+//! over the domains of its core), so a graph behaves the same
+//! whether it is the only resident graph or one of many, admitted at boot or
+//! live, on any target.
 //!
-//! A tick pass ([`PassKind::Tick`]), in order:
-//! 1. the pass count; the interrupt-mode fault latch; the drain ceiling;
-//! 2. one walk building the active count and the not-ready and must-tick
+//! A module returning `Continue` is waiting. A pass steps a module only when
+//! it is due ([`due_now`]): a wake latched for it (a channel transition, an
+//! event, a provider it waits on completing, a module it is gated on becoming
+//! Ready), a window of its own due, a next-pass wake it asked for, its first
+//! step, fault recovery, or `steps = "every_pass"`. Each module's wake is
+//! taken as the walk reaches it, so a write reaches a consumer later in the
+//! order within the same sub-pass.
+//!
+//! A pass, in order:
+//! 1. the pass count; the work other contexts posted (faults, delegated
+//!    calls); the interrupt-mode fault latch; the drain ceiling;
+//! 2. one walk building the active count and the not-ready and recovering
 //!    sets; the readiness starvation sweep (domain 0);
-//! 3. the budget reset, the worst-step decay, the attribution reset;
-//! 4. the pre-pass slot, once;
-//! 5. each resident graph of the domain: its pause, its wakes, whether it is
-//!    runnable, and the bounded multi-pass over the domain's order filtered
-//!    to the graph;
-//! 6. the post-tick flush, the bridge pump, the lend pump, the slack
-//!    donation;
-//! 7. the deadline merge over the graphs' pacers, bounded by the domain's
-//!    armed timers.
-//!
-//! A wake pass ([`PassKind::Wake`]) is step 5 for the woken modules alone,
-//! each once, with the domain's budget deferring what does not fit.
+//! 3. the budget window;
+//! 4. the pre-pass slot, its due modules once;
+//! 5. each resident graph of the domain: its pause, then the bounded
+//!    multi-pass over the domain's order filtered to the graph, stepping its
+//!    due modules;
+//! 6. the post-pass flush, the bridge pump, the lend pump, the slack
+//!    donation, the next-pass wakes;
+//! 7. the deadline: the soonest of the busy graphs' pacers, the domain's
+//!    windows, recovery and armed timers; no deadline when nothing is due.
 use super::*;
 use fault::{self, FaultKind, FaultSite};
-
-/// What a pass does: a full domain tick, or the woken modules in the mask.
-#[derive(Clone, Copy)]
-pub enum PassKind<'a> {
-    Tick,
-    Wake(&'a ModuleMask),
-}
 
 /// A pass's outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PassResult {
     /// `Done` once no module of the graph is active.
     pub result: StepResult,
-    /// The domain's next sleep, µs (a tick pass; a wake pass returns the
-    /// nominal tick).
+    /// The domain's next sleep, µs; [`NO_DEADLINE_US`] when nothing is due
+    /// before a wake (the platform bounds it by `LONGEST_SLEEP_US`).
     pub deadline_us: u32,
+    /// The earliest µs from now a pass is useful, when what owes the
+    /// deadline is a window (`WAKE_AT`, a cadence): a wake anywhere from
+    /// here to `deadline_us` serves it. Equal to `deadline_us` when the
+    /// deadline is exact.
+    pub earliest_us: u32,
     /// A graph ended the pass with a module still bursting: work is pending
     /// (a poll-mode domain spins rather than waiting for an event).
     pub burst: bool,
+    /// The pass stepped at least one module.
+    pub stepped: bool,
 }
 
-/// Tick passes `domain` has run: the domain's clock for fault records and
-/// monitor lines.
+/// Passes `domain` has run: the domain's clock for fault records and monitor
+/// lines.
 pub fn pass_count(domain: usize) -> u32 {
     if domain >= MAX_DOMAINS {
         return 0;
@@ -54,78 +59,160 @@ pub fn pass_count(domain: usize) -> u32 {
     unsafe { (*core::ptr::addr_of!(SCHED)).domains[domain].passes() }
 }
 
-/// Take `domain`'s latched wake bits (never another domain's).
-pub fn take_domain_wakes(domain: usize) -> ModuleMask {
-    if domain >= MAX_DOMAINS {
-        return ModuleMask::new();
-    }
-    // SAFETY: scheduler-thread read of this domain's mask.
-    let mask = unsafe { (*core::ptr::addr_of!(SCHED)).domains[domain].module_mask };
-    crate::kernel::ipc::event::take_wake_in_mask(&mask)
-}
-
-/// The domains the calling core's loop passes over, a bit per domain: the
-/// ones the target maps to this core.
-fn this_core_domains() -> u8 {
-    crate::kernel::exec::domains::core_domains(crate::kernel::sys::hal::core_id())
-}
-
-/// The tick of a loop that passes over every domain of its core: [`run`]
-/// over each of the calling core's domains, in index order. The result is
-/// `Done` only when every domain's is; the deadline is the soonest.
+/// A pass over every domain of the calling core: [`run`] over each, in
+/// index order. The result is `Done` only when every domain's is; the
+/// deadline is the soonest.
 pub fn tick_all() -> PassResult {
     let mut out = PassResult {
         result: StepResult::Done,
-        deadline_us: u32::MAX,
+        deadline_us: NO_DEADLINE_US,
+        earliest_us: NO_DEADLINE_US,
         burst: false,
+        stepped: false,
     };
-    let mine = this_core_domains();
+    let core = crate::kernel::sys::hal::core_id();
+    crate::kernel::power::count_pass(core);
+    let mine = crate::kernel::exec::domains::core_domains(core);
     for d in (0..domain_count()).filter(|&d| mine & (1 << d) != 0) {
-        let r = run(d, PassKind::Tick);
+        let r = run(d);
         if r.result != StepResult::Done {
             out.result = r.result;
         }
-        out.deadline_us = out.deadline_us.min(r.deadline_us);
+        (out.earliest_us, out.deadline_us) = merge_window(
+            (out.earliest_us, out.deadline_us),
+            (r.earliest_us, r.deadline_us),
+        );
         out.burst |= r.burst;
-    }
-    if out.deadline_us == u32::MAX {
-        out.deadline_us = domain_tick_us(0);
+        out.stepped |= r.stepped;
     }
     out
 }
 
-/// The wake drain of a loop that passes over every domain of its core: each
-/// of the calling core's domains' latched wakes, stepped by [`run`]. Returns
-/// whether any were taken.
-pub fn wake_all() -> bool {
-    let mut any = false;
-    let mine = this_core_domains();
+/// The window that serves two windows of µs from now, `(earliest,
+/// latest)`, by the power contract's rule: owed by the lesser latest, not
+/// before the later earliest inside it. `(NO_DEADLINE_US, NO_DEADLINE_US)`
+/// changes nothing.
+fn merge_window(a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
+    use crate::kernel::power::{QuietStatement, Window};
+    let q = |(earliest, latest): (u32, u32)| QuietStatement {
+        deadline: Some(Window {
+            earliest: u64::from(earliest),
+            latest: u64::from(latest),
+        }),
+        ..QuietStatement::IDLE
+    };
+    match q(a).merge(q(b)).deadline {
+        Some(w) => (w.earliest as u32, w.latest as u32),
+        None => b,
+    }
+}
+
+/// Contract grants that drive hardware: a module holding one keeps its
+/// device's island running while the core sleeps.
+const HARDWARE_CONTRACTS: u64 = (1 << crate::abi::registry::gpio::ID)
+    | (1 << crate::abi::registry::spi::ID)
+    | (1 << crate::abi::registry::i2c::ID)
+    | (1 << crate::abi::registry::pio::ID)
+    | (1 << crate::abi::registry::uart::ID)
+    | (1 << crate::abi::registry::adc::ID)
+    | (1 << crate::abi::registry::pwm::ID)
+    | (1 << crate::abi::registry::usb_host::ID)
+    | (1 << crate::abi::registry::pcie_device::ID);
+
+/// Op grants that drive hardware: device registers, PCIe, DMA, an
+/// interrupt line.
+const HARDWARE_OPS: u64 = (1 << crate::abi::registry::grant::METAL_DEVICE_MMIO)
+    | (1 << crate::abi::registry::grant::METAL_DEVICE_PCIE)
+    | (1 << crate::abi::registry::grant::METAL_DEVICE_DMA)
+    | (1 << crate::abi::registry::grant::EVENT_BIND_IRQ);
+
+/// What a core asks of the quiet after `pass` over `domains` (a bit per
+/// domain: its [`tick_all`], or one domain's [`run`]), at `now`:
+///
+/// * the deadline: the pass's window, absolute; none when nothing is due;
+/// * the wakes: what the target's shallowest state wakes from, its clocks'
+///   islands aside (the deadline is the clock's), while any module of the
+///   domains is active; none when none is;
+/// * the latency: the least tick period over the domains with an
+///   active module (an event wake owes a pass within a tick); unbounded with
+///   none;
+/// * the holds: every island while an active module holds a grant that
+///   drives hardware (the kernel does not yet know which island a device
+///   sits on); none otherwise;
+/// * the retain: every bank.
+///
+/// Platform deadlines (a heartbeat, housekeeping) are the loop's to merge.
+pub fn quiet_statement(
+    domains: u8,
+    pass: &PassResult,
+    now: u64,
+) -> crate::kernel::power::QuietStatement {
+    use crate::kernel::power::{Islands, QuietStatement, Window, UNBOUNDED_US};
+    let mine = domains;
+    // SAFETY: scheduler-thread read of the module table between passes.
+    let sched = unsafe { &*core::ptr::addr_of!(SCHED) };
+    let mut active = false;
+    let mut holds = false;
+    let mut latency_us = UNBOUNDED_US;
     for d in (0..domain_count()).filter(|&d| mine & (1 << d) != 0) {
-        let woken = take_domain_wakes(d);
-        if !woken.is_empty() {
-            any = true;
-            let _ = run(d, PassKind::Wake(&woken));
+        let mut domain_active = false;
+        for idx in sched.domains[d].module_mask.iter_set() {
+            if idx >= sched.active_module_count || sched.finished[idx] {
+                continue;
+            }
+            domain_active = true;
+            let g = sched.grants[idx];
+            holds |= g[0] & HARDWARE_CONTRACTS != 0 || g[1] & HARDWARE_OPS != 0;
+        }
+        if domain_active {
+            active = true;
+            latency_us = latency_us.min(domain_tick_us(d));
         }
     }
-    any
+    let deadline = (pass.deadline_us != NO_DEADLINE_US).then(|| Window {
+        earliest: now.saturating_add(u64::from(pass.earliest_us.min(pass.deadline_us))),
+        latest: now.saturating_add(u64::from(pass.deadline_us)),
+    });
+    let ladder = &crate::kernel::config::facts::LADDER;
+    let wakes = if active {
+        let clocks = ladder
+            .clocks
+            .iter()
+            .fold(0u64, |m, c| m | (1u64 << (c.island & 63)));
+        ladder
+            .states
+            .first()
+            .map_or(Islands::NONE, |s| Islands(s.wakes_from.0 & !clocks))
+    } else {
+        Islands::NONE
+    };
+    QuietStatement {
+        deadline,
+        wakes,
+        latency_us,
+        holds: if holds { Islands::ALL } else { Islands::NONE },
+        retain: Islands::ALL,
+    }
 }
 
 /// Per-pass scratch threaded through the graph walk.
 struct PassCtx {
     not_ready: ModuleMask,
-    must_tick: ModuleMask,
+    recovering: ModuleMask,
     active_count: usize,
     overrun_logged: bool,
-    deferred: u32,
+    now: u64,
 }
 
-/// Step `domain` once: a tick, or the woken modules.
-pub fn run(domain: usize, kind: PassKind<'_>) -> PassResult {
+/// Run one pass of `domain`: step its due modules.
+pub fn run(domain: usize) -> PassResult {
     if domain >= MAX_DOMAINS {
         return PassResult {
             result: StepResult::Done,
             deadline_us: domain_tick_us(0),
+            earliest_us: domain_tick_us(0),
             burst: false,
+            stepped: false,
         };
     }
     // SAFETY: scheduler-thread context: this domain's loop is the sole
@@ -137,60 +224,61 @@ pub fn run(domain: usize, kind: PassKind<'_>) -> PassResult {
     let idle = PassResult {
         result: StepResult::Done,
         deadline_us: nominal,
+        earliest_us: nominal,
         burst: false,
+        stepped: false,
     };
     if sched.prepare_in_progress {
         return idle;
     }
-    let tick = matches!(kind, PassKind::Tick);
     let count = sched.active_module_count;
+    let steps_before = sched.domains[domain].steps;
 
-    // ── 1. Pass count, interrupt-mode faults, drain ceiling ─────────────
-    if tick {
-        sched.domains[domain]
-            .pass_count
-            .fetch_add(1, Ordering::Relaxed);
-        // This core's cache counters, read again before they stick or wrap,
-        // once a module on it has read them.
-        crate::kernel::sys::counters::housekeep();
-        if domain == 0 {
-            // The fault work other cores left for the primary, then the
-            // lines whose `irq` module ended.
-            fault::apply_posted(sched, modules);
-            fault::retire_isr_lines();
-            // The primary-core calls other cores are waiting on.
-            #[cfg(all(feature = "smp", not(fluxor_process)))]
-            crate::kernel::exec::domains::serve_primary_calls();
-        }
-        if sched.domains[domain].exec_mode.is_interrupt() {
-            // An interrupt-mode domain's modules run from their interrupt;
-            // its pass owes only the faults they latched.
-            let mut active = (0..count).filter(|&i| !sched.finished[i]).count();
-            fault::drain_isr_faults(sched, modules, domain, &mut active);
-            return PassResult {
-                result: if active == 0 {
-                    StepResult::Done
-                } else {
-                    StepResult::Continue
-                },
-                ..idle
-            };
-        }
-        // The drain ceiling terminates every module: the primary's.
-        if domain == 0 && fault::enforce_drain_timeout(sched, modules, count) {
-            return idle;
-        }
-    } else if sched.domains[domain].exec_mode.is_interrupt() {
+    // ── 1. Pass count, posted work, interrupt-mode faults, drain ceiling ──
+    sched.domains[domain]
+        .pass_count
+        .fetch_add(1, Ordering::Relaxed);
+    // This core's cache counters, read again before they stick or wrap,
+    // once a module on it has read them.
+    crate::kernel::sys::counters::housekeep();
+    if domain == 0 {
+        // The fault work other cores left for the primary, then the lines
+        // whose `irq` module ended.
+        fault::apply_posted(sched, modules);
+        fault::retire_isr_lines();
+        // The primary-core calls other cores are waiting on.
+        #[cfg(feature = "smp")]
+        crate::kernel::exec::domains::serve_primary_calls();
+    }
+    if sched.domains[domain].exec_mode.is_interrupt() {
+        // An interrupt-mode domain's modules run from their interrupt; its
+        // pass owes only the faults they latched.
+        let mut active = (0..count).filter(|&i| !sched.finished[i]).count();
+        fault::drain_isr_faults(sched, modules, domain, &mut active);
+        return PassResult {
+            result: if active == 0 {
+                StepResult::Done
+            } else {
+                StepResult::Continue
+            },
+            deadline_us: NO_DEADLINE_US,
+            earliest_us: NO_DEADLINE_US,
+            ..idle
+        };
+    }
+    // The drain ceiling terminates every module: the primary's.
+    if domain == 0 && fault::enforce_drain_timeout(sched, modules, count) {
         return idle;
     }
 
-    // ── 2. One walk: active, not-ready, must-tick ────────────────────────
+    // ── 2. One walk: active, not-ready, recovering ───────────────────────
+    let now = crate::kernel::sys::hal::now_micros();
     let mut cx = PassCtx {
         not_ready: ModuleMask::new(),
-        must_tick: ModuleMask::new(),
+        recovering: ModuleMask::new(),
         active_count: 0,
         overrun_logged: false,
-        deferred: 0,
+        now,
     };
     for i in 0..count {
         if !sched.ready[i] {
@@ -200,55 +288,44 @@ pub fn run(domain: usize, kind: PassKind<'_>) -> PassResult {
             continue;
         }
         cx.active_count += 1;
-        let initialising = sched.deferred_ready[i] && !sched.ready[i];
-        let recovering = matches!(
+        if matches!(
             sched.fault_info[i].state,
             FaultState::Faulted | FaultState::Recovering
-        );
-        if initialising || recovering {
-            cx.must_tick.set(i);
+        ) {
+            cx.recovering.set(i);
+        }
+    }
+    if domain == 0 {
+        readiness_starvation_sweep(sched, modules, count, &cx.not_ready);
+    }
+
+    // ── 3. The budget window ─────────────────────────────────────────────
+    {
+        let ds = &mut sched.domains[domain];
+        if now.wrapping_sub(ds.budget_window_us) >= u64::from(ds.budget_limit_us) {
+            ds.budget_window_us = now;
+            ds.budget_consumed_us = 0;
+            let w = ds.worst_step_us;
+            if w > 0 {
+                ds.worst_step_us = w - (w >> WORST_STEP_DECAY_SHIFT).max(1);
+            }
+            for i in 0..count {
+                if sched.domain_id[i] as usize == domain {
+                    sched.pass_module_us[i] = 0;
+                    sched.pass_module_steps[i] = 0;
+                }
+            }
         }
     }
 
-    // Busy reported by the pre-pass slot, credited to the graphs owning it.
-    let mut pre_busy = false;
-    if tick {
-        if domain == 0 {
-            readiness_starvation_sweep(sched, modules, count, &cx.not_ready);
-        }
-        // ── 3. Budget reset, worst-step decay, attribution reset ────────
-        let ds = &mut sched.domains[domain];
-        ds.budget_consumed_us = 0;
-        let w = ds.worst_step_us;
-        if w > 0 {
-            ds.worst_step_us = w - (w >> WORST_STEP_DECAY_SHIFT).max(1);
-        }
-        for i in 0..count {
-            if sched.domain_id[i] as usize == domain {
-                sched.pass_module_us[i] = 0;
-                sched.pass_module_steps[i] = 0;
-            }
-        }
-        // ── 4. Pre-pass, once ───────────────────────────────────────────
-        let ds = &sched.domains[domain];
-        ds.pacer_work.store(false, Ordering::Relaxed);
-        ds.pacer_burst.store(false, Ordering::Relaxed);
-        step_domain_pre_pass(modules, sched, domain, &cx.not_ready, &mut cx.active_count);
-        let ds = &sched.domains[domain];
-        pre_busy = ds.pacer_work.load(Ordering::Relaxed) || ds.pacer_burst.load(Ordering::Relaxed);
-    }
-    let mut pre_pass_mask = ModuleMask::new();
-    if pre_busy {
-        let ds = &sched.domains[domain];
-        for &m in ds.pre_pass_order.iter().take(ds.pre_pass_count as usize) {
-            pre_pass_mask.set(m as usize);
-        }
-    }
+    // ── 4. Pre-pass, its due modules once ────────────────────────────────
+    let ds = &sched.domains[domain];
+    ds.pacer_burst.store(false, Ordering::Relaxed);
+    step_domain_pre_pass(modules, sched, domain, &mut cx);
+    let pre_burst = sched.domains[domain].pacer_burst.load(Ordering::Relaxed);
 
     // ── 5. Each resident graph of the domain ─────────────────────────────
     let bounds = pacer_bounds(domain);
-    let idle_skip = (bounds.flags & ADAPTIVE_FLAG_IDLE) != 0;
-    let now = crate::kernel::sys::hal::now_micros();
     let mut merge = DeadlineMerge::new();
     let mut pending_burst = false;
 
@@ -261,156 +338,69 @@ pub fn run(domain: usize, kind: PassKind<'_>) -> PassResult {
         if e.domain as usize != domain {
             continue;
         }
-        let paused = crate::kernel::ipc::event::paused_owners_present()
-            && owner_graph_paused(sched, e.slot, e.generation);
-
-        if let PassKind::Wake(sel) = kind {
-            let mut woken = *sel;
-            woken.and_assign(&e.mask);
-            if woken.is_empty() {
-                continue;
-            }
-            if paused {
-                crate::kernel::ipc::event::defer_masked_wakes(&woken);
-                continue;
-            }
-            let _ = step_graph(modules, sched, &mut cx, &e, domain, &woken, true);
-            continue;
-        }
-
-        if paused {
+        if crate::kernel::ipc::event::paused_owners_present()
+            && owner_graph_paused(sched, e.slot, e.generation)
+        {
             // Wakes that latched before the pause was visible go to the
             // deferred store, so they do not hold the domain out of idle.
             let stragglers = crate::kernel::ipc::event::take_wake_in_mask(&e.mask);
             crate::kernel::ipc::event::defer_masked_wakes(&stragglers);
             continue;
         }
-        let mut woken = crate::kernel::ipc::event::take_wake_in_mask(&e.mask);
-        let wake = !woken.is_empty();
-        let is_node_graph = e.slot == 0;
-
-        // The graph's periodic modules: any due now, and the soonest not.
-        let mut any_due = false;
-        let mut min_due_us = u32::MAX;
-        for idx in e.periodic_mask.iter_set() {
-            let nd = sched.module_next_due_us[idx];
-            if nd == 0 || now >= nd {
-                any_due = true;
-            } else {
-                min_due_us = min_due_us
-                    .min(nd.saturating_sub(now).min(u64::from(bounds.tick_max_us)) as u32);
-            }
-        }
-
-        let prior_runnable = graph_pacer_runnable(e.slot, e.generation, domain as u8);
-        let must_tick = e.mask.intersects(&cx.must_tick);
-        let backstop_due = !is_node_graph
-            && !e.idle_safe
-            && (e.backstop_next_due_us == 0 || now >= e.backstop_next_due_us);
-        let base_runnable = is_node_graph
-            || !idle_skip
-            || !e.primed
-            || prior_runnable
-            || wake
-            || any_due
-            || must_tick
-            || backstop_due;
-        // An otherwise-idle graph with readable bytes on an inbound edge from
-        // another graph is runnable now, its consumers stepped as woken.
-        let mut inbound = ModuleMask::new();
-        let inbound_ready = !base_runnable && graph_inbound_readable(sched, &e.mask, &mut inbound);
-        if inbound_ready {
-            crate::debug!(
-                "MON_GRAPH_INBOUND slot={} gen={} domain={domain}",
-                e.slot,
-                e.generation
-            );
-            woken.or_assign(&inbound);
-        }
-        let runnable = base_runnable || inbound_ready;
-
-        let mut backstop = e.backstop_next_due_us;
-        let (mut work, burst, last_burst) = if runnable {
-            let r = step_graph(modules, sched, &mut cx, &e, domain, &woken, false);
-            if !is_node_graph && !e.idle_safe {
-                backstop = now.wrapping_add(u64::from(bounds.tick_max_us));
-            }
-            mark_graph_stepped(gi, backstop);
-            for idx in e.periodic_mask.iter_set() {
-                let nd = sched.module_next_due_us[idx];
-                if nd > now {
-                    min_due_us = min_due_us
-                        .min(nd.saturating_sub(now).min(u64::from(bounds.tick_max_us)) as u32);
-                }
-            }
-            r
-        } else {
-            (false, false, false)
-        };
-        if pre_busy && e.mask.intersects(&pre_pass_mask) {
-            work = true;
-        }
+        let (burst, last_burst) = step_graph(modules, sched, &mut cx, &e, domain);
+        let burst = burst || (pre_burst && e.slot == 0);
         pending_burst |= last_burst;
         // A wake still latched after the walk keeps the graph busy.
         let wake_after = crate::kernel::ipc::event::wake_pending_in_mask(&e.mask);
-        let wake_signal = wake || wake_after;
-        graph_pacer_set_signals(e.slot, e.generation, domain as u8, work, burst, wake_signal);
-        let busy = work || burst || wake_signal;
-        log_pacer_line(gi, now, busy, runnable, e.slot, e.generation, domain);
-
-        // ── 7 (per graph). Its pacer, its periodic, must-tick and
-        // backstop terms.
-        let d = graph_pacer_deadline(e.slot, e.generation, domain as u8, &bounds, now);
-        merge.graph(d, busy);
-        if min_due_us != u32::MAX {
-            merge.runnable(min_due_us);
-        }
-        if must_tick {
-            merge.runnable(bounds.nominal_us);
-        }
-        if !is_node_graph && !e.idle_safe {
-            merge.runnable(
-                backstop
-                    .saturating_sub(now)
-                    .min(u64::from(bounds.tick_max_us)) as u32,
-            );
-        }
+        graph_pacer_set_signals(e.slot, e.generation, domain as u8, burst, wake_after);
+        let busy = burst || wake_after;
+        log_pacer_line(gi, now, busy, true, e.slot, e.generation, domain);
+        merge.graph(graph_pacer_deadline(
+            e.slot,
+            e.generation,
+            domain as u8,
+            &bounds,
+            now,
+        ));
     }
 
-    if !tick {
-        let result = if cx.active_count == 0 {
-            StepResult::Done
-        } else {
-            StepResult::Continue
-        };
-        if cx.deferred > 0 {
-            if let Some(sup) = sched.domains[domain].mon_throttle(MonLine::WakeDefer) {
-                crate::info!(
-                    "MON_WAKE_BUDGET_DEFER domain={domain} count={} suppressed={sup}",
-                    cx.deferred
-                );
-            }
-        }
-        return PassResult {
-            result,
-            deadline_us: nominal,
-            burst: pending_burst,
-        };
-    }
-
-    // ── 6. Post-tick flush, bridge pump, lend pump, slack donation ────────
+    // ── 6. Post-pass flush, bridge pump, lend pump, slack, next pass ─────
     step_domain_post_tick_flush(modules, sched, domain, &mut cx.active_count);
-    if sched.bridge_count > 0 {
-        pump_isr_bridges();
-    }
+    let bridge_backlog = sched.bridge_count > 0 && pump_isr_bridges();
     crate::kernel::ipc::lend::pump();
     let limit = u64::from(sched.domains[domain].budget_limit_us);
     crate::kernel::mem::arena::zero_in_slack(
         limit.saturating_sub(sched.domains[domain].budget_consumed_us),
     );
+    let mask = sched.domains[domain].module_mask;
+    if crate::kernel::ipc::event::release_next_pass(&mask) {
+        merge.runnable(bounds.floor_us);
+    }
 
-    // ── 7. Deadline merge, bounded by the domain's armed timers ───────────
-    let deadline_us = settle_deadline(domain, merge.finish(&bounds), bounds.floor_us);
+    // ── 7. Deadline: busy graphs, windows, recovery, armed timers ────────
+    let now = crate::kernel::sys::hal::now_micros();
+    let window = domain_window_deadline(sched, domain, now).map(|(earliest, latest)| {
+        // Under adaptive cadence no deadline goes below the floor, windows
+        // included, as timers already are.
+        if bounds.flags & ADAPTIVE_FLAG_CADENCE != 0 {
+            (earliest.max(bounds.floor_us), latest.max(bounds.floor_us))
+        } else {
+            (earliest, latest)
+        }
+    });
+    if let Some((_, us)) = window {
+        merge.runnable(us);
+    }
+    if bridge_backlog || (!cx.recovering.is_empty() && cx.recovering.intersects(&mask)) {
+        merge.runnable(bounds.nominal_us);
+    }
+    let deadline_us = settle_deadline(domain, merge.finish(), bounds.floor_us);
+    // The windows owe the deadline when nothing exact is sooner: a wake
+    // from their earliest on serves them.
+    let earliest_us = match window {
+        Some((earliest, latest)) if latest == deadline_us => earliest.min(deadline_us),
+        _ => deadline_us,
+    };
     PassResult {
         result: if cx.active_count == 0 {
             StepResult::Done
@@ -418,37 +408,153 @@ pub fn run(domain: usize, kind: PassKind<'_>) -> PassResult {
             StepResult::Continue
         },
         deadline_us,
+        earliest_us,
         burst: pending_burst,
+        stepped: sched.domains[domain].steps != steps_before,
     }
 }
 
-/// Step one resident graph's modules in `domain`: the domain's order rotated
-/// by its offset, filtered to the graph. A tick (`wake_only == false`) runs
-/// the bounded multi-pass; a wake pass steps the woken modules once,
-/// deferring those the domain's budget cannot take. Returns the graph's
-/// `(work, burst, burst in its last sub-pass)`.
+/// The window (µs from `now`, `(earliest, latest)`) that serves `domain`'s
+/// armed cadences and `WAKE_AT`s, its owed latencies and its `every_pass`
+/// modules (one tick), merged by the power contract's rule; `None` when
+/// none is armed.
+fn domain_window_deadline(sched: &SchedulerState, domain: usize, now: u64) -> Option<(u32, u32)> {
+    let mut soonest: Option<(u32, u32)> = None;
+    let rel = |at: u64| at.saturating_sub(now).min(u64::from(NO_DEADLINE_US - 1)) as u32;
+    let mut owe_within = |earliest: u64, latest: u64| {
+        let w = (rel(earliest).min(rel(latest)), rel(latest));
+        soonest = Some(soonest.map_or(w, |s| merge_window(s, w)));
+    };
+    let ds = &sched.domains[domain];
+    // An every-pass module is owed the domain's pass period: the tick, or
+    // under adaptive cadence the ladder's period, so the ladder governs it
+    // too.
+    let period = u64::from(super::pacer::pacer_ladder_period_us(domain));
+    for idx in ds.module_mask.iter_set() {
+        if idx >= sched.active_module_count || sched.finished[idx] {
+            continue;
+        }
+        if sched.every_pass[idx] {
+            let at = now.wrapping_add(period);
+            owe_within(at, at);
+        }
+        if sched.cadence_latest_us[idx] != 0 && sched.cadence_next_us[idx] != 0 {
+            let slack = u64::from(sched.cadence_latest_us[idx] - sched.cadence_earliest_us[idx]);
+            let next = sched.cadence_next_us[idx];
+            owe_within(next, next.wrapping_add(slack));
+        }
+        if sched.wake_at_latest_us[idx] != 0 {
+            owe_within(sched.wake_at_earliest_us[idx], sched.wake_at_latest_us[idx]);
+        }
+        let latency = crate::kernel::ipc::event::latency_due(idx);
+        if latency != 0 {
+            owe_within(latency, latency);
+        }
+    }
+    soonest
+}
+
+/// Whether `module_idx` is due in this pass, taking its latched wake if it
+/// has one: a wake, a window due, its first step, recovery or
+/// `every_pass`.
+fn due_now(sched: &SchedulerState, cx: &PassCtx, module_idx: usize) -> bool {
+    if crate::kernel::ipc::event::take_module_wake(module_idx) {
+        return true;
+    }
+    if !sched.stepped[module_idx] || sched.every_pass[module_idx] || cx.recovering.test(module_idx)
+    {
+        return true;
+    }
+    window_due(sched, module_idx, cx.now)
+}
+
+/// Whether one of `module_idx`'s windows is due at `now`, or input below
+/// its threshold has waited its latency.
+fn window_due(sched: &SchedulerState, module_idx: usize, now: u64) -> bool {
+    let next = sched.cadence_next_us[module_idx];
+    if sched.cadence_latest_us[module_idx] != 0 && next != 0 && now >= next {
+        return true;
+    }
+    let at = sched.wake_at_earliest_us[module_idx];
+    if at != 0 && now >= at {
+        return true;
+    }
+    let owed = crate::kernel::ipc::event::latency_due(module_idx);
+    owed != 0 && now >= owed
+}
+
+/// Whether `module_idx`, having returned `Continue`, has nothing that could
+/// step it again: no wake owed, no window armed, no input or blocked output,
+/// no owned event or armed timer, no provider wait, no provider role, no
+/// telemetry drain slot and no drain hook (`drains`: a drain the kernel
+/// asks for wakes it).
+/// Cheapest first; the table scans run only for a module none of the rest
+/// covers.
+fn stranded(sched: &SchedulerState, module_idx: usize, drains: bool) -> bool {
+    use crate::kernel::ipc::event;
+    if sched.every_pass[module_idx]
+        || sched.cadence_latest_us[module_idx] != 0
+        || sched.wake_at_earliest_us[module_idx] != 0
+        || event::wake_owed(module_idx)
+        || event::waits_on_any(module_idx)
+    {
+        return false;
+    }
+    let id = module_idx as ModuleId;
+    !(crate::kernel::ipc::channel::wakes_module(module_idx)
+        || event::owns_any(id)
+        || crate::kernel::ipc::timer::owns_armed(id)
+        || crate::kernel::module::provider::serves(id)
+        || crate::kernel::sys::hal::platform_wakes(id)
+        || crate::kernel::sys::telemetry_ring::subscribed(id)
+        || drains)
+}
+
+/// After `module_idx` stepped at `now`: a due cadence moves to its next
+/// window (resynchronising after a stall rather than catching up), an unset
+/// one is anchored, and a due `WAKE_AT` is spent.
+fn spend_windows(sched: &mut SchedulerState, module_idx: usize, now: u64) {
+    let period = u64::from(sched.cadence_earliest_us[module_idx]);
+    if sched.cadence_latest_us[module_idx] != 0 {
+        let next = sched.cadence_next_us[module_idx];
+        if next == 0 || now >= next {
+            let mut nd = if next == 0 { now } else { next };
+            nd = nd.wrapping_add(period.max(1));
+            if nd <= now {
+                nd = now.wrapping_add(period.max(1));
+            }
+            sched.cadence_next_us[module_idx] = nd;
+        }
+    }
+    let at = sched.wake_at_earliest_us[module_idx];
+    if at != 0 && now >= at {
+        sched.wake_at_earliest_us[module_idx] = 0;
+        sched.wake_at_latest_us[module_idx] = 0;
+    }
+}
+
+/// Step one resident graph's due modules in `domain`: the domain's order
+/// rotated by its offset, filtered to the graph, in up to
+/// `MAX_PIPELINE_PASSES` sub-passes while modules burst or wake others.
+/// Returns `(burst, burst in its last sub-pass)`.
 fn step_graph(
     modules: &mut [ModuleSlot],
     sched: &mut SchedulerState,
     cx: &mut PassCtx,
     e: &ResidentGraph,
     domain: usize,
-    woken: &ModuleMask,
-    wake_only: bool,
-) -> (bool, bool, bool) {
-    {
-        let ds = &sched.domains[domain];
-        ds.pacer_work.store(false, Ordering::Relaxed);
-        ds.pacer_burst.store(false, Ordering::Relaxed);
-    }
+) -> (bool, bool) {
+    sched.domains[domain]
+        .pacer_burst
+        .store(false, Ordering::Relaxed);
     let count = sched.active_module_count;
     let n = sched.domains[domain].module_count as usize;
-    let offset = if n > 0 && !wake_only {
+    let offset = if n > 0 {
         (sched.domains[domain].exec_offset as usize) % n
     } else {
         0
     };
-    let mut tick_pass = 0u32;
+    let mut sub_pass = 0u32;
     let mut last_burst;
     loop {
         sched.domains[domain]
@@ -459,19 +565,17 @@ fn step_graph(
         for i in 0..n {
             let pos = (i + offset) % n;
             let module_idx = sched.domain_exec_order[domain][pos] as usize;
-            if module_idx >= count || !e.mask.test(module_idx) {
+            if module_idx >= count || !e.mask.test(module_idx) || sched.finished[module_idx] {
                 continue;
             }
-            let event_wake = woken.test(module_idx);
-            if wake_only {
-                if !event_wake {
-                    continue;
-                }
-                if domain_budget_exhausted(sched, domain) {
-                    crate::kernel::ipc::event::relatch_module_wake(module_idx);
-                    cx.deferred += 1;
-                    continue;
-                }
+            if !due_now(sched, cx, module_idx) {
+                continue;
+            }
+            if domain_budget_hard_overrun(sched, domain) {
+                // Past the runaway bound: what was due waits for the next
+                // window, its wake kept.
+                crate::kernel::ipc::event::relatch_module_wake(module_idx);
+                continue;
             }
             step_one_module(
                 modules,
@@ -479,11 +583,7 @@ fn step_graph(
                 module_idx,
                 &cx.not_ready,
                 &mut cx.active_count,
-                event_wake,
             );
-            if wake_only {
-                continue;
-            }
             let soft = domain_budget_exhausted(sched, domain);
             let hard = soft && domain_budget_hard_overrun(sched, domain);
             if soft && !cx.overrun_logged {
@@ -494,15 +594,25 @@ fn step_graph(
             }
             if hard {
                 hard_break = true;
+                // A module the break leaves before its first step is due
+                // only by not having stepped: latch it a wake, so the next
+                // pass is owed and takes it.
+                for j in i + 1..n {
+                    let rest = sched.domain_exec_order[domain][(j + offset) % n] as usize;
+                    if rest < count
+                        && e.mask.test(rest)
+                        && !sched.finished[rest]
+                        && !sched.stepped[rest]
+                    {
+                        crate::kernel::ipc::event::relatch_module_wake(rest);
+                    }
+                }
                 break;
             }
         }
         last_burst = sched.domains[domain].burst_seen.load(Ordering::Relaxed);
-        if wake_only {
-            break;
-        }
-        tick_pass += 1;
-        if hard_break || tick_pass >= MAX_PIPELINE_PASSES {
+        sub_pass += 1;
+        if hard_break || sub_pass >= MAX_PIPELINE_PASSES {
             break;
         }
         if !domain_budget_admits_repass(sched, domain, pass_start_us) {
@@ -512,14 +622,16 @@ fn step_graph(
         // the pre-pass slot's refill hooks.
         let refilled = e.slot == 0
             && step_domain_pipeline_refill(modules, sched, domain, &mut cx.active_count);
-        if !last_burst && !refilled {
+        // A module stepped earlier in the order may have been woken by one
+        // later in it (a reply against the order).
+        let woken = crate::kernel::ipc::event::wake_pending_in_mask(&e.mask);
+        if !last_burst && !refilled && !woken {
             break;
         }
+        cx.now = crate::kernel::sys::hal::now_micros();
     }
-    let ds = &sched.domains[domain];
     (
-        ds.pacer_work.load(Ordering::Relaxed),
-        ds.pacer_burst.load(Ordering::Relaxed),
+        sched.domains[domain].pacer_burst.load(Ordering::Relaxed),
         last_burst,
     )
 }
@@ -637,16 +749,16 @@ pub fn domain_budget_overruns(domain_id: usize) -> u32 {
     unsafe { (*core::ptr::addr_of!(SCHED)).domains.get(domain_id) }.map_or(0, |d| d.budget_overruns)
 }
 
-/// Run `domain_id`'s pre-pass slot: each module once, the slot as a whole
-/// capped at the domain's pre-pass budget (past it the rest wait for the next
-/// pass, and `MON_PRE_PASS_OVERRUN` is logged). Its cost is taken back out
-/// of the domain's accumulator so the order starts with the whole budget.
+/// Run `domain_id`'s pre-pass slot: each due module once, the slot as a
+/// whole capped at the domain's pre-pass budget (past it the rest wait for
+/// the next pass, and `MON_PRE_PASS_OVERRUN` is logged). Its cost is taken
+/// back out of the domain's accumulator so the order starts with the whole
+/// budget.
 fn step_domain_pre_pass(
     modules: &mut [ModuleSlot],
     sched: &mut SchedulerState,
     domain_id: usize,
-    not_ready: &ModuleMask,
-    active_count: &mut usize,
+    cx: &mut PassCtx,
 ) {
     let n = sched.domains[domain_id].pre_pass_count as usize;
     if n == 0 {
@@ -657,7 +769,7 @@ fn step_domain_pre_pass(
     let budget = sched.pre_pass_budget_us(domain_id);
     for pos in 0..n.min(MAX_PRE_PASS_PER_DOMAIN) {
         let module_idx = sched.domains[domain_id].pre_pass_order[pos] as usize;
-        if module_idx >= active_module_count {
+        if module_idx >= active_module_count || sched.finished[module_idx] {
             continue;
         }
         // The slot is domain-global, not per graph: a paused owner's module
@@ -667,7 +779,16 @@ fn step_domain_pre_pass(
         {
             continue;
         }
-        step_one_module(modules, sched, module_idx, not_ready, active_count, false);
+        if !due_now(sched, cx, module_idx) {
+            continue;
+        }
+        step_one_module(
+            modules,
+            sched,
+            module_idx,
+            &cx.not_ready,
+            &mut cx.active_count,
+        );
         let ds = &mut sched.domains[domain_id];
         let used = ds.budget_consumed_us.saturating_sub(baseline);
         if used > budget {
@@ -941,87 +1062,40 @@ fn end_step_guard() -> Guarded {
     }
 }
 
-/// Whether periodic module `module_idx` is due now, anchoring its schedule
-/// on its first pass: the first due falls `period - phase - 1` nominal ticks
-/// out, so a phase staggers modules of one period.
-fn periodic_due(sched: &mut SchedulerState, module_idx: usize, now: u64) -> bool {
-    let nd = sched.module_next_due_us[module_idx];
-    if nd != 0 {
-        return now >= nd;
-    }
-    let period = u64::from(sched.step_period[module_idx]);
-    let phase = u64::from(sched.step_phase[module_idx]).min(period - 1);
-    let nominal = u64::from(domain_tick_us(sched.domain_id[module_idx] as usize));
-    let first = now.wrapping_add((period - 1 - phase) * nominal).max(1);
-    sched.module_next_due_us[module_idx] = first;
-    now >= first
-}
-
-/// Advance a periodic module's schedule past `now` by its own period
-/// (`step_period × nominal tick`), resynchronising after a long stall
-/// rather than catching up in a storm.
-fn advance_periodic(sched: &mut SchedulerState, module_idx: usize, now: u64) {
-    let nominal = u64::from(domain_tick_us(sched.domain_id[module_idx] as usize));
-    let period = u64::from(sched.step_period[module_idx])
-        .saturating_mul(nominal)
-        .max(1);
-    let mut nd = sched.module_next_due_us[module_idx];
-    for _ in 0..64 {
-        if nd > now {
-            break;
-        }
-        nd = nd.wrapping_add(period);
-    }
-    if nd <= now {
-        nd = now.wrapping_add(period);
-    }
-    sched.module_next_due_us[module_idx] = nd;
-}
-
-/// The one per-module step body: the fault machine, the period and
-/// readiness gates, the step under the guard, every outcome, the burst
-/// re-steps, and the charge to the domain's budget.
+/// The one per-module step body: the fault machine, the readiness gate,
+/// the step under the guard, every outcome, the burst re-steps, and the
+/// charge to the domain's budget. The caller has found the module due.
 ///
-/// `event_wake` bypasses the period gate (the event is the trigger) and
-/// keeps every other rule. `active_count` is decremented when the module
-/// finalizes.
+/// `active_count` is decremented when the module finalizes.
 pub(crate) fn step_one_module(
     modules: &mut [ModuleSlot],
     sched: &mut SchedulerState,
     module_idx: usize,
     not_ready: &ModuleMask,
     active_count: &mut usize,
-    event_wake: bool,
 ) {
     if sched.finished[module_idx] {
         return;
     }
     // Between steps, with no guard armed and no module mid-step, is where a
     // core parks for a step quiesce.
-    #[cfg(all(feature = "smp", not(fluxor_process)))]
+    #[cfg(feature = "smp")]
     crate::kernel::exec::domains::step_boundary();
     // Interrupt-mode modules run from their timer or IRQ, never from a pass.
     let domain = sched.domain_id[module_idx] as usize;
     if domain < MAX_DOMAINS && sched.domains[domain].exec_mode.is_interrupt() {
         return;
     }
-    // Recovery runs ahead of the period and readiness gates.
+    // Recovery runs ahead of the readiness gate.
     if fault::advance(sched, modules, module_idx, active_count) {
-        return;
-    }
-
-    // A periodic module steps when its own wall-clock due arrives; the due
-    // moves on only when it actually steps, so a readiness veto keeps the
-    // slot.
-    let periodic = !event_wake && sched.step_period[module_idx] > 1;
-    let now = crate::kernel::sys::hal::now_micros();
-    if periodic && !periodic_due(sched, module_idx, now) {
         return;
     }
 
     // Readiness gate: a non-deferred module waits while any upstream module
     // has not reported Ready. Deferred (infrastructure) modules step freely
-    // to reach Ready.
+    // to reach Ready. A held module goes back to its wait: the module it
+    // waits on latches it when it reports Ready (`mark_ready`).
+    let now = crate::kernel::sys::hal::now_micros();
     if !not_ready.is_empty()
         && !sched.deferred_ready[module_idx]
         && sched.upstream_mask[module_idx].intersects(not_ready)
@@ -1034,8 +1108,11 @@ pub(crate) fn step_one_module(
     let Some(m) = modules[module_idx].as_module_mut() else {
         return;
     };
-    if periodic {
-        advance_periodic(sched, module_idx, now);
+    spend_windows(sched, module_idx, now);
+    crate::kernel::ipc::event::clear_latency_due(module_idx);
+    sched.stepped[module_idx] = true;
+    if let Some(ds) = sched.domains.get_mut(domain) {
+        ds.steps = ds.steps.wrapping_add(1);
     }
     sched.inactive_for_ticks[module_idx] = 0;
     set_current_module(module_idx);
@@ -1053,12 +1130,12 @@ pub(crate) fn step_one_module(
     // for inside it (a flash operation, a park for another core's).
     let module_t0 = crate::kernel::sys::hal::now_micros();
     crate::kernel::sys::hal::stack_fence_arm(m.stack_bytes());
-    #[cfg(all(feature = "rp", feature = "smp"))]
-    crate::platform::rp::trail::mark(crate::platform::rp::trail::Point::Step, module_idx as u32);
+    #[cfg(feature = "smp")]
+    crate::kernel::sys::hal::mark(crate::kernel::sys::hal::LoopPoint::Step, module_idx as u32);
     let outcome = as_module_step(|| step_guard::enter(|| m.step())).unwrap_or(Err(TRAPPED));
-    #[cfg(all(feature = "rp", feature = "smp"))]
-    crate::platform::rp::trail::mark(
-        crate::platform::rp::trail::Point::Stepped,
+    #[cfg(feature = "smp")]
+    crate::kernel::sys::hal::mark(
+        crate::kernel::sys::hal::LoopPoint::Stepped,
         module_idx as u32,
     );
     note_stack_fence(module_idx);
@@ -1072,7 +1149,10 @@ pub(crate) fn step_one_module(
     match outcome {
         Ok(StepOutcome::Continue) => {
             // A step finalizes at most once; the timeout wins.
-            if let Some(kind) = end_step_guard().fault() {
+            let kind = end_step_guard()
+                .fault()
+                .or_else(|| stranded(sched, module_idx, m.drains()).then_some(FaultKind::Stranded));
+            if let Some(kind) = kind {
                 fault::fault(
                     sched,
                     modules,
@@ -1093,9 +1173,8 @@ pub(crate) fn step_one_module(
                     active_count,
                     FaultSite::Step,
                 );
-            } else if !sched.ready[module_idx] {
-                sched.ready[module_idx] = true;
-                crate::info!("{}: ready", modules[module_idx].type_name());
+            } else {
+                mark_ready(sched, modules, module_idx);
             }
         }
         Ok(StepOutcome::Done) => {
@@ -1182,6 +1261,7 @@ pub(crate) fn step_one_module(
         }
     }
     sched.pass_module_us[module_idx] = sched.pass_module_us[module_idx].saturating_add(e);
+    sched.busy_us[module_idx] = sched.busy_us[module_idx].wrapping_add(u64::from(e));
     sched.pass_module_steps[module_idx] = sched.pass_module_steps[module_idx].saturating_add(1);
 }
 
@@ -1247,12 +1327,14 @@ fn step_burst(
     // Set once the burst ended the module's step (finalized or faulted), so
     // the closing guard check does not take a second fault.
     let mut ended = false;
+    // Set once the module stopped bursting of its own accord.
+    let mut finished_burst = false;
     for _ in 0..MAX_BURST_STEPS {
         // Between two re-steps no module is mid-step either: a core parks
         // here for a step quiesce, so a bursting module does not hold the
         // primary for the whole burst. The platform's park moves the burst
         // deadline past the time parked.
-        #[cfg(all(feature = "smp", not(fluxor_process)))]
+        #[cfg(feature = "smp")]
         crate::kernel::exec::domains::step_boundary();
         if step_guard::is_timed_out() {
             step_guard::disarm();
@@ -1297,15 +1379,12 @@ fn step_burst(
         };
         let t0 = crate::kernel::sys::hal::now_micros();
         let excluded_before = step_guard::excluded_us();
-        #[cfg(all(feature = "rp", feature = "smp"))]
-        crate::platform::rp::trail::mark(
-            crate::platform::rp::trail::Point::Step,
-            module_idx as u32,
-        );
+        #[cfg(feature = "smp")]
+        crate::kernel::sys::hal::mark(crate::kernel::sys::hal::LoopPoint::Step, module_idx as u32);
         let outcome = as_module_step(|| step_guard::enter(|| m.step())).unwrap_or(Err(TRAPPED));
-        #[cfg(all(feature = "rp", feature = "smp"))]
-        crate::platform::rp::trail::mark(
-            crate::platform::rp::trail::Point::Stepped,
+        #[cfg(feature = "smp")]
+        crate::kernel::sys::hal::mark(
+            crate::kernel::sys::hal::LoopPoint::Stepped,
             module_idx as u32,
         );
         note_stack_fence(module_idx);
@@ -1343,12 +1422,13 @@ fn step_burst(
         }
         match outcome {
             Ok(StepOutcome::Burst) => continue,
-            Ok(StepOutcome::Continue) => break,
+            Ok(StepOutcome::Continue) => {
+                finished_burst = true;
+                break;
+            }
             Ok(StepOutcome::Ready) => {
-                if !sched.ready[module_idx] {
-                    sched.ready[module_idx] = true;
-                    crate::info!("{}: ready", modules[module_idx].type_name());
-                }
+                finished_burst = true;
+                mark_ready(sched, modules, module_idx);
                 break;
             }
             Ok(StepOutcome::Done) => {
@@ -1373,6 +1453,11 @@ fn step_burst(
     let guard = end_step_guard();
     if ended {
         return burst;
+    }
+    if !finished_burst {
+        // Cut short by the budget or the step count while still bursting:
+        // the module is owed the next pass.
+        crate::kernel::ipc::event::wake_next_pass(module_idx);
     }
     if let Some(kind) = guard.fault() {
         fault::fault(
@@ -1405,23 +1490,21 @@ fn note_stack_fence(module_idx: usize) {
     }
 }
 
-/// `StepEffect` codes reported via `REPORT_STEP_EFFECT`: the ABI's, one
-/// definition for the module SDK and the kernel.
-pub use crate::abi::kernel_abi::step_effect;
-
-/// Record a module's `StepEffect`: `WorkDone`/`RunnableBacklog`/`Burst` mark
-/// its domain busy for the pacer (heat only: a re-step still takes a `Burst`
-/// return); `Idle`/`Waiting` do nothing, so a blocked module does not pin
-/// the pacer hot.
-pub fn report_step_effect(module_idx: usize, effect: u8) {
-    if module_idx >= module_slots() || effect < step_effect::WORK_DONE {
+/// Mark `module_idx` Ready, once, and latch every module the readiness gate
+/// held on it.
+fn mark_ready(sched: &mut SchedulerState, modules: &[ModuleSlot], module_idx: usize) {
+    if sched.ready[module_idx] {
         return;
     }
-    // SAFETY: scheduler-thread read of the module's domain; an atomic store.
-    unsafe {
-        let sched = &*core::ptr::addr_of!(SCHED);
-        if let Some(d) = sched.domains.get(sched.domain_id[module_idx] as usize) {
-            d.pacer_work.store(true, Ordering::Relaxed);
+    sched.ready[module_idx] = true;
+    crate::info!("{}: ready", modules[module_idx].type_name());
+    let mut rang = false;
+    for m in 0..sched.active_module_count {
+        if !sched.finished[m] && sched.upstream_mask[m].test(module_idx) {
+            rang |= crate::kernel::ipc::event::latch_module_wake(m);
         }
+    }
+    if rang {
+        crate::kernel::sys::hal::wake_scheduler();
     }
 }

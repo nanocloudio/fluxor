@@ -8,7 +8,7 @@
 //! domain, or by a `tick` domain's loop when the `timer` domain has no core
 //! of its own, and [`handler`] steps every slot.
 
-use crate::arch::atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::interrupt::{
     bridge_row, claim_slot, enter, leave, measured, InterruptMetrics, SlotLatch, MAX_BRIDGES,
@@ -202,13 +202,14 @@ unsafe fn step_slots(only: Option<u8>) {
     let slots = &raw mut SLOTS;
     let saved_module = crate::kernel::exec::scheduler::current_module_index();
     let cycles = hal::cycle_counter();
+    let frame = hal::isr_frame();
     for slot in (*slots).iter_mut().take(count) {
         if !slot.latch.is_active() || only.is_some_and(|core| slot.core != core) {
             continue;
         }
 
         crate::kernel::exec::scheduler::set_current_module(slot.module_index as usize);
-        let (rc, used) = measured(slot.step_fn, slot.state_ptr, cycles);
+        let (rc, used) = measured(frame, slot.step_fn, slot.state_ptr, cycles);
         let overrun = slot.metrics.record(used);
         let _ = slot.latch.settle(rc, overrun);
     }

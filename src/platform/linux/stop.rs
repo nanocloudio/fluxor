@@ -75,6 +75,7 @@ extern "C" fn stop_signal_handler(sig: i32, info: *mut libc::siginfo_t, _ctx: *m
         STOP_SENDER.store(sender, Ordering::Release);
         STOP_AT_US.store(now, Ordering::Release);
         STOP_REQUESTED.store(true, Ordering::Release);
+        super::wait::wake();
         return;
     }
     if sender != STOP_SENDER.load(Ordering::Acquire) {
@@ -194,6 +195,11 @@ impl StopDrain {
             waiting,
             deadline: Instant::now() + limit,
         }
+    }
+
+    /// Time left before the drain gives up: the loop's wait is bounded by it.
+    pub(super) fn left(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
     }
 
     /// Whether the drain is over: every module it waited for finished, or

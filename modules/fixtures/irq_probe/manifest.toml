@@ -16,7 +16,7 @@ grants = ["bridge"]
 interrupt_safe = true
 
 # Cadence-independent: it does no tick-based timekeeping. Lets it sit on an
-# adaptive (mechanism-(b)) domain too if desired — an absent declaration is
+# adaptive-cadence domain too if desired — an absent declaration is
 # unattested and is blocked there.
 timer_class = "agnostic"
 

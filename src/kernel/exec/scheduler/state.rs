@@ -323,23 +323,23 @@ scheduler_state! {
         /// declare itself done while a producer that can still feed it — including
         /// one reached through a feedback cycle — is alive.
         pub(crate) completion_mask: ModuleMask = ModuleMask::EMPTY,
-        /// Per-module step period in nominal ticks of its domain (0 or 1 =
-        /// every pass). The module steps when the wall clock reaches
-        /// `module_next_due_us`, which then advances by
-        /// `step_period × domain_tick_us`.
-        pub(crate) step_period: u8 = 0,
-        /// Per-module phase within its period (header `step_phase`, `< period`):
-        /// the first due falls `period - phase - 1` nominal ticks after the
-        /// module's first pass, so coarse-period modules can be staggered.
-        pub(crate) step_phase: u8 = 0,
-        /// Per-module absolute next-due wall clock (µs) of a periodic module.
-        /// `0` = not yet anchored (anchored on its first pass).
-        pub(crate) module_next_due_us: u64 = 0,
-        /// Per-module idle-safe attestation: the module owner asserts it is
-        /// demand-driven (woken by events / its own periodic schedule) and may be
-        /// idle-skipped. Default false = fail-closed: an unattested workload graph
-        /// is never fully parked, only relaxed to the backstop (`tick_max`).
-        pub(crate) module_idle_safe: bool = false,
+        /// Per-module static window (`cadence_ms` in the module record), µs
+        /// from one due to the next: due from `cadence_earliest_us`, owed by
+        /// `cadence_latest_us`. Both 0 = no cadence.
+        pub(crate) cadence_earliest_us: u32 = 0,
+        pub(crate) cadence_latest_us: u32 = 0,
+        /// Per-module absolute start (µs) of the next cadence window; `0` =
+        /// not yet anchored (anchored when the module first steps).
+        pub(crate) cadence_next_us: u64 = 0,
+        /// Per-module dynamic window (`WAKE_AT`), absolute µs: due from
+        /// `wake_at_earliest_us`, owed by `wake_at_latest_us`. `0` = none.
+        pub(crate) wake_at_earliest_us: u64 = 0,
+        pub(crate) wake_at_latest_us: u64 = 0,
+        /// Per-module `steps = "every_pass"`: stepped in every pass its
+        /// domain runs, and named as its domain's floor.
+        pub(crate) every_pass: bool = false,
+        /// Per-module first step taken since instantiation.
+        pub(crate) stepped: bool = false,
         /// Per-module count of consecutive passes the readiness gate vetoed the
         /// module's step; reset to 0 on any actual step. Surfaced via
         /// `ModuleStateSnapshot::inactive_for_ticks`.
@@ -360,6 +360,9 @@ scheduler_state! {
         /// spent the budget rather than whichever module finished last.
         pub(crate) pass_module_us: u32 = 0,
         pub(crate) pass_module_steps: u16 = 0,
+        /// Microseconds of steps charged to the module since it was seated:
+        /// its measured duty, as a running total (PSTATUS `STEP`).
+        pub(crate) busy_us: u64 = 0,
         /// Code base address per module (for resolving export offsets)
         pub(crate) module_code_base: usize = 0,
         /// Code size per module (for provider pointer validation)
@@ -432,10 +435,9 @@ pub(crate) enum MonLine {
     HeavyStep = 0,
     BudgetOverrun = 1,
     BurstAbort = 2,
-    WakeDefer = 3,
-    Hotstart = 4,
+    Hotstart = 3,
 }
-const MON_LINES: usize = 5;
+const MON_LINES: usize = 4;
 
 /// The least time between two lines of one monitor kind in one domain (ms).
 /// On a coarse-timer host (the browser's `now_micros` floor is ~1–2 ms) every
@@ -526,23 +528,27 @@ pub(crate) struct DomainState {
     pub(crate) tick_us: u32,
     /// The domain's execution mode.
     pub(crate) exec_mode: ExecMode,
-    /// Adaptive enable flags: bit 0 (a) demand-driven idle, bit 1 (b)
-    /// adaptive cadence. `0` = adaptive off, pacing on the nominal tick.
+    /// Adaptive flags: `ADAPTIVE_FLAG_CADENCE` paces a busy graph on the
+    /// latency ladder instead of the nominal tick. An idle graph has no
+    /// deadline either way.
     pub(crate) adaptive_flags: u8,
     /// Latency-floor target the pacer drives toward under load, µs.
     pub(crate) tick_min_us: u32,
     /// Relaxed/idle backstop cadence the pacer relaxes toward, µs.
     pub(crate) tick_max_us: u32,
-    /// Budget per pass, µs: the domain's tick, set when a graph is prepared;
-    /// the default tick before one is. Never 0.
+    /// Budget per window, µs: the domain's tick, set when a graph is
+    /// prepared; the default tick before one is. Never 0. A window is one
+    /// tick of wall clock, however many passes run in it.
     pub(crate) budget_limit_us: u32,
-    /// µs consumed in the current pass, every step charged whatever it
+    /// µs consumed in the current window, every step charged whatever it
     /// returned.
     pub(crate) budget_consumed_us: u64,
+    /// When the current budget window opened (µs).
+    pub(crate) budget_window_us: u64,
     /// Passes whose consumption crossed the limit.
     pub(crate) budget_overruns: u32,
     /// Decaying peak-hold of the worst single step, µs: the adaptive floor's
-    /// input. Raised by every step, decayed once per pass.
+    /// input. Raised by every step, decayed once per budget window.
     pub(crate) worst_step_us: u32,
     /// The report window's longest call and step ([`take_step_peaks`]).
     pub(crate) peaks: StepPeaks,
@@ -562,13 +568,13 @@ pub(crate) struct DomainState {
     /// Tick passes run; the domain's clock for fault records and monitor
     /// lines. Kept across a graph reset.
     pub(crate) pass_count: AtomicU32,
+    /// Module steps run, wrapping: a pass that leaves it unchanged stepped
+    /// nothing.
+    pub(crate) steps: u32,
     /// A module burst in the current sub-pass (re-pass signal).
     pub(crate) burst_seen: AtomicBool,
     /// A module burst during the current graph's walk (pacer busy signal).
     pub(crate) pacer_burst: AtomicBool,
-    /// A module reported useful work during the current graph's walk
-    /// (`REPORT_STEP_EFFECT`; pacer busy signal).
-    pub(crate) pacer_work: AtomicBool,
     /// Monitor-line throttles (`MonLine`).
     mon: [Throttle; MON_LINES],
 }
@@ -583,6 +589,7 @@ impl DomainState {
             tick_max_us: 0,
             budget_limit_us: super::DEFAULT_TICK_US,
             budget_consumed_us: 0,
+            budget_window_us: 0,
             budget_overruns: 0,
             worst_step_us: 0,
             peaks: StepPeaks::NONE,
@@ -593,9 +600,9 @@ impl DomainState {
             pre_pass_count: 0,
             pre_pass_overruns: 0,
             pass_count: AtomicU32::new(0),
+            steps: 0,
             burst_seen: AtomicBool::new(false),
             pacer_burst: AtomicBool::new(false),
-            pacer_work: AtomicBool::new(false),
             mon: [Throttle::NEW; MON_LINES],
         }
     }
@@ -716,8 +723,8 @@ pub unsafe fn sched_mut() -> &'static mut SchedulerState {
 /// Per-core current module index (supports multi-core BCM2712).
 /// On single-core platforms, only index 0 is used. Avoids data races
 /// when multiple cores step modules concurrently.
-static CURRENT_MODULE_PER_CORE: [crate::arch::atomic::AtomicU32; MAX_DOMAINS] =
-    [const { crate::arch::atomic::AtomicU32::new(0) }; MAX_DOMAINS];
+static CURRENT_MODULE_PER_CORE: [crate::atomic::AtomicU32; MAX_DOMAINS] =
+    [const { crate::atomic::AtomicU32::new(0) }; MAX_DOMAINS];
 
 /// Per core: a module's `step` is on the stack. Instantiation, teardown and
 /// the scheduler's own work run with it clear, so what a step costs the
@@ -755,7 +762,7 @@ pub(crate) fn as_module_step<R>(f: impl FnOnce() -> R) -> R {
 pub fn current_module_index() -> usize {
     let core = crate::kernel::sys::hal::core_id();
     CURRENT_MODULE_PER_CORE.get(core).map_or(MAX_MODULES, |c| {
-        c.load(crate::arch::atomic::Ordering::Relaxed) as usize
+        c.load(crate::atomic::Ordering::Relaxed) as usize
     })
 }
 
@@ -840,7 +847,7 @@ pub fn module_state_footprint(idx: usize) -> u32 {
 pub fn set_current_module(idx: usize) {
     let core = crate::kernel::sys::hal::core_id();
     if let Some(c) = CURRENT_MODULE_PER_CORE.get(core) {
-        c.store(idx as u32, crate::arch::atomic::Ordering::Relaxed);
+        c.store(idx as u32, crate::atomic::Ordering::Relaxed);
     }
 }
 
@@ -866,8 +873,8 @@ pub fn with_module_context<R>(idx: usize, f: impl FnOnce() -> R) -> R {
 /// widening it is a positional-ABI flag day across every module in the fleet,
 /// for a fact the kernel already holds. Publishing the caller instead costs
 /// one relaxed store per dispatch and lets a provider ask.
-static CALLER_MODULE_PER_CORE: [crate::arch::atomic::AtomicU32; MAX_DOMAINS] =
-    [const { crate::arch::atomic::AtomicU32::new(MAX_MODULES as u32) }; MAX_DOMAINS];
+static CALLER_MODULE_PER_CORE: [crate::atomic::AtomicU32; MAX_DOMAINS] =
+    [const { crate::atomic::AtomicU32::new(MAX_MODULES as u32) }; MAX_DOMAINS];
 
 /// Module index that invoked the provider frame currently running, or
 /// [`MAX_MODULES`] when nothing is on the stack (a module stepping normally
@@ -875,7 +882,7 @@ static CALLER_MODULE_PER_CORE: [crate::arch::atomic::AtomicU32; MAX_DOMAINS] =
 #[inline(always)]
 pub fn caller_module_index() -> usize {
     let core = crate::kernel::sys::hal::core_id();
-    CALLER_MODULE_PER_CORE[core].load(crate::arch::atomic::Ordering::Relaxed) as usize
+    CALLER_MODULE_PER_CORE[core].load(crate::atomic::Ordering::Relaxed) as usize
 }
 
 /// Publish the caller for a provider frame. Each frame saves and restores its
@@ -884,32 +891,32 @@ pub fn caller_module_index() -> usize {
 #[inline(always)]
 pub fn set_caller_module(idx: usize) {
     let core = crate::kernel::sys::hal::core_id();
-    CALLER_MODULE_PER_CORE[core].store(idx as u32, crate::arch::atomic::Ordering::Relaxed);
+    CALLER_MODULE_PER_CORE[core].store(idx as u32, crate::atomic::Ordering::Relaxed);
 }
 
 /// Per-core module index the caller of the running provider frame was itself
 /// serving: the caller of the frame around it.
-#[cfg(fluxor_process)]
-static CALLER_FOR_PER_CORE: [crate::arch::atomic::AtomicU32; MAX_DOMAINS] =
-    [const { crate::arch::atomic::AtomicU32::new(MAX_MODULES as u32) }; MAX_DOMAINS];
+#[cfg(feature = "process-host")]
+static CALLER_FOR_PER_CORE: [crate::atomic::AtomicU32; MAX_DOMAINS] =
+    [const { crate::atomic::AtomicU32::new(MAX_MODULES as u32) }; MAX_DOMAINS];
 
 /// Module index [`caller_module_index`] was serving when it made the call
 /// now running, or [`MAX_MODULES`] when it called from its own step. One hop
 /// only, and a fact about the stack, not about intent: a caller doing work
 /// of its own inside another's call has one too, so only a provider that
 /// knows its caller passes calls on may read it as who waits for the answer.
-#[cfg(fluxor_process)]
+#[cfg(feature = "process-host")]
 pub fn caller_serving_index() -> usize {
     let core = crate::kernel::sys::hal::core_id();
-    CALLER_FOR_PER_CORE[core].load(crate::arch::atomic::Ordering::Relaxed) as usize
+    CALLER_FOR_PER_CORE[core].load(crate::atomic::Ordering::Relaxed) as usize
 }
 
 /// Publish whom a provider frame's caller is serving, answering the value it
 /// replaces for the frame to restore.
-#[cfg(fluxor_process)]
+#[cfg(feature = "process-host")]
 pub(crate) fn swap_caller_serving(idx: usize) -> usize {
     let core = crate::kernel::sys::hal::core_id();
-    CALLER_FOR_PER_CORE[core].swap(idx as u32, crate::arch::atomic::Ordering::Relaxed) as usize
+    CALLER_FOR_PER_CORE[core].swap(idx as u32, crate::atomic::Ordering::Relaxed) as usize
 }
 
 /// Get the state pointer for a module by index.
@@ -1329,19 +1336,39 @@ pub fn domain_tick_max_us(domain_id: usize) -> u32 {
     domain_tick_us(domain_id)
 }
 
-/// Mark every module currently owned by `owner` as idle-safe (or not) — the
-/// admission-time application of a workload's idle-safe attestation. Bounded
-/// boot-time pass; the resident-graph index's per-graph `idle_safe` is recomputed
-/// by the following `rebuild_resident_graph_index`.
-pub fn set_owner_idle_safe(owner: crate::kernel::workload::owner::OwnerHandle, idle_safe: bool) {
-    // SAFETY: scheduler-thread-exclusive boot context.
-    let sched = unsafe { &mut *core::ptr::addr_of_mut!(SCHED) };
-    for i in 0..module_slots() {
-        if matches!(sched.modules[i], ModuleSlot::Empty) {
-            continue;
-        }
-        if sched.module_owner[i] == owner {
-            sched.module_idle_safe[i] = idle_safe;
-        }
+/// Owe `module_idx` a pass one tick of its domain from now, keeping a
+/// sooner one owed: what a kernel provider that answered "call again" gives
+/// its caller in place of a completion. Separate from the module's own
+/// `WAKE_AT`, which it may arm or cancel without losing this.
+pub fn arm_retry(module_idx: usize) {
+    if module_idx >= module_slots() {
+        return;
     }
+    // SAFETY: a plain read of the module's domain, set at instantiation.
+    let domain = unsafe { SCHED.domain_id[module_idx] } as usize;
+    crate::kernel::ipc::event::owe_pass_within(module_idx, domain_tick_us(domain));
+}
+
+/// Arm `module_idx`'s dynamic window: due `earliest_us` from now, owed by
+/// `latest_us` from now (raised to `earliest_us`); `(0, 0)` cancels it.
+/// Returns 0, or `INVALID` for a module index out of range.
+pub fn set_wake_at(module_idx: usize, earliest_us: u32, latest_us: u32) -> i32 {
+    if module_idx >= module_slots() {
+        return crate::kernel::sys::answer::INVALID;
+    }
+    // SAFETY: called from the module's own step or provider frame, on the
+    // thread that steps it.
+    let sched = unsafe { &mut *core::ptr::addr_of_mut!(SCHED) };
+    if earliest_us == 0 && latest_us == 0 {
+        sched.wake_at_earliest_us[module_idx] = 0;
+        sched.wake_at_latest_us[module_idx] = 0;
+        return 0;
+    }
+    let now = crate::kernel::sys::hal::now_micros();
+    // A window due at once is due in the next pass: 0 means unarmed.
+    sched.wake_at_earliest_us[module_idx] = now.wrapping_add(u64::from(earliest_us)).max(1);
+    sched.wake_at_latest_us[module_idx] = now
+        .wrapping_add(u64::from(latest_us.max(earliest_us)))
+        .max(1);
+    0
 }

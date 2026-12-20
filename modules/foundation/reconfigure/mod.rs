@@ -21,7 +21,7 @@ use core::ffi::c_void;
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
-use fluxor_rt::{dev_millis, p_u32, StepReturn};
+use fluxor_rt::{dev_millis, dev_wake_in, dev_wake_self, p_u32, StepReturn};
 
 // ============================================================================
 // Opcodes — imported from the layered ABI, not hardcoded.
@@ -452,7 +452,8 @@ unsafe fn begin_round(s: &mut State, sys: &SyscallTable) {
 
 /// Returns true once every non-surviving module of every round is Drained or
 /// PendingTerminate. A finished round that is not the last starts the next.
-unsafe fn check_drain(s: &mut State, sys: &SyscallTable) -> bool {
+/// `moved` is set when a module settled.
+unsafe fn check_drain(s: &mut State, sys: &SyscallTable, moved: &mut bool) -> bool {
     let base = s.round_base as usize;
     let end = s.round_end as usize;
     if end <= base {
@@ -473,11 +474,13 @@ unsafe fn check_drain(s: &mut State, sys: &SyscallTable) -> bool {
             if sys_module_done(sys, idx) {
                 sys_module_upstream(sys, idx, first_word as u16, &mut upstream);
                 if !upstream_draining(s, &upstream, first_word, i) {
+                    *moved = true;
                     ds_set(s, i, DS_DRAINED);
                     sys_mark_finished(sys, idx);
                     emit_status(s, sys, STATUS_MODULE_DRAINED, idx, 0);
                 }
             } else if timed_out {
+                *moved = true;
                 ds_set(s, i, DS_DRAINED);
                 sys_mark_finished(sys, idx);
                 sys_fault_raise(sys, idx, FAULT_KIND_DRAIN_TIMEOUT);
@@ -609,6 +612,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let sys = &*s.syscalls;
 
         s.tick_count = s.tick_count.wrapping_add(1);
+        let (phase_was, round_was) = (s.phase, s.round_base);
+        let mut moved = false;
 
         if s.signaled_ready == 0 {
             s.signaled_ready = 1;
@@ -648,7 +653,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
             }
             PHASE_DRAINING => {
-                if check_drain(s, sys) {
+                if check_drain(s, sys, &mut moved) {
                     begin_migrating(s, sys);
                 }
             }
@@ -658,9 +663,27 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
             _ => {}
         }
+        if s.phase == PHASE_DRAINING {
+            arm_drain_check(s, sys);
+            // A round that began, or a module that settled, is read again
+            // next pass: a module already finished raises no wake of its
+            // own, and one held behind an upstream peer settles after it.
+            if phase_was != PHASE_DRAINING || round_was != s.round_base || moved {
+                dev_wake_self(sys);
+            }
+        }
 
         StepReturn::Continue
     }
+}
+
+/// The kernel wakes this module each time a module finishes during the
+/// drain, so the round is read again then; the clock owes the round's
+/// timeout.
+unsafe fn arm_drain_check(s: &State, sys: &SyscallTable) {
+    let elapsed = dev_millis(sys).saturating_sub(s.drain_started_ms);
+    let left_ms = u64::from(s.drain_timeout_ms).saturating_sub(elapsed) as u32;
+    dev_wake_in(sys, left_ms.saturating_mul(1000).max(1));
 }
 
 #[cfg_attr(not(feature = "host-test"), no_mangle)]

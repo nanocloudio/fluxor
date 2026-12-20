@@ -24,7 +24,7 @@
 //!       no caps, no flags
 //! HWRP  the platform's hardware payload, decoded by the platform that
 //!       declares one; the codec carries it as bytes
-//! WKLD  count u16 | (blob_len u32 | flags u8 | endpoint_count u8
+//! WKLD  count u16 | (blob_len u32 | 0 u8 | endpoint_count u8
 //!       | (protocol u8 | port u16) × endpoint_count | composed graph) × count
 //! ENVL  count u16 | (pool u16 | n u32) × count
 //! DMND  count u16 | (pool u16 | n u32) × count
@@ -94,15 +94,9 @@ pub const ASSET_HEAD_LEN: usize = 3;
 /// Most assets an `ASST` section names.
 pub const ASSETS_MAX: u16 = 1024;
 
-/// Domain `adaptive_flags` bit: demand-driven idle.
-pub const ADAPTIVE_IDLE: u8 = 0x01;
 /// Domain `adaptive_flags` bit: adaptive cadence.
-pub const ADAPTIVE_CADENCE: u8 = 0x02;
-const ADAPTIVE_FLAGS_KNOWN: u8 = ADAPTIVE_IDLE | ADAPTIVE_CADENCE;
-
-/// Workload `flags` bit: the workload is attested idle-safe.
-pub const WORKLOAD_FLAG_IDLE_SAFE: u8 = 0x01;
-const WORKLOAD_FLAGS_KNOWN: u8 = WORKLOAD_FLAG_IDLE_SAFE;
+pub const ADAPTIVE_CADENCE: u8 = 0x01;
+const ADAPTIVE_FLAGS_KNOWN: u8 = ADAPTIVE_CADENCE;
 
 // ── Records ─────────────────────────────────────────────────────────────────
 
@@ -199,11 +193,10 @@ pub struct PoolEntry {
     pub n: u32,
 }
 
-/// One resident workload: its admission flags, the endpoints its owner is
-/// granted and its composed graph.
+/// One resident workload: the endpoints its owner is granted and its
+/// composed graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkloadRecord<'a> {
-    pub idle_safe: bool,
     /// The endpoints the workload may listen on, each `protocol u8 | port
     /// u16` ([`WORKLOAD_ENDPOINT_LEN`] bytes; `protocol` an IP protocol
     /// number). The graph's author grants them; the kernel answers them as
@@ -523,18 +516,13 @@ impl<'a> Workloads<'a> {
             // The records were bounded at decode; the reads stay checked
             // all the same, so none can panic.
             let len = le::read_u32(bytes, 0) as usize;
-            let flags = bytes.get(4).copied().unwrap_or(0);
             let eps = usize::from(bytes.get(5).copied().unwrap_or(0)) * WORKLOAD_ENDPOINT_LEN;
             let at = (WORKLOAD_HEAD_LEN + eps).min(bytes.len());
             let endpoints = bytes.get(WORKLOAD_HEAD_LEN..at).unwrap_or(&[]);
             let end = (at + len).min(bytes.len());
             let blob = bytes.get(at..end).unwrap_or(&[]);
             bytes = bytes.get(end..).unwrap_or(&[]);
-            WorkloadRecord {
-                idle_safe: flags & WORKLOAD_FLAG_IDLE_SAFE != 0,
-                endpoints,
-                blob,
-            }
+            WorkloadRecord { endpoints, blob }
         })
     }
 }
@@ -784,8 +772,8 @@ fn decode_workloads(p: &[u8]) -> Result<Workloads<'_>, DecodeError> {
             return Err(bad("workload record past the section"));
         }
         let len = le::read_u32(p, off) as usize;
-        if p[off + 4] & !WORKLOAD_FLAGS_KNOWN != 0 {
-            return Err(bad("unknown workload flag"));
+        if p[off + 4] != 0 {
+            return Err(bad("reserved workload byte is not zero"));
         }
         let eps = usize::from(p[off + 5]) * WORKLOAD_ENDPOINT_LEN;
         if eps > p.len() - off - WORKLOAD_HEAD_LEN {
@@ -994,11 +982,7 @@ fn encode_workloads(w: &[WorkloadRecord<'_>]) -> Result<Vec<u8>, EncodeError> {
     p.extend_from_slice(&count_u16(w.len(), "workload count")?.to_le_bytes());
     for r in w {
         p.extend_from_slice(&len_u32(r.blob.len(), "workload blob")?.to_le_bytes());
-        p.push(if r.idle_safe {
-            WORKLOAD_FLAG_IDLE_SAFE
-        } else {
-            0
-        });
+        p.push(0);
         if !r.endpoints.len().is_multiple_of(WORKLOAD_ENDPOINT_LEN) {
             return Err(EncodeError("workload endpoints"));
         }

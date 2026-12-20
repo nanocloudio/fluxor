@@ -16,7 +16,10 @@ pub struct StepReturn(i32);
     reason = "the outcomes read as the variants they are: `StepReturn::Ready`"
 )]
 impl StepReturn {
-    /// More work is possible on later ticks.
+    /// Waiting: stepped again when something the module waits on changes
+    /// (`fluxor_abi::kernel_abi::step_return::CONTINUE`); arm a window
+    /// (`dev_wake_in`) or `dev_wake_self` for work the clock or the next
+    /// pass is due.
     pub const Continue: Self = Self(step_return::CONTINUE);
     /// Finished: the module is never stepped again.
     pub const Done: Self = Self(step_return::DONE);

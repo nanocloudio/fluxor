@@ -226,6 +226,8 @@ fn drop_jobs_of(s: &mut State, i: usize) {
 
 /// Wipe job `j` and the vault-wide state it holds.
 fn job_clear(s: &mut State, j: usize) {
+    // A caller refused for want of a job may now take this one.
+    waiters_moved(s);
     match jobs(s)[j].work {
         #[cfg(feature = "rsa")]
         Work::Rsa => {
@@ -520,6 +522,9 @@ fn advance_job(
     let _ = sig_len;
     if rc != RETRY {
         job_clear(s, j);
+    } else {
+        // The job advanced in this call: its next call advances it again.
+        s.waiters = WAITERS_MOVED;
     }
     rc
 }

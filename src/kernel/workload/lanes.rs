@@ -49,7 +49,7 @@ use crate::kernel::sys::answer;
 use crate::kernel::workload::owner::OwnerHandle;
 // The lane lock's compare-exchange: ARMv6-M (RP2040) has no LDREX/STREX, and
 // `arch::atomic` supplies it there over a critical section.
-use crate::arch::atomic::{AtomicBool, Ordering};
+use crate::atomic::{AtomicBool, Ordering};
 
 /// The most lanes one target can declare: a lane key is a `u8`.
 pub const LANE_CEILING: usize = 255;
@@ -62,9 +62,9 @@ pub const MAX_TARGETS: usize = 4;
 /// the profile's compiled size, and the most the targets there may declare
 /// together. RP carves its tables from the static pool, and the figure is
 /// only the table type's compiled size there.
-#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
+#[cfg(not(any(feature = "process-host", feature = "boot-zone")))]
 pub const STATIC_LANES: usize = 16;
-#[cfg(any(fluxor_process, feature = "aarch64-metal"))]
+#[cfg(any(feature = "process-host", feature = "boot-zone"))]
 const STATIC_LANES: usize = 0;
 
 /// A node module that serves lanes.

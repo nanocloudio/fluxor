@@ -34,13 +34,13 @@
 //! lock: two cores observing one step at the same instant may each advance
 //! the epoch, which only discards a cache, never keeps a stale one.
 
-use crate::arch::atomic::{AtomicU64, AtomicU8, Ordering};
+use crate::atomic::{AtomicU64, AtomicU8, Ordering};
 use crate::kernel::sys::{answer, hal};
 
 /// Oscillator drift the wall clock admits, in parts per million of the time
 /// elapsed: the anchor's error bound grows by it, and a step is only a step
 /// beyond it.
-pub const DRIFT_PPM: u64 = crate::platform::chip::CLOCK_DRIFT_PPM;
+pub const DRIFT_PPM: u64 = crate::kernel::config::CLOCK_DRIFT_PPM;
 
 /// An anchor older than this no longer counts as synchronised (1 hour).
 pub const STALE_AFTER_US: u64 = 3_600_000_000;

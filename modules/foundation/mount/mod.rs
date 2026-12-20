@@ -346,7 +346,7 @@ unsafe fn apply_ctl(s: &mut MountState, msg: &[u8]) {
     }
 }
 
-/// Drain the hotplug control channel each tick (bounded), applying add /
+/// Drain the hotplug control channel each step (bounded), applying add /
 /// remove commands. No-op when the port is unwired.
 unsafe fn service_ctl(s: &mut MountState) {
     if s.ctl_chan < 0 {
@@ -354,7 +354,7 @@ unsafe fn service_ctl(s: &mut MountState) {
     }
     let sys = &*s.syscalls;
     let mut buf = [0u8; CTL_MSG_MAX];
-    // One control op per record; a full table's worth per tick is ample.
+    // One control op per record; a full table's worth per step is ample.
     for _ in 0..MAX_MOUNTS {
         let n = (sys.channel_read)(s.ctl_chan, buf.as_mut_ptr(), buf.len());
         if n <= 0 {
@@ -720,8 +720,10 @@ pub unsafe extern "C" fn module_new(
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[cfg_attr(not(feature = "host-test"), link_section = ".text.module_step")]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
-    // The FS path is served through provider calls; the only per-tick work
-    // is draining the hotplug control channel (add/remove volumes).
+    // The FS path is served through provider calls. A step comes when the
+    // hotplug control channel has records (add/remove volumes), when a
+    // volume this module passed a `RETRY` on from has made progress, or when
+    // the telemetry is due.
     if state.is_null() {
         return StepReturn::error(abi::answer::FAILED);
     }
@@ -730,6 +732,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let s = &mut *(state as *mut MountState);
         if !s.syscalls.is_null() {
             service_ctl(s);
+            // A volume added, or a volume that answered `RETRY` moving on:
+            // callers told to ask again may now succeed.
+            dev_notify_waiters(&*s.syscalls);
             emit_telemetry(s);
         }
     }
@@ -742,14 +747,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 /// builds no records.
 unsafe fn emit_telemetry(s: &mut MountState) {
     let sys = &*s.syscalls;
-    let now_ms = dev_millis(sys);
-    if now_ms.wrapping_sub(s.last_observe_ms) < MOUNT_OBSERVE_INTERVAL_MS {
-        return;
-    }
-    s.last_observe_ms = now_ms;
     if !dev_telemetry_enabled(sys) {
         return;
     }
+    let now_ms = dev_millis(sys);
+    let since = now_ms.wrapping_sub(s.last_observe_ms);
+    if since < MOUNT_OBSERVE_INTERVAL_MS {
+        dev_wake_in(sys, ((MOUNT_OBSERVE_INTERVAL_MS - since) * 1000) as u32);
+        return;
+    }
+    s.last_observe_ms = now_ms;
+    dev_wake_in(sys, (MOUNT_OBSERVE_INTERVAL_MS * 1000) as u32);
     let me = dev_self_index(sys);
     if me < 0 {
         return;

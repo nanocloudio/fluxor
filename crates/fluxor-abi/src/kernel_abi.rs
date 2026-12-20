@@ -684,24 +684,22 @@ pub use super::registry::kernel::REPORT_LATENCY;
 /// 24-byte StreamTime struct.
 pub use super::registry::kernel::STREAM_TIME;
 
-/// Report this module's `StepEffect` for the current scheduler pass.
-/// handle=-1, arg[0]=effect code (u8):
-///   0=Idle, 1=Waiting, 2=WorkDone, 3=RunnableBacklog, 4=Burst.
-/// WorkDone/RunnableBacklog/Burst keep the adaptive pacer hot WITHOUT
-/// authorising an immediate same-module re-step (that stays `StepOutcome::Burst`
-/// only). Idle/Waiting do not heat the pacer. A no-permission core primitive;
-/// a module that never calls it is treated as `Idle`.
-pub use super::registry::kernel::REPORT_STEP_EFFECT;
+/// Arm the calling module's one dynamic wake window, relative to now.
+/// handle=-1, arg = `[earliest_us:u32 LE][latest_us:u32 LE]`: the module is
+/// stepped no sooner than `earliest_us` and by `latest_us` from now. Replaces
+/// any armed window; `(0, 0)` cancels it. A window fires once. Returns 0, or
+/// `INVALID` when `earliest_us > latest_us`.
+pub use super::registry::kernel::WAKE_AT;
 
-/// `StepEffect` codes for `REPORT_STEP_EFFECT` (wire-stable; mirrors the
-/// kernel's `scheduler::step_effect`).
-pub mod step_effect {
-    pub const IDLE: u8 = 0;
-    pub const WAITING: u8 = 1;
-    pub const WORK_DONE: u8 = 2;
-    pub const RUNNABLE_BACKLOG: u8 = 3;
-    pub const BURST: u8 = 4;
-}
+/// Step the calling module again in the next pass. handle=-1, no arg.
+/// Returns 0. A provider calling it from inside a call into it is stepped in
+/// its next pass to finish the work it accepted.
+pub use super::registry::kernel::WAKE_SELF;
+
+/// The calling provider tells the kernel that work its callers were answered
+/// `RETRY`, `BUSY` or `IN_PROGRESS` about may now succeed: every module
+/// waiting on it is stepped. handle=-1, no arg. Returns 0.
+pub use super::registry::kernel::NOTIFY_WAITERS;
 
 /// How a module ends itself: the immediate of the trap instruction the
 /// runtime executes (`brk #imm` on AArch64, `udf #imm` on Arm), which the
@@ -718,7 +716,11 @@ pub mod trap {
 /// What `module_step` returns (wire-stable). Any other value is an error the
 /// module reports, and faults it.
 pub mod step_return {
-    /// More work is possible on later ticks.
+    /// Waiting: the module is stepped again when something it waits on
+    /// changes (an input reaching its threshold, an output draining, a
+    /// provider it waits on completing, an event it owns, a window falling
+    /// due, a `WAKE_SELF`). A module that returns it with nothing to wait
+    /// on is faulted as stranded.
     pub const CONTINUE: i32 = 0;
     /// Finished: the module is never stepped again.
     pub const DONE: i32 = 1;
@@ -1044,12 +1046,12 @@ pub mod program {
 /// a bridge or a repacking stage in front of it changes nothing.
 pub use super::registry::kernel::MODULE_FLOW_BUDGET;
 
-/// Raise software-generated interrupt `sgi` (0..=15) on core `core`: the
-/// stimulus an `irq` module that owns an SGI is tested with. handle=-1,
-/// arg=[core:u8, sgi:u8] (2 bytes). Needs `kernel.signal_core`. Returns 0,
-/// `INVALID` for a core the machine does not have or an `sgi` above 15, or
-/// `UNKNOWN_OP` where the machine has no generic interrupt controller.
-pub use super::registry::kernel::SIGNAL_CORE;
+/// Ring doorbell line `line` (0..=15) of core `core`: the inter-core
+/// interrupt an `irq` module bound to that line on that core is tested with.
+/// handle=-1, arg=[core:u8, line:u8] (2 bytes). Needs `kernel.ring_core`.
+/// Returns 0, `INVALID` for a core the machine does not have or a `line`
+/// above 15, or `UNKNOWN_OP` where the machine has no core doorbell lines.
+pub use super::registry::kernel::RING_CORE;
 
 // ─────────────────────────────────────────────────────────────────────
 // Provider query keys

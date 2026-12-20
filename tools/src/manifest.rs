@@ -1399,6 +1399,19 @@ pub struct PortSpec {
     /// only, naming an output of the same content type; tools-side only,
     /// never serialised.
     pub forwards: Option<String>,
+    /// Unread bytes on an edge into this input that wake the module
+    /// (`wake_bytes`, at least 1). `None`: the edge's rate class decides —
+    /// any write for control and transaction edges, half the ring for
+    /// audio, video and bulk. Input ports only; tools-side only, written
+    /// into the edge record.
+    pub wake_bytes: Option<u32>,
+    /// How long a remainder below the threshold may wait before it wakes
+    /// the module (`latency_us`; 0 waits for the producer's next write).
+    /// `None`: the edge's rate class decides — no bound for control and
+    /// transaction edges, one tick of the module's domain for audio, video
+    /// and bulk. Input ports only; tools-side only, written into the edge
+    /// record.
+    pub latency_us: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -2083,12 +2096,9 @@ pub struct ManifestParam {
 pub enum TimerClass {
     /// No `timer_class` declared (field absent, or the module has no manifest).
     /// The SAFE default: an unattested module is
-    /// assumed step-counted, so mechanism (b) (variable cadence, bit 1) is
-    /// BLOCKED on any domain hosting it until it POSITIVELY attests
-    /// `wall_clock` or `agnostic`. Mechanism (a)-only domains still admit it
-    /// (idle-relax alone doesn't warp a running module; the liveness and
-    /// replicated-clock gates cover (a)'s hazards by module type). This
-    /// is distinct from an EXPLICIT `agnostic` — the absence of a declaration is
+    /// assumed step-counted, so adaptive cadence (variable cadence,
+    /// `adaptive_flags` bit 0) is BLOCKED on any domain hosting it until it
+    /// POSITIVELY attests `wall_clock` or `agnostic`. This is distinct from an EXPLICIT `agnostic` — the absence of a declaration is
     /// not an attestation.
     #[default]
     Unattested,
@@ -2106,16 +2116,15 @@ pub enum TimerClass {
     /// an adaptive domain; the validator rejects it.
     TickCounted,
     /// Needs a fixed-cadence WCET guarantee (a control loop / hard-real-time
-    /// step). UNSAFE on a mechanism-(b) (variable-cadence) domain UNLESS the
+    /// step). UNSAFE on a adaptive-cadence domain UNLESS the
     /// domain re-validates its WCET/budget schedulability at `tick_min_us`
     /// (see `guaranteed_wcet_revalidated`).
     Guaranteed,
     /// Advances an externally committed / replicated logical clock (e.g.
     /// `ttl_scheduler`, `lease_manager`): it reads wall-clock `dev_millis` so
     /// it does NOT silently rescale under a variable cadence, but its expiry
-    /// semantics must agree across replicas. Mechanism (b) MUST NOT change the
-    /// replicated-tick *emission rate* unless all replicas agree, and
-    /// mechanism (a) idle must not stall the tick emitter. The validator
+    /// semantics must agree across replicas. Adaptive cadence MUST NOT change the
+    /// replicated-tick *emission rate* unless all replicas agree. The validator
     /// applies the dedicated replicated-clock gate rather than the generic
     /// step-counted gate.
     ReplicatedClock,
@@ -2135,17 +2144,8 @@ impl TimerClass {
             _ => None,
         }
     }
-    /// True when the class cannot tolerate a variable scheduler cadence — used
-    /// for the mechanism-(a)-only lenient gate (only the two hard-unsafe classes
-    /// are rejected; `Unattested`/`Agnostic`/`WallClock` are admitted on (a)).
-    /// `ReplicatedClock` is NOT here: it reads wall-clock time, so idle-relax
-    /// alone doesn't warp it — its (a) hazard (idle stalling the tick emitter)
-    /// is handled by the dedicated replicated-clock gate, not this lenient one.
-    pub fn forbids_adaptive(self) -> bool {
-        matches!(self, Self::TickCounted | Self::Guaranteed)
-    }
     /// True only for a POSITIVE attestation that the module tolerates a
-    /// variable cadence. Required for every admitted module on a mechanism-(b)
+    /// variable cadence. Required for every admitted module on a adaptive-cadence
     /// domain: `Unattested` (absent declaration) does NOT qualify — that is
     /// the fail-closed default. `ReplicatedClock` qualifies for the
     /// *per-module rescale* concern (it reads wall-clock time), but the
@@ -2617,17 +2617,13 @@ pub struct Manifest {
     /// How the module's timekeeping relates to the scheduler tick. Default
     /// `Unattested` (no declaration). The
     /// config validator rejects `TickCounted`/`Guaranteed` on any adaptive
-    /// domain, and on a mechanism-(b) domain requires a POSITIVE attestation
+    /// domain, and on a adaptive-cadence domain requires a POSITIVE attestation
     /// (`wall_clock` or `agnostic`) — `Unattested` is fail-closed for (b).
     pub timer_class: TimerClass,
-    /// Coarse-step period in scheduler ticks (module ABI header byte 1,
-    /// loader.rs:846). 0 = step every tick (default). N>0 = step every N
-    /// ticks; the scheduler counts TICKS, so the wall-clock period is
-    /// `step_period_ticks × domain_tick_us` — which a variable cadence WARPS.
-    /// The adaptive validator therefore errors when a `step_period_ticks != 0`
-    /// module is on a mechanism-(b) domain unless it attests `wall_clock`.
-    /// Wired into header byte 1 by `pack_fmod`/`pack_fmod_wasm`.
-    pub step_period_ticks: u8,
+    /// When the module is stepped beyond what it waits on (`steps`,
+    /// `cadence_ms`, `cadence_param`). The composer writes it into the
+    /// module's graph record. TOML-only, never serialized.
+    pub wake: ModuleWake,
     /// `[execution]` — the module's step and dispatch cost facts and the
     /// profile they hold under. `None` when the module declares nothing;
     /// the composer's `validate_execution_profile` treats an undeclared
@@ -2685,9 +2681,43 @@ impl Default for Manifest {
             asset_list_params: Vec::new(),
             required_params: Vec::new(),
             timer_class: TimerClass::Unattested,
-            step_period_ticks: 0,
+            wake: ModuleWake::default(),
             execution: None,
         }
+    }
+}
+
+/// When a module is stepped beyond what it waits on. A module is stepped
+/// when a write reaches one of its inputs, an output it found full drains, a
+/// provider it waits on completes, an event it owns fires, its window falls
+/// due, or it asked to be (`dev_wake_self`); this says what it adds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModuleWake {
+    /// `steps = "every_pass"`: stepped in every pass of its domain. Only
+    /// for scheduler measurement fixtures and hardware polled with no
+    /// interrupt; the power report names each.
+    pub every_pass: bool,
+    /// A static wall-clock window, `None` for none.
+    pub cadence: Option<Cadence>,
+}
+
+/// A module's static window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cadence {
+    /// `cadence_ms = { earliest = N, latest = M }`: due `earliest_ms` after
+    /// the last due time, stepped by `latest_ms`.
+    Window { earliest_ms: u32, latest_ms: u32 },
+    /// `cadence_param = "<param>"`: the period in milliseconds is the
+    /// instance's value of this u32 param; due at the period, stepped by
+    /// the period and an eighth.
+    Param(String),
+}
+
+impl Cadence {
+    /// The window a period of `period_ms` gives: due at the period, stepped
+    /// by the period and an eighth.
+    pub fn of_period(period_ms: u32) -> (u32, u32) {
+        (period_ms, period_ms.saturating_add(period_ms / 8))
     }
 }
 
@@ -3531,6 +3561,14 @@ impl Manifest {
                 "unknown manifest key `pre_tick_drain`; the attestation is `pre_pass`".into(),
             ));
         }
+        if toml_val.step_period_ticks.is_some() {
+            return Err(Error::Module(
+                "unknown manifest key `step_period_ticks`; a module stepped on a period declares \
+                 it on the clock: `cadence_ms = { earliest = N, latest = M }` or \
+                 `cadence_param = \"<u32 ms param>\"`"
+                    .into(),
+            ));
+        }
 
         let (major, minor, patch) = parse_semver(&toml_val.version)?;
         let module_version = encode_semver(major, minor, patch);
@@ -3563,6 +3601,18 @@ impl Manifest {
             }
             let gates_readiness = p.gates_readiness.unwrap_or(true);
             let port_label = p.name.clone().unwrap_or_else(|| "?".to_string());
+            if direction == 1 && (p.wake_bytes.is_some() || p.latency_us.is_some()) {
+                return Err(Error::Module(format!(
+                    "port '{port_label}' declares `wake_bytes` or `latency_us`, but it is an \
+                     output: when a write wakes its reader is a property of the input"
+                )));
+            }
+            if p.wake_bytes == Some(0) {
+                return Err(Error::Module(format!(
+                    "port '{port_label}' declares `wake_bytes = 0`: a write wakes the module \
+                     once at least one byte is unread, so the threshold is at least 1"
+                )));
+            }
             if direction == 1
                 && (p.accepts_record.is_some()
                     || p.retains_send.is_some()
@@ -3768,6 +3818,8 @@ impl Manifest {
                 },
                 inline_body_param: p.inline_body_param.clone(),
                 forwards: p.forwards.clone(),
+                wake_bytes: p.wake_bytes,
+                latency_us: p.latency_us,
             });
         }
         for output in ports.iter().filter(|p| p.record_limit_param.is_some()) {
@@ -4264,7 +4316,7 @@ impl Manifest {
         }
 
         let timer_class = match toml_val.timer_class.as_deref() {
-            // Absent ⇒ Unattested (fail-closed on mechanism (b); see TimerClass).
+            // Absent ⇒ Unattested (fail-closed on adaptive cadence; see TimerClass).
             None => TimerClass::Unattested,
             Some(s) => TimerClass::from_str_opt(s).ok_or_else(|| {
                 Error::Module(format!(
@@ -4274,19 +4326,23 @@ impl Manifest {
             })?,
         };
 
-        // step_period_ticks is the module ABI header byte 1 (0..=255). Range-check
-        // here so an out-of-byte value is a clear manifest error, not a silent
-        // truncation when wired into the header by pack_fmod.
-        let step_period_ticks = match toml_val.step_period_ticks {
-            None => 0u8,
-            Some(n) if n <= u8::MAX as u64 => n as u8,
-            Some(n) => {
-                return Err(Error::Module(format!(
-                    "manifest step_period_ticks={n} out of range; the ABI field is \
-                     a single byte (0..=255). 0 = every tick."
-                )));
-            }
-        };
+        let wake = module_wake(
+            toml_val.steps.as_deref(),
+            toml_val.cadence_ms.as_ref(),
+            toml_val.cadence_param.as_deref(),
+        )?;
+        // Passes are not a clock: a module is stepped when something it
+        // waits on changes. Counting steps as time holds only for a module
+        // stepped in every pass.
+        if timer_class == TimerClass::TickCounted && !wake.every_pass {
+            return Err(Error::Module(
+                "manifest timer_class=\"tick_counted\" needs steps = \"every_pass\": \
+                 a module is stepped only when something it waits on changes, so its \
+                 steps count nothing else. Time it with the clock (`wall_clock`) and \
+                 arm a window, or declare every_pass"
+                    .into(),
+            ));
+        }
 
         let execution = match toml_val.execution {
             None => None,
@@ -4787,7 +4843,7 @@ impl Manifest {
             asset_list_params,
             required_params,
             timer_class,
-            step_period_ticks,
+            wake,
             execution,
         };
         // A host-provider module's schema is its `[[params]]`; a PIC module's is
@@ -4805,6 +4861,22 @@ impl Manifest {
                 })
                 .collect();
             check_fact_params(&manifest, &params)?;
+            if let Some(Cadence::Param(name)) = &manifest.wake.cadence {
+                match manifest.params.iter().find(|p| &p.name == name) {
+                    Some(p) if p.ptype == ManifestParamType::U32 => {}
+                    Some(_) => {
+                        return Err(Error::Module(format!(
+                            "manifest cadence_param = \"{name}\" names a param that is not a \
+                             u32: the period is a u32 number of milliseconds"
+                        )))
+                    }
+                    None => {
+                        return Err(Error::Module(format!(
+                            "manifest cadence_param = \"{name}\" names no param of the module"
+                        )))
+                    }
+                }
+            }
         }
         Ok(manifest)
     }
@@ -5130,6 +5202,8 @@ impl Manifest {
                 record_floor: 0,
                 inline_body_param: None,
                 forwards: None,
+                wake_bytes: None,
+                latency_us: None,
             });
             offset += 4;
         }
@@ -5297,9 +5371,9 @@ impl Manifest {
             // validator's adaptive-tick gate); not serialized into the binary, so
             // a binary-loaded manifest is Unattested (fail-closed) by default.
             timer_class: TimerClass::Unattested,
-            // step_period_ticks lives in the module ABI HEADER (byte 1), not the
-            // manifest binary parsed here; a manifest-only load defaults to 0.
-            step_period_ticks: 0,
+            // The wake declaration rides the module's graph record, written
+            // from the TOML at compose time.
+            wake: ModuleWake::default(),
             // Timing facts are compose-time evidence, TOML-only: a
             // binary-loaded manifest claims no envelope.
             execution: None,
@@ -5481,6 +5555,14 @@ struct TomlDimension {
     values: Option<Vec<String>>,
 }
 
+/// `cadence_ms = { earliest = N, latest = M }`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TomlCadence {
+    earliest: u64,
+    latest: u64,
+}
+
 #[derive(Deserialize)]
 struct TomlManifest {
     version: String,
@@ -5552,6 +5634,7 @@ struct TomlManifest {
     /// them fails instead of silently dropping the attestation.
     isr_safe: Option<toml::Value>,
     pre_tick_drain: Option<toml::Value>,
+    step_period_ticks: Option<toml::Value>,
     /// Hardware-feature requirements. Validated at config time
     /// against the resolved target's capability matrix. A module that
     /// declares `requires.fpu = true` is rejected from a target without
@@ -5567,14 +5650,14 @@ struct TomlManifest {
     params: Option<Vec<TomlParam>>,
     /// `timer_class = "agnostic"|"wall_clock"|"tick_counted"|"guaranteed"` —
     /// how the module's timekeeping relates to the scheduler tick. Absent ⇒
-    /// `Unattested` (fail-closed on mechanism (b)). See `TimerClass`.
+    /// `Unattested` (fail-closed on adaptive cadence). See `TimerClass`.
     timer_class: Option<String>,
-    /// `step_period_ticks = N` — coarse-step period: run this module every N
-    /// scheduler ticks (0/absent = every tick). Wired into ABI header byte 1.
-    /// A non-zero value is tick-counted, so the adaptive validator blocks it
-    /// on a mechanism-(b) domain unless `timer_class = "wall_clock"`.
-    #[serde(default)]
-    step_period_ticks: Option<u64>,
+    /// `steps = "on_demand" | "every_pass"`; see [`ModuleWake::every_pass`].
+    steps: Option<String>,
+    /// `cadence_ms = { earliest = N, latest = M }`; see [`Cadence::Window`].
+    cadence_ms: Option<TomlCadence>,
+    /// `cadence_param = "<param>"`; see [`Cadence::Param`].
+    cadence_param: Option<String>,
     /// `[build]` table — per-module build knobs.
     build: Option<TomlBuild>,
     /// `[execution]` table — step / dispatch cost facts and their profile.
@@ -5582,6 +5665,76 @@ struct TomlManifest {
     execution: Option<TomlExecution>,
     /// `[publish]` table — distribution decisions about this module.
     publish: Option<TomlPublish>,
+}
+
+/// A manifest's `steps`, `cadence_ms` and `cadence_param`, checked: a window
+/// whose earliest is past its latest or whose latest is 0, a window and a
+/// param together, or either beside `steps = "every_pass"`, is refused. That
+/// a `cadence_param` names a u32 param is checked against the module's
+/// schema: here for a host-provider module, at compose time for the rest.
+fn module_wake(
+    steps: Option<&str>,
+    cadence_ms: Option<&TomlCadence>,
+    cadence_param: Option<&str>,
+) -> Result<ModuleWake> {
+    let every_pass = match steps {
+        None | Some("on_demand") => false,
+        Some("every_pass") => true,
+        Some(other) => {
+            return Err(Error::Module(format!(
+                "manifest steps = \"{other}\" is not a stepping mode: \"on_demand\" (the \
+                 default: stepped when something it waits on changes) or \"every_pass\""
+            )))
+        }
+    };
+    let cadence = match (cadence_ms, cadence_param) {
+        (Some(_), Some(_)) => {
+            return Err(Error::Module(
+                "manifest declares both `cadence_ms` and `cadence_param`: a module has one \
+                 static window"
+                    .to_string(),
+            ))
+        }
+        (Some(c), None) => {
+            let fit = |v: u64, key: &str| {
+                u32::try_from(v).map_err(|_| {
+                    Error::Module(format!(
+                        "manifest cadence_ms.{key} = {v} does not fit a u32"
+                    ))
+                })
+            };
+            let (earliest_ms, latest_ms) = (fit(c.earliest, "earliest")?, fit(c.latest, "latest")?);
+            if latest_ms == 0 || earliest_ms > latest_ms {
+                return Err(Error::Module(format!(
+                    "manifest cadence_ms = {{ earliest = {earliest_ms}, latest = {latest_ms} }}: \
+                     the window is due at `earliest` and stepped by `latest`, so latest is \
+                     above 0 and no earlier than earliest"
+                )));
+            }
+            Some(Cadence::Window {
+                earliest_ms,
+                latest_ms,
+            })
+        }
+        (None, Some("")) => {
+            return Err(Error::Module(
+                "manifest cadence_param names no param".to_string(),
+            ))
+        }
+        (None, Some(p)) => Some(Cadence::Param(p.to_string())),
+        (None, None) => None,
+    };
+    if every_pass && cadence.is_some() {
+        return Err(Error::Module(
+            "manifest declares `steps = \"every_pass\"` and a cadence: a module stepped every \
+             pass has no window"
+                .to_string(),
+        ));
+    }
+    Ok(ModuleWake {
+        every_pass,
+        cadence,
+    })
 }
 
 /// A module's `[publish] withheld` reason, read from `path` without resolving
@@ -6530,6 +6683,10 @@ struct TomlPort {
     inline_body_param: Option<String>,
     /// See [`PortSpec::forwards`]. Input ports only.
     forwards: Option<String>,
+    /// See [`PortSpec::wake_bytes`]. Input ports only.
+    wake_bytes: Option<u32>,
+    /// See [`PortSpec::latency_us`]. Input ports only.
+    latency_us: Option<u32>,
 }
 
 // deny_unknown_fields: a top-level key written after a `[[resources]]`
@@ -6753,6 +6910,72 @@ mod tests {
         assert!(e.contains("below the 24 bytes"), "{e}");
     }
 
+    /// `steps`, `cadence_ms` and `cadence_param` say when a module is stepped
+    /// beyond what it waits on; a window that cannot fall due, two windows,
+    /// or a window beside `every_pass` is refused, as is a wake threshold on
+    /// an output or of zero bytes.
+    #[test]
+    fn wake_keys_parse_and_contradictions_are_refused() {
+        let one = |tail: &str| {
+            Manifest::from_toml_str_for_target(&format!("version = \"0.1.0\"\n{tail}"), None)
+        };
+        assert_eq!(one("").expect("default").wake, ModuleWake::default());
+        assert!(
+            one("steps = \"every_pass\"\n")
+                .expect("every pass")
+                .wake
+                .every_pass
+        );
+        assert!(
+            !one("steps = \"on_demand\"\n")
+                .expect("on demand")
+                .wake
+                .every_pass
+        );
+        assert!(one("steps = \"sometimes\"\n").is_err());
+        assert_eq!(
+            one("cadence_ms = { earliest = 100, latest = 120 }\n")
+                .expect("window")
+                .wake
+                .cadence,
+            Some(Cadence::Window {
+                earliest_ms: 100,
+                latest_ms: 120
+            })
+        );
+        assert_eq!(
+            one("cadence_param = \"interval_ms\"\n")
+                .expect("param")
+                .wake
+                .cadence,
+            Some(Cadence::Param("interval_ms".to_string()))
+        );
+        assert!(one("cadence_ms = { earliest = 200, latest = 100 }\n").is_err());
+        assert!(one("cadence_ms = { earliest = 0, latest = 0 }\n").is_err());
+        assert!(one("cadence_ms = { earliest = 1, latest = 2 }\ncadence_param = \"p\"\n").is_err());
+        assert!(
+            one("steps = \"every_pass\"\ncadence_ms = { earliest = 1, latest = 2 }\n").is_err()
+        );
+        assert!(
+            one("step_period_ticks = 4\n").is_err(),
+            "a retired key is unknown"
+        );
+        assert_eq!(Cadence::of_period(1000), (1000, 1125));
+
+        let port = |dir: &str, extra: &str| {
+            one(&format!(
+                "\n[[ports]]\nname = \"p\"\ndirection = \"{dir}\"\ncontent_type = \"OctetStream\"\n{extra}"
+            ))
+        };
+        let p = port("input", "wake_bytes = 512\nlatency_us = 2000\n").expect("input");
+        assert_eq!(
+            (p.ports[0].wake_bytes, p.ports[0].latency_us),
+            (Some(512), Some(2000))
+        );
+        assert!(port("input", "wake_bytes = 0\n").is_err());
+        assert!(port("output", "wake_bytes = 64\n").is_err());
+    }
+
     /// A `[[resources]]` claim names its provider one way: `selector`,
     /// `selector_param` or `selector_runtime`, none of them empty.
     #[test]
@@ -6974,6 +7197,8 @@ mod tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            wake_bytes: None,
+            latency_us: None,
         });
         m.ports.push(PortSpec {
             direction: 1,
@@ -7002,6 +7227,8 @@ mod tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            wake_bytes: None,
+            latency_us: None,
         });
         let bytes = m.to_bytes();
         assert_eq!(
@@ -7049,6 +7276,8 @@ mod tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            wake_bytes: None,
+            latency_us: None,
         });
         let pb = plain.to_bytes();
         assert_eq!(pb[14] & 0x20, 0);
@@ -7191,6 +7420,8 @@ mod tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            wake_bytes: None,
+            latency_us: None,
         });
         m.resources.push(ResourceClaim {
             device_class: fluxor_abi::registry::pio::ID as u8,

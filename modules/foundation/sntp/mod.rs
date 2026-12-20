@@ -26,6 +26,9 @@ const ROUND_MS: u64 = 2_000;
 /// Read granularity of the clocks the anchor is built from.
 const TICK_ERR_US: u64 = 1_000;
 const HB_MS: u64 = 30_000;
+/// How soon a round asks again a server whose request could not go out
+/// (no entropy for its nonce yet).
+const RESEND_MS: u64 = 50;
 /// How long a `DENY` or `RSTR` kiss-o'-death holds a server off (RFC 5905
 /// §7.4 asks for no further requests; one forged kiss must not silence a
 /// server for the life of the node). The anchor goes stale after an hour,
@@ -660,6 +663,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
         if !s.ep.is_ready() {
+            arm_window(sys, s, now_ms);
             return StepReturn::Continue;
         }
 
@@ -689,8 +693,42 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
             _ => {}
         }
+        arm_window(sys, s, now_ms);
         StepReturn::Continue
     }
+}
+
+/// Arm the earliest clock the client waits on: the heartbeat, a bind
+/// backoff, the boot delay, the next round, the round's deadline, or a
+/// request that could not go out yet.
+unsafe fn arm_window(sys: &SyscallTable, s: &State, now_ms: u64) {
+    let mut due_ms = s.last_hb_ms + HB_MS;
+    if !s.ep.is_ready() {
+        if s.ep.phase == BindPhase::Backoff {
+            let left_us = s.ep.backoff_until_micros.saturating_sub(dev_micros(sys)) as u32;
+            due_ms = due_ms.min(now_ms + (left_us / 1000) as u64 + 1);
+        }
+    } else {
+        let phase_ms = match s.phase {
+            PH_BOOT => s.boot_delay_ms as u64,
+            PH_IDLE => s.next_round_ms,
+            PH_ROUND => {
+                let unsent = s
+                    .servers
+                    .iter()
+                    .any(|sv| sv.ip != 0 && sv.state == SV_IDLE && now_ms >= sv.hold_until_ms);
+                if unsent {
+                    s.round_deadline_ms.min(now_ms + RESEND_MS)
+                } else {
+                    s.round_deadline_ms
+                }
+            }
+            _ => u64::MAX,
+        };
+        due_ms = due_ms.min(phase_ms);
+    }
+    let wait_ms = due_ms.saturating_sub(now_ms).min(HB_MS);
+    dev_wake_in(sys, (wait_ms as u32).saturating_mul(1000).max(1));
 }
 
 fluxor_rt::wasm_entry!();

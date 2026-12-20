@@ -48,7 +48,8 @@ pub fn timer_freq() -> u64 {
     freq
 }
 
-/// `us` microseconds in counter ticks. A firmware that left `CNTFRQ_EL0`
+/// `us` microseconds in counter ticks, at most `i32::MAX` (the most the
+/// signed `tval` down-counter holds). A firmware that left `CNTFRQ_EL0`
 /// unprogrammed reads 0; the period is then taken at 62.5 MHz, the
 /// frequency the architecture's generic timer is most often clocked at.
 pub fn us_to_ticks(us: u32) -> u32 {
@@ -56,7 +57,21 @@ pub fn us_to_ticks(us: u32) -> u32 {
         0 => 62_500_000,
         f => f,
     };
-    (u64::from(us) * freq / 1_000_000) as u32
+    (u64::from(us) * freq / 1_000_000).min(i32::MAX as u64) as u32
+}
+
+/// The counter value the timer is armed to fire at.
+#[inline(always)]
+pub fn timer_cval() -> u64 {
+    let val: u64;
+    if virtual_counter() {
+        // SAFETY: reads the virtual timer's compare register.
+        unsafe { core::arch::asm!("mrs {}, cntv_cval_el0", out(reg) val) };
+    } else {
+        // SAFETY: reads the physical timer's compare register.
+        unsafe { core::arch::asm!("mrs {}, cntp_cval_el0", out(reg) val) };
+    }
+    val
 }
 
 /// Read the timer counter for cycle-accurate timing (low 32 bits).

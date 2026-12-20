@@ -11,7 +11,7 @@
 //! global `irq::dispatch_count` (surfaced on the `[therm]` line as `irqdisp=`)
 //! climbs once per dispatch — the observable over UDP telemetry.
 //!
-//! The `sgi_driver` fixture on core 0 raises the IRQ (`SIGNAL_CORE`, SGI 15
+//! The `sgi_driver` fixture on core 0 raises the IRQ (`RING_CORE`, line 15
 //! to core 1).
 
 #![no_std]

@@ -579,8 +579,9 @@ enum Commands {
     /// template-render, version-skew, lockfile-consistency, catalog-drift,
     /// sdk-materialisation, live-staleness, limit-register,
     /// abi-surface-pin, modules-build (strict), host-binary, cargo unit
-    /// tests, wasm-host-shims (node), gpu-native, gpu-browser, examples, packaging,
-    /// kernel-link (rp), irq-neon-free, project-e2e, and the cargo integration tests.
+    /// tests, wasm-host-shims (node), gpu-native, gpu-browser, browser-idle, examples,
+    /// packaging, kernel-link (rp), irq-neon-free, project-e2e, and the cargo
+    /// integration tests.
     /// Every phase runs even when an earlier one fails; the summary lists
     /// every phase and the exit status is non-zero if any failed. A
     /// warning does not fail the run.

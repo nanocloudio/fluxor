@@ -31,6 +31,8 @@ pub mod collect;
 // phase: which keys a project must carry, which its shape forbids, and
 // the one meaning each key has.
 pub mod b64;
+// `fluxor ci`'s `browser-idle` phase: a node in a browser tab sleeps when idle.
+pub mod browser_idle;
 pub mod capacity;
 pub mod ci_schema;
 pub mod compose;
@@ -120,7 +122,10 @@ pub mod store_remote;
 pub mod store_resolve;
 pub mod store_sync;
 pub mod target;
+// `fluxor ci`'s `target-branch` phase: src/kernel branches on capabilities only.
+pub mod target_branch_gate;
 pub mod target_facts;
+pub mod target_power;
 /// The process host a test pins as its fixture (`$HOST`, `$NET`, …), for the
 /// library's and the binary's tests alike.
 #[doc(hidden)]

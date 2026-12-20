@@ -39,6 +39,21 @@ pub struct NodeCommand {
     /// The output reached its end: every writer has closed it.
     eof: bool,
     exit: Option<i32>,
+    /// A descriptor that turns readable when the process exits; `None`
+    /// where the host gives none.
+    exited: Option<OwnedFd>,
+}
+
+/// A descriptor that turns readable when process `pid` exits, where the
+/// host offers one.
+fn exit_fd(pid: u32) -> Option<OwnedFd> {
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    // SAFETY: plain system call on integer arguments; the descriptor it
+    // returns is close-on-exec and owned by nothing else.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    let fd = i32::try_from(fd).ok().filter(|fd| *fd >= 0)?;
+    // SAFETY: a descriptor just returned to us alone.
+    Some(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// A pipe whose read end is non-blocking: `(read, write)`.
@@ -92,11 +107,13 @@ impl NodeCommand {
             });
         }
         let child = command.spawn()?;
+        let exited = exit_fd(child.id());
         Ok(NodeCommand {
             child,
             out,
             eof: false,
             exit: None,
+            exited,
         })
     }
 
@@ -171,6 +188,20 @@ impl NodeCommand {
             }
         }
         self.eof
+    }
+
+    /// What turns ready at the command's next change while it is not
+    /// done: its output (readable, or every writer gone) while more may
+    /// come, then its exit. `None` once it is done, or when its exit is all
+    /// that is left and the host gives no descriptor for it.
+    pub fn change_fd(&mut self) -> Option<std::os::fd::RawFd> {
+        if !self.output_over() {
+            return Some(self.out.as_raw_fd());
+        }
+        if self.alive() {
+            return self.exited.as_ref().map(AsRawFd::as_raw_fd);
+        }
+        None
     }
 
     /// End it: the group is signalled to finish, given `grace`, then

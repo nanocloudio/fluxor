@@ -41,7 +41,8 @@ rp2040       | fluxor_abi = "thumbv6m"
 rp2350       | not(fluxor_abi = "thumbv6m")
 chip-rp2040  | feature = "chip-rp2040"
 rp           | feature = "rp"
-mcu          | fluxor_profile = "mcu"
+mcu          | feature = "pool-zone"
+non-mcu      | not(feature = "pool-zone")
 non-rp       | not(feature = "rp")
 rp-small     | any(feature = "chip-rp2040", feature = "chip-rp2350b")
 kernel-vm    | feature = "kernel-vm"
@@ -50,17 +51,15 @@ rp2350-chip  | all(feature = "rp", not(feature = "chip-rp2040"))
 rp2350-abi   | fluxor_abi = "thumbv8m"
 non-rp2350-abi | not(fluxor_abi = "thumbv8m")
 off-host     | not(target_arch = "aarch64")
-process      | fluxor_profile = "process"
+process      | feature = "process-host"
 non-process  | not(fluxor_process)
-soc          | fluxor_profile = "soc"
+soc          | all(feature = "boot-zone", feature = "dtb")
 aarch64-metal | feature = "aarch64-metal"
-server       | fluxor_profile = "server"
-boot-sized   | any(fluxor_process, feature = "aarch64-metal")
-static-tables | not(any(fluxor_process, feature = "aarch64-metal"))
-static       | fluxor_profile = "static"
+server       | all(feature = "boot-zone", not(feature = "dtb"))
+boot-sized   | any(feature = "process-host", feature = "boot-zone")
+static-tables | not(any(feature = "process-host", feature = "boot-zone"))
+static       | not(any(feature = "process-host", feature = "boot-zone", feature = "pool-zone"))
 rp-large     | all(not(target_arch = "aarch64"),not(feature = "chip-rp2040"),not(feature = "chip-rp2350b"),)
-mcu-rp2040   | all(not(target_arch = "aarch64"), fluxor_abi = "thumbv6m")
-mcu-rp2350   | all(not(target_arch = "aarch64"), not(fluxor_abi = "thumbv6m"))
 ```
 
 ## Kernel capacity is not ABI
@@ -68,12 +67,15 @@ mcu-rp2350   | all(not(target_arch = "aarch64"), not(fluxor_abi = "thumbv6m"))
 The kernel's own capacity — `STATE_ARENA_SIZE`, `BUFFER_ARENA_SIZE`,
 `CODE_REGION_SIZE`, `MAX_MODULE_CONFIG_SIZE` (RP only), `LOG_RING_CAPACITY`,
 `ELASTIC_REGION_SIZE`, `HEAP_SEGMENTS`, `MAX_MODULES`, `MAX_BRIDGES`,
-`MAX_MODULE_CODE_SIZE` — is stated in `src/kernel/config.rs`, one profile per
-shape of kernel, chosen by the target TOML's `[kernel] profile`
-(`profile_process`, `profile_soc`, `profile_server`, `profile_static`,
-`profile_mcu`; every profile's arenas come from its target
-TOML's `[kernel]` section through `platform::chip`, which build.rs
-generates). It is never
+`MAX_MODULE_CODE_SIZE`, `PROVIDER_CHAIN_DEPTH`, `EDGE_SERVERS` — is stated in
+`src/kernel/config.rs`, one profile per shape of kernel (`profile_process`,
+`profile_soc`, `profile_server`, `profile_static`, `profile_mcu`), which the
+kernel selects by how it gets its memory: `process-host`, `boot-zone` with or
+without `dtb`, `pool-zone`, or none of them. The target TOML's `[kernel]
+profile` names the same profile for the composer, and the build refuses a
+target where the two disagree. Every profile's arenas come from its target
+TOML's `[kernel]` section through the kernel facts (`config::facts`), which
+build.rs generates, and so do the mcu profile's per-silicon figures. It is never
 restated in `crates/fluxor-abi` or `crates/fluxor-contracts/src`: those trees are hashed into
 the ABI-surface digest, so a kernel size there turns raising it into an ABI
 epoch and a workspace republish although no module reads it. Raising one of
@@ -159,15 +161,15 @@ CTRL_PAYLOAD_MAX + FMP_HDR_SIZE <= CTRL_RING_BYTES | modules/foundation/link/mod
 | Exchange record | `RECORD_MAX` | crates/fluxor-abi/src/contracts/exchange.rs | 8192 | Policy: the largest record either side of an exchange writes, and so one channel record — what an `ExchangeRequest` or `ExchangeResponse` port declares as `max_record`. A body of any size crosses as many records under credit, so this bounds a reader's buffer, never a request or an answer. A port with a `record_limit_param` writes to the smaller bound the composer negotiates for its edge |
 | Exchange collected body | `PAYLOAD_MAX` | crates/fluxor-abi/src/contracts/exchange.rs | 8192 | Policy: the largest body a provider that takes requests whole collects, and the one ceiling every provider of `stream.ordered_ack` derives from, so a requester has a number it can hold itself to. A per-provider ceiling is undiscoverable by the requester that must stay under it. A provider whose backend cannot take the full size declares the smaller number as its `max_payload` capability fact, which the build checks against the requester's own `max_payload` fact. It is also the request body a HEAD may carry inline where a provider states no `inline_body` fact |
 | Exchange ordering key | `KEY_MAX` | crates/fluxor-abi/src/contracts/exchange.rs | 512 | Policy: the largest `target` a publish carries — a table or topic identifier plus a 256-byte natural key, with room for requesters whose ordering unit is wider. The key is the ordering unit and is opaque to the provider |
-| Telemetry ring capacity | `TELEMETRY_RING_CAPACITY` | src/kernel/config.rs | — | Policy, per capacity profile: 4 KiB on RP2040, 8 KiB on RP2350 (from the silicon TOML's `[kernel] telemetry_ring_kb`, which `profile_rp` re-exports), and elsewhere one PSTATUS round rounded up to a power of two and never under 32 KiB (512 KiB on the 4096-index module range of the process host, 128 KiB on the 1024 module slots of bcm2712 and uefi). A const assert holds it at or above one whole PSTATUS round — the scheduler emits a round as one uninterrupted burst, so a ring under that size drops the tail of *every* round and the high-index modules never report at all |
+| Telemetry ring capacity | `TELEMETRY_RING_CAPACITY` | src/kernel/config.rs | — | Policy, per capacity profile: 4 KiB on RP2040, 8 KiB on RP2350 (from the silicon TOML's `[kernel] telemetry_ring_kb`, which `profile_mcu` re-exports), and elsewhere one PSTATUS round rounded up to a power of two and never under 32 KiB (512 KiB on the 4096-index module range of the process host, 128 KiB on the 1024 module slots of bcm2712 and uefi). A const assert holds it at or above one whole PSTATUS round — the scheduler emits a round as one uninterrupted burst, so a ring under that size drops the tail of *every* round and the high-index modules never report at all |
 | Lends open at once | `MAX_LENDS` | src/kernel/ipc/lend.rs | — | Policy, sized at boot from the plan's `lends` pool (by default 64 on the process host, bcm2712 and uefi, 16 on wasm, 8 on RP): spans modules lent to the provider of one of their sessions (a block cache, a transfer buffer). An open past it is refused `NO_SPACE`, counted; at most 4096, the width of the lend handle's index |
 | Isolation slots | `POOL_ISOLATED_SLOTS` | src/kernel/config.rs | — | Policy, sized at boot from the plan's `isolated_slots` pool: the node graph's isolated modules plus a reserve (32 on bcm2712, none elsewhere). A slot holds one isolated module's EL0 translation tables (84 KiB, carved from DRAM); a gated workload module takes one for its life, and an add needing more than are free is refused `NO_SPACE` at admission, never run privileged. Gated provider handles live in a table the `handles` pool's size: every one names a live route, and one that cannot be minted is closed and the open answered `NO_SPACE` |
 | Endpoints one admission grants | `MAX_ADMITTED_ENDPOINTS` | crates/fluxor-abi/src/contracts/net/net_proto.rs | 8 | Policy: the `net.endpoint` grants a workload owner's admission carries — a resident workload's boot record (its `endpoints:`), or a `CREATE`'s `net`/`endpoint` options. The kernel keeps them per owner slot (`kernel::workload::endpoints`, 3 bytes each, sized with the owner table), so this is per-owner RAM on every target. A workload's lane listens only on a port its owner is granted. The composer refuses more at build and the kernel refuses more `TOO_BIG`. A committed owner plan's grants are read from the plan, not kept, and are bounded by the plan alone |
 | Torn-down lenders awaiting their borrows | `MAX_QUARANTINED` | src/kernel/ipc/lend.rs | 8 | Policy: modules torn down while a provider still borrows memory they lent, whose memory is kept until the last borrow is returned. Past it the memory stays lent and is not released (a leak, never a corruption) |
-| Modules serving edge contracts | `MAX_EDGE_SERVERS` | src/kernel/module/provider.rs | — | Policy, per-profile (8 RP2040 / 16 RP2350 / 64 aarch64-host): modules registered as the server of an edge contract (`storage.block`, `net_tx_drain`). A registration past it is refused BUSY |
+| Modules serving edge contracts | `MAX_EDGE_SERVERS` | src/kernel/module/provider.rs | — | Policy, the kernel profile's `EDGE_SERVERS` (`src/kernel/config.rs`): 64 on the process, soc, server and static profiles; on mcu the silicon TOML's `[kernel] edge_servers` (8 RP2040 / 16 RP2350): modules registered as the server of an edge contract (`storage.block`, `net_tx_drain`). A registration past it is refused BUSY |
 | Telemetry drain slots | `RING_CONSUMERS` | crates/fluxor-abi/src/contracts/telemetry.rs | 4 | Policy: the console exporter, one `otel` engine per export destination, and a spare. It is wire-visible — a `TLM_STATS` reply is `[head][dropped × RING_CONSUMERS]` — so a caller sizes its buffer from it and widening is an ABI change, not a tuning knob |
 | Instrument dimension cardinality | `DIM_MAX_PRODUCT` | crates/fluxor-abi/src/contracts/telemetry.rs | 65534 | Policy: the product of one instrument's declared dimension ranges, enforced at build so every composite index stays below the reserved `DIM_OTHER` (`0xFFFF`). Cardinality is a declared resource bound — an instrument that would exceed it shrinks a range rather than discovering the ceiling at runtime |
-| Single module code segment | `MAX_MODULE_CODE_SIZE` | src/kernel/config.rs | 1048576 | Sanity bound: catches a corrupt or runaway blob, not a budget; 393216 on RP2040. Code runs in place from flash on RP parts, so it is set by the part's flash; `module_code_kb` in the silicon TOML mirrors it and the packer refuses a module over it |
+| Single module code segment | `MAX_MODULE_CODE_SIZE` | src/kernel/config.rs | 1048576 | Sanity bound: catches a corrupt or runaway blob, not a budget; 393216 on RP2040. Code runs in place from flash on RP parts, so it is set by the part's flash: on the mcu profile it is the silicon TOML's `[kernel] module_code_kb`, which the packer reads too and refuses a module over |
 | Whole modules blob | `MAX_MODULES_BLOB_SIZE` | src/kernel/module/loader.rs | 8388608 | Sanity bound: an image's module table past this is refused at load |
 | Code region | `CODE_REGION_SIZE` | src/kernel/config.rs | — | Policy, from `[kernel] code_region_kb` of the target TOML: the room for workload packs (a pack per owner and one being staged), in 64 KiB granules — 16 MiB on the process host, bcm2712 and uefi, 0 on RP and wasm, where a stage is refused `UNKNOWN_OP`. Where the kernel takes update images (bcm2712, the process host) the plan adds two of them (`UPDATE_IMAGES` × `IMAGE_BYTES`, the live one and one being streamed, each up to the loader's `MAX_MODULES_BLOB_SIZE`). The region sits at the zone's bottom, inside the low gigabytes an isolated module's page table maps. A stage the region cannot hold is refused `NO_SPACE` |
 | Module state arena | `STATE_ARENA_SIZE` | src/kernel/config.rs | — | Policy, from `[kernel] state_arena_kb` of the target TOML (1 GiB on the process host, 960 MiB bcm2712, 512 MiB uefi, 96 MiB wasm): it must hold every module of the busiest graph at once, with headroom. A node hosts workload subgraphs beside its own graph in the same pool: a bare-metal node's control plane seats ~253 MiB, and one key-value workload's state worker asks 15-23 MiB. On bcm2712 this is the figure the graph builder plans against (a 2 GB Pi 5's DRAM above 1 GB, QEMU's upper GB at `-m 2G`, less the code region and buffer arena the zone also holds); the arena itself is sized at boot from the device tree — the largest reservation-free DRAM zone above the firmware image (above 1 GB on the Pi 5, clear of the firmware's top-of-first-GB reservation and the DTB and initramfs near 0x2E00_0000), less the code region and buffer arena placed at its bottom and the kernel tables carved from its top — so a larger board gets a larger arena, all of its DRAM above the floor (the arena's free lists hold `usize` offsets, and an envelope's arena entry is exact bytes below 2 GiB and KiB past it, `resource::decode_entry`); the `ip` connection table holds its first 512 records inline (~3 MiB) and backs the rest with elastic grants, so no single module approaches the arena. On uefi it is 512 MiB, what a 2 GiB cloud instance spares beside the firmware and the kernel, and the arena itself is the largest free stretch of the firmware's memory map less the kernel tables carved from its top. On RP (240 KiB on rp2350, 64 KiB on rp2040, from the silicon TOML) it is the figure the composer admits a graph's module state against; the arena itself is what the kernel's static pool (`KERNEL_POOL_SIZE`) holds beside the graph's tables and buffer arena, at least this for every graph the composer admits, and a `capacity: { state_arena }` entry past it is refused at boot naming `state_arena`. It costs no image bytes and is never zeroed whole: on the process host a freed region is returned to zero as it is freed, so no allocation zeroes; on wasm and RP an allocation zeroes only what lies below the arena's clean mark; on bcm2712 and uefi a zeroed frontier advanced in the domains' slack (`ZERO_AHEAD_BYTES`) keeps zeroing off the module step. `fluxor build` and `fluxor build --check` charge a graph against it instance by instance, by the rule the loader carves by (`crates/fluxor-contracts/src/state_arena.rs`, which both link: each allocation is its size and a 4-byte canary, rounded up to 8 bytes): a module its manifest's state, and its heap cap where the kernel commits the heap at load (wasm and RP, or an instance marked `0xEE`: one declaring raw arena use or of a type that sizes its heap from its params), else its elastic heap's declared size — the arena its module facts declare, up to the instance's cap — which the kernel commits whole at instantiation (`first_heap_segment` with one segment); room a graph grants above the declaration (`heap.arena_bytes`) grows on demand and is not budgeted; a native module the state its manifest declares (`state_bytes_64`, emitted as `abi::platform::native::<platform>::<name>::STATE_BYTES`, which its vtable takes); on wasm, where every module runs through the module host, the host's state and scratch heap (`MODULE_HOST_STATE_BYTES`, `MODULE_HOST_SCRATCH_BYTES`) in place of the module's own; a wasm native also the module heap it seats for its instance, by the seat rule its manifest states (`[capacities] heap_seat`, scaled by its params, `state_arena::heap_seat_bytes`). An isolated module on bcm2712 is charged its state and heap rounded up to whole 4 KiB pages of their own, and its EL0 stack slab; the elastic grants' ceiling (`elastic_region`) is charged beside every module, since grants come from this arena. It prints each instance's charge, the total and the slack, and refuses a graph that does not fit — this arena, or a lower `capacity: { state_arena }` envelope; the harness tests `state_charge` and `state_charge_elastic` pin a graph's natives, and a module with an elastic heap, to that charge at load. Exhaustion is refused at module load, not at the allocation that overruns |
@@ -178,7 +180,7 @@ CTRL_PAYLOAD_MAX + FMP_HDR_SIZE <= CTRL_RING_BYTES | modules/foundation/link/mod
 | TLS trust anchors | `anchors` (param) | modules/foundation/tls/mod.rs | — | Declared input, default `ANCHORS_DEFAULT` (8 on aarch64, 2 on the MCU-class targets), at most `MAX_ANCHORS`: the trust anchors one instance holds at once — the configured bundle, the operator's (`--ca`) and an adopted issuer (`trust_issuer`) — each a `MAX_CERT_LEN` slot in the module heap, with a staging slot beside it where credentials rotate (aarch64). A bundle past the count refuses to construct; a file past it is refused by name at install |
 | HTTP/2 streams per conn | `MAX_STREAMS` | crates/fluxor-abi/src/config.rs | 4 | Policy: bounds per-connection stream state on every profile |
 | HTTP route table | `MAX_ROUTES` | crates/fluxor-abi/src/config.rs | 8 | Policy: a config declaring more routes is a compose-time error |
-| Provider chain depth per contract | `MAX_CHAIN_DEPTH` | src/kernel/module/provider.rs | — | Policy, per-profile (3 RP2040 / 4 RP2350 / 8 aarch64-host); registration past the ceiling is refused BUSY |
+| Provider chain depth per contract | `MAX_CHAIN_DEPTH` | src/kernel/module/provider.rs | — | Policy, the kernel profile's `PROVIDER_CHAIN_DEPTH` (`src/kernel/config.rs`): 8 on the process, soc, server and static profiles; on mcu the silicon TOML's `[kernel] provider_chain_depth` (3 RP2040 / 4 RP2350); registration past the ceiling is refused BUSY |
 | Routed provider handles | `MAX_ROUTES` | src/kernel/module/provider.rs | — | Policy, sized at boot on the process host, bcm2712, uefi and RP (`handles` pool: derived from the platform's own provider tables — every handle they can hand out at once — plus the reserve, by default 128, on RP the module providers' handles the pico graphs open), the static table on wasm (`STATIC_POOLS`): every non-native handle open at once, each a route to its provider (bound handles, files, objects, subscriptions, claims, DMA handles, vault keys). A mint past it is closed at its provider and refused `NO_SPACE`, counted; claims are next-fit, so a stale handle's slot is the last reused. Routes fit the handle's index field; a plan past it is refused at boot |
 | RSA modulus width | `RSA_MODULUS_BITS_MAX` | crates/fluxor-sdk/src/crypto/rsa.rs | 4096 | Policy: the widest key the core verifies or signs with. It sizes every buffer in the core and every job's step cost; no public issuer signs with more, and 8192 would double both for a key nothing presents |
 | RSA public exponent width | `RSA_EXPONENT_BITS_MAX` | crates/fluxor-sdk/src/crypto/rsa.rs | 32 | Policy: the exponent a public operation walks; 65537 needs 17 bits, and a key whose exponent is wider is refused rather than exponentiated at length |
@@ -253,7 +255,7 @@ CTRL_PAYLOAD_MAX + FMP_HDR_SIZE <= CTRL_RING_BYTES | modules/foundation/link/mod
 | ip lane ring | `LANE_RING_BYTES_MAX` | modules/foundation/ip/mod.rs | 16384 | Policy: the most bytes a lane's command channel can hold — the node's `net_in` ring, the largest a lane is given: 16 KiB on aarch64, 2 KiB on the MCU targets. A released connection id is handed out again only once its lane has read this much since the release or its channel has run empty, so every command written for the old connection has been read (`release_told_gone`) |
 | TLS retransmission window | `RETX_BUF_SIZE` | modules/foundation/tls/mod.rs | — | Policy, per target (16 KiB on aarch64, where a record is up to 8 KiB, 4 KiB elsewhere): the encrypted frames TLS has written to `cipher_out` on a connection granted `RETX`, retained so `MSG_RETX_REQUEST` replays them without re-encryption. There `ip` keeps no copy, so once anchored by `MSG_RETX_ACK` a record the window cannot take waits (`cipher_out` backpressure); it bounds the bytes in flight. A connection without the grant holds no window |
 | TLS resend unit | `RESEND_MAX` | modules/foundation/tls/mod.rs | 1460 | Policy: the retained bytes one `MSG_RETX_REQUEST` answers with (`CMD_RETX_RESEND`): one `ip` segment (`tcp::MSS`), which is all `ip` resends per request; the next hole is asked for on the partial acknowledgement |
-| TLS inbound frames per step | `TLS_INBOUND_DRAIN_BUDGET` | modules/foundation/tls/mod.rs | 8 | Policy: deliberately below `ip`'s 32 RX budget. A larger drain lengthens every step, which costs the latency-bound paths — single-connection keepalive throughput is 1/latency and handshakes are round-trip bound — and buys nothing once the queue is cleared each tick |
+| TLS inbound frames per step | `TLS_INBOUND_DRAIN_BUDGET` | modules/foundation/tls/mod.rs | 8 | Policy: deliberately below `ip`'s 32 RX budget. A larger drain lengthens every step, which costs the latency-bound paths — single-connection keepalive throughput is 1/latency and handshakes are round-trip bound — and buys nothing once the queue is cleared each step |
 | TLS output horizon queue | `WH_SLOTS` | modules/foundation/tls/mod.rs | 40 | Policy: records one session has accepted for the wire and not yet written, each tagged with the clear bytes through it so `MSG_CURSOR_HORIZON` reports exactly what the standby holds — a strict pair's hold, a stalled record and slack. Past it the session stops reporting a horizon (`lost`) rather than report one it cannot vouch for; the consumer's gate then gives nothing more, which is backpressure, never a false acknowledgement |
 | QUIC peer authority | `MAX_AUTHORITY` | modules/foundation/quic/mod.rs | — | Policy: `MAX_PEER_NAME` plus `:65535`. The instance keeps one peer authority; a longer one is refused at construction |
 | QUIC peer name | `MAX_PEER_NAME` | modules/foundation/quic/mod.rs | 64 | Policy: the longest DNS name a QUIC peer may be dialled by, and the SNI and `dNSName` the handshake checks, whether taken from the `authority` or given as `verify_hostname` (the param's declared `max`, refused at build). The datagram surface carries up to 253 bytes; the module sizes this for the state budget and refuses rather than truncates, because a clipped name verifies against the wrong certificate |
@@ -263,6 +265,7 @@ CTRL_PAYLOAD_MAX + FMP_HDR_SIZE <= CTRL_RING_BYTES | modules/foundation/link/mod
 | QUIC resumption tickets | `MAX_TICKETS` | modules/foundation/quic/mod.rs | 4 | Policy: the client-side ticket cache. Each entry is bound to the authority that issued it, so the table holds a handful of recently dialled peers and the oldest is displaced rather than grown |
 | QUIC ticket replay claims | `TICKET_SEEN` | modules/foundation/quic/mod.rs | 64 | Policy: resumption tickets claimed against replay (RFC 8446 §8, RFC 9001 §9.2), each held for its ticket's whole lifetime (7200 s) and never reclaimed under pressure — that window is where a replay lands. Every resumption takes a claim, not only one carrying early data, since a ticket accepted twice also correlates two connections as one client. A full store refuses the resumption and the handshake completes in full — slower, never unprotected. It bounds resumptions per ticket lifetime: more of them means a shorter lifetime, not a wider replay window |
 | QUIC transparent stream read | `TRANSPARENT_READ_MAX` | modules/foundation/quic/mod.rs | 1200 | Policy: the most one read of the no-ALPN byte stream takes from `app_in`, one packet's worth. It is read only while the stream's send buffer has room for a whole read, so `app_in` backs up rather than losing bytes |
+| QUIC handshake pumps per step | `HANDSHAKE_STEPS_MAX` | modules/foundation/quic/mod.rs | 64 | Policy: the session pumps one handshake loop runs in a step. A handshake still in progress at the cut (or past its time budget) asks for the next pass rather than holding the step |
 | DNS pending forwarded queries | `MAX_PENDING` | modules/foundation/dns/mod.rs | 8 | Policy: with every slot live and unexpired, a new query is answered SERVFAIL rather than displacing accepted work |
 | DNS upstream datagram endpoints | `UPSTREAM_PORTS` | modules/foundation/dns/mod.rs | — | Policy, per-profile (`MAX_PENDING` on aarch64, 1 elsewhere): a forwarded query leaves from its pending slot's endpoint, which is closed once the slot is released and bound afresh before the next query, so each query has a source port of its own beside its transaction id. An MCU's `ip` holds a handful of datagram endpoints in all, so there every slot shares one, rebound whenever no query is in flight |
 | DNS recursion allow prefixes | `MAX_ALLOW_PREFIXES` | modules/foundation/dns/mod.rs | 8 | Policy: `allow` entries past the table are ignored at parse; with none, the non-global IPv4 ranges recurse |
@@ -322,9 +325,10 @@ CTRL_PAYLOAD_MAX + FMP_HDR_SIZE <= CTRL_RING_BYTES | modules/foundation/link/mod
 | TLS strict-profile send hold | `TX_HOLD_SIZE` | modules/foundation/tls/continuity.rs | — | Derived, not chosen: every record one `CMD_SEND` (`tls.clear_in`'s `accepts_record`) can produce, since the clear-side frame is consumed whole and each of its records must wait for its own send horizon — the frame's clear data plus each record's header, inner type and tag (`WIRE_RECORD_MAX - CLEAR_CHUNK_MAX`), for every record it splits into, one hold per session seat in the module heap, taken only when the continuity surface is wired. A producer past that bound is refused by the composer; one that exceeds it anyway fills the hold and the session fails rather than the record being dropped |
 | QUIC 1-RTT self-grant block | `LOCAL_PN_BLOCK` | modules/foundation/quic/connection.rs | 4096 | Policy: the send packet-number block a connection self-grants in local (non-durable) mode, refilled `LOCAL_PN_REFILL_LOW` (512) values ahead of exhaustion so the reservation never stalls a healthy sender. In durable mode the `session.reservation` provider chooses the block |
 | declared step cost (`[execution] max_step_us`) | `STEP_BUDGET_DEFAULT_TICK_US` | tools/src/target_facts.rs | 1000 | Policy: the scheduler's default pass budget (`DEFAULT_TICK_US`, one tick) on every silicon; a manifest whose step cannot fit one default pass on a target it names is refused at parse. Per-target in shape so a slower part can publish a smaller budget |
-| early-boot log ring | `LOG_RING_CAPACITY` | src/kernel/config.rs | 65536 | Sized to cover boot until a consumer reaches its transport, and NOT raised past it: the whole ring is replayed in one burst when the consumer attaches, and on the Pi 5 rig a 256 KiB ring outran the collector's socket buffer, losing the oldest datagrams — the exact ones the replay exists to deliver. Growing this needs a paced replay first. Then per-profile because the ring is static `.bss` charged against the whole SRAM: 16 KiB on wasm, 8 KiB on the RP parts (the smallest that still holds a whole boot until a host opens the USB console), where a host-class ring is a quarter of an RP2040's linker RAM region and an eighth of an RP2350's, and on both pushes `.bss` past that region once the state and buffer arenas are placed beside it. The RP kernels take the figure from their silicon TOML (`[kernel] log_ring_kb`), which `profile_rp` re-exports, so there is one figure. A consumer a full ring overruns is lapped: it loses its own oldest lines, counted in lines and reported where the gap falls, and no other consumer's; the producer never moves a tail |
+| early-boot log ring | `LOG_RING_CAPACITY` | src/kernel/config.rs | 65536 | Sized to cover boot until a consumer reaches its transport, and NOT raised past it: the whole ring is replayed in one burst when the consumer attaches, and on the Pi 5 rig a 256 KiB ring outran the collector's socket buffer, losing the oldest datagrams — the exact ones the replay exists to deliver. Growing this needs a paced replay first. Then per-profile because the ring is static `.bss` charged against the whole SRAM: 16 KiB on wasm, 8 KiB on the RP parts (the smallest that still holds a whole boot until a host opens the USB console), where a host-class ring is a quarter of an RP2040's linker RAM region and an eighth of an RP2350's, and on both pushes `.bss` past that region once the state and buffer arenas are placed beside it. The RP kernels take the figure from their silicon TOML (`[kernel] log_ring_kb`), which `profile_mcu` re-exports, so there is one figure. A consumer a full ring overruns is lapped: it loses its own oldest lines, counted in lines and reported where the gap falls, and no other consumer's; the producer never moves a tail |
 | boot log hold | `LOG_BOOT_HOLD` | src/kernel/config.rs | — | Derived, not chosen: a quarter of `LOG_RING_CAPACITY` on every profile (16 KiB on bcm2712 and uefi, 2 KiB on the RP parts): the static part of the hold, the lines logged before the boot plan can extend it. The hold keeps the whole records the kernel logs from power-on until boot completes (`log_ring::close_hold`, after the boot record), for a consumer that attaches from the backlog after the ring has wrapped past them (`log_net` once its datagrams can leave, a console opened after boot): it is given the hold, then the ring, the lines lost between counted where they fall. So the lines boot says once (instantiation, the readiness gates, the boot record) survive a slow network |
 | boot log hold per module | `LOG_HOLD_PER_MODULE` | src/kernel/config.rs | 1024 | Policy: the bytes the boot plan adds to the hold per module instance (`log_ring::size_hold`), carved from the zone: a few lines of instantiation and readiness per instance at most, so the hold covers boot to its end on a graph of any size. 1024 on the process, soc and server profiles; 0 on wasm and the RP parts, whose static pool and graphs are small and whose consumers attach early. A boot that logs past it closes the hold early and counts the lines lost |
+| longest idle sleep | `LONGEST_SLEEP_US` | src/kernel/config.rs | — | Policy, per profile: how long a domain with nothing due sleeps before passing anyway (`pacer::settle_deadline` clamps every deadline to it). Unbounded (`u32::MAX`) on the process and static profiles, whose host wait ends on a wake and on nothing else; 10 s on soc and server, the backstop on a wake that never reached its core and the idle cadence of the heartbeat that repeats the boot record; 2 s on mcu, half the RP watchdog's 4 s timeout, so the loop feeds it with time to spare (a const assert in `rp/watchdog.rs` holds it there). Lower costs wakeups on an idle node; higher delays the heartbeat and lengthens how long a lost wake goes unseen |
 | Capability chain length | `MAX_CHAIN_LINKS` | crates/fluxor-abi/src/contracts/mesh/capability.rs | 8 | Policy: the root's grant plus seven delegations. Every link is one Ed25519 verification and a chain is verified on every presentation, so this is what one presentation can cost a verifier. A longer chain is refused (`ChainTooLong`), never truncated |
 | Capability chain bytes | `MAX_CHAIN_BYTES` | crates/fluxor-abi/src/contracts/mesh/capability.rs | 1026 | Derived, not chosen: `CHAIN_HDR + MAX_CHAIN_LINKS * LINK_LEN` — the largest chain a receiver must be able to hold |
 | Capability roots per verifier | `MAX_ROOTS` | crates/fluxor-abi/src/contracts/mesh/capability.rs | 2 | Policy: the deployment's root and its successor during a rotation; a chain signed by either verifies |
@@ -389,7 +393,7 @@ cannot be evaluated from its own file reads `—` and says why.
 | Channel buffer arena | `BUFFER_ARENA_SIZE` | src/kernel/config.rs | — | Sized, from `[kernel] buffer_arena_kb` of the target TOML (host): a node's own graph plus the workload subgraphs it hosts, at 16–128 KiB per channel; the slack the node's graph leaves is what its workloads get. `fluxor build` and `fluxor build --check` add a graph's rings up by the rule the scheduler opens them by (`crates/fluxor-contracts/src/ring_size.rs`, which the composer links: each edge at the largest of its two ports' `buffer_size` and its `buffer_bytes`, rounded up to a power of two, 8 KiB where nothing sizes it; the edges joining fanned ports to their tees and merges; a mailbox group once for its mailbox-safe members; on bcm2712 and uefi a default consumer ring per cross-domain edge), print the largest rings, the total, its share of the arena and the slack, and refuse a graph that does not fit — this arena, or a `capacity: { buffer_arena }` envelope (the kernel places the arena at the plan's ceiling, so the entry is its size, larger or smaller) — naming its largest edges; the harness test `ring_demand` pins that sum to the arena `prepare_graph` uses. 8 MiB on wasm; the wasm arena is paged lazily by `memory.grow` so it costs nothing until used. 64 KiB on rp2350 and 16 KiB on rp2040, from the silicon TOML: there the default split of the kernel's static pool (`KERNEL_POOL_SIZE`), carved per graph at the plan's `buffer_arena` ceiling, so an envelope entry moves memory between it and the state arena and one past the pool is refused at boot naming `buffer_arena`. A workload admitted later whose rings do not fit is refused at its channel open |
 | RP kernel pool | `KERNEL_POOL_SIZE` | src/kernel/config.rs | — | Sized (RP only), from `[kernel] kernel_pool_kb` in the silicon TOML: 344 KiB on rp2350, 112 KiB on rp2040 — what `ram_static_max_kb` holds beside the kernel's fixed statics (~112 KiB and ~96 KiB), less ~8 KiB of slack the static-RAM gate measures. One `.bss` pool each graph's plan splits at boot (`kernel::mem::carve::begin_plan` / `place_arenas`, arithmetic in `kernel::mem::pool_plan`): the tables the plan sizes off the top (a full 32-module, 128-channel graph's take ~33 KiB), the buffer arena at its ceiling below them, the state arena the rest. A plan the pool cannot hold is refused at boot naming the pool that did not fit; `build.rs` refuses a pool that cannot hold the two default arenas side by side |
 | Elastic grants | `ELASTIC_REGION_SIZE` | src/kernel/config.rs | — | Policy, from `[kernel] elastic_region_kb` of the target TOML: the state-arena bytes every elastic pool may hold at once in 64 KiB-quantum grants, a ceiling inside the state arena rather than memory of its own. Oversubscribable: `NO_SPACE` is the live granted bytes against it, and a torn-down module's grants serve any later grant. 64 MiB on the process hosts and bcm2712, 2 MiB on wasm, 0 on RP, where `ELASTIC_ALLOC` denies. A graph's `capacity: { elastic_region: 0 }` declares that it takes no grants: `ELASTIC_ALLOC` is refused `NO_SPACE` and the build charges the state arena nothing for them |
-| RP override-merge buffer | `MAX_MODULE_CONFIG_SIZE` | src/kernel/config.rs | — | RP only, 16 KiB (rp2350) and 8 KiB (rp2040), from `[kernel] config_buffer_kb` in the silicon TOML, which `profile_rp` re-exports. Module params are borrowed from the config blob in place on every platform, so no profile bounds a module's params or the config's size: the blob's mapped length is the only bound (the file on the process host, the payload window below `.bss` on a RAM-loaded aarch64 image, the gap before the module blob on QEMU virt, the embedded blob on wasm, the graph slot or the flash below the slots on RP). This buffer is the only copy of params the kernel makes: the RP flash parameter store merges a module's stored overrides over its compiled params here, and only for a module that has an override. A merge that does not fit refuses the instance with a logged error; it is never truncated. The process host merges into a buffer grown to the merge |
+| RP override-merge buffer | `MAX_MODULE_CONFIG_SIZE` | src/kernel/config.rs | — | RP only, 16 KiB (rp2350) and 8 KiB (rp2040), from `[kernel] config_buffer_kb` in the silicon TOML, which `profile_mcu` re-exports. Module params are borrowed from the config blob in place on every platform, so no profile bounds a module's params or the config's size: the blob's mapped length is the only bound (the file on the process host, the payload window below `.bss` on a RAM-loaded aarch64 image, the gap before the module blob on QEMU virt, the embedded blob on wasm, the graph slot or the flash below the slots on RP). This buffer is the only copy of params the kernel makes: the RP flash parameter store merges a module's stored overrides over its compiled params here, and only for a module that has an override. A merge that does not fit refuses the instance with a logged error; it is never truncated. The process host merges into a buffer grown to the merge |
 | Module heap segments | `HEAP_SEGMENTS` | src/kernel/config.rs | 8 | Derived, not tuned: every carve past the declared first segment is at least `cap >> (HEAP_SEGMENTS - 1)` (and the 64 KiB quantum) and at least doubles what is committed, so eight carves reach any cap and the last slot takes what is left. Above 1 a module heap commits its declared size whole at instantiation (which the build charges) and the room the graph's per-instance `heap.arena_bytes` grants above it only as the module allocates, up to that cap; growth past the cap, or past what the state arena holds, returns null, is counted (`grow_denied`) and logged. 8 on the process host, bcm2712 and uefi; 1 on wasm and RP, which commit every heap whole at instantiation as their state-arena budgets plan |
 | Store read slots | `reads` (param) | modules/foundation/store/mod.rs | — | Declared input, default 8: `GET`-opened read slots one `store` instance holds at once, from its heap. A slot holds one value snapshot the caller drains by `RANGE_GET`, so the table bounds how many reads it can have in flight; an open past it is `NO_MEMORY` |
 | Store streaming-write slots | `writes` (param) | modules/foundation/store/mod.rs | — | Declared input, default 2: `PUT_STREAMED_OPEN`-opened write slots one `store` instance holds at once, from its heap — one slot per operation in flight; an open past it is `NO_MEMORY` |
@@ -417,6 +421,7 @@ cannot be evaluated from its own file reads `—` and says why.
 | State-arena free extents | — | src/kernel/mem/arena.rs | — | Sized at boot on the process host, bcm2712, uefi and RP (`state_free_list` pool, structural): one more than the allocations the module slots, the elastic grants and the isolated modules' stacks can hold, so a free never finds it full. wasm's fixed list (`STATIC_POOLS`, 32) keeps its stated degradation: when it is full a freed region is leaked until the next full arena reset, counted against the pool |
 | Elastic grant rows | `ELASTIC_GRANTS` | src/kernel/config.rs | — | Sized at boot (`elastic_grants` pool, structural: the elastic ceiling in whole quanta); wasm's static table holds `ELASTIC_REGION_SIZE / ELASTIC_QUANTUM` |
 | Kernel events | `MAX_EVENTS` | src/kernel/ipc/event.rs | — | Policy, sized at boot on the process host, bcm2712, uefi and RP (`events` pool: no structural source, so its envelope entry, by default 32), the static table on wasm (32). Handles fit the handle's index field; a plan past it is refused at boot. A create past the ceiling is `NO_SPACE`, counted |
+| Kernel provider waits | `WAITS_PER_MODULE` | src/kernel/ipc/event.rs | 2 | Policy: the providers one module waits on at once after a `BUSY`, `RETRY` or `IN_PROGRESS` answer. A wait past it becomes a next-pass wake instead, so no wait is lost; the caller just steps once more |
 | Timers | `MAX_TIMERS` | src/kernel/ipc/timer.rs | — | Policy, sized at boot on the process host, bcm2712, uefi and RP (`timers` pool, by default 16), the static table on wasm (16). Handles fit the handle's index field; a plan past it is refused at boot. A create past the ceiling is `NO_SPACE`, counted |
 | `net.route` cluster prefixes per segment | `MAX_CLUSTER_PREFIXES` | crates/fluxor-abi/src/contracts/net/route.rs | 8 | Protocol maximum: the cluster prefix and its service range with room for a few more; a segment carrying more is malformed (`INVALID`) |
 | Kernel pool defaults | `DEFAULT_RESERVES` | src/kernel/config.rs | — | Policy, the profile's data on the process host, bcm2712, uefi and RP: each pool's live-add reserve when the config's envelope gives none (its size, for a pool the config cannot derive). Every table is sized at boot to derived + reserve (`resource_ledger::plan`) — on bcm2712 and uefi carved from the DRAM zone the machine describes, on RP from the kernel's static pool (`kernel::mem::carve`); none of these is a ceiling. RP's derived reserves are slim (4 module slots, 16 channels: an MCU graph changes by a rebuild, which plans the pool again) and its arena entries are the default split, and an ask the platform cannot hold is refused at boot naming the pool. The composer reads this table (`tools/src/capacity.rs`) and runs the same plan at build (`capacity::check_boot_plan`), refusing a ceiling past a pool's index range or static table by name and by how much; only what the platform's memory cannot hold is left to the boot |
@@ -432,6 +437,10 @@ cannot be evaluated from its own file reads `—` and says why.
 | Zeroed frontier lead | `ZERO_AHEAD_BYTES` | src/kernel/config.rs | 67108864 | Policy (bcm2712, uefi): how far the state arena's zeroed frontier runs ahead of what the arena has handed out, cleared in the domains' slack and once before a graph first steps, so a heap growing on a step finds zeroed memory. A growth past it on one step zeroes the rest synchronously and counts it (`heap_zero_step_bytes_total`) |
 | Zeroing claim | `ZERO_CHUNK_BYTES` | src/kernel/config.rs | 65536 | Policy (bcm2712, uefi): bytes one slack claim zeroes between clock reads (~10 us on a Cortex-A76): the unit of bounded work a domain donates |
 | Execution domains | `MAX_DOMAINS` | src/kernel/exec/scheduler/mod.rs | 4 | Policy: the scheduler's domain tables; the config declares its domains (one record each) and a config declaring more is refused naming the limit |
+| Power islands | `MAX_ISLANDS` | crates/fluxor-contracts/src/power.rs | 64 | Policy: the islands one target names — its silicon's or host's, then those its board attaches — one bit each of the `u64` every sleep state's `stops`, `wakes_from` and `retains`, every quiet statement and every driver hold is a set in. The kernel build and the tools refuse a target naming more, naming its file (`[power] islands`, or a board's `islands_add`) |
+| Sleep states per ladder | `MAX_SLEEP_STATES` | crates/fluxor-contracts/src/power.rs | 16 | Sanity bound: the states one target's ladder lists; a selection names its state by a `u8` index, and the deepest real ladder lists four |
+| Ladder clocks | `MAX_CLOCKS` | crates/fluxor-contracts/src/power.rs | 8 | Sanity bound: the clocks one ladder lists, which its states name by a `u8` index |
+| Wait-set sources | `wait_set_max` | a target's `[power]` | — | Target fact, stated where a target's wait set holds a fixed number of sources beside the kernel's own (`[power] wait_set_max`): a process host states it, and its figure, in its host register. The composer admits a graph's host-bound wake sources against it rather than losing one at run time; a bare-metal target's wait set is its interrupt controller and a browser's its event loop, and neither states one |
 | Scheduler module range | `MAX_MODULES` | src/kernel/exec/scheduler/mod.rs | — | Derived, not chosen: the scheduler's name for `kernel::config::MAX_MODULES` (the module-index range on the process host, the static table elsewhere). Not value-checked here: it is written in terms of the config's symbol, whose rows hold the value |
 | Scheduler edge range | `MAX_CHANNELS` | src/kernel/exec/scheduler/mod.rs | — | Derived, not chosen: the scheduler's name for `MAX_GRAPH_EDGES`, the edge-index range the per-edge tables are typed by; the tables themselves are sized at boot on the process host |
 | Burst re-steps | `MAX_BURST_STEPS` | src/kernel/exec/scheduler/pass.rs | 16384 | Policy: re-steps one module may take in a tick by answering `Burst`; each step is still bounded, and the per-domain budget cuts the pass short first |
@@ -538,7 +547,7 @@ cannot be evaluated from its own file reads `—` and says why.
 | Flow eviction probe | `EVICT_PROBE` | modules/foundation/pkt_filter/flows.rs | 64 | Derived, not tuned: records examined, from the sweep cursor, for an unreplied flow to give up when the table is full. Bounded work per packet; a table a one-sided flood fills is nearly all unreplied records, so the probe finds one. |
 | Rescue window idle | `RT_WINDOW_IDLE_S` | modules/foundation/rescue_tunnel/tunnel.rs | 300 | Policy: seconds a replay window nothing has opened in is kept before it is given up to another ingress host or started again for its own, which bounds how long a sender below its last sequence (its clock stepped back, or no clock) is refused after a restart. |
 | Rescue ingress hosts | `RT_HOSTS` | modules/foundation/rescue_tunnel/tunnel.rs | 16 | Policy: ingress hosts a receiver holds replay windows for at once; one more takes the window idle longest (`RT_WINDOW_IDLE_S`) |
-| Rescue bind retry | `BIND_RETRY_STEPS` | modules/foundation/rescue_tunnel/mod.rs | 256 | Derived, not tuned: steps after an unanswered datagram bind before it is sent again (`ip` not yet up, or the answer lost). |
+| Rescue bind retry | `BIND_RETRY_MS` | modules/foundation/rescue_tunnel/mod.rs | 250 | Policy: milliseconds after an unanswered datagram bind before it is sent again (`ip` not yet up, or the answer lost); the module sleeps until then. |
 | Rescue anchors | `ANCHORS` | modules/foundation/rescue_tunnel/mod.rs | 16 | Policy: anchors a rescue tunnel endpoint serves at once (their ids, addresses and ports); a sixteenth-plus registration is refused |
 
 ## Machine-checked block
@@ -563,23 +572,23 @@ covers — which is what makes "an id-shaped ceiling found in source but absent
 here is a bug" a measured number rather than a sentence.
 
 ```limit-register
-STATE_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::STATE_ARENA_SIZE | process
-STATE_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::STATE_ARENA_SIZE | soc
-STATE_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::STATE_ARENA_SIZE | server
-STATE_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::STATE_ARENA_SIZE | static
-STATE_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::STATE_ARENA_SIZE | mcu
-BUFFER_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::BUFFER_ARENA_SIZE | process
-BUFFER_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::BUFFER_ARENA_SIZE | soc
-BUFFER_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::BUFFER_ARENA_SIZE | server
-BUFFER_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::BUFFER_ARENA_SIZE | static
-BUFFER_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::BUFFER_ARENA_SIZE | mcu
-CODE_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::CODE_REGION_SIZE | process
-CODE_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::CODE_REGION_SIZE | soc
-CODE_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::CODE_REGION_SIZE | server
-CODE_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::CODE_REGION_SIZE | static
-CODE_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::CODE_REGION_SIZE | mcu
-MAX_MODULE_CONFIG_SIZE | src/kernel/config.rs | crate::platform::chip::MAX_MODULE_CONFIG_SIZE | mcu
-KERNEL_POOL_SIZE | src/kernel/config.rs | crate::platform::chip::KERNEL_POOL_SIZE | mcu
+STATE_ARENA_SIZE | src/kernel/config.rs | facts::STATE_ARENA_SIZE | process
+STATE_ARENA_SIZE | src/kernel/config.rs | facts::STATE_ARENA_SIZE | soc
+STATE_ARENA_SIZE | src/kernel/config.rs | facts::STATE_ARENA_SIZE | server
+STATE_ARENA_SIZE | src/kernel/config.rs | facts::STATE_ARENA_SIZE | static
+STATE_ARENA_SIZE | src/kernel/config.rs | facts::STATE_ARENA_SIZE | mcu
+BUFFER_ARENA_SIZE | src/kernel/config.rs | facts::BUFFER_ARENA_SIZE | process
+BUFFER_ARENA_SIZE | src/kernel/config.rs | facts::BUFFER_ARENA_SIZE | soc
+BUFFER_ARENA_SIZE | src/kernel/config.rs | facts::BUFFER_ARENA_SIZE | server
+BUFFER_ARENA_SIZE | src/kernel/config.rs | facts::BUFFER_ARENA_SIZE | static
+BUFFER_ARENA_SIZE | src/kernel/config.rs | facts::BUFFER_ARENA_SIZE | mcu
+CODE_REGION_SIZE | src/kernel/config.rs | facts::CODE_REGION_SIZE | process
+CODE_REGION_SIZE | src/kernel/config.rs | facts::CODE_REGION_SIZE | soc
+CODE_REGION_SIZE | src/kernel/config.rs | facts::CODE_REGION_SIZE | server
+CODE_REGION_SIZE | src/kernel/config.rs | facts::CODE_REGION_SIZE | static
+CODE_REGION_SIZE | src/kernel/config.rs | facts::CODE_REGION_SIZE | mcu
+MAX_MODULE_CONFIG_SIZE | src/kernel/config.rs | facts::MAX_MODULE_CONFIG_SIZE | mcu
+KERNEL_POOL_SIZE | src/kernel/config.rs | facts::KERNEL_POOL_SIZE | mcu
 HEAP_SEGMENTS | src/kernel/config.rs | 8 | process
 HEAP_SEGMENTS | src/kernel/config.rs | 8 | soc
 HEAP_SEGMENTS | src/kernel/config.rs | 8 | server
@@ -589,23 +598,28 @@ LOG_RING_CAPACITY | src/kernel/config.rs | 65536 | process
 LOG_RING_CAPACITY | src/kernel/config.rs | 65536 | soc
 LOG_RING_CAPACITY | src/kernel/config.rs | 65536 | server
 LOG_RING_CAPACITY | src/kernel/config.rs | 16384 | static
-LOG_RING_CAPACITY | src/kernel/config.rs | crate::platform::chip::LOG_RING_CAPACITY | mcu
+LOG_RING_CAPACITY | src/kernel/config.rs | facts::LOG_RING_CAPACITY | mcu
 LOG_BOOT_HOLD | src/kernel/config.rs | LOG_RING_CAPACITY / 4 | *
 LOG_HOLD_PER_MODULE | src/kernel/config.rs | 1024 | process
 LOG_HOLD_PER_MODULE | src/kernel/config.rs | 1024 | soc
 LOG_HOLD_PER_MODULE | src/kernel/config.rs | 1024 | server
 LOG_HOLD_PER_MODULE | src/kernel/config.rs | 0 | static
 LOG_HOLD_PER_MODULE | src/kernel/config.rs | 0 | mcu
+LONGEST_SLEEP_US | src/kernel/config.rs | u32::MAX | process
+LONGEST_SLEEP_US | src/kernel/config.rs | 10_000_000 | soc
+LONGEST_SLEEP_US | src/kernel/config.rs | 10_000_000 | server
+LONGEST_SLEEP_US | src/kernel/config.rs | u32::MAX | static
+LONGEST_SLEEP_US | src/kernel/config.rs | 2_000_000 | mcu
 TELEMETRY_RING_CAPACITY | src/kernel/config.rs | super::telemetry_ring_for(MAX_MODULES) | process
 TELEMETRY_RING_CAPACITY | src/kernel/config.rs | super::telemetry_ring_for(MAX_MODULES) | soc
 TELEMETRY_RING_CAPACITY | src/kernel/config.rs | super::telemetry_ring_for(MAX_MODULES) | server
 TELEMETRY_RING_CAPACITY | src/kernel/config.rs | super::telemetry_ring_for(MAX_MODULES) | static
-TELEMETRY_RING_CAPACITY | src/kernel/config.rs | crate::platform::chip::TELEMETRY_RING_CAPACITY | mcu
-ELASTIC_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::ELASTIC_REGION_SIZE | process
-ELASTIC_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::ELASTIC_REGION_SIZE | soc
-ELASTIC_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::ELASTIC_REGION_SIZE | server
-ELASTIC_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::ELASTIC_REGION_SIZE | static
-ELASTIC_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::ELASTIC_REGION_SIZE | mcu
+TELEMETRY_RING_CAPACITY | src/kernel/config.rs | facts::TELEMETRY_RING_CAPACITY | mcu
+ELASTIC_REGION_SIZE | src/kernel/config.rs | facts::ELASTIC_REGION_SIZE | process
+ELASTIC_REGION_SIZE | src/kernel/config.rs | facts::ELASTIC_REGION_SIZE | soc
+ELASTIC_REGION_SIZE | src/kernel/config.rs | facts::ELASTIC_REGION_SIZE | server
+ELASTIC_REGION_SIZE | src/kernel/config.rs | facts::ELASTIC_REGION_SIZE | static
+ELASTIC_REGION_SIZE | src/kernel/config.rs | facts::ELASTIC_REGION_SIZE | mcu
 BUFFER_FREE_EXTENTS | src/kernel/config.rs | GRAPH_EDGES + 1 | static
 ELASTIC_GRANTS | src/kernel/config.rs | ELASTIC_REGION_SIZE / ELASTIC_QUANTUM | static
 MAX_MODULES | src/kernel/config.rs | 4096 | process
@@ -622,8 +636,17 @@ MAX_MODULE_CODE_SIZE | src/kernel/config.rs | 1024 * 1024 | process
 MAX_MODULE_CODE_SIZE | src/kernel/config.rs | 1024 * 1024 | soc
 MAX_MODULE_CODE_SIZE | src/kernel/config.rs | 1024 * 1024 | server
 MAX_MODULE_CODE_SIZE | src/kernel/config.rs | 1024 * 1024 | static
-MAX_MODULE_CODE_SIZE | src/kernel/config.rs | 1024 * 1024 | mcu+rp2350
-MAX_MODULE_CODE_SIZE | src/kernel/config.rs | 384 * 1024 | mcu+rp2040
+MAX_MODULE_CODE_SIZE | src/kernel/config.rs | facts::MAX_MODULE_CODE_SIZE | mcu
+PROVIDER_CHAIN_DEPTH | src/kernel/config.rs | 8 | process
+PROVIDER_CHAIN_DEPTH | src/kernel/config.rs | 8 | soc
+PROVIDER_CHAIN_DEPTH | src/kernel/config.rs | 8 | server
+PROVIDER_CHAIN_DEPTH | src/kernel/config.rs | 8 | static
+PROVIDER_CHAIN_DEPTH | src/kernel/config.rs | facts::PROVIDER_CHAIN_DEPTH | mcu
+EDGE_SERVERS | src/kernel/config.rs | 64 | process
+EDGE_SERVERS | src/kernel/config.rs | 64 | soc
+EDGE_SERVERS | src/kernel/config.rs | 64 | server
+EDGE_SERVERS | src/kernel/config.rs | 64 | static
+EDGE_SERVERS | src/kernel/config.rs | facts::EDGE_SERVERS | mcu
 MAX_TCP_CONNS | crates/fluxor-abi/src/config.rs | 65536 | host
 MAX_TCP_CONNS | crates/fluxor-abi/src/config.rs | 256 | wasm
 MAX_TCP_CONNS | crates/fluxor-abi/src/config.rs | 8 | embedded+rp2350
@@ -672,9 +695,7 @@ MAX_STREAMS | crates/fluxor-abi/src/config.rs | 4 | embedded
 MAX_ROUTES | crates/fluxor-abi/src/config.rs | 8 | host
 MAX_ROUTES | crates/fluxor-abi/src/config.rs | 4 | wasm
 MAX_ROUTES | crates/fluxor-abi/src/config.rs | 4 | embedded
-MAX_CHAIN_DEPTH | src/kernel/module/provider.rs | 3 | chip-rp2040
-MAX_CHAIN_DEPTH | src/kernel/module/provider.rs | 4 | rp2350-chip
-MAX_CHAIN_DEPTH | src/kernel/module/provider.rs | 8 | non-rp
+MAX_CHAIN_DEPTH | src/kernel/module/provider.rs | crate::kernel::config::PROVIDER_CHAIN_DEPTH | *
 MAX_ROUTES | src/kernel/module/provider.rs | crate::kernel::config::static_slots(crate::abi::contracts::resource::POOL_HANDLES) | *
 RSA_MODULUS_BITS_MAX | crates/fluxor-sdk/src/crypto/rsa.rs | 4096 | *
 RSA_EXPONENT_BITS_MAX | crates/fluxor-sdk/src/crypto/rsa.rs | 32 | *
@@ -768,6 +789,7 @@ ALPN_NAME_MAX | modules/foundation/quic/mod.rs | 24 | *
 MAX_TICKETS | modules/foundation/quic/mod.rs | 4 | *
 TICKET_SEEN | modules/foundation/quic/mod.rs | 64 | *
 TRANSPARENT_READ_MAX | modules/foundation/quic/mod.rs | 1200 | *
+HANDSHAKE_STEPS_MAX | modules/foundation/quic/mod.rs | 64 | *
 MAX_PENDING | modules/foundation/dns/mod.rs | 8 | *
 UPSTREAM_PORTS | modules/foundation/dns/mod.rs | MAX_PENDING | host
 UPSTREAM_PORTS | modules/foundation/dns/mod.rs | 1 | off-host
@@ -844,7 +866,7 @@ HANDSHAKE_DEADLINE_MS | modules/foundation/nbd_serve/mod.rs | 10_000 | *
 EVICT_PROBE | modules/foundation/pkt_filter/flows.rs | 64 | *
 RT_WINDOW_IDLE_S | modules/foundation/rescue_tunnel/tunnel.rs | 300 | *
 RT_HOSTS | modules/foundation/rescue_tunnel/tunnel.rs | 16 | *
-BIND_RETRY_STEPS | modules/foundation/rescue_tunnel/mod.rs | 256 | *
+BIND_RETRY_MS | modules/foundation/rescue_tunnel/mod.rs | 250 | *
 ANCHORS | modules/foundation/rescue_tunnel/mod.rs | 16 | *
 CONT_KEYS | modules/foundation/tls/continuity.rs | 2 + 2 * MAX_TLS_SHADOWS | *
 PEND_MAX | modules/foundation/tls/continuity.rs | 16 | *
@@ -939,10 +961,9 @@ MAX_PIO_ENTRIES | src/platform/rp/config.rs | 3 | *
 MAX_GPIO_CONFIGS | src/platform/rp/config.rs | 8 | *
 MAX_LENDS | src/kernel/ipc/lend.rs | crate::kernel::config::static_slots(POOL_LENDS) | *
 MAX_QUARANTINED | src/kernel/ipc/lend.rs | 8 | *
-MAX_EDGE_SERVERS | src/kernel/module/provider.rs | 8 | chip-rp2040
-MAX_EDGE_SERVERS | src/kernel/module/provider.rs | 16 | rp2350-chip
-MAX_EDGE_SERVERS | src/kernel/module/provider.rs | 64 | non-rp
+MAX_EDGE_SERVERS | src/kernel/module/provider.rs | crate::kernel::config::EDGE_SERVERS | *
 MAX_EVENTS | src/kernel/ipc/event.rs | crate::kernel::config::static_slots(crate::abi::contracts::resource::POOL_EVENTS) | *
+WAITS_PER_MODULE | src/kernel/ipc/event.rs | 2 | *
 MAX_TIMERS | src/kernel/ipc/timer.rs | crate::kernel::config::static_slots(crate::abi::contracts::resource::POOL_TIMERS) | *
 MAX_CLUSTER_PREFIXES | crates/fluxor-abi/src/contracts/net/route.rs | 8 | *
 MAX_RULES | modules/foundation/pkt_filter/mod.rs | 8 | *
@@ -957,6 +978,9 @@ FLOWS_DEFAULT | modules/foundation/pkt_filter/flows.rs | 64 | off-host
 MAX_CHANNELS | crates/fluxor-contracts/src/host_provider.rs | 16 | *
 MAX_CROSS_CHANNELS | src/kernel/exec/domains/cross.rs | 256 | *
 MAX_DOMAINS | src/kernel/exec/scheduler/mod.rs | 4 | *
+MAX_ISLANDS | crates/fluxor-contracts/src/power.rs | 64 | *
+MAX_SLEEP_STATES | crates/fluxor-contracts/src/power.rs | 16 | *
+MAX_CLOCKS | crates/fluxor-contracts/src/power.rs | 8 | *
 MAX_MODULES | src/kernel/exec/scheduler/mod.rs | CONFIG_MAX_MODULES | *
 MAX_CHANNELS | src/kernel/exec/scheduler/mod.rs | MAX_GRAPH_EDGES | *
 MAX_BURST_STEPS | src/kernel/exec/scheduler/pass.rs | 16384 | *
@@ -969,8 +993,8 @@ MAX_PRE_PASS_PER_DOMAIN | src/kernel/exec/scheduler/mod.rs | 4 | *
 PRE_PASS_BUDGET_SHARE | src/kernel/exec/scheduler/mod.rs | 20 | *
 BUFFER_GROUPS | src/kernel/exec/scheduler/mod.rs | rings::buffer_groups(MAX_GRAPH_EDGES) | *
 MAX_SECONDARIES | src/arch/aarch64/smp.rs | 3 | *
-RING_SLOTS | src/kernel/exec/domains/cross.rs | 8 | non-rp
-RING_SLOTS | src/kernel/exec/domains/cross.rs | 2 | rp
+RING_SLOTS | src/kernel/exec/domains/cross.rs | 8 | non-mcu
+RING_SLOTS | src/kernel/exec/domains/cross.rs | 2 | mcu
 SLOT_DATA_SIZE | src/kernel/exec/domains/cross.rs | crate::abi::CHANNEL_BUFFER_SIZE | *
 STACK_BYTES | src/arch/aarch64/smp.rs | 1024 * 1024 | *
 GUARD_BYTES | src/arch/aarch64/smp.rs | 4096 | *
@@ -1185,6 +1209,8 @@ METRIC_SCALAR_SIZE | crates/fluxor-abi/src/contracts/telemetry.rs | record layou
 METRIC_HIST_SIZE | crates/fluxor-abi/src/contracts/telemetry.rs | record layout
 METRIC_HIST16_SIZE | crates/fluxor-abi/src/contracts/telemetry.rs | record layout
 SPAN_SIZE | crates/fluxor-abi/src/contracts/telemetry.rs | record layout
+POWER_SLEEP_SIZE | crates/fluxor-abi/src/contracts/telemetry.rs | record layout
+MAX_MODULES | src/kernel/ipc/event.rs | mirror of the scheduler's MAX_MODULES
 PSTATUS_STEP_SIZE | crates/fluxor-abi/src/contracts/telemetry.rs | record layout
 PSTATUS_RES_SIZE | crates/fluxor-abi/src/contracts/telemetry.rs | record layout
 PSTATUS_POOL_SIZE | crates/fluxor-abi/src/contracts/telemetry.rs | record layout

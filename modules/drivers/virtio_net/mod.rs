@@ -129,7 +129,6 @@ struct VirtioNetState {
     // Buffer pointers
     rx_bufs_ptr: usize,
     tx_buf_ptr: usize,
-    step_count: u32,
     // Interrupt-driven RX event, bound to the transport's level line.
     irq_event: i32,
     irq_line: u32,
@@ -399,9 +398,11 @@ unsafe fn init_device(s: &mut VirtioNetState) -> bool {
 // RX/TX
 // ============================================================================
 
-unsafe fn poll_rx(s: &mut VirtioNetState) {
+/// Hand received frames to `ip`, up to the step's budget. True when the
+/// budget ran out with the used ring still holding frames.
+unsafe fn poll_rx(s: &mut VirtioNetState) -> bool {
     if s.initialized == 0 || s.out_chan < 0 {
-        return;
+        return false;
     }
     let sys = &*s.syscalls;
 
@@ -456,6 +457,7 @@ unsafe fn poll_rx(s: &mut VirtioNetState) {
             mmio_write(s.device_base, QUEUE_NOTIFY, 0);
         }
     }
+    count == 4 && used_idx(s.rxq.used) != s.rxq.last_used
 }
 
 /// Count a malformed TX record, and say so: on the first, and at every
@@ -643,7 +645,6 @@ pub unsafe extern "C" fn module_new(
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut VirtioNetState);
-    s.step_count = s.step_count.wrapping_add(1);
 
     // The rings are polled in memory; the interrupt status is read only when
     // the line fired, since every register access is an exit to the device's
@@ -694,10 +695,19 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     }
 
     // RX: the used ring, in memory, for frames the device has written.
-    poll_rx(s);
+    let rx_more = poll_rx(s);
 
     // TX: one frame record from `ip`, if one is waiting.
     poll_tx(s);
+
+    // The device's interrupt wakes the step for a frame received or a
+    // transmit completed, a write from `ip` for a frame to send, and a
+    // drained output for a frame the channel refused. The step itself goes
+    // again for frames past its budget, and on every pass when no
+    // interrupt could be bound (the rings are then only seen by polling).
+    if rx_more || s.irq_event < 0 {
+        dev_wake_self(&*s.syscalls);
+    }
 
     if ready {
         StepReturn::Ready

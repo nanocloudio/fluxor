@@ -67,6 +67,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
             s.next += 1;
         }
+        // A short write waits on the channel draining. Once the run is
+        // written it stays, the reader of `records_in`: finishing would make
+        // that edge a sink and drop what the taker reports.
         StepReturn::Continue
     }
 }

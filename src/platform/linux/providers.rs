@@ -951,7 +951,8 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
 // default system-call filter) and answers the slot's index, which the kernel
 // mints a `host_process` handle around. READ/STATUS/CLOSE arrive with that
 // index. Completion is the real process exit (STATUS=0 once exited AND its
-// output read to its end) — never a quiescence guess.
+// output read to its end) — never a quiescence guess. Until then STATUS
+// answers IN_PROGRESS and wakes the caller at the command's next change.
 //
 // GRANT: an executable allowlist, working directory, environment allowlist
 // and timeout the operator configures for the runtime (`proc_grant`). The
@@ -1000,6 +1001,7 @@ fn proc_owned(slot: &LinuxProcSlot) -> bool {
 /// cleared rather than left for whoever spawns into it next, and every
 /// handle naming it retired.
 fn close_proc_slot(procs: &mut [LinuxProcSlot; MAX_PROCS], idx: usize, grace: std::time::Duration) {
+    proc_unwatch(idx);
     let slot = &mut procs[idx];
     if let Some(mut e) = slot.exec.take() {
         e.shutdown(grace);
@@ -1011,6 +1013,32 @@ fn close_proc_slot(procs: &mut [LinuxProcSlot; MAX_PROCS], idx: usize, grace: st
         crate::abi::registry::host_process::ID,
         idx as i32,
     );
+}
+
+// ── Waking a caller when its command changes ──────────────────────────────
+//
+// `PROC_STATUS` answers `IN_PROGRESS` while a command runs and wakes the
+// caller at the command's next change: output to read, its output's end,
+// its exit. The waited-on descriptor (`NodeCommand::change_fd`) is a
+// one-shot watch in the domain loop's wait, spent when it fires; the
+// caller's next `PROC_STATUS` watches again.
+
+/// The wait-set key of child slot `slot`'s watch.
+fn proc_watch_key(slot: usize) -> u32 {
+    const PROC_WATCH: u32 = 0x5052_0000;
+    PROC_WATCH | slot as u32
+}
+
+/// Wake `module` when `source` (a descriptor of child slot `slot`'s
+/// command) turns ready, replacing the slot's watch. False when no watch
+/// could be set: the caller then falls back to a retry pass.
+fn proc_watch(slot: usize, module: usize, source: std::os::fd::RawFd) -> bool {
+    super::wait::watch_once(proc_watch_key(slot), source, module)
+}
+
+/// Stop watching child slot `slot`: its command is going.
+fn proc_unwatch(slot: usize) {
+    super::wait::unwatch(proc_watch_key(slot));
 }
 
 /// Shut down every child `owner` spawned. Part of the platform's
@@ -1142,9 +1170,9 @@ pub(crate) fn proc_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: User
             // the same completion answer as a natural exit, so the code below
             // carries `128 + SIGKILL` rather than a success a caller would act
             // on.
-            let timed_out = procs[slot]
-                .deadline
-                .is_some_and(|dl| std::time::Instant::now() >= dl);
+            let now = std::time::Instant::now();
+            let deadline = procs[slot].deadline;
+            let timed_out = deadline.is_some_and(|dl| now >= dl);
             let e = match procs[slot].exec.as_mut() {
                 Some(e) => e,
                 None => return answer::INVALID,
@@ -1154,17 +1182,35 @@ pub(crate) fn proc_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: User
             }
             // Done only when the child has exited AND its output has been
             // read to its end — otherwise a final chunk still in the pipe
-            // would be lost. 1 = more may come; 0 = truly done.
-            let running = !timed_out && (e.alive() || !e.output_over());
+            // would be lost.
+            if !timed_out && (e.alive() || !e.output_over()) {
+                // Still running: the caller is woken at the command's next
+                // change, and owed a pass at its deadline, where the command
+                // is killed. With nothing the host can watch, the call path
+                // owes it a retry pass instead.
+                let caller = crate::kernel::exec::scheduler::current_module_index();
+                let is_module = caller < crate::kernel::exec::scheduler::committed_module_slots();
+                if is_module && e.change_fd().is_some_and(|fd| proc_watch(slot, caller, fd)) {
+                    crate::kernel::ipc::event::undertake_wake(caller);
+                    if let Some(dl) = deadline {
+                        let left = dl.saturating_duration_since(now).as_micros();
+                        crate::kernel::ipc::event::owe_pass_within(
+                            caller,
+                            u32::try_from(left).unwrap_or(u32::MAX).max(1),
+                        );
+                    }
+                }
+                return answer::IN_PROGRESS;
+            }
             // Every answer that says done carries how the command ended:
             // `arg` (LE i32) is its exit code, `128 + signal` when a signal
             // ended it, and -1 when the status could not be read at all. A
             // caller acting on the command's success — a fence agent on a
             // power cut — reads it; one that only waits ignores it.
-            if let (false, Some(out)) = (running, arg.get_mut(..4)) {
+            if let Some(out) = arg.get_mut(..4) {
                 out.copy_from_slice(&e.exit_code().unwrap_or(-1).to_le_bytes());
             }
-            i32::from(running)
+            0
         }
         PROC_CLOSE => {
             let slot = usize::try_from(handle).unwrap_or(usize::MAX);

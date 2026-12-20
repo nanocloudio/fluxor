@@ -917,6 +917,12 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             refresh_policy(s);
         }
         flows::step(s, now);
+        // The store is polled, not watched: the next poll is due
+        // `POLL_MS` after this one. Flow and fragment expiry are judged
+        // on lookup and need no window.
+        let since = now.wrapping_sub(s.polled_ms);
+        let left = POLL_MS.saturating_sub(since);
+        dev_wake_in(sys, left.saturating_mul(1000).max(1));
     }
     let rx = pass_one(s, s.rx_in, s.rx_out, now);
     let tx = pass_one(s, s.tx_in, s.tx_out, now);

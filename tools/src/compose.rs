@@ -1638,32 +1638,26 @@ mod tests {
         rest[..end].to_string()
     }
 
-    /// Resolve `konst` out of a kernel profile body for `silicon`.
+    /// Resolve `konst` out of a kernel profile body.
     ///
-    /// Honours the `fluxor_abi` cfg arms profile_mcu uses: an unconditional
-    /// declaration answers for every die, a guarded one only for the die it
-    /// names. A right-hand side that is not an integer product (profile_mcu's
-    /// `crate::platform::chip::…` re-exports) answers `None`, as does an absent
-    /// constant, which the caller reports rather than treating as agreement.
-    fn kernel_value(body: &str, konst: &str, silicon: &str) -> Option<u64> {
+    /// Only an unconditional declaration answers: a profile states one value
+    /// for every target it serves, and a per-silicon figure is a kernel fact
+    /// (`facts::…`). A right-hand side that is not an integer product
+    /// (profile_mcu's `facts::…` re-exports) answers `None`, as does an absent
+    /// or cfg-guarded constant, which the caller reports rather than treating
+    /// as agreement.
+    fn kernel_value(body: &str, konst: &str) -> Option<u64> {
         let decl = format!("pub const {konst}: usize = ");
-        let mut cfg: Option<&str> = None;
+        let mut guarded = false;
         let mut found = None;
         for line in body.lines() {
             let t = line.trim();
             if t.starts_with("#[cfg(") {
-                cfg = Some(t);
+                guarded = true;
                 continue;
             }
             if let Some(rest) = t.strip_prefix(&decl) {
-                let applies = match cfg {
-                    None => true,
-                    Some(c) if c.contains("not(fluxor_abi = \"thumbv6m\")") => silicon != "rp2040",
-                    Some(c) if c.contains("fluxor_abi = \"thumbv6m\"") => silicon == "rp2040",
-                    // A cfg this test does not understand: refuse to guess.
-                    Some(_) => false,
-                };
-                if applies {
+                if !guarded {
                     let expr = rest.trim_end_matches(';').trim();
                     let v: Option<u64> = expr
                         .split('*')
@@ -1671,23 +1665,23 @@ mod tests {
                         .try_fold(1u64, |acc, f| f.map(|f| acc * f));
                     found = v;
                 }
-                cfg = None;
+                guarded = false;
             } else if !t.is_empty() && !t.starts_with("//") && !t.starts_with("/*") {
-                cfg = None;
+                guarded = false;
             }
         }
         found
     }
 
-    /// `konst` in kernel profile `profile` for `silicon`, or a panic naming
-    /// what is missing.
-    fn kernel_const(src: &str, profile: &str, konst: &str, silicon: &str) -> u64 {
-        kernel_value(&kernel_profile(src, profile), konst, silicon)
+    /// `konst` in kernel profile `profile`, or a panic naming what is
+    /// missing.
+    fn kernel_const(src: &str, profile: &str, konst: &str) -> u64 {
+        kernel_value(&kernel_profile(src, profile), konst)
             .unwrap_or_else(|| panic!("{konst} is not an integer constant in {profile}"))
     }
 
     /// The RP kernels' per-silicon sizes come from the silicon TOML, through
-    /// `platform::chip`, and nowhere else: profile_mcu re-exports them rather
+    /// the kernel's facts, and nowhere else: profile_mcu re-exports them rather
     /// than restating a number that could drift from the die it describes.
     /// Every profile takes its arena sizes the same way, from its target
     /// TOML's `[kernel]` section, and states no arena size of its own.
@@ -1696,13 +1690,16 @@ mod tests {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let src = std::fs::read_to_string(repo.join("src/kernel/config.rs"))
             .expect("src/kernel/config.rs");
-        let chip =
-            |konst: &str| format!("pub const {konst}: usize = crate::platform::chip::{konst};");
+        let chip = |konst: &str| format!("pub const {konst}: usize = facts::{konst};");
         let body = kernel_profile(&src, "profile_mcu");
         for konst in [
+            "KERNEL_POOL_SIZE",
             "MAX_MODULE_CONFIG_SIZE",
             "LOG_RING_CAPACITY",
             "TELEMETRY_RING_CAPACITY",
+            "MAX_MODULE_CODE_SIZE",
+            "PROVIDER_CHAIN_DEPTH",
+            "EDGE_SERVERS",
         ] {
             assert!(
                 body.contains(&chip(konst)),
@@ -1802,9 +1799,7 @@ mod tests {
         let kernel = read("src/kernel/config.rs");
         let kcfg = read("src/kernel/boot/config.rs");
         let sched = read("src/kernel/exec/scheduler/mod.rs");
-        let k = |profile: &str, name: &str, silicon: &str| -> u64 {
-            kernel_const(&kernel, profile, name, silicon)
-        };
+        let k = |profile: &str, name: &str| -> u64 { kernel_const(&kernel, profile, name) };
 
         use crate::capacity::kernel_max_modules;
         // A profile's pool size as the composer reads it: the static table,
@@ -1814,22 +1809,22 @@ mod tests {
         // Module slots, per kernel profile, for every target that names it.
         assert_eq!(
             kernel_max_modules(crate::test_host::host()) as u64,
-            k("profile_process", "MAX_MODULES", crate::test_host::host())
+            k("profile_process", "MAX_MODULES")
         );
         for t in ["pi5", "bcm2712"] {
             assert_eq!(
                 kernel_max_modules(t) as u64,
-                k("profile_soc", "MAX_MODULES", t)
+                k("profile_soc", "MAX_MODULES")
             );
         }
         assert_eq!(
             kernel_max_modules("wasm") as u64,
-            k("profile_static", "MAX_MODULES", "wasm")
+            k("profile_static", "MAX_MODULES")
         );
         for t in ["rp2040", "rp2350", "pico", "pico2w"] {
             assert_eq!(
                 kernel_max_modules(t) as u64,
-                k("profile_mcu", "MAX_MODULES", t)
+                k("profile_mcu", "MAX_MODULES")
             );
         }
 
@@ -1905,7 +1900,7 @@ mod tests {
         ] {
             let cap = capacity_for_profile(target).expect(target);
             assert_eq!(cap.max_owners as u64, extract(&owner, "MAX_OWNERS"));
-            assert_eq!(cap.max_modules as u64, k(profile, "MAX_MODULES", target));
+            assert_eq!(cap.max_modules as u64, k(profile, "MAX_MODULES"));
             let toml = if profile == "profile_process" {
                 host_toml.as_str()
             } else {
@@ -1944,7 +1939,7 @@ mod tests {
             assert_eq!(c.max_owners as u64, extract(&owner, "MAX_OWNERS"));
             assert_eq!(
                 c.max_modules as u64,
-                k("profile_mcu", "MAX_MODULES", mcu),
+                k("profile_mcu", "MAX_MODULES"),
                 "{mcu} uses profile_mcu's module ceiling"
             );
         }

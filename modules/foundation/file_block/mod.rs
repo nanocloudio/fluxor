@@ -482,9 +482,17 @@ unsafe fn pump(s: &mut FileBlockState) {
             }
             None => {
                 s.job = job;
+                if calls == 0 {
+                    // Parked on the call budget, not on the provider: the
+                    // queue moves on next pass.
+                    dev_wake_self(s.sys());
+                }
                 return;
             }
         }
+    }
+    if calls == 0 && s.ndone < s.count {
+        dev_wake_self(s.sys());
     }
 }
 
@@ -605,12 +613,17 @@ pub unsafe extern "C" fn module_provider_dispatch(
             s.bufs[tail] = buf;
             s.count += 1;
             pump(s);
+            if s.ndone < s.count {
+                // What the call left undecided moves on in the step.
+                dev_wake_self(s.sys());
+            }
             0
         }
         SB::REAP => {
             pump(s);
             if s.ndone == 0 {
-                return 0;
+                // Requests still running: the caller waits for one to finish.
+                return if s.count > 0 { answer::RETRY } else { 0 };
             }
             let c = s.done[s.head as usize];
             s.head = ((s.head as usize + 1) % QUEUE_DEPTH) as u8;
@@ -791,7 +804,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let s = &mut *(state as *mut FileBlockState);
         if s.ready != 0 {
             // Queued requests advance between their consumer's calls too.
+            let before = s.ndone;
             pump(s);
+            if s.ndone != before || s.exec_parked != 0 {
+                // A completion is reapable, or a parked `EXEC` may now be
+                // decided.
+                dev_notify_waiters(s.sys());
+            }
             return StepReturn::Continue;
         }
         if s.open_err < 0 {
@@ -800,6 +819,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         match open_image(s) {
             0 => {
                 dev_log(s.sys(), 3, b"[file_block] ready".as_ptr(), 18);
+                // Callers told RETRY while the image opened may proceed.
+                dev_notify_waiters(s.sys());
                 StepReturn::Ready
             }
             answer::RETRY => StepReturn::Continue,

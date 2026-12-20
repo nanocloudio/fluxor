@@ -23,6 +23,7 @@ bare integer; a row whose value cannot be evaluated from its own file reads
 | Cap | Symbol | Source | Value | Reason |
 |---|---|---|---|---|
 | Host-process sandboxes | `sandbox_range` | targets/host/linux.toml | 4096 | The sandbox-index range (`MAX_SANDBOXES`, generated from the host's `[kernel] sandbox_range`, which the composer reads too): the most owners the kernel admits for host-process workloads at once (`workload::admission`, the `sandboxes` pool), whose derived part is the owner table's workload slots and whose reserve (by default 64, `DEFAULT_RESERVES`) takes by default only what this range leaves; an explicit `capacity: { sandboxes }` past the range is refused at boot, and the composer's boot plan names it. An admission past the ceiling is `NO_MEMORY`, counted against `sandboxes`. The workload provider seats as many as its policy's ids hold, one slice each |
+| Wait-set sources | `wait_set_max` | targets/host/linux.toml | 62 | Policy: the descriptors a domain loop's one readiness wait holds beside the kernel's own (the wake doorbell, the plan watch and the timer), one per bound host lane, stated in the host's `[power]`. The composer admits a graph's host lanes against it, so no lane is left unwatched at run time; the platform's wait holds the same number |
 | Workload slots | `SLOTS_MAX` | hosts/linux/workload/src/serve.rs | 4096 | The most sandbox slots a workload provider's handle names: a handle is its slot in the low 12 bits and the slot's generation above them, so one outliving its workload names nothing. The provider seats `min(SLOTS_MAX, ids / SLICE)` |
 | Workload id slice | `SLICE` | hosts/linux/workload/src/plan.rs | 65536 | The ids one workload has: an isolated workload's identity domain maps its `0..65536` to its slot's slice of the policy's range; a uid, gid or group of 65536 or more is refused (`DENIED`) |
 | Sessions held | `SESSIONS_MAX` | hosts/linux/workload/src/serve.rs | 256 | Policy: sessions (a command, a terminal, a workload's own output) open at once across a workload provider's lanes, each a process and descriptors pumped every pass; an open past it is refused `NO_MEMORY` |
@@ -93,6 +94,7 @@ GRANTS_MAX | src/platform/linux/host_lane.rs | 512 | *
 PORT_RECORD_MAX | src/platform/linux/host_lane.rs | 16 << 20 | *
 RECORD_BURST | hosts/linux/lane/src/provider.rs | 64 | *
 sandbox_range | targets/host/linux.toml | 4096 | *
+wait_set_max | targets/host/linux.toml | 62 | *
 USER_DB_MAX | hosts/linux/workload/src/plan.rs | 4 << 20 | *
 DEV_SIZE | hosts/linux/workload/src/plan.rs | 64 << 10 | *
 DEV_INODES | hosts/linux/workload/src/plan.rs | 1024 | *

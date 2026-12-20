@@ -79,6 +79,8 @@ struct CredSet {
     have_pass: bool,
     /// When a validated rotation first waited for in-flight handshakes.
     defer_since: u64,
+    /// The last step spent its reads with a file still being read.
+    slice: bool,
     /// What was last reported per slot, so a state is said once.
     said: [u8; CRED_SLOTS],
     said_digest: [[u8; 32]; CRED_SLOTS],
@@ -133,6 +135,7 @@ impl CredSet {
         tag: &[u8],
         dest: &[(*mut u8, usize); CRED_SLOTS],
     ) -> u8 {
+        self.slice = false;
         if !self.configured() {
             return CS_IDLE;
         }
@@ -150,7 +153,12 @@ impl CredSet {
             let i = self.cur as usize;
             let (p, cap) = dest[i];
             match self.files[i].pump(sys, p, cap, CRED_RAW_MAX) {
+                // The `fs` provider answered "not yet": it wakes the module.
                 CF_PENDING => return CS_IDLE,
+                CF_SLICE => {
+                    self.slice = true;
+                    return CS_IDLE;
+                }
                 CF_DONE => {
                     self.cur = self.next_slot(i + 1) as u8;
                 }
@@ -239,6 +247,31 @@ impl CredSet {
 
     /// A validated rotation waits for in-flight handshakes. True when it
     /// has waited long enough to be installed regardless.
+    /// What the set waits on: `Some(0)` when the next step reads on (a
+    /// slice spent, a rotation waiting out in-flight handshakes, which they
+    /// end or `CRED_DEFER_MAX_MS` does), `Some(at)` for the next pass's
+    /// clock (`dev_millis`), `None` when only the `fs` provider or nothing
+    /// at all wakes it.
+    fn next_wake(&self) -> Option<u64> {
+        if !self.configured() {
+            return None;
+        }
+        if self.slice {
+            return Some(0);
+        }
+        if self.candidate {
+            return Some(if self.defer_since == 0 {
+                0
+            } else {
+                self.defer_since.saturating_add(CRED_DEFER_MAX_MS)
+            });
+        }
+        if self.cur as usize >= CRED_SLOTS {
+            return Some(self.next_at);
+        }
+        None
+    }
+
     unsafe fn deferred_long_enough(&mut self, sys: &SyscallTable) -> bool {
         let now = dev_millis(sys).max(1);
         if self.defer_since == 0 {

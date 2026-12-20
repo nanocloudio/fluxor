@@ -430,17 +430,32 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let st = &mut *(*(state as *mut State)).provider;
         if st.in_chan < 0 {
-            return StepReturn::Continue;
+            return StepReturn::Done;
         }
         if st.unavailable {
             refuse(st);
             return StepReturn::Continue;
         }
+        // The page wakes it when a pending acquisition settles.
         if !st.live && !acquire(st) {
             return StepReturn::Continue;
         }
         step(st);
         emit_telemetry(st);
+        let sys = sys();
+        if !st.live {
+            // A loss or a reset stood the device down: the next pass
+            // reacquires.
+            dev_wake_self(sys);
+        }
+        // Commands, outcomes and room on its outputs wake it, and the page
+        // wakes it when a submission, a mapping or a compile it polls
+        // settles; the clock owes the next metrics.
+        if dev_telemetry_enabled(sys) {
+            let since = dev_millis(sys).wrapping_sub(st.last_observe_ms);
+            let left = OBSERVE_INTERVAL_MS.saturating_sub(since).max(1);
+            dev_wake_in(sys, (left as u32).saturating_mul(1000));
+        }
         StepReturn::Continue
     }
 }

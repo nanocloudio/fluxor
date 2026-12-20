@@ -14,7 +14,7 @@
 
 use core::cell::UnsafeCell;
 
-use crate::arch::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use crate::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
 use crate::kernel::exec::scheduler::ModuleId;
 use crate::kernel::mem::table::{Table, TableError};
@@ -255,6 +255,8 @@ pub fn dispatch(
                 return answer::INVALID;
             }
             if ring.push(data.as_slice()) {
+                // The cooperative side pumps the ring in its pass: ring it.
+                crate::kernel::sys::hal::wake_scheduler();
                 0
             } else {
                 answer::RETRY

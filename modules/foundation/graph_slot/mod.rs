@@ -789,9 +789,11 @@ unsafe fn pump_requests(s: &mut State, sys: &SyscallTable) -> StepReturn {
     // No request is taken while an erase is under way: the next one is
     // about the slot being erased.
     if s.erase_end != 0 && erase_step(s, sys) {
+        dev_wake_self(sys);
         return StepReturn::Continue;
     }
     if s.act_phase != ACT_IDLE && activate_step(s, sys) {
+        dev_wake_self(sys);
         return StepReturn::Continue;
     }
 
@@ -848,6 +850,8 @@ unsafe fn pump_requests(s: &mut State, sys: &SyscallTable) -> StepReturn {
         }
         s.frame_fill = leftover as u16;
         if under_way {
+            // The erase or digest runs a slice a step from the next one.
+            dev_wake_self(sys);
             return StepReturn::Continue;
         }
     }

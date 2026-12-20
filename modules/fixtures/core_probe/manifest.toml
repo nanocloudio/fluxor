@@ -2,6 +2,9 @@ version = "1.0.0"
 hardware_targets = ["rp2350", "rp2040", "bcm2712", "process"]
 # `flash` erases and programs through the platform's raw flash ops.
 grants = ["flash"]
+# Scheduler measurement: `count` reports its step count and the longest gap
+# between steps, which read the domain's loop only when every pass steps it.
+steps = "every_pass"
 
 # Fixture for a domain placed on a core of its own. One of two jobs, by
 # `mode`:

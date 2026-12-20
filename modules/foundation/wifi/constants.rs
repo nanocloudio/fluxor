@@ -4,6 +4,8 @@
 pub const ASSOCIATE_TIMEOUT_MS: u64 = 15000;
 /// Monitor poll interval (ms)
 pub const MONITOR_INTERVAL_MS: u64 = 5000;
+/// How long a scan waits for its results before moving on.
+pub const SCAN_TIMEOUT_MS: u64 = 10000;
 /// Reconnect delay (ms)
 pub const RECONNECT_DELAY_MS: u64 = 3000;
 /// Max retries before longer backoff

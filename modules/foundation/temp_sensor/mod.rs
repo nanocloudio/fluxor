@@ -203,6 +203,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 0,
             );
             s.reading = true;
+            // The conversion takes microseconds and raises no event.
+            dev_wake_in(sys, CONVERSION_US);
             return StepReturn::Continue;
         }
 
@@ -216,6 +218,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             0,
         );
         if result <= 0 {
+            dev_wake_in(sys, CONVERSION_US);
             return StepReturn::Continue; // still pending
         }
 
@@ -268,6 +271,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         StepReturn::Continue
     }
 }
+
+/// When a started conversion is looked at again, in microseconds.
+const CONVERSION_US: u32 = 100;
 
 // Contract ids + opcodes (mirror kernel::module::provider::contract + abi paths).
 const HAL_ADC_CONTRACT: u32 = abi::registry::adc::ID as u32;

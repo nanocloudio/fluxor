@@ -1,7 +1,10 @@
 //! host_browser_fetch: an HTTP fetch source. Opens the configured `url`
 //! through the page and writes the response body to `bytes` as it arrives,
 //! then ends the stream (HUP). A URL of the form `asset://<name>` is served
-//! from the bundle's asset bank.
+//! from the bundle's asset bank. A request that cannot be made, or fails
+//! (refused, an HTTP error, a body cut short), ends the stream in error
+//! (`channel::SET_ERR`) after every byte that did arrive, and the module
+//! finishes either way.
 //!
 //! The channel takes a write whole or not at all, so the body goes out in
 //! pieces of at most `WRITE_CHUNK_BYTES`; bytes the channel refused stay in
@@ -13,6 +16,7 @@
 //! `host_fetch_recv(handle, buf, len)` answers the bytes it copied, `RETRY`
 //! while nothing more has arrived, `0` at the end of the body and any other
 //! negative on a failure; `host_fetch_close(handle)` releases the handle.
+//! The host wakes the module as the response arrives.
 
 #![no_std]
 
@@ -131,21 +135,26 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     let s = unsafe { &mut *(state as *mut State) };
     // SAFETY: the syscall table the kernel handed `module_new`.
     let sys = unsafe { &*s.syscalls };
-    if s.eof {
-        return StepReturn::Continue;
+    if s.eof || s.out_chan < 0 {
+        return StepReturn::Done;
     }
     // Open on the first step.
     if !s.opened {
         // SAFETY: a host import reading the `url_len` bytes it is given.
         let h = unsafe { host_fetch_open(s.url.as_ptr(), s.url_len as usize) };
         if h < 0 {
-            return StepReturn::Continue;
+            s.eof = true;
+            let msg = b"[fetch] open failed";
+            // SAFETY: the syscall table and this module's own output; `msg`
+            // is a readable slice.
+            unsafe {
+                dev_log(sys, 1, msg.as_ptr(), msg.len());
+                dev_channel_set_err(sys, s.out_chan);
+            }
+            return StepReturn::Done;
         }
         s.handle = h;
         s.opened = true;
-    }
-    if s.out_chan < 0 {
-        return StepReturn::Continue;
     }
     loop {
         // What the channel refused before goes first.
@@ -180,7 +189,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     dev_channel_set_err(sys, s.out_chan);
                 }
             }
-            return StepReturn::Continue;
+            return StepReturn::Done;
         }
         let total = n as usize;
         let at = write_out(sys, s, 0, total);

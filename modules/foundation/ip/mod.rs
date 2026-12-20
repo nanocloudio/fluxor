@@ -1834,10 +1834,18 @@ struct IpState {
     sweep_cursor: u32,
     /// When the current sweep window began.
     sweep_window_ms: u32,
+    /// When ARP maintenance last ran (`dev_millis`, low 32 bits).
+    arp_maint_ms: u32,
     /// Challenge-ACK refill epoch: a connection whose epoch lags is
     /// refilled when the sweep reaches it.
     chal_epoch: u8,
-    _idx_pad: [u8; 3],
+    /// A connection the last full sweep pass visited had a timer running
+    /// (any state but Closed and Listen, or a close notice owed): the next
+    /// pass is armed for.
+    tcp_timed: u8,
+    /// [`tcp_timed`](Self::tcp_timed) as the pass under way has found it.
+    sweep_timed: u8,
+    _idx_pad: u8,
 
     // IP identification counter
     ip_id: u16,
@@ -2028,7 +2036,8 @@ struct IpState {
     lane_detached: u32,
     lane_refused: u32,
 
-    // Step counter for timers
+    /// Steps taken: one free-slot rebuild slice per step, and the XID
+    /// fallback when the CSPRNG is unavailable.
     step_count: u32,
 
     /// When this step began (`dev_micros`), and the time into it past which
@@ -2081,7 +2090,7 @@ struct IpState {
     _bcast_pad: [u8; 3],
 
     /// Hot-path counters emitted as `[ip] tlm dt=… rx=… tx=… idle=… bp=…`
-    /// every `IP_TLM_PERIOD` steps. `rx`/`tx` are ethernet-frame bytes
+    /// every `IP_TLM_PERIOD_MS`. `rx`/`tx` are ethernet-frame bytes
     /// (length prefix excluded for rx, included for tx since that's what
     /// hits the channel). `idle` counts steps where no frame moved either
     /// way; `bp` counts steps where `send_frame` couldn't flush because
@@ -2345,9 +2354,15 @@ struct IpState {
     dns_pending: *mut DnsPending,
 }
 
-/// Cadence for the `[ip] tlm` line — every 5000 module steps.
-/// At `tick_us=1000` that's 5 s; at `tick_us=100` it's 500 ms.
-const IP_TLM_PERIOD: u32 = 5000;
+/// Least time between two `[ip] tlm` lines, on the clock.
+const IP_TLM_PERIOD_MS: u32 = 5000;
+/// Least time between two ARP maintenance passes.
+const ARP_MAINT_MS: u32 = 250;
+/// A DHCP discovery waiting on the kernel's CSPRNG to be seeded asks again
+/// this soon.
+const DHCP_SEED_RETRY_MS: u32 = 10;
+/// Longest wait armed at once; a later deadline is re-armed on waking.
+const IP_WAIT_MAX_MS: u32 = 60_000;
 
 // ============================================================================
 // Parameter Definitions
@@ -5567,15 +5582,12 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 s.tlm.bp_steps = s.tlm.bp_steps.wrapping_add(1);
             }
         }
-        // Yield rather than re-step: returning Burst would loop IP up
-        // to 16384 times before the NIC driver gets to drain its ring.
+        // The NIC ring is full: the refused write (or the POLL_OUT that
+        // answered not-writable) wakes this module when the driver drains
+        // it, and the frame goes first then. The window armed by an
+        // earlier step stays.
         if s.pending_tx_len > 0 {
-            // RunnableBacklog: more TX work is ready, but we yield for NIC
-            // fairness. Heat the pacer (keep cadence tight for the in-flight
-            // traffic) WITHOUT the immediate re-step that would starve the
-            // ring (the motivating IP/NIC case).
-            dev_report_step_effect(&*s.syscalls, step_effect::RUNNABLE_BACKLOG);
-            return StepReturn::Continue; // StepOutcome::Continue
+            return StepReturn::Continue;
         }
     }
 
@@ -5596,10 +5608,12 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     // Did the 32-frame drain budget bind? A still-readable NIC channel
     // after draining means `ip` stopped with frames waiting, which is the
     // discriminator between "ip is the gate" and "ip is starved".
+    let mut rx_more = false;
     if s.in_chan >= 0 {
         let p = ((*s.syscalls).channel_poll)(s.in_chan, POLL_IN);
         if p > 0 && (p as u32 & POLL_IN) != 0 {
             s.pend_rx_steps = s.pend_rx_steps.wrapping_add(1);
+            rx_more = true;
         }
     }
 
@@ -5631,8 +5645,9 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         log_info(s, sl);
     }
 
-    // Diagnostic: periodic status (every ~5s at 1ms steps)
-    if s.step_count.is_multiple_of(5000) {
+    // Diagnostic: periodic status, on the `[ip] tlm` line's clock.
+    let beat = tlm_due_in_ms(&s.tlm, dev_millis(&*s.syscalls) as u32, IP_TLM_PERIOD_MS) == 0;
+    if beat {
         // Module-scope telemetry: emit cumulative counters to the `observe`
         // collector when the telemetry port is wired (no-op otherwise). Metric
         // ids follow `[observability].metrics` order: 0 = bytes_in, 1 = bytes_out.
@@ -5709,7 +5724,9 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     drain_push_queue(s);
 
     // 4. Periodic ARP maintenance
-    if s.step_count.is_multiple_of(256) {
+    let now_ms = dev_millis(&*s.syscalls) as u32;
+    if now_ms.wrapping_sub(s.arp_maint_ms) >= ARP_MAINT_MS {
+        s.arp_maint_ms = now_ms;
         step_arp_maintenance(s);
     }
 
@@ -5731,10 +5748,6 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     // data moved), which is what we want for the bottleneck view: the
     // question is whether the data path is starved.
     tlm_idle_if_unchanged(&mut s.tlm, rx_pre, tx_pre, bp_pre);
-    // Latch the work signal before `dev_tlm_maybe_emit` zeroes the deltas —
-    // read afterwards it compares 0 against a non-zero snapshot and fires
-    // WORK_DONE on every cadence step whether or not the step moved data.
-    let moved_bytes = s.tlm.bytes_in != rx_pre || s.tlm.bytes_out != tx_pre;
     {
         let sys = &*s.syscalls;
         let scratch_ptr = s.tlm_scratch.as_mut_ptr();
@@ -5743,8 +5756,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             sys,
             b"[ip]",
             &mut s.tlm,
-            s.step_count,
-            IP_TLM_PERIOD,
+            IP_TLM_PERIOD_MS,
             scratch_ptr,
             scratch_len,
         );
@@ -5754,25 +5766,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     // dev_tlm_maybe_emit's fixed shape, on the same cadence as `[ip] tlm`.
     // One line per step: the report is six lines, and a step that writes
     // all six is the longest step this module takes by a wide margin.
-    if s.step_count.is_multiple_of(IP_TLM_PERIOD) {
+    if beat {
         s.report_line = 1;
     }
     if s.report_line != 0 && !item_gate_closed(s) {
         emit_report_line(s);
     }
 
-    // Work signal: if data moved this step but we didn't take the
-    // RunnableBacklog yield above, report WorkDone — keeps the pacer hot for
-    // an active data path without an immediate same-module re-step.
-    if moved_bytes {
-        dev_report_step_effect(&*s.syscalls, step_effect::WORK_DONE);
-    }
-
-    // Frames or commands the gate held back are ready now: keep the cadence
-    // tight without an immediate re-step, as for a held TX frame.
-    if s.gated {
-        dev_report_step_effect(&*s.syscalls, step_effect::RUNNABLE_BACKLOG);
-    }
+    ip_arm(s, rx_more);
 
     // Signal Ready once IP is configured (DHCP bound or static)
     if s.ip_configured && !s.signaled_ready {
@@ -5781,6 +5782,124 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     }
 
     StepReturn::Continue
+}
+
+/// Arm the step's wake before it answers. At once when it left work of
+/// its own: frames the gate or the receive budget held back, a report
+/// line, an index rebuild or a mirror export under way, a query to ask
+/// again. Otherwise the earliest clock it tests: the next timer-sweep
+/// window while a connection's timer runs, the `[ip] tlm` beat while there
+/// is traffic to report, DHCP's retransmission and lease, ARP's
+/// maintenance, the resolver's deadlines,
+/// an arm waiting on the authority, fences waiting on the wire, packets
+/// held for the director, and quiesce deadlines. Input, drain and the
+/// driver's completion of a "not yet" wake it besides.
+unsafe fn ip_arm(s: &mut IpState, rx_more: bool) {
+    let sys = &*s.syscalls;
+    let mut more = s.gated || rx_more || s.report_line != 0 || s.svc_build != 0;
+    let now = dev_millis(sys) as u32;
+    let mut wait = u32::MAX;
+    let mut until = |at: u32| {
+        let d = at.wrapping_sub(now);
+        wait = wait.min(if d < 0x8000_0000 { d } else { 0 });
+    };
+    more |= continuity::next_wake(s, &mut until);
+    if s.dns_pending_live != 0 {
+        let mut i = 0;
+        while i < dns_pending_total(s) {
+            let e = dns_pending_at(s, i);
+            let leads = e.flags & (DNS_PEND_ACTIVE | DNS_PEND_LEADER)
+                == (DNS_PEND_ACTIVE | DNS_PEND_LEADER);
+            if leads {
+                if e.flags & DNS_PEND_REASK != 0 {
+                    more = true;
+                }
+                until(e.deadline_ms);
+            }
+            i += 1;
+        }
+    }
+    if more {
+        dev_wake_self(sys);
+        return;
+    }
+    // The sweep: a connection seen with a timer by the last pass, one made
+    // since (looked for only while none was), or a pass under way.
+    if s.tcp_timed == 0 && s.sweep_cursor == 0 {
+        let mut i = 0;
+        while i < s.tcp_conns.len() {
+            if conn_timed(&*s.tcp_conns.ptr(i)) {
+                s.tcp_timed = 1;
+                break;
+            }
+            i += 1;
+        }
+    }
+    if s.tcp_timed != 0 || s.sweep_cursor != 0 {
+        until(s.sweep_window_ms.wrapping_add(TCP_SWEEP_WINDOW_MS));
+    }
+    // The `[ip] tlm` beat and its report lines are due only when there is
+    // something to report: bytes moved or a refused write since the last
+    // line. An idle stack is not woken to say it is idle.
+    if s.tlm.bytes_in != 0 || s.tlm.bytes_out != 0 || s.tlm.bp_steps != 0 {
+        until(now.wrapping_add(tlm_due_in_ms(&s.tlm, now, IP_TLM_PERIOD_MS)));
+    }
+    if s.use_dhcp != 0 && s.mac_valid {
+        let at = match s.dhcp.state {
+            dhcp::DhcpState::Idle => u64::from(now.wrapping_add(DHCP_SEED_RETRY_MS)),
+            dhcp::DhcpState::Discovering | dhcp::DhcpState::Requesting => s.dhcp.retx_at_ms,
+            dhcp::DhcpState::Bound if s.dhcp.lease_ms > 0 => {
+                let start = s.dhcp.lease_start_ms;
+                let renew = start
+                    .saturating_add(s.dhcp.lease_ms / 2)
+                    .max(s.dhcp.renew_at_ms);
+                renew.min(start.saturating_add(s.dhcp.lease_ms))
+            }
+            dhcp::DhcpState::Bound => u64::MAX,
+        };
+        if at != u64::MAX {
+            until(at as u32);
+        }
+    }
+    if let Some(at) = arp::next_due(arp_tab(s), arp_pending(s), now, ARP_PENDING_TIMEOUT_MS) {
+        // Maintenance acts at most once an `ARP_MAINT_MS`.
+        let floor = s.arp_maint_ms.wrapping_add(ARP_MAINT_MS);
+        let later = if floor.wrapping_sub(at) < 0x8000_0000 {
+            floor
+        } else {
+            at
+        };
+        until(later);
+    }
+    if s.gw_pin_pending {
+        until(s.arp_maint_ms.wrapping_add(ARP_MAINT_MS));
+    }
+    if s.auth_wait_slot != 0xFFFF {
+        until(s.auth_wait_deadline_ms);
+    }
+    if s.fence_wait_slot != 0xFFFF {
+        until(s.fence_wait_deadline_ms);
+    }
+    for a in s.local_addrs.iter() {
+        if a.flags & ADDR_FLAG_HELD != 0 && a.fence_kind == FENCE_OPEN {
+            until(a.fence_deadline_ms);
+        }
+    }
+    if s.pkt_held != 0 {
+        let mut i = 0;
+        while i < usize::from(s.pkt_holds) {
+            let h = &*s.pkt_hold.add(i);
+            if h.in_use != 0 {
+                until(h.deadline_ms);
+            }
+            i += 1;
+        }
+    }
+    if wait == 0 {
+        dev_wake_self(sys);
+    } else if wait != u32::MAX {
+        dev_wake_in(sys, wait.min(IP_WAIT_MAX_MS) * 1000);
+    }
 }
 
 /// Start this step's clock: the gate closes a quarter of the step deadline
@@ -7256,6 +7375,14 @@ unsafe fn service_packet_in(s: &mut IpState) {
             }
             0 => break,
             _ => {}
+        }
+    }
+    if budget == 0 {
+        // The step's budget is spent: what the director wrote beyond it is
+        // read at the next step.
+        let poll = (sys.channel_poll)(s.pkt_in_chan, POLL_IN);
+        if poll > 0 && (poll as u32 & POLL_IN) != 0 {
+            dev_wake_self(sys);
         }
     }
 }
@@ -13925,6 +14052,8 @@ unsafe fn step_tcp_timers(s: &mut IpState) {
     sweep_range(s, start, target);
     if target >= n {
         s.sweep_cursor = 0;
+        s.tcp_timed = s.sweep_timed;
+        s.sweep_timed = 0;
         // The next window starts where this one should have ended; after
         // a stall longer than a window it starts now, so a pass is never
         // owed twice for one stretch of missed time.
@@ -13947,8 +14076,18 @@ unsafe fn sweep_range(s: &mut IpState, start: usize, end: usize) {
         sweep_window(s, i);
         sweep_notify(s, i);
         sweep_timers(s, i);
+        if conn_timed(&*s.tcp_conns.ptr(i)) {
+            s.sweep_timed = 1;
+        }
         i += 1;
     }
+}
+
+/// Whether the timer sweep has work on a connection: a timer runs in every
+/// state but Closed and Listen, and a close notice owed is retried.
+fn conn_timed(c: &tcp::TcpConn) -> bool {
+    !matches!(c.state, tcp::TcpState::Closed | tcp::TcpState::Listen)
+        || c.pending_close_notify != NOTIFY_NONE
 }
 
 /// Reopen a receive window that consumer backpressure closed. Without

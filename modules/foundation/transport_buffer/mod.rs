@@ -76,6 +76,9 @@ const NET_BUF_SIZE: usize = if NET_IN_ACCEPTS_RECORD > NET_OUT_MAX_RECORD {
 /// Bound on payloads sent per step so a flooded input can't starve the tick.
 const MAX_SEND_PER_STEP: u32 = 32;
 
+/// Wait before offering a held payload to the serial sink again.
+const SERIAL_RETRY_US: u32 = 1_000;
+
 // ============================================================================
 // State
 // ============================================================================
@@ -264,6 +267,18 @@ unsafe fn pump(s: &mut TransportBufferState) {
             break; // held for next step.
         }
     }
+    if sent >= MAX_SEND_PER_STEP {
+        // Budget spent with frames possibly still queued: the rest go next pass.
+        dev_wake_self(sys);
+    }
+}
+
+/// Arm the window for an endpoint waiting out its bind backoff.
+unsafe fn arm_bind_backoff(sys: &SyscallTable, ep: &DatagramEndpoint) {
+    if ep.phase == BindPhase::Backoff {
+        let left = ep.backoff_until_micros.saturating_sub(dev_micros(sys));
+        dev_wake_in(sys, (left as u32).max(1));
+    }
 }
 
 /// Drain any inbound frame on net_in and discard (udp): ip may publish
@@ -355,6 +370,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if s.transport == TRANSPORT_UART {
             // No endpoint to bind — the serial sink is always available.
             pump(s);
+            if s.pending_len != 0 {
+                // The serial sink took part of a payload and signals no
+                // drain: offer the rest again after about a FIFO's worth.
+                dev_wake_in(&*s.syscalls, SERIAL_RETRY_US);
+            }
             return StepReturn::Continue;
         }
 
@@ -376,6 +396,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if ready {
             discard_net_in(s);
             pump(s);
+        } else {
+            arm_bind_backoff(sys, &s.endpoint);
         }
         StepReturn::Continue
     }

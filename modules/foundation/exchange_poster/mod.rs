@@ -348,12 +348,13 @@ unsafe fn step_responses(s: &mut PosterState) {
 }
 
 /// Place what is owed: every ABORT, then the request, then as much of its
-/// body as the provider has granted credit for.
-unsafe fn step_send(s: &mut PosterState) {
+/// body as the provider has granted credit for. `Err` with the answer when a
+/// record can never land on the request port.
+unsafe fn step_send(s: &mut PosterState) -> Result<(), i32> {
     let sys = &*s.syscalls;
     loop {
-        if !s.abort_outbox.flush(sys, s.request_chan, &s.abort_buf) {
-            return;
+        if !s.abort_outbox.flush(sys, s.request_chan, &s.abort_buf)? {
+            return Ok(());
         }
         let Some(slot) = s.aborts.iter().position(|&c| c != 0) else {
             break;
@@ -361,11 +362,11 @@ unsafe fn step_send(s: &mut PosterState) {
         let id = ex::ExchangeId::from_u64(s.aborts[slot]);
         s.aborts[slot] = 0;
         if let Some(n) = ex::write_abort(&id, ex::abort::UNDELIVERABLE, &mut s.abort_buf) {
-            s.abort_outbox.send(sys, s.request_chan, &s.abort_buf, n);
+            s.abort_outbox.send(sys, s.request_chan, &s.abort_buf, n)?;
         }
     }
-    if !s.req_outbox.flush(sys, s.request_chan, &s.req_buf) {
-        return;
+    if !s.req_outbox.flush(sys, s.request_chan, &s.req_buf)? {
+        return Ok(());
     }
     while s.corr != 0 && s.body_left() > 0 && s.credit > 0 {
         let left = s.body_left();
@@ -380,36 +381,37 @@ unsafe fn step_send(s: &mut PosterState) {
             &s.payload_buf[from..from + n],
             &mut s.req_buf[..limit],
         ) else {
-            return;
+            return Ok(());
         };
         // Spent once composed: a record the channel has no room for is held
         // and placed by the next flush, never composed twice.
         s.body_sent += n as u16;
         s.credit -= n as u32;
-        if !s.req_outbox.send(sys, s.request_chan, &s.req_buf, len) {
-            return;
+        if !s.req_outbox.send(sys, s.request_chan, &s.req_buf, len)? {
+            return Ok(());
         }
     }
+    Ok(())
 }
 
 /// Adopt the next framed payload as a request, when nothing is waiting to
-/// leave. A batch in flight is superseded: its exchange is aborted, and an
+/// leave. `Err` as [`step_send`]. A batch in flight is superseded: its exchange is aborted, and an
 /// answer to it is no longer read.
-unsafe fn step_payload(s: &mut PosterState) {
+unsafe fn step_payload(s: &mut PosterState) -> Result<(), i32> {
     let sys = &*s.syscalls;
     // Hold while a composed record is still leaving; the producer's retention
     // machinery paces itself on the delivery backchannel.
     if s.req_outbox.holding() || aborts_owed(s) {
-        return;
+        return Ok(());
     }
     let poll = (sys.channel_poll)(s.payload_chan, POLL_IN);
     if poll <= 0 || (poll as u32) & POLL_IN == 0 {
-        return;
+        return Ok(());
     }
     let (_msg, body_len) =
         net_read_frame(sys, s.payload_chan, s.payload_buf.as_mut_ptr(), PAYLOAD_BUF);
     if body_len == 0 {
-        return;
+        return Ok(());
     }
     // A batch in flight is superseded: no more of its body goes.
     s.drop_body();
@@ -425,7 +427,7 @@ unsafe fn step_payload(s: &mut PosterState) {
     let room = ex::request_inline_room(plen, mlen, 0, limit, s.inline_body as usize);
     let Some(room) = room.filter(|_| body_len <= ex::PAYLOAD_MAX) else {
         send_delivery(s, tlm::DELIVERY_DROP);
-        return;
+        return Ok(());
     };
     let inline = body_len.min(room);
     let head = ex::RequestHead {
@@ -453,7 +455,7 @@ unsafe fn step_payload(s: &mut PosterState) {
     };
     let Some(n) = written else {
         send_delivery(s, tlm::DELIVERY_DROP);
-        return;
+        return Ok(());
     };
     s.next_corr = if corr == u64::MAX { 1 } else { corr + 1 };
 
@@ -466,8 +468,8 @@ unsafe fn step_payload(s: &mut PosterState) {
     s.body_end = (NET_FRAME_HDR + body_len) as u16;
     s.body_sent = 0;
     // Held rather than sent here: an owed ABORT goes first.
-    s.req_outbox.hold(n);
-    step_send(s);
+    s.req_outbox.hold(n)?;
+    step_send(s)
 }
 
 // ============================================================================
@@ -546,11 +548,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut PosterState);
-        step_send(s);
-        step_responses(s);
-        step_send(s);
-        step_payload(s);
-        StepReturn::Continue
+        // A record the request port can never carry fails the step: holding
+        // it would wait for a drain that cannot help.
+        let sent = step_send(s).and_then(|()| {
+            step_responses(s);
+            step_send(s)?;
+            step_payload(s)
+        });
+        match sent {
+            Ok(()) => StepReturn::Continue,
+            Err(rc) => StepReturn::error(rc),
+        }
     }
 }
 

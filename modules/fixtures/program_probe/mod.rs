@@ -32,7 +32,7 @@ const BLOB_MAX: usize = 160;
 pub struct State {
     syscalls: *const SyscallTable,
     poke: u8,
-    /// Steps to wait before starting: a board whose log reaches the bench
+    /// Milliseconds to wait before starting: a board whose log reaches the bench
     /// over the network says nothing before its address is bound.
     delay: u32,
     /// 0 = ask for the program, 1 = reading through the kernel, 2 = reading
@@ -386,7 +386,17 @@ pub unsafe extern "C" fn module_new(
 #[cfg_attr(not(feature = "host-test"), link_section = ".text.module_step")]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut State);
+    let waiting = s.phase == 0 && s.delay > 0;
     probe_step(s);
+    if s.phase >= 8 {
+        return StepReturn::Done;
+    }
+    // Each step takes a buffer of work; a delay counts milliseconds.
+    if waiting {
+        dev_wake_in(&*s.syscalls, 1000);
+    } else {
+        dev_wake_self(&*s.syscalls);
+    }
     StepReturn::Continue
 }
 

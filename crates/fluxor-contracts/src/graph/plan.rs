@@ -160,6 +160,9 @@ impl Fan {
             host_provider: false,
             step_deadline_us: 0,
             burst_us: 0,
+            cadence_earliest_ms: 0,
+            cadence_latest_ms: 0,
+            every_pass: false,
             fault_policy: FaultPolicy::Skip,
             params,
         }
@@ -586,13 +589,21 @@ impl FanPass<'_, '_> {
                     .all(|j| self.edges[j].retains_send),
                 ..EdgeRecord::default()
             },
-            FanDir::In => EdgeRecord {
-                from: fan,
-                to: here,
-                to_port: key & 0x0F,
-                to_ctrl: key & PORT_KEY_CTRL != 0,
-                ..EdgeRecord::default()
-            },
+            // The consumer's port keeps the threshold its edges declared.
+            FanDir::In => {
+                let declared = (first..scan)
+                    .find(|&j| self.in_group(j, site, dir, key))
+                    .map_or_else(EdgeRecord::default, |j| self.edges[j]);
+                EdgeRecord {
+                    from: fan,
+                    to: here,
+                    to_port: key & 0x0F,
+                    to_ctrl: key & PORT_KEY_CTRL != 0,
+                    wake_bytes: declared.wake_bytes,
+                    latency_us: declared.latency_us,
+                    ..EdgeRecord::default()
+                }
+            }
         };
         if record {
             join.buffer_group = self.fresh_group()?;

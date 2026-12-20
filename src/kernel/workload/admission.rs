@@ -42,9 +42,9 @@ use crate::kernel::workload::owner::{OwnerHandle, OwnerState};
 /// Admissions held at once: every owner slot on a process host, whose
 /// workload provider seats as many workloads as the plan has owners; a few
 /// elsewhere, where a module provider of such an op is the exception.
-#[cfg(fluxor_process)]
+#[cfg(feature = "process-host")]
 const ADMITTED_MAX: usize = crate::kernel::workload::owner::MAX_OWNERS;
-#[cfg(not(fluxor_process))]
+#[cfg(not(feature = "process-host"))]
 const ADMITTED_MAX: usize = 16;
 
 /// One admitted owner, until it is released.

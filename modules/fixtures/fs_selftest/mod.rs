@@ -123,14 +123,14 @@ struct SelfTestState {
     checks: u32,
     /// Bytes written / verified so far within the current phase.
     progress: u32,
-    /// Steps spent in the current phase, so a provider that answers `RETRY`
-    /// forever is reported rather than retried silently until the scenario
-    /// times out with no explanation.
-    waits: u32,
+    /// When the current wait began, ms on the clock, so a provider that
+    /// answers `RETRY` forever is reported rather than retried silently until
+    /// the scenario times out with no explanation.
+    wait_ms: u32,
     /// Capability bitmap read in the first phase.
     caps: u32,
-    /// Steps since the last heartbeat.
-    since_beat: u32,
+    /// When the last heartbeat went out, ms on the clock.
+    beat_ms: u32,
     /// Answer recorded with a FAIL verdict, so the heartbeat can repeat it.
     verdict_rc: i32,
     /// Phase the verdict was reached in.
@@ -140,10 +140,10 @@ struct SelfTestState {
     buf: [u8; 512],
 }
 
-/// A provider that answers `RETRY` for this many consecutive steps is not
+/// A provider that answers `RETRY` for this many milliseconds running is not
 /// being transiently busy any more; it is stuck, and saying so beats a
 /// scenario timeout with no line explaining it.
-const MAX_WAITS: u32 = 200_000;
+const MAX_WAIT_MS: u32 = 200_000;
 
 mod params_def {
     use super::SelfTestState;
@@ -176,9 +176,9 @@ unsafe fn log_phase(s: &SelfTestState, tag: &[u8], phase: u8) {
     dev_log(&*s.syscalls, 3, out.as_ptr(), pos);
 }
 
-/// Steps between heartbeats. At 1 ms ticks this is roughly five seconds,
-/// matching the cadence every other module on the lane uses.
-const BEAT_STEPS: u32 = 5000;
+/// Milliseconds between heartbeats, matching the cadence every other module
+/// on the lane uses.
+const BEAT_MS: u32 = 5000;
 
 unsafe fn fail(s: &mut SelfTestState, rc: i32) -> StepReturn {
     s.finished = 1;
@@ -231,7 +231,6 @@ unsafe fn advance(s: &mut SelfTestState) {
     s.checks += 1;
     s.phase += 1;
     s.progress = 0;
-    s.waits = 0;
 }
 
 /// Build the `RENAME` argument: `[src_len u16][src][dst_len u16][dst]`.
@@ -309,6 +308,11 @@ pub unsafe extern "C" fn module_new(
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut SelfTestState);
     let sys = &*s.syscalls;
+    let now = dev_millis(sys) as u32;
+    if s.beat_ms == 0 {
+        s.beat_ms = now;
+        s.wait_ms = now;
+    }
 
     // Repeat the verdict, and the current phase while still running.
     //
@@ -318,9 +322,9 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     // transport can carry it, and the run would time out with no
     // explanation and a perfectly healthy-looking device. A verdict worth
     // acting on is one that keeps being said.
-    s.since_beat += 1;
-    if s.since_beat >= BEAT_STEPS {
-        s.since_beat = 0;
+    let gone = now.wrapping_sub(s.beat_ms);
+    if gone >= BEAT_MS {
+        s.beat_ms = now;
         if s.finished != 0 {
             if s.passed != 0 {
                 emit_pass(s);
@@ -331,12 +335,33 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             log_phase(s, b"running", s.phase);
         }
     }
+    let beat_left = BEAT_MS - now.wrapping_sub(s.beat_ms).min(BEAT_MS);
     if s.finished != 0 {
+        dev_wake_in(sys, beat_left.max(1) * 1000);
         return StepReturn::Continue;
     }
+    let (phase, progress, checks) = (s.phase, s.progress, s.checks);
+    let out = selftest_step(s, sys, now);
+    if s.finished == 0 && (s.phase != phase || s.progress != progress || s.checks != checks) {
+        // Moved on: the next operation is the next pass's.
+        s.wait_ms = now;
+        dev_wake_self(sys);
+        dev_wake_in(sys, beat_left.max(1) * 1000);
+    } else if s.finished == 0 {
+        // Waiting on the provider, which wakes this module when it answers;
+        // stepped at the next heartbeat, or the give-up time, if it never
+        // does.
+        let give_up = MAX_WAIT_MS - now.wrapping_sub(s.wait_ms).min(MAX_WAIT_MS) + 1;
+        dev_wake_in(sys, beat_left.min(give_up).max(1) * 1000);
+    } else {
+        dev_wake_in(sys, beat_left.max(1) * 1000);
+    }
+    out
+}
 
-    s.waits += 1;
-    if s.waits > MAX_WAITS {
+/// One operation of the script.
+unsafe fn selftest_step(s: &mut SelfTestState, sys: &SyscallTable, now: u32) -> StepReturn {
+    if now.wrapping_sub(s.wait_ms) > MAX_WAIT_MS {
         return fail(s, answer::RETRY);
     }
 
@@ -436,7 +461,6 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 return fail(s, rc);
             }
             s.progress += rc as u32;
-            s.waits = 0;
             StepReturn::Continue
         }
 
@@ -721,7 +745,6 @@ unsafe fn verify(s: &mut SelfTestState, path: &[u8], len: usize) -> StepReturn {
         i += 1;
     }
     s.progress += n as u32;
-    s.waits = 0;
     StepReturn::Continue
 }
 

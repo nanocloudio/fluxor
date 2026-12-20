@@ -3,7 +3,8 @@ hardware_targets = ["uefi"]
 grants = ["metal_device.dma"]
 deferred_ready = true
 
-# Amazon's Elastic Network Adapter: one queue pair in host memory, polled. Frames
+# Amazon's Elastic Network Adapter: one queue pair in host memory, received frames
+# signalled by its MSI-X interrupt and transmit completions polled. Frames
 # reach `ip` and leave it exactly as with any other NIC here, and the MAC address
 # is announced on `frames_rx`.
 

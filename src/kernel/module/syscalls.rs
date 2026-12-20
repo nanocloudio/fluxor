@@ -169,7 +169,7 @@ unsafe extern "C" fn syscall_provider_open(
 /// it. On RP it runs from RAM with everything it reaches on a call that
 /// succeeds (see `op_table`), so a module whose own step has evicted the
 /// flash cache does not refill the kernel's path line by line.
-#[cfg_attr(feature = "rp", link_section = ".data.ram_func.syscall_provider_call")]
+#[cfg_attr(feature = "xip", link_section = ".data.ram_func.syscall_provider_call")]
 unsafe extern "C" fn syscall_provider_call(
     handle: i32,
     op: u32,
@@ -232,7 +232,10 @@ unsafe extern "C" fn syscall_provider_call(
 /// A paced provider asks the step deadline, its caller and its caller's
 /// liveness on every call it serves, inside the caller's step, so on RP the
 /// path to those answers runs from RAM, as `provider_call`'s does.
-#[cfg_attr(feature = "rp", link_section = ".data.ram_func.syscall_provider_query")]
+#[cfg_attr(
+    feature = "xip",
+    link_section = ".data.ram_func.syscall_provider_query"
+)]
 unsafe extern "C" fn syscall_provider_query(
     handle: i32,
     key: u32,
@@ -479,7 +482,7 @@ static CHANNEL_VTABLE: crate::kernel::module::provider::ProviderVTable =
     };
 
 /// In RAM on RP, beside the clock reads it routes to.
-#[cfg_attr(feature = "rp", link_section = ".data.kernel_ro.timer_vtable")]
+#[cfg_attr(feature = "xip", link_section = ".data.kernel_ro.timer_vtable")]
 static TIMER_VTABLE: crate::kernel::module::provider::ProviderVTable =
     crate::kernel::module::provider::ProviderVTable {
         contract: crate::kernel::module::provider::contract::TIMER,
@@ -939,7 +942,7 @@ fn acquire_reply(arg: &mut [u8], acquire: impl FnOnce() -> channel::Acquired) ->
 /// The clock reads every driver makes, answered from RAM on RP; the rest of
 /// the contract in [`timer_ops`].
 #[cfg_attr(
-    feature = "rp",
+    feature = "xip",
     link_section = ".data.ram_func.timer_provider_dispatch"
 )]
 fn timer_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
@@ -1100,27 +1103,17 @@ fn handle_program_op(opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>) -> i32
     };
     use crate::kernel::exec::scheduler;
     match opcode {
-        SLOT_ADMITTED => {
-            #[cfg(feature = "rp")]
-            return i32::from(crate::platform::rp::config::admitted_slots());
-            #[cfg(not(feature = "rp"))]
-            return answer::UNKNOWN_OP;
-        }
-        FLASH_LAYOUT => {
-            #[cfg(feature = "rp")]
-            {
-                use crate::abi::platform::rp::flash_layout::GRAPH_FLASH_LEN;
-                match answer(arg, &crate::platform::chip::GRAPH_FLASH.encode()) {
-                    Ok(()) => GRAPH_FLASH_LEN as i32,
-                    Err(e) => e,
-                }
-            }
-            #[cfg(not(feature = "rp"))]
-            {
-                let _ = arg;
-                answer::UNKNOWN_OP
-            }
-        }
+        SLOT_ADMITTED => match crate::kernel::sys::hal::admitted_slots() {
+            Some(slots) => i32::from(slots),
+            None => answer::UNKNOWN_OP,
+        },
+        FLASH_LAYOUT => match crate::kernel::sys::hal::flash_layout() {
+            Some(layout) => match answer(arg, &layout) {
+                Ok(()) => layout.len() as i32,
+                Err(e) => e,
+            },
+            None => answer::UNKNOWN_OP,
+        },
         PROGRAM_INFO => {
             let Some(out) = arg.get_mut(..pg::INFO_LEN) else {
                 return answer::INVALID;
@@ -1132,7 +1125,7 @@ fn handle_program_op(opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>) -> i32
             // An address answer: where the module may read the bytes in
             // place, and how many; `0, 0` where it cannot dereference kernel
             // memory and reads through PROGRAM_READ instead.
-            let (addr, len, region_end) = if cfg!(target_arch = "wasm32") {
+            let (addr, len, region_end) = if cfg!(feature = "module-instances") {
                 (0u64, 0u32, 0u32)
             } else {
                 let addr = p.addr as usize;
@@ -1220,26 +1213,11 @@ fn owner_ledger_op(opcode: u32, arg: &[u8]) -> i32 {
     }
 }
 
-/// `kernel_abi::SIGNAL_CORE`: raise an SGI on one core. `arg = [core u8][sgi u8]`.
-fn signal_core(arg: &[u8]) -> i32 {
-    let (core, sgi) = match *arg {
-        [core, sgi, ..] => (core, sgi),
-        _ => return answer::INVALID,
-    };
-    #[cfg(feature = "aarch64-metal")]
-    {
-        if usize::from(core) >= crate::arch::aarch64::exception::MAX_CORES || sgi > 15 {
-            return answer::INVALID;
-        }
-        // SAFETY: the GIC is configured and initialised on every core before
-        // any module runs; `core` and `sgi` are in range.
-        unsafe { crate::arch::aarch64::gic::send_sgi(u32::from(core), u32::from(sgi)) };
-        0
-    }
-    #[cfg(not(feature = "aarch64-metal"))]
-    {
-        let _ = (core, sgi);
-        answer::UNKNOWN_OP
+/// `kernel_abi::RING_CORE`: ring one core's doorbell line. `arg = [core u8][line u8]`.
+fn ring_core(arg: &[u8]) -> i32 {
+    match *arg {
+        [core, line, ..] => crate::kernel::sys::hal::ring_core_line(core, line),
+        _ => answer::INVALID,
     }
 }
 
@@ -1268,11 +1246,10 @@ fn primary_op(opcode: u32) -> bool {
 fn primary_dispatch(opcode: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
     use crate::abi::internal::reconfigure;
     use crate::kernel::exec::scheduler;
-    #[cfg(target_arch = "arm")]
-    if crate::arch::cortex_m::in_handler_mode() {
+    if crate::kernel::sys::hal::in_handler_mode() {
         return answer::WRONG_MODE;
     }
-    #[cfg(all(feature = "smp", not(fluxor_process)))]
+    #[cfg(all(feature = "smp", not(feature = "process-host")))]
     if crate::kernel::sys::hal::core_id() != 0 {
         let mut call = Some((arg, data));
         return crate::kernel::exec::domains::delegate(&mut || match call.take() {
@@ -1378,19 +1355,21 @@ fn system_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: User
     use crate::abi::kernel_abi::doorbell::DOORBELL_RING;
     use crate::abi::kernel_abi::{
         ARENA_GET, BOARD_FACT, BOOT_INCARNATION, HANDLE_POLL, LOG_WRITE, MODULE_FLOW_BUDGET,
-        MODULE_INSTANCE_PARAMS, RANDOM_FILL, REPORT_LATENCY, REPORT_STEP_EFFECT, SELF_INDEX,
-        SERIAL_WRITE, SIGNAL_CORE,
+        MODULE_INSTANCE_PARAMS, RANDOM_FILL, REPORT_LATENCY, RING_CORE, SELF_INDEX, SERIAL_WRITE,
     };
+    use crate::abi::registry::kernel::{NOTIFY_WAITERS, WAKE_AT, WAKE_SELF};
     use crate::abi::registry::lend;
     use crate::kernel::exec::scheduler;
     match opcode {
-        SIGNAL_CORE => signal_core(arg),
+        RING_CORE => ring_core(arg),
         // ── Core primitives ──
         SELF_INDEX
         | BOOT_INCARNATION
         | ARENA_GET
         | REPORT_LATENCY
-        | REPORT_STEP_EFFECT
+        | WAKE_AT
+        | WAKE_SELF
+        | NOTIFY_WAITERS
         | LOG_WRITE
         | SERIAL_WRITE
         | BOARD_FACT
@@ -1608,6 +1587,7 @@ fn log_write(level: u8, msg: &[u8]) -> i32 {
         module_path!(),
         s,
     ) {
+        // The ring had no room: `call_kernel` owes the writer a retry.
         Some(Pushed::Dropped) => answer::RETRY,
         Some(Pushed::Unread | Pushed::NoConsumer) => answer::NOT_CONNECTED,
         Some(Pushed::Written) | None => 0,
@@ -1655,9 +1635,9 @@ fn handle_core_primitive(handle: i32, opcode: u32, arg: &mut [u8], mut data: Use
     use crate::abi::internal::monitor::INTERRUPT_METRICS;
     use crate::abi::kernel_abi::{
         ARENA_GET, BOARD_FACT, BOOT_INCARNATION, HANDLE_POLL, LOG_WRITE, MODULE_FLOW_BUDGET,
-        MODULE_INSTANCE_PARAMS, RANDOM_FILL, REPORT_LATENCY, REPORT_STEP_EFFECT, SELF_INDEX,
-        SERIAL_WRITE,
+        MODULE_INSTANCE_PARAMS, RANDOM_FILL, REPORT_LATENCY, SELF_INDEX, SERIAL_WRITE,
     };
+    use crate::abi::registry::kernel::{NOTIFY_WAITERS, WAKE_AT, WAKE_SELF};
     use crate::kernel::exec::scheduler;
     match opcode {
         SELF_INDEX => scheduler::current_module_index() as i32,
@@ -1734,15 +1714,28 @@ fn handle_core_primitive(handle: i32, opcode: u32, arg: &mut [u8], mut data: Use
             }
             None => answer::INVALID,
         },
-        // Work signal: one byte of StepEffect. Heats the adaptive pacer
-        // for WorkDone/RunnableBacklog/Burst; never authorises re-step.
-        REPORT_STEP_EFFECT => match arg.first() {
-            Some(&effect) => {
-                scheduler::report_step_effect(scheduler::current_module_index(), effect);
-                0
+        // The caller's dynamic window: earliest and latest, µs from now, as
+        // two little-endian u32; (0, 0) cancels it.
+        WAKE_AT => match arg.get(..8) {
+            Some(b) => {
+                let earliest = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                let latest = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                scheduler::set_wake_at(scheduler::current_module_index(), earliest, latest)
             }
             None => answer::INVALID,
         },
+        // Step the caller again in its domain's next pass: from a step, work
+        // it left; from a provider call, work it accepted for its own step.
+        WAKE_SELF => {
+            crate::kernel::ipc::event::wake_next_pass(scheduler::current_module_index());
+            0
+        }
+        // The caller, a provider, tells the modules it answered "call again"
+        // that it may now answer otherwise.
+        NOTIFY_WAITERS => {
+            crate::kernel::ipc::event::notify_waiters(scheduler::current_module_index());
+            0
+        }
         // `handle` = the level, `data` = the message.
         LOG_WRITE => log_write(handle as u8, data.as_slice()),
         // Binary-safe raw write of `data` to the debug serial sink (the
@@ -1759,19 +1752,12 @@ fn handle_core_primitive(handle: i32, opcode: u32, arg: &mut [u8], mut data: Use
             };
             match fact {
                 crate::abi::kernel_abi::board_fact::ETHERNET_MAC => {
-                    #[cfg(feature = "dtb")]
-                    {
-                        match crate::platform::chip::ethernet_mac() {
-                            Some(mac) => match answer(arg, &mac) {
-                                Ok(()) => 6,
-                                Err(e) => e,
-                            },
-                            None => answer::NO_DEVICE,
-                        }
-                    }
-                    #[cfg(not(feature = "dtb"))]
-                    {
-                        answer::NO_DEVICE
+                    match crate::kernel::sys::hal::ethernet_mac() {
+                        Some(mac) => match answer(arg, &mac) {
+                            Ok(()) => 6,
+                            Err(e) => e,
+                        },
+                        None => answer::NO_DEVICE,
                     }
                 }
                 _ => answer::INVALID,
@@ -1946,6 +1932,9 @@ fn handle_diag_op(opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>) -> i32 {
             // Low 16 bits = payload length (whole lines), next 15 bits =
             // lines lost since the last drain (saturating). Top bit is kept
             // clear so the return is always a non-negative `i32`.
+            crate::kernel::sys::log_ring::set_net_drainer(
+                crate::kernel::exec::scheduler::current_module_index() as u16,
+            );
             let (n, lost) = crate::kernel::sys::log_ring::drain_net(out);
             let lost_sat = if lost > 0x7FFF { 0x7FFF } else { lost };
             ((lost_sat << 16) | (n as u32 & 0xFFFF)) as i32
@@ -1957,9 +1946,12 @@ fn handle_diag_op(opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>) -> i32 {
     }
 }
 
-/// `diag::ENTROPY_RAW` where the target declares a slow raw noise source.
-#[cfg(fluxor_raw_noise)]
+/// `diag::ENTROPY_RAW`: the platform's slow raw noise source, served raw
+/// where the target declares one; `UNKNOWN_OP` elsewhere.
 fn entropy_raw(arg: &mut [u8], out: &mut [u8]) -> i32 {
+    let Some(raw_noise) = crate::kernel::sys::hal::raw_noise() else {
+        return answer::UNKNOWN_OP;
+    };
     let Some(count) = arg_u32(arg) else {
         return answer::INVALID;
     };
@@ -1967,16 +1959,10 @@ fn entropy_raw(arg: &mut [u8], out: &mut [u8]) -> i32 {
         return answer::INVALID;
     }
     let want = out.len().min(count as usize);
-    let (taken, min_us, max_us) = crate::platform::raw_noise(&mut out[..want]);
+    let (taken, min_us, max_us) = raw_noise(&mut out[..want]);
     arg[..4].copy_from_slice(&min_us.to_le_bytes());
     arg[4..8].copy_from_slice(&max_us.to_le_bytes());
     taken as i32
-}
-
-/// `diag::ENTROPY_RAW` where the target declares no slow raw noise source.
-#[cfg(not(fluxor_raw_noise))]
-fn entropy_raw(_arg: &mut [u8], _out: &mut [u8]) -> i32 {
-    answer::UNKNOWN_OP
 }
 
 // ============================================================================
@@ -2024,7 +2010,7 @@ fn query_record(out: &mut [u8], record: &[u8]) -> i32 {
 /// The cross-class keys a paced provider asks on every call it serves
 /// (`STEP_DEADLINE`, `CALLER_MODULE`, `MODULE_LIVE`), answered from RAM on
 /// RP with everything they reach; `None` for every other key.
-#[cfg_attr(feature = "rp", link_section = ".data.ram_func.kernel_query_hot")]
+#[cfg_attr(feature = "xip", link_section = ".data.ram_func.kernel_query_hot")]
 fn kernel_query_hot(key: u32, out: &mut [u8]) -> Option<i32> {
     use crate::abi::kernel_abi::query_key as dev_query_key;
     use crate::kernel::exec::scheduler;
@@ -2265,6 +2251,7 @@ pub fn release_module_handles(module_idx: ModuleId) {
     crate::kernel::module::provider::release_module_providers(module_idx);
     // Release its telemetry drain slots
     crate::kernel::sys::telemetry_ring::release_owned_by(module_idx);
+    crate::kernel::sys::log_ring::forget_net_drainer(module_idx);
     // End what it borrowed (its DMA went with its platform handles above),
     // and close what it lent: a span still borrowed waits for its return,
     // and `free_module_state` quarantines the memory under it.

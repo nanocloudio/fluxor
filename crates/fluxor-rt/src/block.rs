@@ -360,8 +360,9 @@ impl BlockClient {
     }
 
     /// Hand back one finished completion of a caller-tagged request into
-    /// `out`. Returns 1 when one was written, 0 when none is ready, or a
-    /// negative answer.
+    /// `out`. Returns 1 when one was written, `RETRY` while requests are in
+    /// flight and none has finished (the caller is now the source's waiter),
+    /// 0 when nothing is in flight, or a negative answer.
     ///
     /// # Safety
     /// `sys` must be the syscall table this module was started with.
@@ -945,9 +946,31 @@ impl BlockClient {
         1
     }
 
+    /// The last call of a step that submitted: an accepted `SUBMIT` makes no
+    /// waiter, so while this client has requests in flight it reaps once
+    /// more, and the source's `RETRY` makes this module its waiter. True
+    /// when completions were collected here, work for the next step (which
+    /// the caller arms with `dev_wake_self`). Only for a client whose
+    /// requests all go through the tracked calls ([`BlockClient::submit_write`],
+    /// [`BlockClient::submit_read`], the fences): a completion of a request
+    /// tagged by the caller and collected here is dropped.
+    ///
+    /// # Safety
+    /// `sys` must be the syscall table this module was started with.
+    pub unsafe fn reap_to_wait(&mut self, sys: &SyscallTable) -> bool {
+        let before = self.in_flight();
+        if before == 0 {
+            return false;
+        }
+        self.reap(sys);
+        self.in_flight() != before
+    }
+
     /// Collect every finished completion: tracked writes and the client's
     /// flushes are settled here, and caller-tagged reads are kept for
-    /// [`BlockClient::take_read`].
+    /// [`BlockClient::take_read`]. It stops at the source's first answer
+    /// other than 1: `RETRY` (requests still in flight) leaves this module
+    /// the source's waiter, stepped when the next completion lands.
     ///
     /// # Safety
     /// `sys` must be the syscall table this module was started with.

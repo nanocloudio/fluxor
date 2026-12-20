@@ -62,5 +62,6 @@ pub unsafe extern "C" fn module_new(
 #[no_mangle]
 #[link_section = ".text.module_step"]
 pub extern "C" fn module_step(_state: *mut u8) -> StepReturn {
-    StepReturn::Continue
+    // Construction is the whole proof; nothing is left to wait for.
+    StepReturn::Done
 }

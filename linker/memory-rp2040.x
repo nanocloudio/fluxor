@@ -56,3 +56,8 @@ SECTIONS {
  * also covered. */
 PROVIDE(__flash_start__ = ORIGIN(BOOT2));
 PROVIDE(__flash_end__ = ORIGIN(FLASH) + LENGTH(FLASH));
+
+/* The Cortex-M0+ MPU (PMSAv6) draws the kernel's read-only RAM
+ * (`link-rp.x`) as one power-of-two region with eight subregions, and the
+ * block ends on a 2 KiB subregion: 16 KiB is the largest such region. */
+ASSERT(__kernel_ro_end - __kernel_ro_start <= 16K, "the kernel's read-only RAM outgrew the 16 KiB region a PMSAv6 MPU draws it with")

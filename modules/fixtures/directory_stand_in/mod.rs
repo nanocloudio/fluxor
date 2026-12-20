@@ -365,6 +365,10 @@ unsafe fn service(s: &mut DirState) {
             _ => {}
         }
     }
+    if n >= 16 {
+        // The step's share is read; the rest is the next pass's.
+        dev_wake_self(sys);
+    }
 }
 
 fluxor_rt::module_facts! { state: DirState }

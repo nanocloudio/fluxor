@@ -3,8 +3,8 @@
 //!
 //! The sizes are platform-specific (rp2040's 264 KiB SRAM and a Pi 5's
 //! gigabytes cannot share one figure). This module is where the kernel reads
-//! them, and the one place it reaches into `platform::chip` for the figures
-//! build.rs generates from the target TOMLs: every arena's default ceiling is
+//! them, with the figures build.rs generates from the target TOMLs
+//! ([`facts`]): every arena's default ceiling is
 //! the target's `[kernel]` section (`targets/silicon/*.toml`,
 //! `targets/host/*.toml`), and the profiles below state only the index
 //! domains, granules and reserves the kernel's own structure fixes. Every
@@ -20,35 +20,62 @@
 //! tools test fails if a kernel capacity constant reappears in the SDK or in
 //! module source.
 //!
-//! One profile per shape of kernel, chosen by the target TOML's `[kernel]
-//! profile` (`cfg(fluxor_profile)`, build.rs): `process` (a process of a host
-//! operating system), `soc` (bare metal on a board whose firmware and device
-//! tree give the memory map), `server` (bare metal booted by UEFI firmware),
-//! `static` (planned at compile time) and `mcu` (one static pool split per
-//! graph). The process, soc and server profiles are separate even where their
-//! values agree, so a kernel that is a host's process is not bound to what a
-//! board's linker regions can hold, nor a board or a cloud instance to what a
-//! host process can map.
+//! One profile per shape of kernel, chosen by the capabilities the build
+//! enables, which name how the kernel gets its memory: `process`
+//! (`process-host`: a process of a host operating system), `soc`
+//! (`boot-zone` with `dtb`: bare metal on a board whose firmware and device
+//! tree give the memory map), `server` (`boot-zone` without `dtb`: bare metal
+//! booted by firmware that hands over a memory map), `mcu` (`pool-zone`: one
+//! static pool split per graph) and `static` (none of these: planned at
+//! compile time). The target TOML's `[kernel] profile` names the same profile
+//! for the composer, and build.rs refuses a build where the two disagree. The
+//! process, soc and server profiles are separate even where their values
+//! agree, so a kernel that is a host's process is not bound to what a board's
+//! linker regions can hold, nor a board or a cloud instance to what a host
+//! process can map.
 //!
 //! The composer reads these profiles as data (`tools/src/capacity.rs` embeds
 //! this file) and runs the kernel's boot plan with them, so a value changed
 //! here reaches it with a tools rebuild. Raising one means editing the limit
 //! register row in the same change — and no ABI epoch.
 
-#[cfg(fluxor_profile = "process")]
+/// The facts build.rs generates from the target TOMLs for every target: the
+/// domain-to-core map (`[smp]`), the arena ceilings (`[kernel]`), the
+/// runtime bit, the power ladder (`[power]`) and the clock (`[clock]`).
+/// Each platform's `chip` re-exports them.
+pub mod facts {
+    include!(concat!(env!("OUT_DIR"), "/smp_generated.rs"));
+    include!(concat!(env!("OUT_DIR"), "/capacity_generated.rs"));
+    include!(concat!(env!("OUT_DIR"), "/kernel_facts_generated.rs"));
+    include!(concat!(env!("OUT_DIR"), "/clock_generated.rs"));
+}
+
+#[cfg(feature = "process-host")]
 pub use self::profile_process::*;
 
-#[cfg(fluxor_profile = "soc")]
+#[cfg(all(feature = "boot-zone", feature = "dtb"))]
 pub use self::profile_soc::*;
 
-#[cfg(fluxor_profile = "server")]
+#[cfg(all(feature = "boot-zone", not(feature = "dtb")))]
 pub use self::profile_server::*;
 
-#[cfg(fluxor_profile = "static")]
+#[cfg(not(any(feature = "process-host", feature = "boot-zone", feature = "pool-zone")))]
 pub use self::profile_static::*;
 
-#[cfg(fluxor_profile = "mcu")]
+#[cfg(feature = "pool-zone")]
 pub use self::profile_mcu::*;
+
+#[cfg(feature = "process-host")]
+pub use self::facts::MAX_SANDBOXES;
+pub use self::facts::{CLOCK_DRIFT_PPM, RUNTIME_BIT};
+
+/// The default step deadline and interrupt-mode step budget: the target
+/// TOML's `[kernel] step_deadline_us` (or the board's own) and
+/// `isr_budget_cycles`, the latter in the target's cycle counter.
+pub use self::facts::{DEFAULT_ISR_BUDGET_CYCLES, DEFAULT_STEP_DEADLINE_US};
+
+/// The stack an isolated module runs on, above its guard page.
+pub const ISOLATED_STACK_BYTES: usize = 64 * 1024;
 
 // ── A process of a host ────────────────────────────────────────────────────
 //
@@ -58,16 +85,16 @@ pub use self::profile_mcu::*;
 // follow the host rather than the board. The pools of the host-process
 // backend (sandboxes, terminal sessions) are the process platform's.
 
-#[cfg(fluxor_profile = "process")]
+#[cfg(feature = "process-host")]
 mod profile_process {
     /// The arenas the zone's split places at the plan's ceilings, whose
     /// defaults these are: the target TOML's `[kernel]` section (`state_arena_kb`,
     /// `buffer_arena_kb`, `elastic_region_kb`, `code_region_kb`), generated
-    /// into `platform::chip`.
-    pub const STATE_ARENA_SIZE: usize = crate::platform::chip::STATE_ARENA_SIZE;
-    pub const BUFFER_ARENA_SIZE: usize = crate::platform::chip::BUFFER_ARENA_SIZE;
-    pub const ELASTIC_REGION_SIZE: usize = crate::platform::chip::ELASTIC_REGION_SIZE;
-    pub const CODE_REGION_SIZE: usize = crate::platform::chip::CODE_REGION_SIZE;
+    /// into [`facts`](super::facts).
+    pub const STATE_ARENA_SIZE: usize = facts::STATE_ARENA_SIZE;
+    pub const BUFFER_ARENA_SIZE: usize = facts::BUFFER_ARENA_SIZE;
+    pub const ELASTIC_REGION_SIZE: usize = facts::ELASTIC_REGION_SIZE;
+    pub const CODE_REGION_SIZE: usize = facts::CODE_REGION_SIZE;
     /// The module-index RANGE, not a table size: the scheduler's per-module
     /// tables are sized at boot from the graph (`resource_ledger::plan`), its
     /// module count, fans and resident workloads plus the module-slot
@@ -80,6 +107,10 @@ mod profile_process {
     /// interrupt-mode domain, ~2 KiB each, sized by the plan
     /// (`ipc::isr_ring::size`), so a graph without one holds none.
     pub const MAX_BRIDGES: usize = 16;
+    /// Provider layers a capability chain may stack (`module::provider`).
+    pub const PROVIDER_CHAIN_DEPTH: usize = 8;
+    /// Modules serving edge contracts at once (`module::provider`).
+    pub const EDGE_SERVERS: usize = 64;
     /// Loader sanity ceiling for a single module's code segment. 1 MiB fits
     /// media modules (the unified codec's decoder plus its CAVLC/clip tables
     /// runs ~450 KiB) and protocol modules that bundle firmware blobs.
@@ -89,6 +120,9 @@ mod profile_process {
     pub const LOG_RING_CAPACITY: usize = 65536;
     /// Boot-log hold bytes carved per module instance at boot (`log_ring::size_hold`).
     pub const LOG_HOLD_PER_MODULE: usize = 1024;
+    /// Longest a domain sleeps with nothing due: unbounded; the host's
+    /// wait ends on a wake.
+    pub const LONGEST_SLEEP_US: u32 = u32::MAX;
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
@@ -143,6 +177,7 @@ mod profile_process {
     ];
     /// No pool is a static table here.
     pub const STATIC_POOLS: &[(u16, usize)] = &[];
+    use super::facts;
     use crate::abi::contracts::resource as res;
 }
 
@@ -156,16 +191,16 @@ mod profile_process {
 // only, and must stay below the firmware's reservation
 // (`linker/memory-bcm2712.x` asserts it).
 
-#[cfg(fluxor_profile = "soc")]
+#[cfg(all(feature = "boot-zone", feature = "dtb"))]
 mod profile_soc {
     /// The arenas the zone's split places at the plan's ceilings, whose
     /// defaults these are: the target TOML's `[kernel]` section (`state_arena_kb`,
     /// `buffer_arena_kb`, `elastic_region_kb`, `code_region_kb`), generated
-    /// into `platform::chip`.
-    pub const STATE_ARENA_SIZE: usize = crate::platform::chip::STATE_ARENA_SIZE;
-    pub const BUFFER_ARENA_SIZE: usize = crate::platform::chip::BUFFER_ARENA_SIZE;
-    pub const ELASTIC_REGION_SIZE: usize = crate::platform::chip::ELASTIC_REGION_SIZE;
-    pub const CODE_REGION_SIZE: usize = crate::platform::chip::CODE_REGION_SIZE;
+    /// into [`facts`](super::facts).
+    pub const STATE_ARENA_SIZE: usize = facts::STATE_ARENA_SIZE;
+    pub const BUFFER_ARENA_SIZE: usize = facts::BUFFER_ARENA_SIZE;
+    pub const ELASTIC_REGION_SIZE: usize = facts::ELASTIC_REGION_SIZE;
+    pub const CODE_REGION_SIZE: usize = facts::CODE_REGION_SIZE;
     /// The module-index RANGE (see the process profile), not a table size: the
     /// scheduler's per-module tables are sized at boot from the graph plus the
     /// module-slot reserve. A bare-metal node's control plane and image plane
@@ -173,6 +208,9 @@ mod profile_soc {
     pub const MAX_MODULES: usize = 1024;
     /// interrupt-mode bridge slots (see the process profile).
     pub const MAX_BRIDGES: usize = 16;
+    /// Provider chain depth and edge servers (see the process profile).
+    pub const PROVIDER_CHAIN_DEPTH: usize = 8;
+    pub const EDGE_SERVERS: usize = 64;
     /// Loader sanity ceiling for a single module's code segment (see the
     /// process profile).
     pub const MAX_MODULE_CODE_SIZE: usize = 1024 * 1024;
@@ -182,6 +220,10 @@ mod profile_soc {
     pub const LOG_RING_CAPACITY: usize = 65536;
     /// Boot-log hold bytes carved per module instance at boot (`log_ring::size_hold`).
     pub const LOG_HOLD_PER_MODULE: usize = 1024;
+    /// Longest a domain sleeps with nothing due: the backstop on a wake
+    /// that never reached its core, and the idle cadence of the heartbeat
+    /// a late-joining collector hears the boot record on.
+    pub const LONGEST_SLEEP_US: u32 = 10_000_000;
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
@@ -229,6 +271,7 @@ mod profile_soc {
     ];
     /// No pool is a static table here.
     pub const STATIC_POOLS: &[(u16, usize)] = &[];
+    use super::facts;
     use crate::abi::contracts::resource as res;
 }
 
@@ -241,20 +284,23 @@ mod profile_soc {
 // and its boot stack lie in the span `targets/host/uefi.toml` reserves
 // (`[memory]`).
 
-#[cfg(fluxor_profile = "server")]
+#[cfg(all(feature = "boot-zone", not(feature = "dtb")))]
 mod profile_server {
     /// The arenas the zone's split places at the plan's ceilings, whose
     /// defaults these are: the target TOML's `[kernel]` section (`state_arena_kb`,
     /// `buffer_arena_kb`, `elastic_region_kb`, `code_region_kb`), generated
-    /// into `platform::chip`.
-    pub const STATE_ARENA_SIZE: usize = crate::platform::chip::STATE_ARENA_SIZE;
-    pub const BUFFER_ARENA_SIZE: usize = crate::platform::chip::BUFFER_ARENA_SIZE;
-    pub const ELASTIC_REGION_SIZE: usize = crate::platform::chip::ELASTIC_REGION_SIZE;
-    pub const CODE_REGION_SIZE: usize = crate::platform::chip::CODE_REGION_SIZE;
+    /// into [`facts`](super::facts).
+    pub const STATE_ARENA_SIZE: usize = facts::STATE_ARENA_SIZE;
+    pub const BUFFER_ARENA_SIZE: usize = facts::BUFFER_ARENA_SIZE;
+    pub const ELASTIC_REGION_SIZE: usize = facts::ELASTIC_REGION_SIZE;
+    pub const CODE_REGION_SIZE: usize = facts::CODE_REGION_SIZE;
     /// The module-index RANGE (see the process profile), not a table size.
     pub const MAX_MODULES: usize = 1024;
     /// interrupt-mode bridge slots (see the process profile).
     pub const MAX_BRIDGES: usize = 16;
+    /// Provider chain depth and edge servers (see the process profile).
+    pub const PROVIDER_CHAIN_DEPTH: usize = 8;
+    pub const EDGE_SERVERS: usize = 64;
     /// Loader sanity ceiling for a single module's code segment (see the
     /// process profile).
     pub const MAX_MODULE_CODE_SIZE: usize = 1024 * 1024;
@@ -262,6 +308,10 @@ mod profile_server {
     pub const LOG_RING_CAPACITY: usize = 65536;
     /// Boot-log hold bytes carved per module instance at boot (`log_ring::size_hold`).
     pub const LOG_HOLD_PER_MODULE: usize = 1024;
+    /// Longest a domain sleeps with nothing due: the backstop on a wake
+    /// that never reached its core, and the idle cadence of the heartbeat
+    /// a late-joining collector hears the boot record on.
+    pub const LONGEST_SLEEP_US: u32 = 10_000_000;
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
@@ -299,6 +349,7 @@ mod profile_server {
     ];
     /// No pool is a static table here.
     pub const STATIC_POOLS: &[(u16, usize)] = &[];
+    use super::facts;
     use crate::abi::contracts::resource as res;
 }
 
@@ -307,16 +358,16 @@ mod profile_server {
 // User-space-class memory but tighter budgets than a process host — browser tabs
 // are squeezed; edge runtimes have memory ceilings.
 
-#[cfg(fluxor_profile = "static")]
+#[cfg(not(any(feature = "process-host", feature = "boot-zone", feature = "pool-zone")))]
 mod profile_static {
     /// The arenas the zone's split places at the plan's ceilings, whose
     /// defaults these are: the target TOML's `[kernel]` section (`state_arena_kb`,
     /// `buffer_arena_kb`, `elastic_region_kb`, `code_region_kb`), generated
-    /// into `platform::chip`.
-    pub const STATE_ARENA_SIZE: usize = crate::platform::chip::STATE_ARENA_SIZE;
-    pub const BUFFER_ARENA_SIZE: usize = crate::platform::chip::BUFFER_ARENA_SIZE;
-    pub const ELASTIC_REGION_SIZE: usize = crate::platform::chip::ELASTIC_REGION_SIZE;
-    pub const CODE_REGION_SIZE: usize = crate::platform::chip::CODE_REGION_SIZE;
+    /// into [`facts`](super::facts).
+    pub const STATE_ARENA_SIZE: usize = facts::STATE_ARENA_SIZE;
+    pub const BUFFER_ARENA_SIZE: usize = facts::BUFFER_ARENA_SIZE;
+    pub const ELASTIC_REGION_SIZE: usize = facts::ELASTIC_REGION_SIZE;
+    pub const CODE_REGION_SIZE: usize = facts::CODE_REGION_SIZE;
     /// Loader sanity ceiling for a single module's code segment (see the
     /// process profile).
     pub const MAX_MODULE_CODE_SIZE: usize = 1024 * 1024;
@@ -326,10 +377,16 @@ mod profile_static {
     pub const MAX_MODULES: usize = 48;
     /// interrupt-mode bridge slots (see the process profile).
     pub const MAX_BRIDGES: usize = 16;
+    /// Provider chain depth and edge servers (see the process profile).
+    pub const PROVIDER_CHAIN_DEPTH: usize = 8;
+    pub const EDGE_SERVERS: usize = 64;
     /// Early-boot log ring.
     pub const LOG_RING_CAPACITY: usize = 16384;
     /// Boot-log hold bytes carved per module instance at boot (`log_ring::size_hold`).
     pub const LOG_HOLD_PER_MODULE: usize = 0;
+    /// Longest a domain sleeps with nothing due: unbounded; the host's
+    /// wait ends on a wake.
+    pub const LONGEST_SLEEP_US: u32 = u32::MAX;
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
@@ -390,6 +447,7 @@ mod profile_static {
     ];
     /// Static tables have no reserve.
     pub const DEFAULT_RESERVES: &[(u16, usize)] = &[];
+    use super::facts;
     use crate::abi::contracts::resource as res;
 }
 
@@ -400,41 +458,45 @@ mod profile_static {
 // at boot: the tables are sized from what the graph derives plus the reserves
 // below and carved off the pool's top, the channel buffer arena takes its
 // ceiling below them (the code region's is 0), and the module state arena
-// gets the rest. The pool, the default arena figures, the config sizes
-// and the log ring are per-silicon facts that `build.rs` generates from
-// `targets/silicon/*.toml` into `platform::chip`; the rest are stated here.
+// gets the rest. The pool, the default arena figures, the config and ring
+// sizes, the module code ceiling and the provider tables are per-silicon
+// facts that `build.rs` generates from `targets/silicon/*.toml` into
+// [`facts`]; the rest are stated here.
 // What stays compile-time is the domains: module ids within `MAX_MODULES`,
 // channel ids within the config blob's `GRAPH_EDGES` slots.
 
-#[cfg(fluxor_profile = "mcu")]
+#[cfg(feature = "pool-zone")]
 mod profile_mcu {
     /// The kernel's static pool, from `[kernel] kernel_pool_kb` in the silicon
     /// TOML: the silicon's static-RAM budget (`ram_static_max_kb`) less the
     /// kernel's fixed statics. Every table the plan sizes, the buffer arena
     /// and the state arena come from it.
-    pub const KERNEL_POOL_SIZE: usize = crate::platform::chip::KERNEL_POOL_SIZE;
+    pub const KERNEL_POOL_SIZE: usize = facts::KERNEL_POOL_SIZE;
     /// The arenas the zone's split places at the plan's ceilings, whose
     /// defaults these are: the target TOML's `[kernel]` section (`state_arena_kb`,
     /// `buffer_arena_kb`, `elastic_region_kb`, `code_region_kb`), generated
-    /// into `platform::chip`.
-    pub const STATE_ARENA_SIZE: usize = crate::platform::chip::STATE_ARENA_SIZE;
-    pub const BUFFER_ARENA_SIZE: usize = crate::platform::chip::BUFFER_ARENA_SIZE;
-    pub const ELASTIC_REGION_SIZE: usize = crate::platform::chip::ELASTIC_REGION_SIZE;
-    pub const CODE_REGION_SIZE: usize = crate::platform::chip::CODE_REGION_SIZE;
+    /// into [`facts`](super::facts).
+    pub const STATE_ARENA_SIZE: usize = facts::STATE_ARENA_SIZE;
+    pub const BUFFER_ARENA_SIZE: usize = facts::BUFFER_ARENA_SIZE;
+    pub const ELASTIC_REGION_SIZE: usize = facts::ELASTIC_REGION_SIZE;
+    pub const CODE_REGION_SIZE: usize = facts::CODE_REGION_SIZE;
     /// The buffer a module's compiled params and its stored runtime
     /// overrides are merged in, from `[kernel] config_buffer_kb`. Only an
     /// instance the flash parameter store holds an override for is copied
     /// there; every other module borrows its params from flash in place, at
     /// any size. A merge that does not fit refuses the instance, loudly.
-    pub const MAX_MODULE_CONFIG_SIZE: usize = crate::platform::chip::MAX_MODULE_CONFIG_SIZE;
+    pub const MAX_MODULE_CONFIG_SIZE: usize = facts::MAX_MODULE_CONFIG_SIZE;
     /// Early-boot log ring, from `[kernel] log_ring_kb`. Must be a power of
     /// two.
-    pub const LOG_RING_CAPACITY: usize = crate::platform::chip::LOG_RING_CAPACITY;
+    pub const LOG_RING_CAPACITY: usize = facts::LOG_RING_CAPACITY;
     /// Boot-log hold bytes carved per module instance at boot (`log_ring::size_hold`).
     pub const LOG_HOLD_PER_MODULE: usize = 0;
+    /// Longest a domain sleeps with nothing due: half the watchdog's
+    /// timeout, so the loop feeds it with time to spare.
+    pub const LONGEST_SLEEP_US: u32 = 2_000_000;
     /// The telemetry ring, from `[kernel] telemetry_ring_kb`. Must be a power
     /// of two and hold one PSTATUS round.
-    pub const TELEMETRY_RING_CAPACITY: usize = crate::platform::chip::TELEMETRY_RING_CAPACITY;
+    pub const TELEMETRY_RING_CAPACITY: usize = facts::TELEMETRY_RING_CAPACITY;
     /// The module-index RANGE, not a table size: the module tables are sized
     /// from the plan within it. A `ModuleMask` holds one bit per index.
     pub const MAX_MODULES: usize = 32;
@@ -442,15 +504,17 @@ mod profile_mcu {
     /// a graph of this size has, ~2 KiB each from the kernel pool when the
     /// graph has them.
     pub const MAX_BRIDGES: usize = 8;
-    /// Loader sanity ceiling for a single module's code segment. Code
-    /// executes in place from flash, so this costs no RAM and is set by the
-    /// part's flash: 1 MiB on the 4 MiB RP2350, which a JavaScript engine
-    /// (~440 KiB) fits; 384 KiB on the 2 MiB RP2040. `module_code_kb` in the
-    /// silicon TOML mirrors it for the packer.
-    #[cfg(not(fluxor_abi = "thumbv6m"))]
-    pub const MAX_MODULE_CODE_SIZE: usize = 1024 * 1024;
-    #[cfg(fluxor_abi = "thumbv6m")]
-    pub const MAX_MODULE_CODE_SIZE: usize = 384 * 1024;
+    /// Provider layers a capability chain may stack (`module::provider`),
+    /// from `[kernel] provider_chain_depth` in the silicon TOML.
+    pub const PROVIDER_CHAIN_DEPTH: usize = facts::PROVIDER_CHAIN_DEPTH;
+    /// Modules serving edge contracts at once (`module::provider`), from
+    /// `[kernel] edge_servers` in the silicon TOML.
+    pub const EDGE_SERVERS: usize = facts::EDGE_SERVERS;
+    /// Loader sanity ceiling for a single module's code segment, from
+    /// `[kernel] module_code_kb` in the silicon TOML, which the packer reads
+    /// too. Code executes in place from flash, so this costs no RAM and is
+    /// set by the part's flash.
+    pub const MAX_MODULE_CODE_SIZE: usize = facts::MAX_MODULE_CODE_SIZE;
     /// Grant granularity (unused while the elastic ceiling is 0).
     pub const ELASTIC_QUANTUM: usize = 1024;
     /// One segment per module heap: every heap is committed whole at
@@ -495,6 +559,7 @@ mod profile_mcu {
     ];
     /// No pool is a static table here.
     pub const STATIC_POOLS: &[(u16, usize)] = &[];
+    use super::facts;
     use crate::abi::contracts::resource as res;
 }
 
@@ -547,7 +612,7 @@ pub const fn telemetry_ring_holding(round: usize) -> usize {
 }
 
 /// A telemetry ring for `max_modules` slots ([`telemetry_ring_holding`]).
-#[cfg(not(fluxor_profile = "mcu"))]
+#[cfg(not(feature = "pool-zone"))]
 const fn telemetry_ring_for(max_modules: usize) -> usize {
     telemetry_ring_holding(pstatus_round(max_modules))
 }
