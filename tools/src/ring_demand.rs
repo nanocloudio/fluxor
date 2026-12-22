@@ -452,16 +452,17 @@ impl Namer<'_> {
 /// the blob was built from, `facts` what the loader holds per module type,
 /// and `manifests` the source manifests by instance name, for port names. A
 /// target whose kernel arena is not known here (no graph-running kernel
-/// profile) is not checked.
+/// profile) is not checked. The bytes its rings take: 0 for a target not
+/// checked or a graph with no edge.
 pub fn check(
     config: &Value,
     blob: &[u8],
     facts: &HashMap<u32, ModuleFacts<'_>>,
     manifests: &HashMap<String, Manifest>,
     target: &TargetDescriptor,
-) -> Result<()> {
+) -> Result<u64> {
     let Some(arena) = buffer_arena_bytes(target) else {
-        return Ok(());
+        return Ok(0);
     };
     let cfg = fluxor_contracts::boot_config::decode(blob)
         .map_err(|e| Error::Config(format!("boot config refused: {e}")))?;
@@ -482,10 +483,10 @@ fn check_composed(
     manifests: &HashMap<String, Manifest>,
     target: &TargetDescriptor,
     kernel_arena: u64,
-) -> Result<()> {
+) -> Result<u64> {
     let graph = decode(config, composed, facts)?;
     if graph.edges.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let namer = Namer {
         names: &graph.names,
@@ -639,7 +640,7 @@ fn check_composed(
         arena.value,
         arena.value - total
     ));
-    Ok(())
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -774,7 +775,7 @@ mod tests {
         let target = host_target();
         let arena = buffer_arena_bytes(&target).unwrap();
         let composed = fluxor_contracts::graph::decode(blob).unwrap();
-        check_composed(config, &composed, facts, manifests, &target, arena)
+        check_composed(config, &composed, facts, manifests, &target, arena).map(|_| ())
     }
 
     /// `nic -> pass -> sink`, one content type end to end: the NIC's output

@@ -231,6 +231,8 @@ impl Authority {
             // The display takes a raster of the viewport's own extent and
             // magnifies it itself, so a surface pixel is a logical pixel.
             dpr_eighths: st::DPR_1X,
+            // A panel cannot tell whether it is seen.
+            visibility: st::VIS_FOCUSED,
         }))
     }
 

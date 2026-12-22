@@ -228,7 +228,11 @@ flash_program_size = "0x100"
 # (`flash_layout::graph_flash`) leaves it before it splits the rest three
 # ways: two slots and the firmware region's own graph. The gate holds every
 # board's kernel image under it; raising it costs each board that much slot.
-kernel_flash_reserve = "0xA0000"
+# 704 KiB: the kernel image is ~659 KiB with the power ladder's sleep,
+# dormant and reboot states, the chip state across cores, operating states
+# and points; each of the three slots gives up a third of what the reserve
+# takes past 640 KiB, about 21 KiB of the 4 MB part's slots.
+kernel_flash_reserve = "0xB0000"
 ram_base = "0x20000000"
 ram_size = "0x82000"
 # The bootrom, mapped from zero: every function pointer read out of its
@@ -293,16 +297,23 @@ elastic_region_kb = 0
 code_region_kb = 0
 # The kernel's one static pool. Each graph's plan
 # splits it at boot: the kernel tables its plan sizes (module slots,
-# channels, events, timers, tracked handles, the state free list) off the
-# top, the buffer arena below them, the state arena the rest. It is what
-# `ram_static_max_kb` holds beside the kernel's fixed statics, less a few KiB
-# of slack the static-RAM gate measures. A graph whose plan it cannot hold is
-# refused at boot naming the pool that did not fit. A full graph's tables
-# (32 module slots, 128 channels) take some 33 KiB, so 344 leaves every graph
-# the composer admits its 240 KiB of state beside the 64 KiB buffer arena;
-# the kernel's fixed statics are ~85 KiB and core 1's stack 16 KiB, which
-# leaves ~20 KiB of slack under the 466 KiB ceiling.
-kernel_pool_kb = 344
+# channels, events, timers, tracked handles, the state free list), the
+# buffer arena and the state arena. A graph whose plan it cannot hold is
+# refused at boot naming the pool that did not fit. The pool is the two
+# zones of `[[power.pool_zones]]` together: 88 KiB at the top of SRAM0 and
+# all of SRAM1 with banks 8-9 (264 KiB), so it ends where RAM does. The link
+# (`linker/memory-rp2350.x`) places it there whatever the graph: core 0's
+# stack at the bottom of SRAM0, then the kernel's fixed statics (~104 KiB,
+# core 1's stack among them), then the pool at `__kernel_pool_base`, ~10 KiB
+# of slack between the two. A full graph's tables (32 module slots, 128
+# channels) take some 33 KiB, so the pool leaves every graph the composer
+# admits its 240 KiB of state beside the 64 KiB buffer arena.
+kernel_pool_kb = 352
+# The most a graph's plan carves for the kernel's tables: a full graph's.
+# The build counts the tables at this bound when it places a graph's
+# retained data in the pool's retained zone, so a graph the build places
+# there fits it at boot.
+tables_max_kb = 34
 config_buffer_kb = 16
 # Early-boot log ring: sized to hold a whole boot until a reader arrives —
 # the USB console opened after enumeration replays it from the oldest line,
@@ -314,9 +325,11 @@ log_ring_kb = 8
 # PSTATUS round (80 B per module slot plus 32 B per kernel pool).
 telemetry_ring_kb = 8
 # Ceiling on the kernel image's static RAM (.data + .bss + .uninit, core 1's
-# stack included) out of the linker's 520 KiB RAM region. What is left over
-# is core 0's stack, which grows down from the top of that region and which
-# every module on core 0 steps on in turn: 54 KiB here.
+# stack and the kernel pool included) out of the linker's 520 KiB RAM region.
+# What is left over is core 0's stack, which the link places at the bottom
+# of SRAM0 and which every module on core 0 steps on in turn: 54 KiB here.
+# The pool ends at the top of RAM, so the statics fill the ceiling exactly;
+# the link refuses fixed statics that reach `__kernel_pool_base`.
 # The linker already refuses an image that cannot fit at all; this
 # binds earlier, so steady creep fails a gate instead of arriving
 # as a link error nobody can attribute. Raising it takes the same bytes
@@ -511,21 +524,31 @@ store = "otp"
 # The power ladder (docs/architecture/power.md): what a sleep state can stop
 # (islands), the clocks that keep counting, and the states shallowest first.
 # Islands are shared blocks only; a `core` state stops the core that enters
-# it. `sio` carries the cross-core doorbell. The power domains a
-# `power_down` keeps (two SRAM domains and the XIP cache) are medium
-# confidence against the datasheet; entry and exit times are estimates until
-# a rig scenario measures them.
+# it. `sio` carries the cross-core doorbell. The power domains the reboot
+# states keep and their currents are the datasheet's (its power chapter's
+# state table and the electrical chapter's low-power current table, at
+# 3.3 V); entry and exit times are estimates until a rig scenario measures
+# them, so every state's provenance, the weakest of its numbers, is an
+# estimate. Currents are total supply current at 3.3 V.
 [power]
-islands = ["sio", "timer0", "clk_sys", "clk_peri", "clk_usb", "clk_adc", "pll_sys",
+islands = ["sio", "us_timer", "clk_sys", "clk_peri", "clk_usb", "clk_adc", "pll_sys",
            "pll_usb", "xosc", "rosc", "gpio", "lposc", "aon_timer", "switched_core",
            "sram0", "sram1", "xip_cache"]
+# Only the switched core domain loses what sits on it: every other island is a
+# clock or an oscillator, whose blocks keep their registers while stopped.
+loses_state = ["switched_core"]
 wake_kinds = ["interrupt"]
+# Running at the default clock with both cores up (the datasheet's
+# hello_serial case: 51.1 mW at 3.3 V): what entering and leaving a state
+# costs per microsecond, from which each state's break-even is derived.
+run_ua = 15500
 
-# The microsecond timer every alarm of the kernel is armed on: a 32-bit
-# compare against the 1 MHz count.
+# The microsecond timer every alarm of the kernel is armed on (TIMER1): a
+# 32-bit compare against the 1 MHz count the tick generator derives from
+# clk_ref.
 [[power.clocks]]
-name = "timer0"
-island = "timer0"
+name = "us_timer"
+island = "us_timer"
 resolution_us = 1
 drift_ppm = 100
 alarm_step_us = 1
@@ -534,12 +557,15 @@ provenance = "datasheet"
 
 # The always-on timer: a millisecond count on the low-power oscillator, the
 # one clock left in `dormant` and `power_down`. Its drift is the untrimmed
-# oscillator's until it is calibrated against the crystal.
+# oscillator's until it is calibrated against the crystal; a calibration
+# counts it against the crystal over at least 10 s, so its error is then one
+# millisecond step in ten seconds.
 [[power.clocks]]
 name = "aon"
 island = "aon_timer"
 resolution_us = 1000
 drift_ppm = 50000
+calibrated_ppm = 100
 alarm_step_us = 1000
 alarm_max_us = 4294967295
 provenance = "estimate"
@@ -550,58 +576,313 @@ provenance = "estimate"
 name = "wfe"
 scope = "core"
 stops = []
-wakes_from = ["sio", "timer0", "clk_sys", "clk_peri", "clk_usb", "clk_adc", "gpio", "aon_timer"]
+wakes_from = ["sio", "us_timer", "clk_sys", "clk_peri", "clk_usb", "clk_adc", "gpio", "aon_timer"]
 resume = "in_place"
-clock = "timer0"
+clock = "us_timer"
 entry_us = 0
 exit_us = 1
 abortable_entry = true
+current_ua = 10000
 provenance = "estimate"
 
-# Both cores asleep with the clocks not enabled for sleep gated.
+# Both cores asleep (SLEEPDEEP) with the peripheral, USB and ADC clock
+# generators off unless a driver holds them; every clk_sys block stays enabled.
 [[power.states]]
 name = "sleep"
 scope = "chip"
-stops = ["clk_peri", "clk_usb", "clk_adc"]
-wakes_from = ["sio", "timer0", "clk_sys", "gpio", "aon_timer"]
+stops = []
+gates = ["clk_peri", "clk_usb", "clk_adc"]
+wakes_from = ["sio", "us_timer", "clk_sys", "clk_peri", "clk_usb", "clk_adc", "gpio", "aon_timer"]
 resume = "in_place"
-clock = "timer0"
+clock = "us_timer"
 entry_us = 5
 exit_us = 10
 abortable_entry = true
+current_ua = 1500
 provenance = "estimate"
 
 # Every clock, oscillator and PLL stopped; GPIO and the always-on timer wake.
-# Leaving restarts the crystal and relocks the PLLs.
+# Leaving restarts the crystal and relocks the PLLs. Entering and leaving
+# each wait for an edge of the always-on timer, up to a millisecond. The
+# datasheet states no current for it: the switched core stays powered and
+# the regulator in its normal mode.
 [[power.states]]
 name = "dormant"
 scope = "chip"
-stops = ["sio", "timer0", "clk_sys", "clk_peri", "clk_usb", "clk_adc", "pll_sys", "pll_usb",
+stops = ["sio", "us_timer", "clk_sys", "clk_peri", "clk_usb", "clk_adc", "pll_sys", "pll_usb",
          "xosc", "rosc"]
 wakes_from = ["gpio", "aon_timer"]
 resume = "in_place"
 clock = "aon"
-entry_us = 50
-exit_us = 1500
+entry_us = 1050
+exit_us = 2500
 abortable_entry = false
+current_ua = 400
 provenance = "estimate"
 
-# The switched core domain powered off: the node boots again keeping the
-# chosen memory domains. On a signed build the boot ROM may verify the image
-# again on the way out, which is part of `exit_us`.
+# The switched core domain and the XIP cache powered off (P1.4): the node
+# boots again keeping both SRAM domains. The boot ROM's way back runs its
+# boot-random step and then the kernel's resume vector, which never
+# verifies the image (the kernel's record and the flash digest do), and both
+# are part of `exit_us`. Four GPIO wake slots, one level slot per watched
+# pin whatever edges it watches, beside the always-on alarm's own. 520 uW in
+# the datasheet.
 [[power.states]]
 name = "power_down"
 scope = "chip"
-stops = ["sio", "timer0", "clk_sys", "clk_peri", "clk_usb", "clk_adc", "pll_sys", "pll_usb",
-         "xosc", "rosc", "switched_core"]
+stops = ["sio", "us_timer", "clk_sys", "clk_peri", "clk_usb", "clk_adc", "pll_sys", "pll_usb",
+         "xosc", "rosc", "switched_core", "xip_cache"]
 wakes_from = ["gpio", "aon_timer"]
 resume = "reboot"
-retains = ["sram0", "sram1", "xip_cache"]
+retains = ["sram0", "sram1"]
 clock = "aon"
 entry_us = 100
 exit_us = 5000
 abortable_entry = false
+current_ua = 158
+wake_slots = 4
 provenance = "estimate"
+
+# The same with SRAM1 off too (P1.5): only SRAM0 is kept, so a graph whose
+# retained data the build placed in the pool's retained zone reaches it.
+# 345 uW in the datasheet.
+[[power.states]]
+name = "power_down_low"
+scope = "chip"
+stops = ["sio", "us_timer", "clk_sys", "clk_peri", "clk_usb", "clk_adc", "pll_sys", "pll_usb",
+         "xosc", "rosc", "switched_core", "xip_cache", "sram1"]
+wakes_from = ["gpio", "aon_timer"]
+resume = "reboot"
+retains = ["sram0"]
+clock = "aon"
+entry_us = 100
+exit_us = 5000
+abortable_entry = false
+current_ua = 105
+wake_slots = 4
+provenance = "estimate"
+
+# Every memory domain off (P1.7): nothing is kept, so the node boots cold:
+# reached only by a graph whose every residency group is cold. Leaving is a
+# whole boot of the image. 188 uW in the datasheet.
+[[power.states]]
+name = "power_down_cold"
+scope = "chip"
+stops = ["sio", "us_timer", "clk_sys", "clk_peri", "clk_usb", "clk_adc", "pll_sys", "pll_usb",
+         "xosc", "rosc", "switched_core", "xip_cache", "sram1", "sram0"]
+wakes_from = ["gpio", "aon_timer"]
+resume = "reboot"
+retains = []
+clock = "aon"
+entry_us = 100
+exit_us = 200000
+abortable_entry = false
+current_ua = 57
+wake_slots = 4
+provenance = "estimate"
+
+# Operating points, fastest first: the first is the clock the chip boots
+# at. Only clk_sys changes: clk_peri runs from pll_usb, and clk_ref and the
+# microsecond timer from the crystal, so the UART and SPI keep their rates
+# and time is unaffected. I2C, PIO and PWM are clocked by clk_sys and follow
+# the point. No supply is stated: the datasheet calls a
+# DVDD other than 1.1 V possibly unreliable. 150 MHz's current is the
+# datasheet's CoreMark figure (Table 1693); the slower points' are estimates.
+[[power.points]]
+name = "150mhz"
+clock_hz = 150000000
+switch_us = 200
+disturbs = ["clk_sys"]
+run_ua = 11000
+provenance = "estimate"
+
+[[power.points]]
+name = "75mhz"
+clock_hz = 75000000
+switch_us = 200
+disturbs = ["clk_sys"]
+run_ua = 6000
+provenance = "estimate"
+
+[[power.points]]
+name = "48mhz"
+clock_hz = 48000000
+switch_us = 200
+disturbs = ["clk_sys"]
+run_ua = 4200
+provenance = "estimate"
+
+[[power.points]]
+name = "24mhz"
+clock_hz = 24000000
+switch_us = 200
+disturbs = ["clk_sys"]
+run_ua = 2600
+provenance = "estimate"
+
+# The memory the reboot states keep (the datasheet's address map: SRAM0 is
+# banks 0-3, striped over the first 256 KiB; SRAM1 is banks 4-7 over the next
+# 256 KiB, and the direct-mapped banks 8-9 directly above them).
+[[power.memory]]
+island = "sram0"
+base = 0x20000000
+len = 0x40000
+provenance = "datasheet"
+
+[[power.memory]]
+island = "sram1"
+base = 0x20040000
+len = 0x42000
+provenance = "datasheet"
+
+# The kernel pool's two zones, fixed by the link: the retained zone, the top
+# 88 KiB of SRAM0 beside the kernel's statics and both stacks, and the cold
+# zone, all of SRAM1. A graph whose tables and retained data fit the
+# retained zone keeps only SRAM0 across a reboot state.
+[[power.pool_zones]]
+retention = "retained"
+island = "sram0"
+base = 0x2002A000
+len = 0x16000
+
+[[power.pool_zones]]
+retention = "cold"
+island = "sram1"
+base = 0x20040000
+len = 0x42000
+
+# The block map: what each class of hardware handle and each kernel service
+# needs running while held, and where its armed events wake. A block a
+# module programs itself (a raw claim, a DMA channel, a bound interrupt line)
+# keeps its registers on the switched core, so it needs `switched_core`: a
+# state that powers it off loses what the module wrote, and the module
+# re-initialises (`reinit`) or holds the state off. The kernel's own
+# providers are restored by the kernel. From the
+# datasheet's clock tree (its Clocks chapter) as the kernel sets it up:
+# clk_sys runs from pll_sys; clk_peri, clk_usb and clk_adc from pll_usb (the
+# kernel moves clk_peri there at boot, so a change of operating point leaves
+# it alone); clk_ref from the crystal,
+# and the tick generators of both timers and the watchdog from clk_ref; UART
+# and SPI are clocked by clk_peri, I2C, PWM, PIO and DMA by clk_sys, the ADC
+# by clk_adc and the USB controller by clk_usb. A GPIO edge is detected in the
+# pad bank with every clock stopped (the dormant wake).
+[[power.blocks]]
+class = "gpio"
+needs = []
+wakes = ["gpio"]
+provenance = "datasheet"
+
+[[power.blocks]]
+class = "platform_dma"
+needs = ["clk_sys", "pll_sys", "xosc", "switched_core"]
+wakes = ["clk_sys"]
+provenance = "datasheet"
+
+[[power.blocks]]
+class = "rp_raw.pio"
+needs = ["clk_sys", "pll_sys", "xosc", "switched_core"]
+wakes = ["clk_sys"]
+follows = ["clk_sys"]
+provenance = "datasheet"
+
+[[power.blocks]]
+class = "rp_raw.pwm"
+needs = ["clk_sys", "pll_sys", "xosc", "switched_core"]
+wakes = ["clk_sys"]
+follows = ["clk_sys"]
+provenance = "datasheet"
+
+[[power.blocks]]
+class = "rp_raw.i2c"
+needs = ["clk_sys", "pll_sys", "xosc", "switched_core"]
+wakes = ["clk_sys"]
+follows = ["clk_sys"]
+provenance = "datasheet"
+
+[[power.blocks]]
+class = "rp_raw.spi"
+needs = ["clk_peri", "clk_sys", "pll_usb", "xosc", "switched_core"]
+wakes = ["clk_peri"]
+provenance = "datasheet"
+
+[[power.blocks]]
+class = "rp_raw.uart"
+needs = ["clk_peri", "clk_sys", "pll_usb", "xosc", "switched_core"]
+wakes = ["clk_peri"]
+provenance = "datasheet"
+
+[[power.blocks]]
+class = "rp_raw.adc"
+needs = ["clk_adc", "pll_usb", "xosc", "switched_core"]
+wakes = ["clk_adc"]
+provenance = "datasheet"
+
+# An interrupt line a module binds is raised by a block on clk_sys or
+# clk_peri; the block's own claim names the clock it needs. The binding sits
+# in the interrupt controller, on the switched core.
+[[power.blocks]]
+class = "event.bind_irq"
+needs = ["switched_core"]
+wakes = ["clk_sys", "clk_peri"]
+provenance = "estimate"
+
+# The USB device console, held while a host has configured the bus and not
+# suspended it; addressed, it is serviced every eight frames.
+[[power.blocks]]
+class = "console.usb"
+needs = ["clk_usb", "pll_usb", "xosc"]
+wakes = ["clk_usb"]
+held = "attached"
+period_us = 8000
+provenance = "estimate"
+
+# The fallback serial console, held until its transmit FIFO is empty.
+[[power.blocks]]
+class = "console.uart"
+needs = ["clk_peri", "clk_sys", "pll_usb", "xosc"]
+wakes = ["clk_peri"]
+held = "sending"
+provenance = "datasheet"
+
+# The always-on timer's calibration against the crystal on the microsecond
+# timer: a window of at least 10 s with no dormant inside.
+[[power.blocks]]
+class = "clock.calibrate"
+needs = ["xosc", "us_timer"]
+wakes = []
+held = "window"
+window_us = 10000000
+provenance = "estimate"
+
+# The watchdog counts on the clk_ref tick, so it stops with the crystal: it
+# holds nothing, and the kernel feeds it at half its 4 s timeout while it
+# counts.
+[[power.blocks]]
+class = "watchdog"
+needs = ["xosc"]
+wakes = []
+held = "never"
+period_us = 2000000
+provenance = "datasheet"
+
+# The heartbeat that repeats the boot record, owed only while a sink
+# subscribes.
+[[power.blocks]]
+class = "heartbeat"
+needs = []
+wakes = []
+held = "subscribed"
+period_us = 30000000
+provenance = "estimate"
+
+# A debugger attached asks the switched core to stay powered (DBG_PWRCFG);
+# while it does, no state that powers the core down is entered.
+[[power.blocks]]
+class = "debug.probe"
+needs = ["switched_core"]
+wakes = []
+held = "attached"
+provenance = "datasheet"
 
 # This silicon's own mechanism names: the vocabulary rule refuses them in the portable
 # surface, the kernel, the power surface and the architecture docs.

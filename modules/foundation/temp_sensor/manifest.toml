@@ -1,6 +1,10 @@
 version = "1.0.0"
 type = "Source"
 hardware_targets = ["rp2350", "rp2040"]
+# Stepped on its read interval: the kernel's window for `interval_ms`, due
+# at the period and stepped by the period and an eighth, which the build
+# counts toward a battery board's wakes an hour.
+cadence_param = "interval_ms"
 
 # Produces `SensorSample` records. Declared so a consumer can require the
 # SURFACE rather than name this driver: a chronicle engine whose input port

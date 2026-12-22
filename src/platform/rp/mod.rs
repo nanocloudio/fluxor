@@ -5,6 +5,9 @@
 //! every build, so a host test drives them; the children that touch the
 //! hardware are `rp`-gated.
 
+/// The always-on timer: stitching and calibration arithmetic host-testable,
+/// its registers RP2350-gated.
+pub mod aon;
 /// The reset vector and vector table.
 #[cfg(feature = "rp")]
 pub mod boot;
@@ -53,6 +56,9 @@ pub mod io;
 pub mod otp_seal;
 /// RP PIO registers.
 pub mod pio_regs;
+/// The operating points: clk_sys moved between the target's points.
+#[cfg(feature = "rp")]
+pub mod point;
 /// The power table: `WFE` with the core's alarm at the wake time, `SEV`
 /// to ring.
 #[cfg(feature = "rp")]

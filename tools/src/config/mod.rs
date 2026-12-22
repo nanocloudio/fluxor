@@ -291,6 +291,41 @@ pub fn decode_config(data: &[u8]) -> Result<Value> {
     if let Some(d) = cfg.demand() {
         out.insert("demand".into(), pools(d));
     }
+    if let Some(p) = cfg.policy() {
+        let states: Vec<Value> = (0..p.state_count())
+            .filter_map(|s| p.state(s))
+            .map(|s| {
+                json!({
+                    "name_hash": s.name_hash,
+                    "arms": s.arms.0,
+                    "traits": s.traits,
+                    "bound_ms": s.bound_ms,
+                })
+            })
+            .collect();
+        let modules: Vec<Value> = (0..usize::from(p.module_count()))
+            .map(|i| {
+                let m = p.module(i);
+                json!({
+                    "runs_in": m.runs_in,
+                    "group": m.group,
+                    "reason": m.reason.name(),
+                    "flags": m.flags,
+                })
+            })
+            .collect();
+        out.insert(
+            "policy".into(),
+            json!({
+                "initial": p.initial,
+                "surfaces": p.surface_count,
+                "background_floor_ms": p.background_floor_ms,
+                "low_charge_permille": p.low_charge_permille,
+                "states": states,
+                "modules": modules,
+            }),
+        );
+    }
     Ok(Value::Object(out))
 }
 
@@ -312,6 +347,9 @@ impl ConfigBuilder {
 // The module's areas live in sibling files pulled in via `include!` (the repo's
 // SDK-file convention), so every cross-reference, const and private item
 // resolves in a single scope. Each file is one cohesive area.
+/// The node's operating states, from the graph: the `PLCY` section.
+pub mod policy;
+
 include!("builder.rs"); // ConfigBuilder + graph-config generation
 include!("manifest.rs"); // module search paths + manifest loading
 include!("validate.rs"); // presentation-group + continuity validators
@@ -319,6 +357,7 @@ include!("placement.rs"); // members composed from another node
 include!("topology.rs"); // what a service is reached through; where a tunnel's frames enter
 include!("system_trust.rs"); // `trust = "system"` answered by a trust_store module
 include!("generate.rs"); // boot config encode, ModuleCaps, generate_config_ext
+include!("residency.rs"); // residency groups: what survives a reboot state, and in what order
 include!("lanes.rs"); // the node graph's lanes to its lane targets
 include!("host_provider.rs"); // modules a host provider realises: implementation records
 include!("module_pack.rs"); // module packs and pins a param names by module

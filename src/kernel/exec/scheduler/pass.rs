@@ -35,7 +35,7 @@ pub struct PassResult {
     /// `Done` once no module of the graph is active.
     pub result: StepResult,
     /// The domain's next sleep, µs; [`NO_DEADLINE_US`] when nothing is due
-    /// before a wake (the platform bounds it by `LONGEST_SLEEP_US`).
+    /// before a wake.
     pub deadline_us: u32,
     /// The earliest µs from now a pass is useful, when what owes the
     /// deadline is a window (`WAKE_AT`, a cadence): a wake anywhere from
@@ -85,6 +85,20 @@ pub fn tick_all() -> PassResult {
         out.burst |= r.burst;
         out.stepped |= r.stepped;
     }
+    if mine & 1 != 0 {
+        let now = crate::kernel::sys::hal::now_micros();
+        // SAFETY: scheduler-thread context, after this core's domains ran:
+        // the read-only view the policy's `Done` asks through.
+        let sched = unsafe { &*core::ptr::addr_of!(SCHED) };
+        let quiet = !out.burst && !crate::kernel::ipc::event::wake_pending_nonzero();
+        crate::kernel::power::policy::after_pass(quiet, &|m| {
+            m < sched.active_module_count
+                && !sched.finished[m]
+                && (crate::kernel::ipc::event::wake_owed(m)
+                    || crate::kernel::ipc::event::waits_on_any(m)
+                    || window_due(sched, m, now))
+        });
+    }
     out
 }
 
@@ -107,91 +121,33 @@ fn merge_window(a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
     }
 }
 
-/// Contract grants that drive hardware: a module holding one keeps its
-/// device's island running while the core sleeps.
-const HARDWARE_CONTRACTS: u64 = (1 << crate::abi::registry::gpio::ID)
-    | (1 << crate::abi::registry::spi::ID)
-    | (1 << crate::abi::registry::i2c::ID)
-    | (1 << crate::abi::registry::pio::ID)
-    | (1 << crate::abi::registry::uart::ID)
-    | (1 << crate::abi::registry::adc::ID)
-    | (1 << crate::abi::registry::pwm::ID)
-    | (1 << crate::abi::registry::usb_host::ID)
-    | (1 << crate::abi::registry::pcie_device::ID);
-
-/// Op grants that drive hardware: device registers, PCIe, DMA, an
-/// interrupt line.
-const HARDWARE_OPS: u64 = (1 << crate::abi::registry::grant::METAL_DEVICE_MMIO)
-    | (1 << crate::abi::registry::grant::METAL_DEVICE_PCIE)
-    | (1 << crate::abi::registry::grant::METAL_DEVICE_DMA)
-    | (1 << crate::abi::registry::grant::EVENT_BIND_IRQ);
-
-/// What a core asks of the quiet after `pass` over `domains` (a bit per
-/// domain: its [`tick_all`], or one domain's [`run`]), at `now`:
+/// What a core asks of the quiet after `pass` (its [`tick_all`], or one
+/// domain's [`run`]), at `now`, on the calling core:
 ///
 /// * the deadline: the pass's window, absolute; none when nothing is due;
-/// * the wakes: what the target's shallowest state wakes from, its clocks'
-///   islands aside (the deadline is the clock's), while any module of the
-///   domains is active; none when none is;
-/// * the latency: the least tick period over the domains with an
-///   active module (an event wake owes a pass within a tick); unbounded with
-///   none;
-/// * the holds: every island while an active module holds a grant that
-///   drives hardware (the kernel does not yet know which island a device
-///   sits on); none otherwise;
-/// * the retain: every bank.
+/// * the holds: the islands the hardware held now needs, on every core
+///   (`power::holds`): handles from open to close or around their use, bound
+///   lines, the kernel's services;
+/// * the wakes: the wake islands of this core's armed sources (a watched
+///   pin, a bound line); none with none armed;
+/// * the latency: the least an armed source owes its events (its domain's
+///   tick); unbounded with none armed, whatever else is active;
+/// * the retain: the islands the graph's retained data occupies
+///   ([`crate::kernel::power::retain`]).
 ///
-/// Platform deadlines (a heartbeat, housekeeping) are the loop's to merge.
-pub fn quiet_statement(
-    domains: u8,
-    pass: &PassResult,
-    now: u64,
-) -> crate::kernel::power::QuietStatement {
-    use crate::kernel::power::{Islands, QuietStatement, Window, UNBOUNDED_US};
-    let mine = domains;
-    // SAFETY: scheduler-thread read of the module table between passes.
-    let sched = unsafe { &*core::ptr::addr_of!(SCHED) };
-    let mut active = false;
-    let mut holds = false;
-    let mut latency_us = UNBOUNDED_US;
-    for d in (0..domain_count()).filter(|&d| mine & (1 << d) != 0) {
-        let mut domain_active = false;
-        for idx in sched.domains[d].module_mask.iter_set() {
-            if idx >= sched.active_module_count || sched.finished[idx] {
-                continue;
-            }
-            domain_active = true;
-            let g = sched.grants[idx];
-            holds |= g[0] & HARDWARE_CONTRACTS != 0 || g[1] & HARDWARE_OPS != 0;
-        }
-        if domain_active {
-            active = true;
-            latency_us = latency_us.min(domain_tick_us(d));
-        }
-    }
+/// Platform deadlines (a heartbeat, the watchdog's feed, a bus's service
+/// time) are the loop's to merge.
+pub fn quiet_statement(pass: &PassResult, now: u64) -> crate::kernel::power::QuietStatement {
+    use crate::kernel::power::{QuietStatement, Window};
     let deadline = (pass.deadline_us != NO_DEADLINE_US).then(|| Window {
         earliest: now.saturating_add(u64::from(pass.earliest_us.min(pass.deadline_us))),
         latest: now.saturating_add(u64::from(pass.deadline_us)),
     });
-    let ladder = &crate::kernel::config::facts::LADDER;
-    let wakes = if active {
-        let clocks = ladder
-            .clocks
-            .iter()
-            .fold(0u64, |m, c| m | (1u64 << (c.island & 63)));
-        ladder
-            .states
-            .first()
-            .map_or(Islands::NONE, |s| Islands(s.wakes_from.0 & !clocks))
-    } else {
-        Islands::NONE
-    };
+    let hw = crate::kernel::power::hardware(crate::kernel::sys::hal::core_id());
     QuietStatement {
         deadline,
-        wakes,
-        latency_us,
-        holds: if holds { Islands::ALL } else { Islands::NONE },
-        retain: Islands::ALL,
+        retain: crate::kernel::power::retain(),
+        ..hw
     }
 }
 
@@ -297,6 +253,9 @@ pub fn run(domain: usize) -> PassResult {
     }
     if domain == 0 {
         readiness_starvation_sweep(sched, modules, count, &cx.not_ready);
+        // A withheld module's due window moves the node by `Deadline`
+        // before the walk, so the walk steps it.
+        crate::kernel::power::policy::at_pass(&|m| window_due(sched, m, now));
     }
 
     // ── 3. The budget window ─────────────────────────────────────────────
@@ -417,8 +376,11 @@ pub fn run(domain: usize) -> PassResult {
 /// The window (µs from `now`, `(earliest, latest)`) that serves `domain`'s
 /// armed cadences and `WAKE_AT`s, its owed latencies and its `every_pass`
 /// modules (one tick), merged by the power contract's rule; `None` when
-/// none is armed.
+/// none is armed. A withheld module owes nothing, unless its window moves
+/// the node by `Deadline` to a state it runs in; a `sync` module's timed
+/// windows open no sooner than its background floor.
 fn domain_window_deadline(sched: &SchedulerState, domain: usize, now: u64) -> Option<(u32, u32)> {
+    use crate::kernel::power::policy;
     let mut soonest: Option<(u32, u32)> = None;
     let rel = |at: u64| at.saturating_sub(now).min(u64::from(NO_DEADLINE_US - 1)) as u32;
     let mut owe_within = |earliest: u64, latest: u64| {
@@ -434,17 +396,31 @@ fn domain_window_deadline(sched: &SchedulerState, domain: usize, now: u64) -> Op
         if idx >= sched.active_module_count || sched.finished[idx] {
             continue;
         }
-        if sched.every_pass[idx] {
+        let withheld = policy::active() && policy::withheld(idx);
+        if withheld && !policy::deadline_target().is_some_and(|to| policy::runs_in(to, idx)) {
+            continue;
+        }
+        let floor = if policy::floored() {
+            policy::floor_until(idx)
+        } else {
+            0
+        };
+        if sched.every_pass[idx] && !withheld {
             let at = now.wrapping_add(period);
             owe_within(at, at);
         }
         if sched.cadence_latest_us[idx] != 0 && sched.cadence_next_us[idx] != 0 {
             let slack = u64::from(sched.cadence_latest_us[idx] - sched.cadence_earliest_us[idx]);
-            let next = sched.cadence_next_us[idx];
+            let next = sched.cadence_next_us[idx].max(floor);
             owe_within(next, next.wrapping_add(slack));
         }
         if sched.wake_at_latest_us[idx] != 0 {
-            owe_within(sched.wake_at_earliest_us[idx], sched.wake_at_latest_us[idx]);
+            let earliest = sched.wake_at_earliest_us[idx].max(floor);
+            let latest = sched.wake_at_latest_us[idx].max(floor);
+            owe_within(earliest, latest);
+        }
+        if withheld {
+            continue;
         }
         let latency = crate::kernel::ipc::event::latency_due(idx);
         if latency != 0 {
@@ -456,8 +432,16 @@ fn domain_window_deadline(sched: &SchedulerState, domain: usize, now: u64) -> Op
 
 /// Whether `module_idx` is due in this pass, taking its latched wake if it
 /// has one: a wake, a window due, its first step, recovery or
-/// `every_pass`.
+/// `every_pass`. A module the operating state withholds is never due: a
+/// wake that latched for it goes to the policy's store.
 fn due_now(sched: &SchedulerState, cx: &PassCtx, module_idx: usize) -> bool {
+    use crate::kernel::power::policy;
+    if policy::active() && policy::withheld(module_idx) {
+        if crate::kernel::ipc::event::take_module_wake(module_idx) {
+            policy::defer(module_idx);
+        }
+        return false;
+    }
     if crate::kernel::ipc::event::take_module_wake(module_idx) {
         return true;
     }
@@ -469,14 +453,20 @@ fn due_now(sched: &SchedulerState, cx: &PassCtx, module_idx: usize) -> bool {
 }
 
 /// Whether one of `module_idx`'s windows is due at `now`, or input below
-/// its threshold has waited its latency.
+/// its threshold has waited its latency. A `sync` module's timed windows
+/// are not due before its background floor.
 fn window_due(sched: &SchedulerState, module_idx: usize, now: u64) -> bool {
+    let floor = if crate::kernel::power::policy::floored() {
+        crate::kernel::power::policy::floor_until(module_idx)
+    } else {
+        0
+    };
     let next = sched.cadence_next_us[module_idx];
-    if sched.cadence_latest_us[module_idx] != 0 && next != 0 && now >= next {
+    if sched.cadence_latest_us[module_idx] != 0 && next != 0 && now >= next.max(floor) {
         return true;
     }
     let at = sched.wake_at_earliest_us[module_idx];
-    if at != 0 && now >= at {
+    if at != 0 && now >= at.max(floor) {
         return true;
     }
     let owed = crate::kernel::ipc::event::latency_due(module_idx);
@@ -510,13 +500,41 @@ fn stranded(sched: &SchedulerState, module_idx: usize, drains: bool) -> bool {
         || drains)
 }
 
+/// Whether a module of `domain` stepped for a cadence window after the
+/// window's `latest` since the last ask: the operating point steps up for
+/// it. Read and cleared by the domain's loop.
+pub fn take_missed_latest(domain: usize) -> bool {
+    if domain >= MAX_DOMAINS {
+        return false;
+    }
+    // SAFETY: an atomic swap of the domain's own flag.
+    unsafe {
+        (*core::ptr::addr_of!(SCHED)).domains[domain]
+            .missed_latest
+            .swap(false, Ordering::Relaxed)
+    }
+}
+
 /// After `module_idx` stepped at `now`: a due cadence moves to its next
 /// window (resynchronising after a stall rather than catching up), an unset
-/// one is anchored, and a due `WAKE_AT` is spent.
+/// one is anchored, and a due `WAKE_AT` is spent. A cadence window stepped
+/// past its `latest` is noted against the domain ([`take_missed_latest`]).
 fn spend_windows(sched: &mut SchedulerState, module_idx: usize, now: u64) {
     let period = u64::from(sched.cadence_earliest_us[module_idx]);
     if sched.cadence_latest_us[module_idx] != 0 {
         let next = sched.cadence_next_us[module_idx];
+        let slack = u64::from(
+            sched.cadence_latest_us[module_idx]
+                .saturating_sub(sched.cadence_earliest_us[module_idx]),
+        );
+        // A window the operating state's floor deferred is not a miss.
+        if next != 0 && now > next.saturating_add(slack) && !crate::kernel::power::policy::floored()
+        {
+            let d = usize::from(sched.domain_id[module_idx]);
+            if let Some(ds) = sched.domains.get(d) {
+                ds.missed_latest.store(true, Ordering::Relaxed);
+            }
+        }
         if next == 0 || now >= next {
             let mut nd = if next == 0 { now } else { next };
             nd = nd.wrapping_add(period.max(1));
@@ -971,7 +989,10 @@ fn readiness_starvation_sweep(
     let window_over = now.wrapping_sub(sched.starvation_window_ms) >= STARVATION_REPORT_MS;
     let mut held_now = ModuleMask::new();
     for m in 0..count {
+        let withheld =
+            crate::kernel::power::policy::active() && crate::kernel::power::policy::withheld(m);
         let held = !not_ready.is_empty()
+            && !withheld
             && !sched.finished[m]
             && !sched.deferred_ready[m]
             && sched.upstream_mask[m].intersects(not_ready);
@@ -1093,12 +1114,15 @@ pub(crate) fn step_one_module(
 
     // Readiness gate: a non-deferred module waits while any upstream module
     // has not reported Ready. Deferred (infrastructure) modules step freely
-    // to reach Ready. A held module goes back to its wait: the module it
-    // waits on latches it when it reports Ready (`mark_ready`).
+    // to reach Ready. After a warm boot every module also waits, deferred
+    // or not, for the residency groups its group resumes after. A held
+    // module goes back to its wait: the module it waits on latches it when
+    // it reports Ready (`mark_ready`).
     let now = crate::kernel::sys::hal::now_micros();
     if !not_ready.is_empty()
-        && !sched.deferred_ready[module_idx]
-        && sched.upstream_mask[module_idx].intersects(not_ready)
+        && ((!sched.deferred_ready[module_idx]
+            && sched.upstream_mask[module_idx].intersects(not_ready))
+            || sched.resume_wait[module_idx].intersects(not_ready))
     {
         sched.inactive_for_ticks[module_idx] =
             sched.inactive_for_ticks[module_idx].saturating_add(1);
@@ -1109,6 +1133,9 @@ pub(crate) fn step_one_module(
         return;
     };
     spend_windows(sched, module_idx, now);
+    if crate::kernel::power::policy::floored() {
+        crate::kernel::power::policy::ran(module_idx, now);
+    }
     crate::kernel::ipc::event::clear_latency_due(module_idx);
     sched.stepped[module_idx] = true;
     if let Some(ds) = sched.domains.get_mut(domain) {
@@ -1500,7 +1527,9 @@ fn mark_ready(sched: &mut SchedulerState, modules: &[ModuleSlot], module_idx: us
     crate::info!("{}: ready", modules[module_idx].type_name());
     let mut rang = false;
     for m in 0..sched.active_module_count {
-        if !sched.finished[m] && sched.upstream_mask[m].test(module_idx) {
+        if !sched.finished[m]
+            && (sched.upstream_mask[m].test(module_idx) || sched.resume_wait[m].test(module_idx))
+        {
             rang |= crate::kernel::ipc::event::latch_module_wake(m);
         }
     }

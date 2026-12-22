@@ -218,7 +218,7 @@ fn check_arenas_unbuilt(
         });
     if let Ok(packed) = built {
         if !packed_image {
-            return check_arenas(config, blob, &packed, target, r);
+            return check_arenas(config, blob, &packed, target, r).map(|_| ());
         }
         let caps: Vec<ModuleCaps> = packed
             .iter()
@@ -238,7 +238,7 @@ fn check_arenas_unbuilt(
             target.pio_count,
             Some(&target.id),
         )?;
-        return check_arenas(config, &recompiled, &packed, target, r);
+        return check_arenas(config, &recompiled, &packed, target, r).map(|_| ());
     }
     let list = config["modules"]
         .as_array()
@@ -261,7 +261,7 @@ fn check_arenas_unbuilt(
             );
         }
     }
-    crate::ring_demand::check(config, blob, &facts, &manifests, target)
+    crate::ring_demand::check(config, blob, &facts, &manifests, target).map(|_| ())
 }
 
 /// The stack `path` holds, when it holds one (a YAML document with a

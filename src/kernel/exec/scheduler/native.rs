@@ -131,7 +131,8 @@ impl NativeModule {
     /// seat it or the constructor refuses (the state is then freed).
     pub fn new(vt: &'static NativeVtable, init: &NativeInit<'_>) -> Result<Self, i32> {
         let size = vt.state_size as usize;
-        let state = crate::kernel::mem::arena::STATE
+        let arena = crate::kernel::mem::arena::state_for_module(init.slot);
+        let state = arena
             .alloc_guarded(size, crate::kernel::mem::arena::STATE_ALIGN)
             .ok_or(crate::kernel::sys::answer::NO_MEMORY)?;
         // SAFETY: the state arena returned `size` zeroed bytes for this
@@ -140,7 +141,7 @@ impl NativeModule {
         if rc < 0 {
             // SAFETY: the range just allocated; the constructor refused and
             // keeps nothing in it.
-            unsafe { crate::kernel::mem::arena::STATE.free_guarded(state, size) };
+            unsafe { arena.free_guarded(state, size) };
             return Err(rc);
         }
         Ok(Self { vt, state })

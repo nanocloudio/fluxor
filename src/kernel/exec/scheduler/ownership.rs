@@ -390,10 +390,9 @@ pub fn free_module_state(module_idx: usize) {
     } else {
         // The elastic grants the module took go with it, before the slot is
         // reused.
-        crate::kernel::mem::arena::STATE.release_owner(
-            crate::kernel::mem::arena::Owner::Module(module_idx as ModuleId),
-            |_, _| {},
-        );
+        crate::kernel::mem::arena::release_state_owner(crate::kernel::mem::arena::Owner::Module(
+            module_idx as ModuleId,
+        ));
         // SAFETY: the module is unspliced and never stepped again, and no
         // provider holds a borrow of its memory.
         unsafe { memory.release() };

@@ -97,6 +97,7 @@ fn positional_tables_hold_their_order() {
             "filter_area",
             "arc_band",
             "filter",
+            "border_sides",
         ]
     );
     assert_eq!(raster_format_byte("rgba8"), Some(1));
@@ -280,10 +281,11 @@ fn each_numeric_fact_compares_by_its_rule() {
         ("gradient_stops", Ceiling),
         ("filter_reach", Ceiling),
         ("filter_results", Ceiling),
+        ("inline_body", Ceiling),
     ] {
         assert_eq!(fact_rule(fact, FACT_NUMERIC), rule, "{fact}");
     }
-    assert_eq!(NUMERIC_FACT_RULES.len(), 23);
+    assert_eq!(NUMERIC_FACT_RULES.len(), 24);
     // An enumerated fact is a subset whatever its name.
     assert_eq!(fact_rule("max_payload", &["a", "b"]), FactRule::Subset);
 }

@@ -72,18 +72,8 @@ fn rp_boot_hardware() -> Option<(Hardware, config::ResourcePlan)> {
     hw.init_gpio();
 
     // --- PIO pin setup from plan (PIC pio_stream module handles SM/DMA at runtime) ---
+    setup_plan_pins(&plan);
     for entry in plan.pio.iter().flatten() {
-        let pull = match entry.role {
-            PioRole::Cmd => pio_util::PioPull::None,
-            _ => pio_util::PioPull::PullUp,
-        };
-        pio_util::setup_pio_pin(entry.data_pin, entry.pio_idx, pull);
-        if entry.clk_pin != 0xFF {
-            pio_util::setup_pio_pin(entry.clk_pin, entry.pio_idx, pull);
-        }
-        if entry.extra_pin != 0xFF {
-            pio_util::setup_pio_pin(entry.extra_pin, entry.pio_idx, pull);
-        }
         crate::info!(
             "[boot] pio{} {:?} data={} clk={} extra={}",
             entry.pio_idx,
@@ -99,6 +89,38 @@ fn rp_boot_hardware() -> Option<(Hardware, config::ResourcePlan)> {
     // manages SM/DMA at runtime.
 
     Some((hw, plan))
+}
+
+/// The plan's PIO pins: function and pads (each pad written whole, so its
+/// isolation latch is released with it).
+fn setup_plan_pins(plan: &config::ResourcePlan) {
+    for entry in plan.pio.iter().flatten() {
+        let pull = match entry.role {
+            PioRole::Cmd => pio_util::PioPull::None,
+            _ => pio_util::PioPull::PullUp,
+        };
+        pio_util::setup_pio_pin(entry.data_pin, entry.pio_idx, pull);
+        if entry.clk_pin != 0xFF {
+            pio_util::setup_pio_pin(entry.clk_pin, entry.pio_idx, pull);
+        }
+        if entry.extra_pin != 0xFF {
+            pio_util::setup_pio_pin(entry.extra_pin, entry.pio_idx, pull);
+        }
+    }
+}
+
+/// The boot plan's pins after the switched core powered up again
+/// (`providers::KERNEL_PROVIDERS`): the plan resolved again from the
+/// board's configuration, which resolved at boot, and its PIO pins set up
+/// as boot set them.
+#[cfg(not(feature = "chip-rp2040"))]
+pub(super) fn restore_plan_pins() {
+    let hw = Hardware::new();
+    let max_gpio = crate::platform::rp::io::gpio::runtime_max_gpio();
+    match config::resolve(hw.raw_config(), max_gpio) {
+        Ok(plan) => setup_plan_pins(&plan),
+        Err(e) => crate::error!("[power] the resource plan did not resolve after power-up: {e:?}"),
+    }
 }
 
 // ============================================================================
@@ -303,14 +325,14 @@ pub unsafe extern "C" fn fluxor_rp_main() -> ! {
     // before it does.
     let clocks_up = crate::platform::rp::clocks::bringup::init(XOSC_HZ, SYS_CLK_HZ);
 
-    // `init` re-parents `clk_peri` onto `clk_sys` as its last act, so on
-    // success the divisors computed against the crystal are now wrong by the
-    // PLL's whole multiplier. On failure it returned before that write and
-    // the crystal is still the parent. Re-init against whichever actually
+    // `init` re-parents `clk_peri` onto the USB PLL as its last act, so on
+    // success the divisors computed against the crystal are now wrong by
+    // the PLL's multiplier. On failure it returned before that write and the
+    // crystal is still the parent. Re-init against whichever actually
     // happened — getting this backwards turns the message describing the
     // failure into garbage on the wire.
     crate::platform::rp::uart::init(if clocks_up.is_ok() {
-        SYS_CLK_HZ
+        crate::platform::rp::clocks::bringup::PERI_HZ
     } else {
         XOSC_HZ
     });
@@ -347,6 +369,10 @@ pub unsafe extern "C" fn fluxor_rp_main() -> ! {
     // replaced, and a boot that hangs still ends in BOOTSEL.
     crate::platform::rp::watchdog::arm_for_boot();
     crate::platform::rp::watchdog::breadcrumb(crate::platform::rp::watchdog::stage::CLOCKS);
+    // What a warm boot needs kept, and what a state that powered the
+    // switched core off left for this boot.
+    #[cfg(not(feature = "chip-rp2040"))]
+    super::power::reboot::cold_boot();
     if let Some(s) = crate::platform::rp::watchdog::last_wedge() {
         use crate::platform::rp::watchdog::stage;
         match s {
@@ -383,6 +409,7 @@ pub unsafe extern "C" fn fluxor_rp_main() -> ! {
     );
     if crate::platform::rp::usb::controller::init() {
         crate::platform::rp::usb::controller::attach();
+        crate::platform::rp::usb::console::attached(crate::platform::rp::timer::now_us());
         crate::platform::rp::uart::write_str("[fluxor] usb: attached\r\n");
     } else {
         crate::platform::rp::uart::write_str("[fluxor] usb: controller never left reset\r\n");
@@ -452,6 +479,104 @@ pub unsafe extern "C" fn fluxor_rp_main() -> ! {
     }
 }
 
+/// The scheduler's peak step time and the stack's depth, once every few
+/// seconds. The peak decides whether the tick can be shortened: a peak over
+/// the tick is a step the guard will abort. It runs between passes, out of line, so its locals never sit
+/// under a module's step on the one stack every module steps on.
+#[inline(never)]
+fn report_peaks() {
+    static mut NEXT_WORST_MS: u32 = 0;
+    let now_ms = (crate::platform::rp::timer::now_us() / 1000) as u32;
+    // SAFETY: single-threaded runtime; this loop is the only user.
+    let due = unsafe { NEXT_WORST_MS } <= now_ms;
+    if due {
+        // SAFETY: as above.
+        unsafe { NEXT_WORST_MS = now_ms.saturating_add(5000) };
+        // The window's longest call into a module, the unit a step
+        // deadline holds, and its longest step (a burst's calls
+        // together), each named with the deadline its guard was
+        // armed with, what the platform let it run past that, and
+        // the kernel's own time left out of it.
+        let peaks = scheduler::take_step_peaks(0);
+        crate::info!(
+            "[sched] worst_us={} module={} deadline_us={} allowance_us={} excluded_us={} \
+             step_us={} step_module={} calls={} step_deadline_us={} tick_us={} guard_stray={}",
+            peaks.call.us,
+            PeakModule(&peaks.call),
+            peaks.call.deadline_us,
+            peaks.call.allowance_us,
+            peaks.call.excluded_us,
+            peaks.step.us,
+            PeakModule(&peaks.step),
+            peaks.step.calls,
+            peaks.step.deadline_us,
+            scheduler::tick_us(),
+            crate::platform::rp::step_guard::stray_count()
+        );
+        // The deepest the one stack every module steps on has been,
+        // against the region it has. The composer admitted the graph
+        // against a declared figure; this is the measured one.
+        let (peak, region) = crate::platform::rp::boot::stack_peak();
+        let entry = crate::platform::rp::boot::stack_entry_depth();
+        let budget = crate::platform::chip::KERNEL_STACK_BUDGET;
+        let reserve = crate::platform::chip::KERNEL_STACK_RESERVE;
+        crate::info!(
+            "[stack] peak={peak} entry={entry} region={region} budget={budget} reserve={reserve}"
+        );
+        if peak > budget {
+            crate::error!("[stack] peak {peak} B is past the admitted {budget} B");
+        }
+        if entry > reserve {
+            crate::error!(
+                "[stack] kernel reached {entry} B under a module; its reserve is {reserve} B"
+            );
+        }
+        #[cfg(feature = "smp")]
+        report_core1();
+    }
+}
+
+/// The rest of a pass on core 0, out of line for the same reason: the
+/// operating point's turn and the sleep.
+#[inline(never)]
+fn idle(pass: &scheduler::pass::PassResult, woke: u64, usb_service_us: u32) {
+    // The pass's time counted, then the operating point's turn: a
+    // window's end, or a step up the pass asked for.
+    let passed = crate::platform::rp::timer::now_us();
+    crate::kernel::exec::domains::add_busy(0, passed.wrapping_sub(woke));
+    let mine = crate::kernel::exec::domains::core_domains(0);
+    let missed = (0..scheduler::MAX_DOMAINS)
+        .filter(|&d| mine & (1 << d) != 0)
+        .fold(false, |m, d| scheduler::pass::take_missed_latest(d) | m);
+    crate::kernel::power::point::note_pass(pass.burst, missed);
+    crate::kernel::power::point::upkeep(passed);
+
+    // A per-sleep record of the last sleep, for a consumer that asks.
+    crate::kernel::power::stats::flush_records(0);
+
+    // Sleep (`kernel::power`) until a wake, or the tighter of the
+    // deadlines: the pacer speaks for the graph and the held hardware;
+    // the rest are the kernel's own, each owed only while the islands
+    // its class needs run: the watchdog's feed (it counts only while the
+    // crystal does), the device stack's service, the console UART's
+    // drain, the calibration window, the heartbeat for a sink. A wake
+    // latched during the pass has marked the core rung, so the sleep
+    // returns at once and the next pass steps it.
+    let now = crate::platform::rp::timer::now_us();
+    let quiet = scheduler::pass::quiet_statement(pass, now)
+        .merge(owned_deadlines(now, usb_service_us))
+        .merge(crate::kernel::power::heartbeat(now, 1));
+    #[cfg(feature = "smp")]
+    crate::platform::rp::trail::mark_on(
+        0,
+        crate::platform::rp::trail::Point::Wait,
+        quiet
+            .deadline
+            .map_or(u32::MAX, |w| w.latest.saturating_sub(now) as u32),
+    );
+    crate::kernel::power::sleep(0, &quiet);
+}
+
 /// Log every SPI and I2C bus the board's hardware plan brought up.
 fn report_buses() {
     for bus in 0..2u8 {
@@ -514,10 +639,15 @@ fn rp_run_domain_loop(module_count: usize) -> bool {
     crate::info!("[sched] running modules={module_count} tick_us={tick_period_us}");
     crate::platform::rp::watchdog::arm();
     crate::platform::rp::watchdog::breadcrumb(crate::platform::rp::watchdog::stage::DOMAIN_LOOP);
+    #[cfg(not(feature = "chip-rp2040"))]
+    crate::platform::rp::aon::calibration::begin();
     #[cfg(feature = "smp")]
     let mut stall = Stall::new();
 
     loop {
+        // The pass's time, from waking to the sleep: the operating point's
+        // measure of domain 0's duty.
+        let woke = crate::platform::rp::timer::now_us();
         // A kernel fault or a panic on core 1 is the node's: report it and
         // reset. Otherwise core 1's liveness gates the feed: a core 1 that
         // has stopped passing and is not parked for this core lets the
@@ -538,7 +668,6 @@ fn rp_run_domain_loop(module_count: usize) -> bool {
         #[cfg(not(feature = "smp"))]
         crate::platform::rp::watchdog::feed();
         scheduler::maybe_emit_alive(u64::from(scheduler::pass_count(0)), None);
-        crate::platform::rp::providers::exclusive(crate::platform::rp::io::gpio::poll_gpio_edges);
 
         let pass = scheduler::pass::tick_all();
         step_guard_backend::pass_ended();
@@ -567,60 +696,10 @@ fn rp_run_domain_loop(module_count: usize) -> bool {
         // is what makes idling below safe.
         #[cfg(feature = "smp")]
         crate::platform::rp::trail::mark_on(0, crate::platform::rp::trail::Point::Usb, 0);
-        let usb_service_us = crate::platform::rp::usb::console::step();
+        let usb_service_us =
+            crate::platform::rp::usb::console::step(crate::platform::rp::timer::now_us());
 
-        // The scheduler's peak step time, once every few seconds. It is the
-        // number that decides whether the tick can be shortened: a peak
-        // over the tick is a step the guard will abort.
-        {
-            static mut NEXT_WORST_MS: u32 = 0;
-            let now_ms = (crate::platform::rp::timer::now_us() / 1000) as u32;
-            // SAFETY: single-threaded runtime; this loop is the only user.
-            let due = unsafe { NEXT_WORST_MS } <= now_ms;
-            if due {
-                // SAFETY: as above.
-                unsafe { NEXT_WORST_MS = now_ms.saturating_add(5000) };
-                // The window's longest call into a module, the unit a step
-                // deadline holds, and its longest step (a burst's calls
-                // together), each named with the deadline its guard was
-                // armed with, what the platform let it run past that, and
-                // the kernel's own time left out of it.
-                let peaks = scheduler::take_step_peaks(0);
-                crate::info!(
-                    "[sched] worst_us={} module={} deadline_us={} allowance_us={} excluded_us={} \
-                     step_us={} step_module={} calls={} step_deadline_us={} tick_us={} guard_stray={}",
-                    peaks.call.us,
-                    PeakModule(&peaks.call),
-                    peaks.call.deadline_us,
-                    peaks.call.allowance_us,
-                    peaks.call.excluded_us,
-                    peaks.step.us,
-                    PeakModule(&peaks.step),
-                    peaks.step.calls,
-                    peaks.step.deadline_us,
-                    scheduler::tick_us(),
-                    crate::platform::rp::step_guard::stray_count()
-                );
-                // The deepest the one stack every module steps on has been,
-                // against the region it has. The composer admitted the graph
-                // against a declared figure; this is the measured one.
-                let (peak, region) = crate::platform::rp::boot::stack_peak();
-                let entry = crate::platform::rp::boot::stack_entry_depth();
-                let budget = crate::platform::chip::KERNEL_STACK_BUDGET;
-                let reserve = crate::platform::chip::KERNEL_STACK_RESERVE;
-                crate::info!(
-                    "[stack] peak={peak} entry={entry} region={region} budget={budget} reserve={reserve}"
-                );
-                if peak > budget {
-                    crate::error!("[stack] peak {peak} B is past the admitted {budget} B");
-                }
-                if entry > reserve {
-                    crate::error!("[stack] kernel reached {entry} B under a module; its reserve is {reserve} B");
-                }
-                #[cfg(feature = "smp")]
-                report_core1();
-            }
-        }
+        report_peaks();
 
         crate::platform::rp::usb::console::drain_log();
 
@@ -628,35 +707,55 @@ fn rp_run_domain_loop(module_count: usize) -> bool {
             return true;
         }
 
-        // A per-sleep record of the last sleep, for a consumer that asks.
-        crate::kernel::power::stats::flush_records(0);
-
-        // Sleep (`kernel::power`) until a wake, or the tighter of the
-        // deadlines: the pacer speaks for the graph, the device stack for
-        // the bus (a kernel deadline), the heartbeat for the node; idling
-        // past any one breaks the thing that owns it. A wake latched during
-        // the pass has marked the core rung, so the sleep returns at once
-        // and the next pass steps it.
-        let now = crate::platform::rp::timer::now_us();
-        let quiet = scheduler::pass::quiet_statement(
-            crate::kernel::exec::domains::core_domains(0),
-            &pass,
-            now,
-        )
-        .merge(crate::kernel::power::due_in(now, usb_service_us))
-        .merge(crate::kernel::power::heartbeat(now, 1));
-        #[cfg(feature = "smp")]
-        crate::platform::rp::trail::mark_on(
-            0,
-            crate::platform::rp::trail::Point::Wait,
-            quiet
-                .deadline
-                .map_or(u32::MAX, |w| w.latest.saturating_sub(now) as u32),
-        );
-        crate::kernel::power::sleep(0, &quiet);
+        idle(&pass, woke, usb_service_us);
         #[cfg(feature = "smp")]
         crate::platform::rp::trail::mark_on(0, crate::platform::rp::trail::Point::Woke, 0);
     }
+}
+
+/// The kernel's own deadlines on core 0 at `now`, each owned by the islands
+/// its class needs (`kernel::power::holds::block`): a state that stops them
+/// stops the work too, and the deadline lapses with it.
+fn owned_deadlines(now: u64, usb_service_us: u32) -> crate::kernel::power::QuietStatement {
+    use crate::kernel::power::{holds, owned_in};
+    let mut q = owned_in(
+        now,
+        crate::platform::rp::watchdog::FEED_WITHIN_US,
+        holds::block("watchdog").needs,
+    )
+    .merge(owned_in(
+        now,
+        usb_service_us,
+        holds::service_needs(holds::service::CONSOLE_BUS),
+    ));
+    if let Some(us) = crate::platform::rp::uart::hold_while_sending() {
+        q = q.merge(owned_in(
+            now,
+            us,
+            holds::service_needs(holds::service::CONSOLE_SERIAL),
+        ));
+    }
+    // The module timer's alarm, while a `timer` domain runs here: a state
+    // that stops the microsecond timer would stop it, so its next firing is
+    // the core's deadline like any other.
+    if crate::kernel::exec::timer::core_period_us(0) != 0 {
+        let target = crate::platform::rp::timer::alarm::target(
+            crate::platform::chip::TIMER_ALARM_MODULE_TIMER,
+        );
+        let ahead = target.wrapping_sub(now as u32);
+        if (ahead as i32) > 0 {
+            q = q.merge(crate::kernel::power::due_in(now, ahead));
+        }
+    }
+    #[cfg(not(feature = "chip-rp2040"))]
+    if let Some(us) = crate::platform::rp::aon::calibration::poll(now) {
+        q = q.merge(owned_in(
+            now,
+            us,
+            holds::service_needs(holds::service::CLOCK_CALIBRATE),
+        ));
+    }
+    q
 }
 
 /// Reset the node if core 1 has stopped on a kernel fault or a panic.
@@ -709,7 +808,7 @@ fn reset_for_core1_fault(fault: crate::platform::rp::core1::NodeFault) -> ! {
     crate::platform::rp::core1::stop();
     let until = crate::platform::rp::timer::now_us().saturating_add(FAULT_REPORT_US);
     while crate::platform::rp::timer::now_us() < until {
-        crate::platform::rp::usb::console::step();
+        crate::platform::rp::usb::console::step(crate::platform::rp::timer::now_us());
         crate::platform::rp::usb::console::drain_log();
     }
     // A reset of the whole chip, which the next boot does not take for a
@@ -816,7 +915,7 @@ fn park_reporting(reason: &str) -> ! {
     // first pass runs the pump exactly once, and the host never sees a
     // device answer.
     loop {
-        crate::platform::rp::usb::console::step();
+        crate::platform::rp::usb::console::step(crate::platform::rp::timer::now_us());
         crate::platform::rp::usb::console::drain_log();
         crate::arch::cortex_m::nop();
     }
@@ -910,7 +1009,7 @@ pub extern "C" fn fluxor_fault_park(
     }
     // As `park_reporting`: poll, never `wfe` with nothing armed.
     loop {
-        crate::platform::rp::usb::console::step();
+        crate::platform::rp::usb::console::step(crate::platform::rp::timer::now_us());
         crate::platform::rp::usb::console::drain_log();
         crate::arch::cortex_m::nop();
     }

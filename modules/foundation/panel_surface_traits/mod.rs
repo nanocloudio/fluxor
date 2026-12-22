@@ -198,6 +198,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             } else {
                 s.dpr_eighths
             },
+            // A panel cannot tell whether it is seen.
+            visibility: st::VIS_FOCUSED,
         });
 
         let n = (sys.channel_write)(s.out_chan, buf.as_ptr(), buf.len());

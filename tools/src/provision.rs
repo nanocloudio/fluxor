@@ -418,7 +418,7 @@ mod tests {
     use super::*;
 
     fn layout() -> GraphFlash {
-        crate::modules::sdk_layout::flash_layout::graph_flash(4 * 1024 * 1024, 0xA0000)
+        crate::modules::sdk_layout::flash_layout::graph_flash(4 * 1024 * 1024, 0xB0000)
     }
 
     #[test]

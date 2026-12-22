@@ -9,7 +9,7 @@
 
 use super::{WakeReason, MAX_CORES, REASON_COUNT};
 use crate::abi::contracts::telemetry as tlm;
-use crate::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use crate::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use fluxor_contracts::power::MAX_SLEEP_STATES;
 
 /// One state's figures on one core.
@@ -53,6 +53,12 @@ impl CoreStats {
 
 static CORES: [CoreStats; MAX_CORES] = [const { CoreStats::new() }; MAX_CORES];
 
+/// No sleep recorded on the core yet.
+const NO_STATE: u8 = u8::MAX;
+
+/// Per core: the state its last sleep was spent in.
+static LAST_STATE: [AtomicU8; MAX_CORES] = [const { AtomicU8::new(NO_STATE) }; MAX_CORES];
+
 /// Whether a telemetry consumer's filter admits per-sleep records
 /// (`FILTER_POWER`): the one load that gates them. The telemetry ring sets
 /// it as consumers subscribe and leave ([`ask_records`]).
@@ -68,6 +74,7 @@ pub fn ask_records(asked: bool) {
 /// `reason`, armed `deadline_in` µs ahead (`u32::MAX` for none).
 pub(super) fn record(c: usize, state: u8, residency: u64, reason: WakeReason, deadline_in: u32) {
     let row = &CORES[c];
+    LAST_STATE[c].store(state, Ordering::Relaxed);
     if let Some(s) = row.states.get(usize::from(state)) {
         s.entries.fetch_add(1, Ordering::Relaxed);
         s.residency_us.fetch_add(residency, Ordering::Relaxed);
@@ -146,6 +153,22 @@ pub fn passes(core: usize) -> u32 {
     CORES
         .get(core)
         .map_or(0, |row| row.passes.load(Ordering::Relaxed))
+}
+
+/// The chip's current while quiet, µA: the ladder's `current_ua` of the
+/// shallowest state the cores' last sleeps were spent in (the chip is no
+/// deeper than its least deep core). None before any sleep, or where the
+/// ladder states no current for it.
+pub fn reached_current_ua() -> Option<u32> {
+    let state = LAST_STATE
+        .iter()
+        .map(|s| s.load(Ordering::Relaxed))
+        .filter(|&s| s != NO_STATE)
+        .min()?;
+    crate::kernel::config::facts::LADDER
+        .states
+        .get(usize::from(state))?
+        .current_ua
 }
 
 /// Words of the counts record.

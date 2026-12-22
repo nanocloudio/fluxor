@@ -34,6 +34,7 @@ const fn state(
     SleepState {
         scope,
         stops,
+        gates: Islands::NONE,
         wakes_from,
         resume,
         retains,
@@ -43,6 +44,7 @@ const fn state(
         abortable_entry,
         break_even_us,
         current_ua: None,
+        wake_slots: None,
         provenance: Provenance::Estimate,
     }
 }
@@ -52,6 +54,7 @@ const fn clock(island: u8, resolution_us: u32, drift_ppm: u32, step: u32, max: u
         island,
         resolution_us,
         drift_ppm,
+        calibrated_ppm: None,
         alarm_step_us: step,
         alarm_max_us: max,
         provenance: Provenance::Estimate,
@@ -128,6 +131,7 @@ const MCU_STATES: [SleepState; 4] = [
 ];
 const MCU: Ladder<'static> = Ladder {
     islands: 9,
+    loses_state: Islands::NONE,
     clocks: &MCU_CLOCKS,
     states: &MCU_STATES,
     wake_kinds: wake_kind::INTERRUPT,
@@ -138,9 +142,11 @@ const MCU: Ladder<'static> = Ladder {
 const fn stmt(deadline: Option<Window>, wakes: Islands, latency_us: u32) -> QuietStatement {
     QuietStatement {
         deadline,
+        owned: [None; MAX_OWNED],
         wakes,
         latency_us,
         holds: Islands::NONE,
+        wake_slots: 0,
         retain: Islands::ALL,
     }
 }
@@ -349,6 +355,7 @@ const TINY_STATES: [SleepState; 3] = [
 ];
 const TINY: Ladder<'static> = Ladder {
     islands: 6,
+    loses_state: Islands::NONE,
     clocks: &TINY_CLOCKS,
     states: &TINY_STATES,
     wake_kinds: wake_kind::INTERRUPT,
@@ -435,6 +442,7 @@ const PAGE_STATES: [SleepState; 2] = [
 ];
 const PAGE: Ladder<'static> = Ladder {
     islands: 2,
+    loses_state: Islands::NONE,
     clocks: &PAGE_CLOCKS,
     states: &PAGE_STATES,
     wake_kinds: wake_kind::HANDLE,
@@ -484,6 +492,7 @@ const HOST_STATES: [SleepState; 1] = [state(
 )];
 const PROCESS_HOST: Ladder<'static> = Ladder {
     islands: 4,
+    loses_state: Islands::NONE,
     clocks: &HOST_CLOCKS,
     states: &HOST_STATES,
     wake_kinds: wake_kind::HANDLE,
@@ -530,16 +539,20 @@ fn statements_merge_to_the_least_deadline_and_the_union_of_demands() {
     };
     let a = QuietStatement {
         deadline: w(10, 20),
+        owned: [None; MAX_OWNED],
         wakes: isl(&[0]),
         latency_us: 500,
         holds: isl(&[1]),
+        wake_slots: 1,
         retain: isl(&[2]),
     };
     let b = QuietStatement {
         deadline: w(15, 30),
+        owned: [None; MAX_OWNED],
         wakes: isl(&[3]),
         latency_us: 700,
         holds: Islands::NONE,
+        wake_slots: 2,
         retain: isl(&[4]),
     };
     let m = a.merge(b);
@@ -548,6 +561,7 @@ fn statements_merge_to_the_least_deadline_and_the_union_of_demands() {
     assert_eq!(m.latency_us, 500);
     assert_eq!(m.holds, isl(&[1]));
     assert_eq!(m.retain, isl(&[2, 4]));
+    assert_eq!(m.wake_slots, 3);
     let c = QuietStatement {
         deadline: w(25, 30),
         ..b
@@ -711,4 +725,245 @@ fn deeper_states_stop_more_wake_from_less_and_pay_back_later() {
         e(with_state(2, |s| s.break_even_us = 40)),
         (At::State(2), Field::BreakEven, Why::OutOfOrder)
     );
+}
+
+// ── Gates: islands a state stops unless held ───────────────────────────────
+
+/// The MCU ladder with `sleep` gating the USB clock instead of stopping it.
+fn gated_mcu() -> [SleepState; 4] {
+    let mut s = MCU_STATES;
+    s[1].stops = isl(&[PERI]);
+    s[1].gates = isl(&[USB]);
+    s[1].wakes_from = isl(&[SIO, TIMER, USB, GPIO, AON]);
+    s
+}
+
+#[test]
+fn a_held_gate_leaves_the_state_open_and_running() {
+    let states = gated_mcu();
+    let l = Ladder {
+        states: &states,
+        ..MCU
+    };
+    assert_eq!(validate(&l), Ok(()));
+    // The USB clock held: `stops` would refuse sleep, a gate does not; it
+    // stays running, and its wake can end the stay.
+    let q = QuietStatement {
+        holds: isl(&[USB]),
+        ..stmt(by(NOW, 1_000), isl(&[USB]), UNBOUNDED_US)
+    };
+    let sel = select(&l, &q, Scope::Chip, NOW, NOW);
+    assert_eq!(sel.state, 1);
+    assert_eq!(sel.gated, Islands::NONE);
+    // Nothing holds it: gated for the stay.
+    let q = stmt(by(NOW, 1_000), Islands::NONE, UNBOUNDED_US);
+    let sel = select(&l, &q, Scope::Chip, NOW, NOW);
+    assert_eq!(sel.state, 1);
+    assert_eq!(sel.gated, isl(&[USB]));
+}
+
+#[test]
+fn an_unheld_gate_ends_nothing() {
+    let states = gated_mcu();
+    let l = Ladder {
+        states: &states,
+        ..MCU
+    };
+    // A wake armed on the USB island with the island unheld: the gate would
+    // stop it, so sleep is no candidate and the core stays in state 0.
+    let q = stmt(by(NOW, 1_000), isl(&[USB]), UNBOUNDED_US);
+    assert_eq!(select(&l, &q, Scope::Chip, NOW, NOW).state, 0);
+}
+
+// ── Owned deadlines: work that stops with its island ───────────────────────
+
+const fn owned(needs: Islands, at: u64) -> QuietStatement {
+    QuietStatement::owned_by(
+        needs,
+        Window {
+            earliest: at,
+            latest: at,
+        },
+    )
+}
+
+#[test]
+fn an_owned_deadline_lapses_in_a_state_that_stops_its_island() {
+    // A watchdog fed from PERI every 4 s: owed in state 0, lapsed in sleep
+    // and dormant, which stop PERI. Long idle reaches dormant.
+    let q = stmt(None, Islands::NONE, UNBOUNDED_US).merge(owned(isl(&[PERI]), NOW + 4_000_000));
+    let later = NOW + 10_000;
+    let sel = select(&MCU, &q, Scope::Chip, later, NOW);
+    assert_eq!(sel.state, 2, "dormant once its break-even has passed");
+    // At the start of the quiet: state 0 owes the watchdog, but the next
+    // state down is reached sooner, so the wake is the step-down.
+    let sel = select(&MCU, &q, Scope::Chip, NOW, NOW);
+    assert_eq!(sel.state, 0);
+    assert_eq!(sel.wake_at, Some(NOW + 50));
+}
+
+#[test]
+fn an_owned_deadline_binds_where_its_island_runs() {
+    // Owed by AON, which every state but the reboot state runs: dormant
+    // takes it as a deadline.
+    let q = stmt(None, Islands::NONE, UNBOUNDED_US).merge(owned(isl(&[AON]), NOW + 60_000_000));
+    let sel = select(&MCU, &q, Scope::Chip, NOW, NOW);
+    assert_eq!(sel.state, 2);
+    assert!(sel.wake_at.is_some_and(|w| w < NOW + 60_000_000));
+}
+
+#[test]
+fn owned_deadlines_merge_by_their_islands_and_spill_whole() {
+    let w = |t| Window {
+        earliest: t,
+        latest: t,
+    };
+    let m = owned(isl(&[PERI]), 30).merge(owned(isl(&[PERI]), 20));
+    assert_eq!(m.owned[0].map(|o| o.window), Some(w(20)));
+    assert!(m.owned[1].is_none());
+    // More island sets than slots: the one left over is owed everywhere.
+    let mut q = QuietStatement::IDLE;
+    for (i, t) in [10u64, 20, 30, 40, 5].into_iter().enumerate() {
+        q = q.merge(owned(isl(&[i]), t));
+    }
+    assert_eq!(q.deadline, Some(w(5)));
+    assert!(q.owned.iter().all(Option::is_some));
+    assert_eq!(q.window_in(Islands::NONE), Some(w(5)));
+    assert_eq!(q.window_in(Islands::ALL), Some(w(5)));
+}
+
+#[test]
+fn gates_loses_state_and_calibration_are_held() {
+    let e = |s: [SleepState; 4]| {
+        let e = refused(&MCU_CLOCKS, &s);
+        (e.at, e.field, e.why)
+    };
+    assert_eq!(
+        e(with_state(1, |s| s.gates = isl(&[PERI]))),
+        (At::State(1), Field::Gates, Why::GatesAStopped)
+    );
+    assert_eq!(
+        e(with_state(1, |s| s.gates = isl(&[TIMER]))),
+        (At::State(1), Field::Gates, Why::GatesItsClock)
+    );
+    // Gating the USB clock in sleep, then dormant stopping less of what
+    // sleep stops or gates, is out of order.
+    let mut s = gated_mcu();
+    s[2].stops = isl(&[SIO, TIMER, PERI, OSC]);
+    assert_eq!(e(s), (At::State(2), Field::Gates, Why::OutOfOrder));
+    let mut c = MCU_CLOCKS;
+    c[1].calibrated_ppm = Some(50_000);
+    assert_eq!(refused(&c, &MCU_STATES).why, Why::CalibratedNoBetter);
+    c[1].calibrated_ppm = Some(100);
+    let l = Ladder { clocks: &c, ..MCU };
+    assert_eq!(validate(&l), Ok(()));
+    let l = Ladder {
+        loses_state: isl(&[9]),
+        ..MCU
+    };
+    assert_eq!(validate(&l).unwrap_err().field, Field::LosesState);
+}
+
+#[test]
+fn a_class_the_map_does_not_name_has_no_block() {
+    let classes = ["gpio", "console.usb"];
+    let blocks = [
+        Block {
+            needs: Islands::NONE,
+            wakes: isl(&[GPIO]),
+            period_us: 0,
+            follows: Islands::NONE,
+        },
+        Block {
+            needs: isl(&[USB, OSC]),
+            wakes: isl(&[USB]),
+            period_us: 8000,
+            follows: Islands::NONE,
+        },
+    ];
+    assert_eq!(
+        block_of(&classes, &blocks, "gpio").map(|b| b.wakes),
+        Some(isl(&[GPIO]))
+    );
+    assert_eq!(
+        block_of(&classes, &blocks, "console.usb").map(|b| b.needs),
+        Some(isl(&[USB, OSC]))
+    );
+    assert_eq!(block_of(&classes, &blocks, "uart"), None);
+    assert!(SERVICES.contains(&"console.usb"));
+}
+
+// ── Wake slots ──────────────────────────────────────────────────────────────
+
+#[test]
+fn a_state_with_too_few_wake_slots_is_no_candidate() {
+    let mut states = MCU_STATES;
+    states[2].wake_slots = Some(1);
+    let l = Ladder {
+        states: &states,
+        ..MCU
+    };
+    let mut q = stmt(by(NOW, 10_000_000), isl(&[GPIO]), UNBOUNDED_US);
+    q.wake_slots = 1;
+    assert_eq!(select(&l, &q, Scope::Chip, NOW, NOW).state, 2);
+    q.wake_slots = 2;
+    assert_eq!(select(&l, &q, Scope::Chip, NOW, NOW).state, 1);
+}
+
+// ── Memory facts ────────────────────────────────────────────────────────────
+
+const SRAM_LO: Memory = Memory {
+    island: SRAM0 as u8,
+    base: 0x2000_0000,
+    len: 0x4_0000,
+};
+
+#[test]
+fn memory_facts_are_disjoint_known_and_retained() {
+    assert_eq!(validate_memory(&MCU, &[SRAM_LO]), Ok(()));
+    let overlap = Memory {
+        base: 0x2003_0000,
+        ..SRAM_LO
+    };
+    assert_eq!(
+        validate_memory(&MCU, &[SRAM_LO, overlap]),
+        Err(MemoryError::Overlap(0, 1))
+    );
+    let unknown = Memory {
+        island: 40,
+        base: 0x3000_0000,
+        ..SRAM_LO
+    };
+    assert_eq!(
+        validate_memory(&MCU, &[unknown]),
+        Err(MemoryError::UnknownIsland(0))
+    );
+    // CORE_DOMAIN is an island, but no reboot state retains it.
+    let kept_by_none = Memory {
+        island: CORE_DOMAIN as u8,
+        base: 0x3000_0000,
+        ..SRAM_LO
+    };
+    assert_eq!(
+        validate_memory(&MCU, &[SRAM_LO, kept_by_none]),
+        Err(MemoryError::NotRetained(1))
+    );
+    let empty = Memory { len: 0, ..SRAM_LO };
+    assert_eq!(validate_memory(&MCU, &[empty]), Err(MemoryError::Empty(0)));
+}
+
+#[test]
+fn a_range_occupies_the_islands_it_touches() {
+    let hi = Memory {
+        island: CORE_DOMAIN as u8,
+        base: 0x2004_0000,
+        len: 0x4_2000,
+    };
+    let m = [SRAM_LO, hi];
+    assert_eq!(islands_of(&m, 0x2001_0000, 0x1000), isl(&[SRAM0]));
+    assert_eq!(
+        islands_of(&m, 0x2003_F000, 0x2000),
+        isl(&[SRAM0, CORE_DOMAIN])
+    );
+    assert_eq!(islands_of(&m, 0x2001_0000, 0), Islands::NONE);
 }

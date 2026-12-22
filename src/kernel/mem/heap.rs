@@ -465,6 +465,9 @@ pub struct ModuleHeap {
     /// Whether the heap carves its own segments on demand (and so owns them),
     /// or was handed one committed arena whose owner frees it.
     elastic: bool,
+    /// The segments it carves come from the cold zone's state arena: its
+    /// module is of a cold residency group (`zone::cold`).
+    cold: bool,
     /// Current allocated bytes (excluding headers).
     pub allocated: u32,
     /// Number of active allocations.
@@ -536,6 +539,7 @@ impl ModuleHeap {
             cap: 0,
             committed: 0,
             elastic: false,
+            cold: false,
             allocated: 0,
             alloc_count: 0,
             total_allocs: 0,
@@ -582,6 +586,11 @@ impl ModuleHeap {
         h
     }
 
+    /// The state arena its segments are carved from.
+    fn arena(&self) -> &'static crate::kernel::mem::arena::StateArena {
+        crate::kernel::mem::arena::state_for(self.cold)
+    }
+
     /// Check if this heap is initialized (has a cap to allocate within).
     #[inline(always)]
     pub fn is_active(&self) -> bool {
@@ -622,11 +631,12 @@ impl ModuleHeap {
         let size = self.next_segment(aligned_size)?;
         // The state arena hands out zeroed memory; on a process host it zeroed it when
         // it was freed, so a step that grows its heap zeroes nothing.
-        let base = crate::kernel::mem::arena::STATE
+        let base = self
+            .arena()
             .alloc_guarded(size, crate::kernel::mem::arena::STATE_ALIGN)?;
         let Some(seg) = Segment::init(base, size) else {
             // SAFETY: the allocation just returned, referenced by nothing.
-            unsafe { crate::kernel::mem::arena::STATE.free_guarded(base, size) };
+            unsafe { self.arena().free_guarded(base, size) };
             return None;
         };
         let i = self.seg_count as usize;
@@ -962,11 +972,12 @@ impl ModuleHeap {
             return None;
         }
         let size = self.cap as usize;
-        let base = crate::kernel::mem::arena::STATE
+        let base = self
+            .arena()
             .alloc_guarded(size, crate::kernel::mem::arena::STATE_ALIGN)?;
         let Some(seg) = Segment::init(base, size) else {
             // SAFETY: the allocation just returned, referenced by nothing.
-            unsafe { crate::kernel::mem::arena::STATE.free_guarded(base, size) };
+            unsafe { self.arena().free_guarded(base, size) };
             return None;
         };
         self.segs[0] = seg;
@@ -994,14 +1005,15 @@ impl ModuleHeap {
         if size == 0 {
             return true;
         }
-        let Some(base) = crate::kernel::mem::arena::STATE
+        let Some(base) = self
+            .arena()
             .alloc_guarded(size, crate::kernel::mem::arena::STATE_ALIGN)
         else {
             return false;
         };
         let Some(seg) = Segment::init(base, size) else {
             // SAFETY: the allocation just returned, referenced by nothing.
-            unsafe { crate::kernel::mem::arena::STATE.free_guarded(base, size) };
+            unsafe { self.arena().free_guarded(base, size) };
             return false;
         };
         self.segs[0] = seg;
@@ -1103,8 +1115,10 @@ pub fn init_module_heap_elastic(module_idx: usize, cap: usize) {
     let Some(h) = heap_at(module_idx) else {
         return;
     };
+    let mut heap = ModuleHeap::init_elastic(cap);
+    heap.cold = crate::kernel::mem::zone::cold(module_idx);
     // SAFETY: as `init_module_heap`.
-    unsafe { *h = ModuleHeap::init_elastic(cap) };
+    unsafe { *h = heap };
     crate::debug!("[heap] module {module_idx} elastic heap cap {cap} bytes");
 }
 

@@ -191,6 +191,9 @@ pub mod contracts {
         /// A `remote_channel`'s session opening and ending.
         pub mod remote_session;
     }
+    /// A fuel gauge's report (`power.battery`): charge, rate, external
+    /// power, time to empty. `POWER_BATTERY` carries it to the node's policy.
+    pub mod battery;
     /// Encoded media stream — the `AudioEncoded` / `VideoEncoded` record
     /// stream: a self-describing `STREAM`, access-unit `UNIT` fragments, and
     /// `END`.

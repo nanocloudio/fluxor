@@ -39,6 +39,9 @@ pub const CAPABILITY_NAMES: &[&str] = &[
     "gpu.render",
     "gpu.compute",
     "presentation.clock",
+    // A fuel gauge: it reports the battery's charge, rate, external power
+    // and time to empty (`contracts::battery`) to the node's policy.
+    "power.battery",
     // Service-level surfaces (mirror the canonical content-type surface family).
     "audio.sample",
     "audio.encoded",

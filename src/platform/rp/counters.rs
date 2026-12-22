@@ -41,9 +41,6 @@ mod on_chip {
     use crate::platform::chip;
     use crate::platform::rp::regs::{read32, write32};
 
-    /// The system clock in megahertz.
-    const SYS_MHZ: u32 = chip::SYS_CLK_HZ / 1_000_000;
-
     /// Enable the calling core's cycle counter, where the core has one.
     pub fn enable_cycle_counter() {
         #[cfg(not(armv6m))]
@@ -68,7 +65,10 @@ mod on_chip {
             core::ptr::read_volatile(0xE000_1004 as *const u32)
         }
         #[cfg(armv6m)]
-        cycles_from_timer(crate::platform::rp::timer::alarm::now_raw_lo(), SYS_MHZ)
+        cycles_from_timer(
+            crate::platform::rp::timer::alarm::now_raw_lo(),
+            crate::platform::rp::clocks::sys_mhz(),
+        )
     }
 
     /// The contract's `cycles` on the calling core: the core's cycle counter
@@ -82,11 +82,12 @@ mod on_chip {
         crate::platform::rp::timer::alarm::now_raw_lo()
     }
 
-    /// The rate of [`contract_cycles`].
+    /// The rate of [`contract_cycles`] now: the core clock follows the
+    /// operating point.
     fn contract_cycles_hz() -> u32 {
         #[cfg(not(armv6m))]
         {
-            chip::SYS_CLK_HZ
+            crate::platform::rp::clocks::sys_hz()
         }
         #[cfg(armv6m)]
         1_000_000
@@ -121,6 +122,4 @@ mod on_chip {
         cycles_hz: contract_cycles_hz,
         read,
     };
-
-    const _: () = assert!(SYS_MHZ * 1_000_000 == chip::SYS_CLK_HZ);
 }

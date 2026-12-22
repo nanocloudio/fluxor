@@ -105,6 +105,13 @@ pub unsafe fn populate_static_state(
     } {
         return Err("config parse failed");
     }
+    // SAFETY: caller supplied valid (config_ptr, config_len), mapped for the
+    // life of the config, per `# Safety`; boot context.
+    unsafe {
+        crate::kernel::power::policy::install_from(core::slice::from_raw_parts(
+            config_ptr, config_len,
+        ))
+    };
     Ok(())
 }
 
@@ -146,6 +153,14 @@ pub unsafe fn populate_static_state_with_len(
     if !crate::kernel::boot::config::read_config_from_slice(config_blob, config) {
         return Err("config parse failed");
     }
+    // SAFETY: `config_blob` stays mapped and unchanged for the life of the
+    // config, per `# Safety`; boot context.
+    unsafe {
+        crate::kernel::power::policy::install_from(core::slice::from_raw_parts(
+            config_blob.as_ptr(),
+            config_blob.len(),
+        ))
+    };
     Ok(())
 }
 

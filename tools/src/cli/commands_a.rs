@@ -594,9 +594,10 @@ fn check_state_budget(
     config: &serde_json::Value,
     config_data: &[u8],
     target: &crate::target::TargetDescriptor,
-) -> Result<()> {
+) -> Result<StateCharges> {
+    let mut charges = StateCharges::default();
     if modules.is_empty() {
-        return Ok(());
+        return Ok(charges);
     }
     let Some(state_arena_kb) = target.state_arena_kb else {
         return Err(Error::Config(format!(
@@ -664,6 +665,7 @@ fn check_state_budget(
                 fluxor_contracts::host_provider::STATE_BYTES,
             ));
             total += bytes;
+            charges.instances.push(bytes);
             rows.push((name_of(hash), bytes, None));
             continue;
         }
@@ -688,6 +690,7 @@ fn check_state_budget(
             let stack_slab = 4096 + u64::from(target.isolated_stack_kb.unwrap_or(0)) * 1024;
             let bytes = iso_carve(state) + if heap > 0 { iso_carve(heap) } else { 0 } + stack_slab;
             total += bytes;
+            charges.instances.push(bytes);
             rows.push((format!("{} (isolated)", m.name), bytes, None));
             continue;
         }
@@ -714,6 +717,7 @@ fn check_state_budget(
         } else {
             total += bytes;
         }
+        charges.instances.push(bytes);
         // A gated heap is committed whole, wherever it sits.
         let grows =
             !gated && kernel.grows_past(heap, m.manifest.arena_bytes as u64, raw_arena(params));
@@ -730,6 +734,7 @@ fn check_state_budget(
         .unwrap_or(0);
     if elastic > 0 {
         total += elastic;
+        charges.elastic = elastic;
         rows.push(("elastic grants".to_owned(), elastic, None));
     }
     rows.sort_by(|a, b| b.1.cmp(&a.1));
@@ -778,7 +783,7 @@ fn check_state_budget(
             unknown.len(),
             unknown.join(", ")
         ));
-        return Ok(());
+        return Ok(charges);
     }
     if total > arena {
         let by = if envelope {
@@ -810,7 +815,82 @@ fn check_state_budget(
             total - arena,
         )));
     }
-    Ok(())
+    Ok(charges)
+}
+
+/// Place a graph's data in its target's kernel pool zones and write the
+/// memory islands its retained data occupies into the boot config's
+/// `retain` (`boot_config::set_retain`), which the kernel lays its plan by
+/// and its sleep selection holds every reboot state to. The kernel's tables
+/// are counted at the target's bound (`[kernel] tables_max_kb`), each
+/// instance at the state charge [`check_state_budget`] made, its group's
+/// retention as its record carries it. A target whose pool has no zones
+/// retains every island: no reboot state is in reach.
+fn grant_retain(
+    mut config_data: Vec<u8>,
+    arenas: &ArenaUse,
+    target: &crate::target::TargetDescriptor,
+) -> Result<(Vec<u8>, crate::power_report::Grant)> {
+    use crate::power_report::{grant, Grant, Resident};
+    let cfg = fluxor_contracts::boot_config::decode(&config_data)
+        .map_err(|e| Error::Config(format!("boot config refused: {e}")))?;
+    let g = match target.power.as_ref() {
+        Some(facts) if facts.pool_zones.is_some() => {
+            let tables = u64::from(target.tables_max_kb.ok_or_else(|| {
+                Error::Config(format!(
+                    "{}: [[power.pool_zones]] splits the kernel pool, and [kernel] \
+                     tables_max_kb states no bound on the kernel's tables",
+                    target.id
+                ))
+            })?) * 1024;
+            let residents: Vec<Resident> = cfg
+                .graph()
+                .composed()
+                .modules()
+                .zip(
+                    arenas
+                        .state
+                        .instances
+                        .iter()
+                        .copied()
+                        .chain(core::iter::repeat(0)),
+                )
+                .map(|(m, bytes)| Resident {
+                    bytes,
+                    cold: m.cold,
+                })
+                .collect();
+            grant(
+                facts,
+                tables,
+                arenas.rings,
+                arenas.state.elastic,
+                &residents,
+            )
+            .map_err(|e| Error::Config(format!("{}: {e}", target.id)))?
+        }
+        _ => Grant::default(),
+    };
+    fluxor_contracts::boot_config::set_retain(&mut config_data, g.retain)
+        .map_err(|e| Error::Config(format!("boot config refused: {e}")))?;
+    Ok((config_data, g))
+}
+
+/// What a graph's instances take of the state arena: each instance's charge
+/// in record order (0 where its module publishes no figure), and the elastic
+/// grants beside them.
+#[derive(Debug, Default)]
+struct StateCharges {
+    instances: Vec<u64>,
+    elastic: u64,
+}
+
+/// What a graph takes of the kernel's arenas, as [`check_arenas`] charged it.
+#[derive(Debug, Default)]
+struct ArenaUse {
+    state: StateCharges,
+    /// Every ring's bytes in the buffer arena.
+    rings: u64,
 }
 
 /// What a target's kernel carves from the state arena when it instantiates a
@@ -922,8 +1002,8 @@ fn check_arenas(
     modules: &[modules::ModuleInfo],
     target: &crate::target::TargetDescriptor,
     r: &crate::module_resolver::ModuleResolver,
-) -> Result<()> {
-    check_state_budget(modules, config, config_data, target)?;
+) -> Result<ArenaUse> {
+    let state = check_state_budget(modules, config, config_data, target)?;
     let facts: std::collections::HashMap<u32, crate::ring_demand::ModuleFacts<'_>> = modules
         .iter()
         .map(|m| {
@@ -941,7 +1021,8 @@ fn check_arenas(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let manifests = r.graph_modules(list)?.manifests();
-    crate::ring_demand::check(config, config_data, &facts, &manifests, target)
+    let rings = crate::ring_demand::check(config, config_data, &facts, &manifests, target)?;
+    Ok(ArenaUse { state, rings })
 }
 
 /// The 16 MiB alignment `.bss` starts on in a RAM-loaded aarch64 image
@@ -1375,6 +1456,222 @@ fn check_gated_admission(
     }
 }
 
+/// The power report of a composed graph on `target`, and, for a board that
+/// runs from a battery, the battery gate (docs/architecture/power.md §10).
+///
+/// Each domain's account is read from the composed config (`config_data`:
+/// each module record's domain, resolved cadence and every-pass flag, each
+/// domain's tick and exec mode) and the modules' manifests (their grants,
+/// `holds` and `wakes`), against the target's ladder and block map. A
+/// module's hardware is each grant the block map names (the class itself, or
+/// the claim classes under it), unless a module of the graph serves that
+/// contract: a consumer of a module-served contract holds nothing.
+fn check_power(
+    modules: &[modules::ModuleInfo],
+    manifests: &std::collections::HashMap<String, crate::manifest::Manifest>,
+    config: &serde_json::Value,
+    config_data: &[u8],
+    target: &crate::target::TargetDescriptor,
+    grant: &crate::power_report::Grant,
+) -> Result<()> {
+    use crate::power_report::{self as pr, Domain, Hold, HoldKind, WakeSource};
+    use fluxor_contracts::boot_config::{self, ExecMode};
+    let Some(facts) = target.power.as_ref() else {
+        return Ok(());
+    };
+    let cfg = boot_config::decode(config_data)
+        .map_err(|e| Error::Config(format!("boot config refused: {e}")))?;
+    let section = cfg.graph();
+    let graph_tick = if section.tick_us == 0 {
+        1000
+    } else {
+        u32::from(section.tick_us)
+    };
+    let names: std::collections::HashMap<u32, &str> = modules
+        .iter()
+        .map(|m| (m.name_hash, m.name.as_str()))
+        .collect();
+    // The contracts a module of the graph serves: their consumers hold none
+    // of the hardware behind them.
+    let mut served: Vec<String> = Vec::new();
+    for m in manifests.values() {
+        served.extend(m.provides.iter().cloned());
+        served.extend(
+            m.provider_contracts
+                .iter()
+                .filter_map(|&id| fluxor_abi::registry::contract_name(id))
+                .map(str::to_string),
+        );
+    }
+    let domain_names: Vec<Option<String>> = config
+        .get("execution")
+        .and_then(|e| e.get("domains"))
+        .and_then(|d| d.as_array())
+        .map(|a| {
+            a.iter()
+                .map(|d| d.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut domains: Vec<Domain> = section
+        .domains()
+        .enumerate()
+        .map(|(i, r)| {
+            let tick = if r.tick_us == 0 {
+                graph_tick
+            } else {
+                u32::from(r.tick_us)
+            };
+            Domain {
+                index: i as u8,
+                name: domain_names.get(i).cloned().flatten(),
+                tick_us: tick,
+                polls: r.exec_mode == ExecMode::Poll,
+                period_us: (r.exec_mode == ExecMode::Timer).then_some(tick),
+                grant: grant.clone(),
+                ..Domain::default()
+            }
+        })
+        .collect();
+    if domains.is_empty() {
+        domains.push(Domain {
+            tick_us: graph_tick,
+            grant: grant.clone(),
+            ..Domain::default()
+        });
+    }
+    let mut used = vec![false; domains.len()];
+    // The islands an operating point switch disturbs: a holder of a block
+    // following one of them has a clock need.
+    let disturbed = facts
+        .points
+        .iter()
+        .fold(fluxor_contracts::power::Islands::NONE, |m, p| {
+            m.union(p.disturbs)
+        });
+    let mut clock_holders: Vec<pr::ClockHolder> = Vec::new();
+    for rec in section.composed().modules() {
+        let d = usize::from(rec.domain).min(domains.len() - 1);
+        used[d] = true;
+        let Some(ty) = names.get(&rec.name_hash).copied() else {
+            continue;
+        };
+        let dom = &mut domains[d];
+        if rec.every_pass {
+            dom.every_pass.push(ty.to_string());
+        }
+        if rec.cadence_latest_ms != 0 {
+            dom.cadences.push(pr::Cadence {
+                who: ty.to_string(),
+                earliest_us: u64::from(rec.cadence_earliest_ms) * 1000,
+                latest_us: u64::from(rec.cadence_latest_ms) * 1000,
+            });
+        }
+        let Some(m) = manifests.get(ty) else {
+            continue;
+        };
+        let kind = if m.power.holds == crate::manifest::Holds::Dynamic {
+            HoldKind::Dynamic
+        } else {
+            HoldKind::Instance
+        };
+        for g in crate::manifest::grant_names(m.grants) {
+            if served.iter().any(|s| s == g) {
+                continue;
+            }
+            if pr::grant_follows(facts, g).intersects(disturbed) {
+                clock_holders.push(pr::ClockHolder {
+                    who: ty.to_string(),
+                    class: g.to_string(),
+                    need: m
+                        .power
+                        .clock
+                        .unwrap_or(fluxor_contracts::power::point::ClockNeed::FIXED),
+                    defaulted: m.power.clock.is_none(),
+                });
+            }
+            if let Some((needs, _)) = pr::grant_block(facts, g) {
+                if !needs.is_empty() {
+                    dom.holds.push(Hold {
+                        who: ty.to_string(),
+                        class: g.to_string(),
+                        needs,
+                        kind,
+                    });
+                }
+            }
+        }
+        for w in &m.power.wakes {
+            let (wakes, mapped) = match pr::grant_block(facts, &w.class) {
+                Some((_, wakes)) => (wakes, true),
+                None => (fluxor_contracts::power::Islands::ALL, false),
+            };
+            dom.wakes.push(WakeSource {
+                who: ty.to_string(),
+                class: w.class.clone(),
+                wakes,
+                mapped,
+                latency_us: w.latency_us.unwrap_or(dom.tick_us),
+            });
+        }
+    }
+    // The kernel's services hold for the core; their deadlines are the
+    // core's, counted once, in its first domain.
+    let (service_holds, periodic) = pr::services(facts);
+    for (i, d) in domains.iter_mut().enumerate() {
+        d.holds.extend(service_holds.iter().cloned());
+        if i == 0 {
+            d.periodic = periodic.clone();
+        }
+    }
+    // A chip state is reached only with every core quiet: each domain is
+    // analysed against the used domains on the node's other cores.
+    let core_of = |i: usize| target.smp.domain_cores.get(i).copied().unwrap_or(0);
+    let reports: Vec<pr::DomainReport> = domains
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| used[i] || i == 0)
+        .map(|(i, d)| {
+            let peers: Vec<&Domain> = domains
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i && used[j] && core_of(j) != core_of(i))
+                .map(|(_, p)| p)
+                .collect();
+            pr::analyse(facts, d, &peers)
+        })
+        .collect();
+    crate::report::out(format_args!("Power ({}):", target.display_name()));
+    for line in pr::lines(facts, &reports, target.battery.as_ref()) {
+        crate::report::out(format_args!("{line}"));
+    }
+    for line in pr::grant_lines(facts, grant) {
+        crate::report::out(format_args!("{line}"));
+    }
+    for line in pr::mask_lines(facts) {
+        crate::report::out(format_args!("{line}"));
+    }
+    for line in pr::point_lines(facts, &clock_holders) {
+        crate::report::out(format_args!("{line}"));
+    }
+    let Some(battery) = target.battery.as_ref() else {
+        return Ok(());
+    };
+    let refusals = pr::gate(facts, &domains, &reports, battery);
+    if refusals.is_empty() {
+        crate::report::out(format_args!(
+            "  power: battery gate passed ({} mAh, at most {} timed wakes an hour)",
+            battery.battery_mah, battery.max_wakes_per_hour
+        ));
+        return Ok(());
+    }
+    Err(Error::Config(format!(
+        "battery gate on {}: the graph cannot run from its battery: {}",
+        target.display_name(),
+        refusals.join("; ")
+    )))
+}
+
 /// The protection level each module type in the graph is given on `target`
 /// (the strongest over its instances). A module the resolver refuses is left
 /// out; the validator reports it.
@@ -1567,9 +1864,18 @@ fn cmd_combine(
     modules = graph.table()?;
 
     check_code_ceiling(&modules, &target_desc)?;
-    check_arenas(&config, &config_data, &modules, &target_desc, &r)?;
+    let arenas = check_arenas(&config, &config_data, &modules, &target_desc, &r)?;
+    let (config_data, grant) = grant_retain(config_data, &arenas, &target_desc)?;
     check_stack_budget(&modules, &config, &target_desc, &graph.manifests())?;
     check_gated_admission(&modules, &config, &target_desc)?;
+    check_power(
+        &modules,
+        &graph.manifests(),
+        &config,
+        &config_data,
+        &target_desc,
+        &grant,
+    )?;
     let programs = crate::modules::collect_programs(&config)?;
 
     if verbose {
@@ -1811,7 +2117,8 @@ fn build_packaged_blobs(
     modules = graph.table()?;
 
     check_code_ceiling(&modules, target_desc)?;
-    check_arenas(config, &config_data, &modules, target_desc, r)?;
+    let arenas = check_arenas(config, &config_data, &modules, target_desc, r)?;
+    let (config_data, _) = grant_retain(config_data, &arenas, target_desc)?;
     check_stack_budget(&modules, config, target_desc, &graph.manifests())?;
     check_gated_admission(&modules, config, target_desc)?;
     let programs = crate::modules::collect_programs(config)?;

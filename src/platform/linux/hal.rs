@@ -339,6 +339,10 @@ pub(super) static LINUX_HAL_OPS: HalOps = HalOps {
     power: crate::kernel::sys::hal::Power {
         enter: super::power::enter,
         ring: super::power::ring,
+        block_of: None,
+        irq_block: None,
+        set_point: None,
+        arm_input: None,
     },
     mem: Mem {
         flash_base: linux_flash_base,

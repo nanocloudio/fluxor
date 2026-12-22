@@ -256,13 +256,15 @@ unsafe fn dma_busy(sys: &SyscallTable, ch: i32) -> bool {
 // SPI configuration
 // ============================================================================
 
-unsafe fn configure_bus(sys: &SyscallTable, claim: i32, freq_hz: u32, mode: u8) {
+/// Program the bus for `freq_hz` in `mode`; `clock_hz` is the block's
+/// clock, twice the ceiling `BUS_INFO` reports.
+unsafe fn configure_bus(sys: &SyscallTable, claim: i32, clock_hz: u32, freq_hz: u32, mode: u8) {
     // Disable SPI while configuring
     spi_set_enable(sys, claim, false);
 
-    // Clock: prescaler * (1 + SCR) = Fsys / freq
+    // Clock: prescaler * (1 + SCR) = clock / freq
     // Prescaler must be even, 2..254. SCR is 0..255.
-    let fsys = 150_000_000u32; // TODO: query from kernel
+    let fsys = clock_hz;
     let mut prescaler = 2u32;
     let mut scr = 0u32;
     if freq_hz > 0 {
@@ -411,7 +413,13 @@ unsafe fn start_transfer(s: &mut SpiState, handle_idx: usize) {
 
     // Configure bus for this handle's settings if changed
     if (*hp).freq_hz != bi.current_freq || (*hp).mode != bi.current_mode {
-        configure_bus(sys, bi.claim, (*hp).freq_hz, (*hp).mode);
+        configure_bus(
+            sys,
+            bi.claim,
+            bi.max_freq.saturating_mul(2),
+            (*hp).freq_hz,
+            (*hp).mode,
+        );
         bi.current_freq = (*hp).freq_hz;
         bi.current_mode = (*hp).mode;
     }

@@ -343,6 +343,10 @@ pub(super) static RP_HAL_OPS: HalOps = HalOps {
     power: crate::kernel::sys::hal::Power {
         enter: super::power::enter,
         ring: super::power::ring,
+        block_of: Some(super::providers::power_block_of),
+        irq_block: None,
+        set_point: Some(super::point::set_point),
+        arm_input: Some(super::io::gpio::arm_input),
     },
     mem: Mem {
         flash_base: rp_flash_base,

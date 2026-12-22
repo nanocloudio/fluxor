@@ -16,6 +16,9 @@
 //! - [`order`]: the stepping order, Kahn's breadth-first order over the edges
 //!   between the graph's modules; cycle members follow in index order when
 //!   the caller accepts cycles, and refuse the graph otherwise.
+//! - [`carve_zones`]: where a graph's data goes in a kernel pool split into
+//!   a retained zone and a cold zone ([`PoolZone`]), and the memory islands
+//!   its retained data then occupies: the `retain` a reboot state must keep.
 //!
 //! Every pass works over caller-provided slices and allocates nothing, so a
 //! module with no allocator can compose a graph at runtime. With feature
@@ -163,7 +166,14 @@ impl Fan {
             cadence_earliest_ms: 0,
             cadence_latest_ms: 0,
             every_pass: false,
+            holds_dynamic: false,
+            reinit: false,
+            group: 0,
+            cold: false,
+            resume_after: 0,
+            min_clock_hz: 0,
             fault_policy: FaultPolicy::Skip,
+            wakes: super::WakeSources::NONE,
             params,
         }
     }
@@ -1184,4 +1194,168 @@ pub fn plan(
     platform: RingPlatform,
 ) -> Result<RingPlan, PlanError> {
     compose(modules, edges, platform.buffer_groups, true)?.rings(modules, platform)
+}
+
+// ── Pool zones ──────────────────────────────────────────────────────────────
+
+/// One zone of a kernel pool that spans two memory islands: a fixed range of
+/// the runtime's link, on one island. The retained zone holds what survives a
+/// state that keeps only its island; the cold zone the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolZone {
+    /// The memory island it lies on.
+    pub island: u8,
+    pub base: u64,
+    pub len: u64,
+}
+
+/// Why a target's pool zones are refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoneError {
+    /// The cold zone does not start where the retained zone ends.
+    NotAdjacent,
+    /// Both zones lie on one island.
+    OneIsland,
+    /// A zone (0 retained, 1 cold) is empty or lies outside every memory
+    /// range of its island.
+    OutsideIsland(usize),
+}
+
+impl core::fmt::Display for ZoneError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::NotAdjacent => {
+                f.write_str("the cold zone must start where the retained zone ends")
+            }
+            Self::OneIsland => f.write_str("the two zones lie on one island"),
+            Self::OutsideIsland(z) => write!(
+                f,
+                "the {} zone is empty or lies outside every memory range of its island",
+                if z == 0 { "retained" } else { "cold" }
+            ),
+        }
+    }
+}
+
+/// Check a pool's zones against the target's memory ranges: the retained
+/// zone first and the cold zone directly above it, on two islands, each
+/// within one range of its own island. One pool, two zones, so a kernel that
+/// places the pool whole (`ZoneLayout::Whole`) is one range again.
+pub fn check_zones(
+    memory: &[crate::power::Memory],
+    retained: &PoolZone,
+    cold: &PoolZone,
+) -> Result<(), ZoneError> {
+    if retained.base.saturating_add(retained.len) != cold.base {
+        return Err(ZoneError::NotAdjacent);
+    }
+    if retained.island == cold.island {
+        return Err(ZoneError::OneIsland);
+    }
+    for (i, z) in [retained, cold].into_iter().enumerate() {
+        let inside = z.len > 0
+            && memory
+                .iter()
+                .any(|m| m.island == z.island && m.holds(z.base, z.len));
+        if !inside {
+            return Err(ZoneError::OutsideIsland(i));
+        }
+    }
+    Ok(())
+}
+
+/// What a graph's plan places in a two-zone pool, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZoneDemand {
+    /// The kernel's tables, the state of retained groups' modules, and every
+    /// ring with an end in a retained group.
+    pub retained: u64,
+    /// The state of cold groups' modules and the rings with both ends in
+    /// cold groups.
+    pub cold: u64,
+    /// Every module of the graph is in a cold group: nothing it holds is
+    /// kept across a reboot state.
+    pub every_group_cold: bool,
+}
+
+/// How the kernel lays a graph's plan over a two-zone pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoneLayout {
+    /// Retained data in the retained zone (the tables off its top, the
+    /// retained state and rings below them), cold data in the cold zone.
+    Split,
+    /// The pool as one zone, as on a target with no zones: the retained data
+    /// does not fit the retained zone, or nothing is retained.
+    Whole,
+}
+
+/// A graph's carve of a two-zone pool: its layout, and the memory islands
+/// its retained data occupies, which a reboot state must retain
+/// (`power::QuietStatement::retain`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZoneCarve {
+    pub layout: ZoneLayout,
+    pub retain: crate::power::Islands,
+}
+
+/// A plan the pool cannot hold at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZoneOver {
+    pub need: u64,
+    pub room: u64,
+}
+
+/// Carve `demand` into a pool of `retained` and `cold` zones.
+///
+/// The kernel's statics lie on the retained zone's island, so retained data
+/// always occupies it. Retained data that fits the retained zone, beside cold
+/// data that fits the cold zone, is laid [`ZoneLayout::Split`], and the graph
+/// retains the retained zone's island alone. Retained data past the retained
+/// zone lays the pool [`ZoneLayout::Whole`] and retains both islands. A graph
+/// whose every group is cold keeps nothing across a reboot, so it retains no
+/// island; it is laid whole. A plan past the whole pool is refused.
+///
+/// The build carves with a bound on the kernel's tables, and the kernel lays
+/// its plan by [`layout_of`] the `retain` the build wrote, so a graph the
+/// build placed in the retained zone is placed there at boot.
+pub const fn carve_zones(
+    retained: &PoolZone,
+    cold: &PoolZone,
+    demand: &ZoneDemand,
+) -> Result<ZoneCarve, ZoneOver> {
+    use crate::power::Islands;
+    let room = retained.len.saturating_add(cold.len);
+    let need = demand.retained.saturating_add(demand.cold);
+    if need > room {
+        return Err(ZoneOver { need, room });
+    }
+    let keep = Islands::one(retained.island as usize);
+    if demand.every_group_cold {
+        return Ok(ZoneCarve {
+            layout: ZoneLayout::Whole,
+            retain: Islands::NONE,
+        });
+    }
+    if demand.retained <= retained.len && demand.cold <= cold.len {
+        Ok(ZoneCarve {
+            layout: ZoneLayout::Split,
+            retain: keep,
+        })
+    } else {
+        Ok(ZoneCarve {
+            layout: ZoneLayout::Whole,
+            retain: keep.union(Islands::one(cold.island as usize)),
+        })
+    }
+}
+
+/// The layout a kernel gives a graph whose build wrote `retain`: split when
+/// the graph retains something and not the cold zone's island, whole
+/// otherwise.
+pub const fn layout_of(retain: crate::power::Islands, cold: &PoolZone) -> ZoneLayout {
+    if !retain.is_empty() && !retain.intersects(crate::power::Islands::one(cold.island as usize)) {
+        ZoneLayout::Split
+    } else {
+        ZoneLayout::Whole
+    }
 }

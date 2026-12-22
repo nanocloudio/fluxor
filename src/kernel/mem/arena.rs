@@ -9,6 +9,13 @@
 //! - [`STATE`]: module state buffers, heap segments, isolated modules'
 //!   page-aligned memory, and elastic grants (`ELASTIC_ALLOC`). Module heaps
 //!   (`kernel::mem::heap`) are the only sub-allocator, inside segments of it.
+//! - [`COLD_STATE`]: on a pool laid over two zones (`kernel::mem::zone`),
+//!   the cold zone's state arena: the memory of the modules of cold
+//!   residency groups, and the channel buffers between them. [`STATE`] is
+//!   then the retained zone's, and holds every other channel buffer
+//!   ([`Arena::alloc_ring`]); no buffer arena is placed. [`state_for`] picks
+//!   the arena an allocation for a module goes in, [`state_holding`] the
+//!   one a free returns to.
 //! - [`BUFFER`]: channel buffers (`kernel::ipc::buffer_pool`).
 //! - [`CODE`]: executable regions, the workload packs and update images
 //!   (`kernel::module::code_region`), at a 64 KiB grain.
@@ -236,6 +243,17 @@ pub struct Arena<const F: usize, const G: usize> {
     /// arena's top backs off when this is above it (see [`Arena::cede_above`]).
     high: AtomicUsize,
     lock: SpinLock,
+    /// Bytes of channel buffers it holds (a state arena on a pool laid over
+    /// two zones): footprints the deployment's state-arena entry does not
+    /// count.
+    rings: AtomicUsize,
+    /// `Inner::live`, readable without the lock: what the other zone's state
+    /// arena holds the deployment's entry against.
+    live_now: AtomicUsize,
+    /// What it held was lost (its zone was powered off across a reboot
+    /// state) and has not all been handed out again: a guard word found
+    /// broken is the loss's, not an overrun's.
+    lost: AtomicBool,
     /// aarch64, the state arena: `[mark, frontier)` is zero.
     #[cfg(feature = "boot-zone")]
     frontier: AtomicUsize,
@@ -286,6 +304,9 @@ impl<const F: usize, const G: usize> Arena<F, G> {
             cap: AtomicUsize::new(0),
             high: AtomicUsize::new(0),
             lock: SpinLock::new(),
+            rings: AtomicUsize::new(0),
+            live_now: AtomicUsize::new(0),
+            lost: AtomicBool::new(false),
             #[cfg(feature = "boot-zone")]
             frontier: AtomicUsize::new(0),
             #[cfg(feature = "boot-zone")]
@@ -324,6 +345,39 @@ impl<const F: usize, const G: usize> Arena<F, G> {
             self.base.load(Ordering::Acquire),
             self.cap.load(Ordering::Acquire),
         )
+    }
+
+    /// Whether `addr` lies in the memory the split gave the arena.
+    pub fn holds(&self, addr: usize) -> bool {
+        let (base, cap) = self.range();
+        base != 0 && addr >= base && addr - base < cap
+    }
+
+    /// Bytes of channel buffers it holds ([`Self::alloc_ring`]).
+    pub fn ring_bytes(&self) -> usize {
+        self.rings.load(Ordering::Relaxed)
+    }
+
+    /// Live bytes the deployment's entry for its pool counts: everything but
+    /// its channel buffers.
+    pub fn counted(&self) -> usize {
+        self.live_now
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.rings.load(Ordering::Relaxed))
+    }
+
+    /// What the other state arena of a pool laid over two zones holds against
+    /// the deployment's state-arena entry, which bounds both together; 0 for
+    /// any other arena.
+    fn counted_elsewhere(&self) -> usize {
+        let me = (self as *const Self).cast::<u8>();
+        if core::ptr::eq(me, core::ptr::addr_of!(STATE).cast::<u8>()) {
+            COLD_STATE.counted()
+        } else if core::ptr::eq(me, core::ptr::addr_of!(COLD_STATE).cast::<u8>()) {
+            STATE.counted()
+        } else {
+            0
+        }
     }
 
     /// `(live bytes, capacity)`: the ledger's sample.
@@ -401,6 +455,9 @@ impl<const F: usize, const G: usize> Arena<F, G> {
         inner.live = 0;
         inner.free.clear();
         inner.grant_len = 0;
+        self.rings.store(0, Ordering::Relaxed);
+        self.live_now.store(0, Ordering::Relaxed);
+        self.lost.store(false, Ordering::Relaxed);
         #[cfg(feature = "boot-zone")]
         {
             inner.zeroing_len = 0;
@@ -412,6 +469,24 @@ impl<const F: usize, const G: usize> Arena<F, G> {
         self.high.store(0, Ordering::SeqCst);
         self.base.store(base, Ordering::SeqCst);
         self.cap.store(cap, Ordering::SeqCst);
+    }
+
+    /// Its memory was lost (its zone powered off across a reboot state):
+    /// nothing above its mark is known zero any more, so every allocation
+    /// zeroes what it takes, and a guard word found broken on a free is the
+    /// loss's until [`Self::contents_rebuilt`].
+    pub fn contents_lost(&self) {
+        let mut g = self.lock.lock();
+        let cap = self.cap.load(Ordering::Acquire);
+        let inner = self.inner(&mut g);
+        inner.clean = inner.clean.max(cap);
+        self.lost.store(true, Ordering::Release);
+    }
+
+    /// What was lost has been freed and handed out again: guard words are
+    /// checked again.
+    pub fn contents_rebuilt(&self) {
+        self.lost.store(false, Ordering::Release);
     }
 
     /// The plan starts over: nothing in the arena is live, and it refuses
@@ -487,8 +562,48 @@ impl<const F: usize, const G: usize> Arena<F, G> {
         self.alloc_with(bytes, need, align, owner)
     }
 
+    /// A channel buffer of `bytes` at `align` from a state arena (a pool laid
+    /// over two zones places no buffer arena): owned by the kernel, outside
+    /// the deployment's state-arena entry, which the buffer arena's bounds
+    /// instead. Freed by [`Self::free_ring`].
+    pub fn alloc_ring(&self, bytes: usize, align: usize) -> Option<*mut u8> {
+        let need = footprint(bytes, self.spec.grain)?;
+        let ptr = self.alloc_counted(bytes, need, align, Owner::Kernel, false)?;
+        self.rings.fetch_add(need, Ordering::Relaxed);
+        Some(ptr)
+    }
+
+    /// Return a channel buffer [`Self::alloc_ring`] handed out for `bytes`.
+    ///
+    /// # Safety
+    /// As [`Self::free`].
+    pub unsafe fn free_ring(&self, ptr: *mut u8, bytes: usize) {
+        if ptr.is_null() {
+            return;
+        }
+        let ours = self.holds(ptr as usize);
+        // SAFETY: the caller's contract.
+        unsafe { self.free(ptr, bytes) };
+        if let Some(need) = footprint(bytes, self.spec.grain).filter(|_| ours) {
+            self.rings.fetch_sub(need, Ordering::Relaxed);
+        }
+    }
+
     /// An allocation of footprint `need` that a free names as `bytes`.
     fn alloc_with(&self, bytes: usize, need: usize, align: usize, owner: Owner) -> Option<*mut u8> {
+        self.alloc_counted(bytes, need, align, owner, true)
+    }
+
+    /// [`Self::alloc_with`], held against the deployment's entry for the
+    /// arena's pool when `counted`.
+    fn alloc_counted(
+        &self,
+        bytes: usize,
+        need: usize,
+        align: usize,
+        owner: Owner,
+        counted: bool,
+    ) -> Option<*mut u8> {
         if bytes == 0 || !align.is_power_of_two() {
             note(self.spec.pool, Note::Malformed, bytes, align, 0);
             return None;
@@ -496,7 +611,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
         let align = align.max(self.spec.grain);
         let record =
             GRANTS && (owner != Owner::Kernel || footprint(bytes, self.spec.grain) != Some(need));
-        let (ptr, dirty) = self.reserve(need, align, owner, record)?;
+        let (ptr, dirty) = self.reserve(need, align, owner, record, counted)?;
         if self.spec.zero == Zero::State {
             // Outside the lock: zero the bytes the arena cannot vouch for —
             // `dirty` is `(offset, len)` from `ptr`.
@@ -523,6 +638,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
         align: usize,
         owner: Owner,
         record: bool,
+        counted: bool,
     ) -> Option<(*mut u8, (usize, usize))> {
         let pool = self.spec.pool;
         let mut g = self.lock.lock();
@@ -536,9 +652,15 @@ impl<const F: usize, const G: usize> Arena<F, G> {
         // The deployment envelope, when it carries an entry, against the
         // bytes the arena would then hold: a packaging fact, reported apart
         // from the platform's capacity because it is raised somewhere else.
-        if let Some(env) = ledger::enforced(pool) {
-            if (inner.live as u64).saturating_add(need as u64) > env {
-                note(pool, Note::Envelope, need, inner.live, env as usize);
+        // On a pool laid over two zones the entry bounds both state arenas
+        // together, and not the channel buffers they hold.
+        if let Some(env) = ledger::enforced(pool).filter(|_| counted) {
+            let held = inner
+                .live
+                .saturating_sub(self.rings.load(Ordering::Relaxed))
+                .saturating_add(self.counted_elsewhere());
+            if (held as u64).saturating_add(need as u64) > env {
+                note(pool, Note::Envelope, need, held, env as usize);
                 return None;
             }
         }
@@ -609,6 +731,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
             }
         };
         inner.live += need;
+        self.live_now.store(inner.live, Ordering::Relaxed);
         if record {
             let (kind, id) = owner.encode();
             let i = inner.grant_len;
@@ -706,6 +829,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
                 return;
             }
             inner.live = inner.live.saturating_sub(need);
+            self.live_now.store(inner.live, Ordering::Relaxed);
             // aarch64: the region waits on the in-zeroing list for a domain
             // with slack to zero it. Only when that list is full is it zeroed
             // here.
@@ -773,7 +897,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
             return;
         }
         // SAFETY: the caller's contract.
-        if !unsafe { guard_intact(ptr, bytes) } {
+        if !unsafe { guard_intact(ptr, bytes) } && !self.lost.load(Ordering::Acquire) {
             note(self.spec.pool, Note::Clobbered, bytes, ptr as usize, 0);
         }
         // SAFETY: the caller's contract.
@@ -870,6 +994,9 @@ impl<const F: usize, const G: usize> Arena<F, G> {
         self.high.store(0, Ordering::SeqCst);
         inner.mark = 0;
         inner.live = 0;
+        self.rings.store(0, Ordering::Relaxed);
+        self.live_now.store(0, Ordering::Relaxed);
+        self.lost.store(false, Ordering::Relaxed);
         inner.free.clear();
         inner.grant_len = 0;
         // aarch64: everything the old graph held is dirty again; the frontier
@@ -1029,6 +1156,9 @@ pub(crate) enum Note {
     Clobbered,
     /// The zone's split: tables `a`, arenas `b`, of a zone of `c` bytes.
     Split,
+    /// A pool laid over two zones: tables `a` and a state arena of `b` in
+    /// the retained zone, a cold state arena of `c`.
+    Zones,
 }
 
 /// Report `n` against `pool` with its figures, counting a refusal and saying
@@ -1078,6 +1208,9 @@ pub(crate) fn note(pool: u16, n: Note, a: usize, b: usize, c: usize) {
             )
         }
         Note::Split => crate::info!("[zone] {c} B: tables {a} B, arenas {b} B"),
+        Note::Zones => {
+            crate::info!("[zone] split: retained tables {a} B, state {b} B; cold state {c} B")
+        }
     }
 }
 
@@ -1155,6 +1288,101 @@ pub static STATE: Arena<STATE_F, STATE_G> = Arena::new(
     crate::boot_table!(STATE_F, Extent::EMPTY),
     crate::boot_table!(STATE_G, Grant::EMPTY),
 );
+
+/// A module state arena: [`STATE`], or [`COLD_STATE`].
+pub type StateArena = Arena<STATE_F, STATE_G>;
+
+/// The cold zone's module state arena (`POOL_STATE_ARENA` too), placed only
+/// when the plan lays the pool over two zones (`zone::lay`): the memory of
+/// the modules of cold residency groups and the channel buffers between
+/// them. [`STATE`] is then the retained zone's.
+pub static COLD_STATE: StateArena = Arena::new(
+    Spec {
+        pool: res::POOL_STATE_ARENA,
+        free_pool: res::POOL_STATE_FREE_LIST,
+        grant_pool: res::POOL_ELASTIC_GRANTS,
+        grain: STATE_ALIGN,
+        policy: Policy::Extents,
+        zero: Zero::State,
+    },
+    crate::boot_table!(STATE_F, Extent::EMPTY),
+    crate::boot_table!(STATE_G, Grant::EMPTY),
+);
+
+/// The state arena memory for a module goes in: the cold zone's when `cold`
+/// and the plan lays the pool over two zones, the state arena otherwise.
+#[inline]
+pub fn state_for(cold: bool) -> &'static StateArena {
+    if cold && crate::kernel::mem::zone::is_split() {
+        &COLD_STATE
+    } else {
+        &STATE
+    }
+}
+
+/// The state arena module slot `idx`'s memory goes in
+/// (`zone::cold`).
+#[inline]
+pub fn state_for_module(idx: usize) -> &'static StateArena {
+    state_for(crate::kernel::mem::zone::cold(idx))
+}
+
+/// The state arena that handed out `ptr`.
+#[inline]
+pub fn state_holding(ptr: *const u8) -> &'static StateArena {
+    if COLD_STATE.holds(ptr as usize) {
+        &COLD_STATE
+    } else {
+        &STATE
+    }
+}
+
+/// Release everything `owner` holds in either state arena (`release_owner`).
+pub fn release_state_owner(owner: Owner) {
+    STATE.release_owner(owner, |_, _| {});
+    COLD_STATE.release_owner(owner, |_, _| {});
+}
+
+/// Both state arenas: `(live bytes the state-arena entry counts, capacity)`.
+pub fn state_usage() -> (usize, usize) {
+    (
+        STATE.counted() + COLD_STATE.counted(),
+        STATE.usage().1 + COLD_STATE.usage().1,
+    )
+}
+
+/// Both state arenas: bytes granted to modules and their rows
+/// (`granted_to_modules`).
+pub fn state_granted() -> (usize, usize) {
+    let (a, n) = STATE.granted_to_modules();
+    let (b, m) = COLD_STATE.granted_to_modules();
+    (a + b, n + m)
+}
+
+/// Both state arenas' free extents: `(extents, bytes, dropped)`.
+pub fn state_free_lists() -> (usize, usize, usize) {
+    let (a, b, c) = STATE.free_list_usage();
+    let (d, e, f) = COLD_STATE.free_list_usage();
+    (a + d, b + e, c + f)
+}
+
+/// Bytes of channel buffers both state arenas hold.
+pub fn state_ring_bytes() -> usize {
+    STATE.ring_bytes() + COLD_STATE.ring_bytes()
+}
+
+/// After a reboot state that powered the cold zone off: the cold state
+/// arena's memory is lost while `rebuild` starts the cold groups again from
+/// nothing ([`Arena::contents_lost`]). What `rebuild` returns.
+pub fn rebuild_cold<R>(rebuild: impl FnOnce() -> R) -> R {
+    if !crate::kernel::mem::zone::is_split() {
+        return rebuild();
+    }
+    COLD_STATE.contents_lost();
+    let r = rebuild();
+    COLD_STATE.contents_rebuilt();
+    r
+}
 
 /// The channel buffer arena (`POOL_BUFFER_ARENA`).
 pub static BUFFER: Arena<BUFFER_F, 0> = Arena::new(

@@ -166,6 +166,102 @@ pub unsafe fn start(
     }
 }
 
+/// Set by each secondary as it turns itself off ([`stop`]); cleared when it
+/// is started again ([`restart`]).
+static STOPPED: [AtomicU32; MAX_SECONDARIES + 1] =
+    [const { AtomicU32::new(0) }; MAX_SECONDARIES + 1];
+
+/// Whether secondary `n` (1-based) turned itself off and has not been
+/// started again.
+pub fn stopped(n: usize) -> bool {
+    (1..=MAX_SECONDARIES).contains(&n) && STOPPED[n].load(Ordering::Acquire) != 0
+}
+
+/// Start secondary `n` again after it turned itself off ([`stop`]): the
+/// firmware asked until it reports the core off (within `wait_us`), its
+/// marks cleared, then [`start`] as at boot.
+///
+/// # Safety
+/// As [`start`], on a core that has called [`stop`].
+pub unsafe fn restart(
+    n: usize,
+    mpidr: u64,
+    entry: fn(usize) -> !,
+    wait_us: u64,
+) -> Result<(), StartError> {
+    if !stopped(n) {
+        return Err(StartError::NoSlot);
+    }
+    let ticks = wait_us * super::timer::timer_freq() / 1_000_000;
+    let until = super::timer::read_timer_count_64() + ticks;
+    loop {
+        match super::psci::affinity_info(mpidr) {
+            super::psci::Affinity::Off => break,
+            super::psci::Affinity::Refused(rc) => return Err(StartError::Refused(rc)),
+            _ if super::timer::read_timer_count_64() >= until => return Err(StartError::Silent),
+            _ => core::hint::spin_loop(),
+        }
+    }
+    ONLINE[n].store(0, Ordering::Release);
+    STOPPED[n].store(0, Ordering::Release);
+    // SAFETY: the caller's contract; the core is off and its marks clear.
+    unsafe { start(n, mpidr, entry, wait_us) }
+}
+
+/// Start secondary `n` after boot, whatever it did since: for the first
+/// time where it never came up; where it is on its way out of its loop,
+/// once it is off; nothing where `running` says it runs a loop (it left
+/// none, or came back to one). Waits at most `wait_us` for each step.
+///
+/// # Safety
+/// As [`start`].
+pub unsafe fn start_again(
+    n: usize,
+    mpidr: u64,
+    entry: fn(usize) -> !,
+    wait_us: u64,
+    running: impl Fn() -> bool,
+) -> Result<(), StartError> {
+    if !(1..=MAX_SECONDARIES).contains(&n) {
+        return Err(StartError::NoSlot);
+    }
+    if !online(n) {
+        // SAFETY: the caller's contract; the core never came up.
+        return unsafe { start(n, mpidr, entry, wait_us) };
+    }
+    let ticks = wait_us * super::timer::timer_freq() / 1_000_000;
+    let until = super::timer::read_timer_count_64() + ticks;
+    while !stopped(n) && !running() {
+        if super::timer::read_timer_count_64() >= until {
+            return Err(StartError::Silent);
+        }
+        core::hint::spin_loop();
+    }
+    if running() {
+        return Ok(());
+    }
+    // SAFETY: the caller's contract; the core has stopped.
+    unsafe { restart(n, mpidr, entry, wait_us) }
+}
+
+/// Turn the calling secondary, `n`, off: it has left its domain loop, and
+/// runs again only once another core restarts it ([`restart`]). Where the
+/// firmware refuses, it waits for events instead.
+pub fn stop(n: usize) -> ! {
+    // SAFETY: every exception masked first: nothing runs on this core again
+    // before the firmware turns it off.
+    unsafe { core::arch::asm!("msr daifset, #0xf", options(nomem, nostack)) };
+    if (1..=MAX_SECONDARIES).contains(&n) {
+        STOPPED[n].store(1, Ordering::Release);
+    }
+    // SAFETY: the core has left everything it ran.
+    let rc = unsafe { super::psci::cpu_off() };
+    crate::warn!("[smp] core {n}: the firmware refused to turn it off (rc={rc})");
+    loop {
+        cpu::wait_for_event();
+    }
+}
+
 /// Where PSCI drops a secondary: MMU off, `x0` its number, at the level the
 /// firmware hands cores over at.
 #[unsafe(naked)]

@@ -1044,7 +1044,18 @@ fn bind_irq(handle: i32, arg: &[u8]) -> i32 {
         return answer::BAD_HANDLE;
     }
     // Event-bound IRQs are serviced on core 0.
-    hal::irq_bind(irq, handle, how, 0)
+    let rc = hal::irq_bind(irq, handle, how, 0);
+    // A bound line is an armed source of the caller's: its block's wakes
+    // end a sleep, and it holds as a handle of its block would.
+    if rc >= 0 {
+        crate::kernel::power::holds::source(
+            crate::kernel::power::holds::LINE_SOURCES | irq,
+            crate::kernel::exec::scheduler::current_module_id(),
+            hal::power_irq_block(irq).unwrap_or("event.bind_irq"),
+            true,
+        );
+    }
+    rc
 }
 
 // ============================================================================
@@ -1394,6 +1405,45 @@ fn system_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: User
         crate::abi::kernel_abi::LANE_TAKE
         | crate::abi::kernel_abi::OWNER_GRANTS
         | crate::abi::kernel_abi::MODULE_DIGESTS => handle_lane_op(opcode, arg, data),
+        // ── Power holds ──
+        // `handle` = a hardware handle the caller minted, `arg` = `[on u8]`.
+        crate::abi::kernel_abi::POWER_HOLD => match arg.first() {
+            Some(
+                &on
+                @ (crate::abi::kernel_abi::power::HOLD | crate::abi::kernel_abi::power::RELEASE),
+            ) => crate::kernel::power::holds::hold(
+                handle,
+                scheduler::current_module_id(),
+                on == crate::abi::kernel_abi::power::HOLD,
+            ),
+            _ => answer::INVALID,
+        },
+        crate::abi::kernel_abi::POWER_STATE => {
+            let me = scheduler::current_module_index();
+            match arg.get_mut(..crate::abi::kernel_abi::power::STATE_LEN) {
+                Some(out) => {
+                    out.copy_from_slice(&crate::kernel::power::state_record(me));
+                    0
+                }
+                None => answer::INVALID,
+            }
+        }
+        // `arg` = one `contracts::battery` report, from the graph's gauge.
+        crate::abi::kernel_abi::POWER_BATTERY => {
+            match crate::abi::contracts::battery::decode(arg) {
+                Some(report) => {
+                    if crate::kernel::power::policy::battery(
+                        scheduler::current_module_index(),
+                        &report,
+                    ) {
+                        0
+                    } else {
+                        answer::DENIED
+                    }
+                }
+                None => answer::INVALID,
+            }
+        }
         // ── Lends ──
         lend::OPEN => {
             let mut span = data;
@@ -1480,7 +1530,7 @@ fn handle_elastic_alloc(arg: &mut [u8]) -> i32 {
     // grants would then hold against the plan's `elastic_region` ceiling,
     // and the state arena, which grants share with module state.
     use crate::kernel::config::ELASTIC_QUANTUM;
-    use crate::kernel::mem::arena::{Owner, PAGE, STATE};
+    use crate::kernel::mem::arena::{state_for_module, state_granted, Owner, PAGE};
     let pool = crate::abi::contracts::resource::POOL_ELASTIC_REGION;
     // A target whose elastic ceiling is 0 grants nothing.
     if crate::kernel::config::ELASTIC_REGION_SIZE == 0 {
@@ -1493,12 +1543,12 @@ fn handle_elastic_alloc(arg: &mut [u8]) -> i32 {
     else {
         return answer::INVALID;
     };
-    let (live, _) = STATE.granted_to_modules();
+    let (live, _) = state_granted();
     if !crate::kernel::sys::resource_ledger::enforced_allows(pool, (live + len) as u64) {
         crate::kernel::sys::resource_ledger::deny_said(pool, "at its enforced limit");
         return crate::kernel::sys::answer::NO_SPACE;
     }
-    match STATE.alloc(len, PAGE, Owner::Module(idx as ModuleId)) {
+    match state_for_module(idx).alloc(len, PAGE, Owner::Module(idx as ModuleId)) {
         Some(ptr) => {
             arg[0..8].copy_from_slice(&(ptr as usize as u64).to_le_bytes());
             arg[8..12].copy_from_slice(&(len as u32).to_le_bytes());
@@ -2187,7 +2237,7 @@ fn kernel_query_dispatch(handle: i32, key: u32, out: &mut [u8]) -> i32 {
             }
         }
         crate::abi::internal::monitor::ARENA_USAGE => {
-            let (used, total) = crate::kernel::mem::arena::STATE.usage();
+            let (used, total) = crate::kernel::mem::arena::state_usage();
             query_u32(out, ((used as u32) << 16) | (total as u32 & 0xFFFF))
         }
         crate::abi::kernel_abi::GRAPH_SAMPLE_RATE => query_u32(out, scheduler::graph_sample_rate()),
@@ -2243,6 +2293,9 @@ unsafe extern "C" fn stub_channel_discard(_handle: i32, _len: usize) -> i32 {
 pub fn release_module_handles(module_idx: ModuleId) {
     // Release platform-specific handles (GPIO, DMA handles, etc.)
     hal::release_platform_handles(module_idx);
+    // End every hold and armed source it had: what its handles held, the
+    // lines it bound.
+    crate::kernel::power::holds::release_module(module_idx);
     // Release events
     crate::kernel::ipc::event::release_owned_by(module_idx);
     // Release handle-based timers

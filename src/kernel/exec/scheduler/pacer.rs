@@ -28,8 +28,8 @@ use super::*;
 /// A domain's adaptive flag: adaptive cadence while busy.
 pub const ADAPTIVE_FLAG_CADENCE: u8 = fluxor_contracts::boot_config::ADAPTIVE_CADENCE;
 
-/// A deadline that is no deadline: the domain sleeps until a wake (bounded
-/// by the profile's `LONGEST_SLEEP_US`).
+/// A deadline that is no deadline: the domain sleeps until a wake, or a
+/// kernel deadline its loop owes (`kernel::power`).
 pub const NO_DEADLINE_US: u32 = u32::MAX;
 
 /// Floor margin: the pacer never drives the tick below `worst_step ×
@@ -418,9 +418,9 @@ pub(crate) fn settle_deadline(domain: usize, merged_us: u32, floor_us: u32) -> u
             deadline = bound;
         }
     }
-    let deadline = deadline.clamp(1, crate::kernel::config::LONGEST_SLEEP_US);
+    let deadline = deadline.max(1);
     // Flow budgets pace on the period the domain runs at while it runs.
-    let period = if deadline == crate::kernel::config::LONGEST_SLEEP_US {
+    let period = if deadline == NO_DEADLINE_US {
         domain_tick_us(domain)
     } else {
         deadline

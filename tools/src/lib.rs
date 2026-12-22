@@ -98,6 +98,8 @@ pub mod packaging;
 // package graph, `${param:<name>}` placeholders, and the values a run or a
 // check renders with.
 pub mod params;
+// The power report and the battery gate over a composed graph.
+pub mod power_report;
 pub mod presentation_resolver;
 pub mod presentation_shell;
 pub mod project;

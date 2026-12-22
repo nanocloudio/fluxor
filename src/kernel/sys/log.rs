@@ -80,6 +80,12 @@ pub fn set_sink(sink: Sink) {
     SINK.store(sink as usize, Ordering::Release);
 }
 
+/// Whether a platform sink takes every record (a hosted node's console):
+/// the records go somewhere whether or not the ring has a reader.
+pub fn has_sink() -> bool {
+    SINK.load(Ordering::Acquire) != 0
+}
+
 /// The core a record is logged from, where several cores log to one ring.
 pub type CoreOf = fn() -> usize;
 

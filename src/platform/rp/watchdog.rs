@@ -240,6 +240,9 @@ pub fn disarm() {
     }
 }
 
-// The domain loop feeds the watchdog each time it wakes: its longest sleep
-// leaves half the timeout spare.
-const _: () = assert!(crate::kernel::config::LONGEST_SLEEP_US <= TIMEOUT_US / 2);
+/// How soon after a feed the domain loop owes the next: half the timeout,
+/// so a feed late by a pass still lands in time. The loop states it as a
+/// deadline owned by the watchdog's clock (the reference clock, from the
+/// crystal): a state that stops the crystal stops the countdown with it, and
+/// owes no feed.
+pub const FEED_WITHIN_US: u32 = TIMEOUT_US / 2;

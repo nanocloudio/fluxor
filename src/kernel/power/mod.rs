@@ -19,13 +19,27 @@
 //! word set: the sleep after the pass returns without waiting, and the next
 //! pass sees the work.
 //!
+//! What the statement holds and wakes from is the hardware's ([`holds`]):
+//! the islands the handles, bound lines and kernel services held now need,
+//! and the wake islands and latency of the sources armed now. When the
+//! platform returns from a state that stopped islands losing what sits on
+//! them, every driver whose hardware lost its state that way is told
+//! ([`holds::islands_lost`]): its lost epoch moves and its next step
+//! re-initialises.
+//!
 //! The kernel keeps, per core, each state's entries, total residency and
 //! longest residency, and a count per wake reason ([`stats`]); a per-sleep
 //! record reaches the telemetry ring only while a consumer asks for it, and
 //! is written after the next pass, never from inside `enter`.
 
+pub mod chip;
+pub mod holds;
+pub mod point;
+pub mod policy;
+pub mod resume;
 pub mod stats;
 
+pub use fluxor_contracts::power::chip::Quiet;
 pub use fluxor_contracts::power::{
     Islands, QuietStatement, Scope, Selection, Window, UNBOUNDED_US,
 };
@@ -99,15 +113,54 @@ pub enum Woke {
     Deferred,
 }
 
+/// What `enter` answers: what ended the wait, and the state it waited in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Woken {
+    /// What ended the wait.
+    pub woke: Woke,
+    /// The state the core actually waited in: the one asked, a shallower
+    /// one where the platform could not enter it in time, or none when a
+    /// wake pending at entry aborted it.
+    pub entered: Option<u8>,
+}
+
+impl Woke {
+    /// `self`, after a wait in state `state`.
+    pub const fn in_state(self, state: u8) -> Woken {
+        Woken {
+            woke: self,
+            entered: Some(state),
+        }
+    }
+
+    /// `self`, with nothing entered: a wake was pending at entry.
+    pub const fn not_entered(self) -> Woken {
+        Woken {
+            woke: self,
+            entered: None,
+        }
+    }
+}
+
 /// What `enter` is asked: the state, the latest kernel time its clock ends
 /// the wait (none: only an event does), how much before it the wake may
-/// come, and the islands whose sources must be able to end it.
+/// come, the islands whose sources must be able to end it, and the islands
+/// the state gates for this stay (its gates nothing holds).
+///
+/// For a `chip` state, `chip_word` is the chip word as this core claimed it
+/// ([`chip`]): the platform looks once more that the claim holds
+/// ([`chip_holds`]) where it looks at the rung word, enters only if it
+/// does, and drops the claim ([`chip_release`]) once its entry is past the
+/// steps every core must be quiet for, or when it refuses the entry. Every
+/// other entry has none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub state: u8,
     pub wake_at: Option<u64>,
     pub slack_us: u32,
     pub wakes: Islands,
+    pub gated: Islands,
+    pub chip_word: Option<u32>,
 }
 
 // ── Rung words ───────────────────────────────────────────────────────────
@@ -233,27 +286,110 @@ pub fn due_in(now: u64, us: u32) -> QuietStatement {
 }
 
 /// The heartbeat every domain of `domains` (a bit per domain) owes, as a
-/// kernel deadline: a loop merges it for each domain whose heartbeat it
-/// repeats (`scheduler::maybe_emit_alive`), and for no other, whose
-/// heartbeat would read as overdue.
+/// kernel deadline owned by the `heartbeat` class's islands, while a sink hears it (something reads the log, or a
+/// telemetry consumer is subscribed): a loop merges it for each domain whose
+/// heartbeat it repeats (`scheduler::maybe_emit_alive`), and for no other,
+/// whose heartbeat would read as overdue. With no sink it is no deadline:
+/// a line nobody hears is not worth a wake.
 pub fn heartbeat(now: u64, domains: u8) -> QuietStatement {
     let mut q = QuietStatement::IDLE;
+    if !heard() {
+        return q;
+    }
+    let needs = holds::block("heartbeat").needs;
     for d in (0..crate::kernel::exec::scheduler::MAX_DOMAINS).filter(|&d| domains & (1 << d) != 0) {
-        q = q.merge(due_in(
+        q = q.merge(owned_in(
             now,
             crate::kernel::exec::scheduler::alive_due_in_us(d),
+            needs,
         ));
     }
     q
 }
 
-/// The longest a core sleeps with nothing due (`config::LONGEST_SLEEP_US`),
-/// as a kernel deadline; none where it is unbounded.
-fn longest_sleep(now: u64) -> QuietStatement {
-    match crate::kernel::config::LONGEST_SLEEP_US {
-        u32::MAX => QuietStatement::IDLE,
-        us => due_in(now, us),
+/// Whether a sink hears the heartbeat: a platform sink takes the log, the
+/// log ring has a reader, or telemetry a consumer.
+fn heard() -> bool {
+    crate::kernel::sys::log::has_sink()
+        || crate::kernel::sys::log_ring::has_reader()
+        || crate::kernel::sys::telemetry_ring::is_enabled()
+}
+
+/// Work owed within `us` of `now` only while `needs` run (a watchdog fed
+/// from a clock, a bus's service time): a state that stops one of them
+/// stops the work with it, and owes it nothing.
+pub fn owned_in(now: u64, us: u32, needs: Islands) -> QuietStatement {
+    let at = now.saturating_add(u64::from(us));
+    QuietStatement::owned_by(
+        needs,
+        Window {
+            earliest: at,
+            latest: at,
+        },
+    )
+}
+
+/// The island named `name` in the target's ladder; none for a name it does
+/// not have. For platform code, which knows its islands by name.
+pub fn island_named(name: &str) -> Islands {
+    crate::kernel::config::facts::ISLAND_NAMES
+        .iter()
+        .position(|n| *n == name)
+        .map_or(Islands::NONE, Islands::one)
+}
+
+/// What core `core`'s hardware asks of its sleep (`holds::summary`), as a
+/// statement to merge: the islands held, the armed wakes, their latency.
+pub fn hardware(core: usize) -> QuietStatement {
+    let h = holds::summary(core);
+    QuietStatement {
+        wakes: h.wakes,
+        latency_us: h.latency_us,
+        holds: h.holds,
+        wake_slots: h.wake_slots,
+        ..QuietStatement::IDLE
     }
+}
+
+/// The islands the installed graph's retained data occupies (the boot
+/// config's `retain`); every island until a graph is installed.
+static RETAIN: AtomicU64 = AtomicU64::new(Islands::ALL.0);
+
+/// Record the installed graph's retained islands, at graph install.
+pub fn set_retain(retain: Islands) {
+    RETAIN.store(retain.0, Ordering::Relaxed);
+}
+
+/// The islands a quiet must keep powered for the installed graph's
+/// retained data, on any core.
+pub fn retain() -> Islands {
+    Islands(RETAIN.load(Ordering::Relaxed))
+}
+
+/// Resumes from a chip state since boot (`POWER_STATE`'s `resume_epoch`).
+static RESUME_EPOCH: AtomicU32 = AtomicU32::new(0);
+
+/// The resume epoch: resumes from a chip state since boot.
+pub fn resume_epoch() -> u32 {
+    RESUME_EPOCH.load(Ordering::Relaxed)
+}
+
+/// `POWER_STATE` for `module`: `[lost_epoch u32][resume_epoch u32]`.
+pub fn state_record(module: usize) -> [u8; crate::abi::kernel_abi::power::STATE_LEN] {
+    crate::abi::kernel_abi::power::State {
+        lost_epoch: crate::kernel::exec::scheduler::lost_epoch(module),
+        resume_epoch: resume_epoch(),
+    }
+    .encode()
+}
+
+/// The islands a stay in `state` lost what sits on them: those of the
+/// ladder's `loses_state` it stopped, or gated while nothing held them.
+pub fn lost_in(ladder: &fluxor_contracts::power::Ladder<'_>, state: u8, gated: Islands) -> Islands {
+    let Some(s) = ladder.states.get(usize::from(state)) else {
+        return Islands::NONE;
+    };
+    Islands(ladder.loses_state.0 & (s.stops.0 | gated.0))
 }
 
 // ── Sleeping ─────────────────────────────────────────────────────────────
@@ -274,28 +410,28 @@ static PENDING: [(AtomicU32, AtomicU64, AtomicU64); MAX_CORES] =
 /// the wake).
 ///
 /// Called on `core` itself, after a pass that left nothing to run.
+///
+/// Where the ladder has a `chip` state, the core marks itself inside, takes
+/// a last look at its rung word, and only then publishes its quiet in the
+/// chip word ([`chip`]). The core that completes the quiet selects for the
+/// chip from every core's statement merged
+/// (`fluxor_contracts::power::chip`), and claims the chip for a `chip`
+/// state; every other core, and a last core whose claim fails, selects
+/// among its own `core` states. Every return leaves the core's quiet.
 pub fn sleep(core: usize, q: &QuietStatement) -> Option<WakeReason> {
     let c = slot(core);
     let now = hal::now_micros();
-    let q = q.merge(longest_sleep(now));
     if QUIET_SINCE[c].load(Ordering::Relaxed) == 0 {
         QUIET_SINCE[c].store(now.max(1), Ordering::Relaxed);
     }
-    let ladder = &crate::kernel::config::facts::LADDER;
-    // A chip state needs every core quiet (the quiet mask); until the kernel
-    // keeps one, a core selects among the states it can enter alone.
-    let sel = fluxor_contracts::power::select(
-        ladder,
-        &q,
-        Scope::Core,
-        now,
-        QUIET_SINCE[c].load(Ordering::Relaxed),
-    );
-    let entry = Entry {
-        state: sel.state,
-        wake_at: sel.wake_at,
-        slack_us: sel.slack_us,
-        wakes: q.wakes,
+    let base = crate::kernel::config::facts::LADDER;
+    let mut clocks;
+    let ladder = &match base.clocks.first() {
+        Some(c) => {
+            clocks = [*c; MAX_CLOCKS];
+            as_calibrated(&mut clocks)
+        }
+        None => base,
     };
     IN_ENTER[c].store(true, Ordering::SeqCst);
     let word = RUNG[c].load(Ordering::SeqCst);
@@ -305,8 +441,24 @@ pub fn sleep(core: usize, q: &QuietStatement) -> Option<WakeReason> {
         QUIET_SINCE[c].store(0, Ordering::Relaxed);
         return None;
     }
-    let woke = hal::power_enter(core, &entry, &RUNG[c]);
-    if woke == Woke::Deferred {
+    let own = Quiet {
+        statement: policy::armed(*q),
+        since: QUIET_SINCE[c].load(Ordering::Relaxed),
+    };
+    // From here every return leaves the quiet: the guard's drop.
+    let mut quiet = Quieted::enter(c);
+    let (sel, wakes, chip_word) = quiet.select(ladder, &own, now);
+    let entry = Entry {
+        state: sel.state,
+        wake_at: sel.wake_at,
+        slack_us: sel.slack_us,
+        wakes,
+        gated: sel.gated,
+        chip_word,
+    };
+    let woken = hal::power_enter(core, &entry, &RUNG[c]);
+    drop(quiet);
+    if woken.woke == Woke::Deferred {
         PENDING[c].0.store(u32::from(sel.state), Ordering::Relaxed);
         PENDING[c].1.store(now, Ordering::Relaxed);
         PENDING[c]
@@ -315,7 +467,263 @@ pub fn sleep(core: usize, q: &QuietStatement) -> Option<WakeReason> {
         return None;
     }
     IN_ENTER[c].store(false, Ordering::SeqCst);
-    Some(finish(c, sel.state, now, sel.wake_at, woke))
+    if let Some(state) = woken.entered {
+        resumed_from(ladder, state, sel.gated);
+    }
+    Some(finish(c, woken.entered, now, sel.wake_at, woken.woke))
+}
+
+// ── Several cores ────────────────────────────────────────────────────────
+
+/// This node's chip word ([`chip`]).
+static CHIP: chip::Chip<MAX_CORES> = chip::Chip::new();
+
+/// Whether the target's ladder has a `chip` state: without one no core
+/// selects for the chip, and the chip word is never touched.
+const HAS_CHIP_STATES: bool = has_chip_states(&crate::kernel::config::facts::LADDER);
+
+const fn has_chip_states(ladder: &fluxor_contracts::power::Ladder<'_>) -> bool {
+    let mut i = 0;
+    while i < ladder.states.len() {
+        if matches!(ladder.states[i].scope, Scope::Chip) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Ring `holder`, the core holding the chip's claim, from `core`: its entry,
+/// if not yet past its last look, backs off.
+fn ring_holder(core: usize) -> impl FnMut(usize) {
+    move |holder| {
+        mark(holder, KIND_DOORBELL | (core as u32 & 0xFF));
+        hal::power_ring(holder);
+    }
+}
+
+/// A core's quiet in the chip word, from its publication to its leave: the
+/// drop leaves it, whichever way the sleep returns.
+struct Quieted {
+    core: usize,
+    published: bool,
+}
+
+impl Quieted {
+    /// Core `core`'s quiet, published with [`Quieted::select`].
+    fn enter(core: usize) -> Self {
+        Self {
+            core,
+            published: false,
+        }
+    }
+
+    /// Publish `own` where the ladder has a `chip` state, and select: the
+    /// state, the wake islands it is entered for, and the chip word as
+    /// claimed for a `chip` state.
+    fn select(
+        &mut self,
+        ladder: &fluxor_contracts::power::Ladder<'_>,
+        own: &Quiet,
+        now: u64,
+    ) -> (Selection, Islands, Option<u32>) {
+        let mine = || {
+            (
+                fluxor_contracts::power::select(
+                    ladder,
+                    &own.statement,
+                    Scope::Core,
+                    now,
+                    own.since,
+                ),
+                own.statement.wakes,
+                None,
+            )
+        };
+        if !HAS_CHIP_STATES {
+            return mine();
+        }
+        self.published = true;
+        let Some(word) = CHIP.quiet(self.core, *own) else {
+            return mine();
+        };
+        let chip = CHIP.fold(word);
+        let sel =
+            fluxor_contracts::power::select(ladder, &chip.statement, Scope::Chip, now, chip.since);
+        let is_chip = ladder
+            .states
+            .get(usize::from(sel.state))
+            .is_some_and(|s| s.scope == Scope::Chip);
+        if !is_chip {
+            return mine();
+        }
+        match CHIP.claim(self.core, word) {
+            Some(claimed) => (sel, chip.statement.wakes, Some(claimed)),
+            None => mine(),
+        }
+    }
+}
+
+impl Drop for Quieted {
+    fn drop(&mut self) {
+        if self.published {
+            CHIP.leave(self.core, ring_holder(self.core));
+        }
+    }
+}
+
+/// Whether the claim `claimed` (an [`Entry::chip_word`]) still holds: no
+/// core has left its quiet since it was taken. For the platform's last look
+/// before a `chip` state, with interrupts masked.
+pub fn chip_holds(claimed: u32) -> bool {
+    CHIP.holds(claimed)
+}
+
+/// Drop the claim `core` holds on the chip, if it holds one: for the
+/// platform, once its entry into a `chip` state is past the steps every
+/// core must be quiet for, or when it refuses the entry.
+pub fn chip_release(core: usize) {
+    CHIP.release(slot(core));
+}
+
+/// Core `core` leaves its quiet now: for the platform, after its wait and
+/// before it lifts the interrupt mask it waited under, so no interrupt is
+/// taken while the core still counts as quiet. A no-op when it is not
+/// quiet; every sleep leaves it again on its way out.
+pub fn chip_leave(core: usize) {
+    if HAS_CHIP_STATES {
+        let c = slot(core);
+        CHIP.leave(c, ring_holder(c));
+    }
+}
+
+/// Core `core` runs a domain loop (`online`) or no longer does: the chip's
+/// quiet is complete only with every online core quiet. Core 0 is online
+/// from boot.
+pub fn set_online(core: usize, online: bool) {
+    if HAS_CHIP_STATES {
+        let c = slot(core);
+        CHIP.set_online(c, online, ring_holder(c));
+    }
+}
+
+/// The chip word now ([`chip`]), for reports and tests.
+pub fn chip_word() -> u32 {
+    CHIP.word()
+}
+
+/// Whether `core` is quiet in the chip word: inside a sleep, with no
+/// interrupt taken since it published its quiet. A core watched for
+/// liveness is live while it is.
+pub fn chip_quiet(core: usize) -> bool {
+    HAS_CHIP_STATES && CHIP.is_quiet(slot(core))
+}
+
+/// The most clocks a ladder lists.
+const MAX_CLOCKS: usize = 8;
+
+/// The clocks calibrated against a more accurate one (a bit per clock).
+static CALIBRATED: AtomicU32 = AtomicU32::new(0);
+
+/// Clock `clock` of the ladder has been calibrated: from now on its margin
+/// is its `calibrated_ppm`, where the ladder states one.
+pub fn calibrated(clock: u8) {
+    if usize::from(clock) < MAX_CLOCKS {
+        CALIBRATED.fetch_or(1 << clock, Ordering::Relaxed);
+    }
+}
+
+/// The target's ladder, each calibrated clock at its calibrated drift; its
+/// clocks copied into `clocks` where any is.
+fn as_calibrated(
+    clocks: &mut [fluxor_contracts::power::Clock; MAX_CLOCKS],
+) -> fluxor_contracts::power::Ladder<'_> {
+    let ladder = crate::kernel::config::facts::LADDER;
+    let done = CALIBRATED.load(Ordering::Relaxed);
+    let n = ladder.clocks.len().min(MAX_CLOCKS);
+    if done == 0 || n == 0 {
+        return ladder;
+    }
+    for (i, c) in ladder.clocks[..n].iter().enumerate() {
+        clocks[i] = *c;
+        if done & (1 << i) != 0 {
+            if let Some(p) = c.calibrated_ppm {
+                clocks[i].drift_ppm = p;
+            }
+        }
+    }
+    fluxor_contracts::power::Ladder {
+        clocks: &clocks[..n],
+        ..ladder
+    }
+}
+
+/// After a stay in `state` with `gated` gated: a chip state moves the
+/// resume epoch, and a state that stopped islands losing what sits on them
+/// tells the drivers whose hardware lost it.
+fn resumed_from(ladder: &fluxor_contracts::power::Ladder<'_>, state: u8, gated: Islands) {
+    let Some(s) = ladder.states.get(usize::from(state)) else {
+        return;
+    };
+    if s.scope == Scope::Chip {
+        RESUME_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
+    holds::islands_lost(lost_in(ladder, state, gated));
+    if s.resume == fluxor_contracts::power::Resume::Reboot {
+        rebooted(state);
+    }
+}
+
+/// Resumes from a state that boots the node again since the kernel's memory
+/// last started from nothing: warm boots, and 1 on the cold boot out of one.
+static REBOOTS: AtomicU32 = AtomicU32::new(0);
+
+/// Resumes from a state that boots the node again since the kernel's memory
+/// last started from nothing.
+pub fn reboots() -> u32 {
+    REBOOTS.load(Ordering::Relaxed)
+}
+
+/// After a warm boot out of `state` (the platform's `enter` returned from a
+/// state with `resume = "reboot"`): the cold residency groups start again
+/// from nothing, in `resume_after` order, and the line the run's log keys on.
+/// On a pool laid over two zones the cold zone's memory is taken as lost
+/// while they do (`arena::rebuild_cold`).
+fn rebooted(state: u8) {
+    let n = REBOOTS.fetch_add(1, Ordering::Relaxed) + 1;
+    let cold = crate::kernel::mem::arena::rebuild_cold(
+        crate::kernel::exec::scheduler::restart_cold_groups,
+    );
+    crate::info!(
+        "[power] resumed state={} resume_epoch={} reboots={n} cold_restarted={cold}",
+        crate::kernel::config::facts::SLEEP_STATE_NAMES
+            .get(usize::from(state))
+            .copied()
+            .unwrap_or("?"),
+        resume_epoch(),
+    );
+}
+
+/// A cold boot out of a state that boots the node again: the platform found
+/// the scratch words the entry left ([`resume::Scratch`]), from a state that
+/// retains nothing the kernel needs (`resume::SCRATCH_COLD`) or from one
+/// whose warm boot was refused (`resume::Scratch::refused`). The node
+/// continues the resume epoch's count from them.
+pub fn booted_after_reboot(left: &resume::Scratch) {
+    let epoch = left.resume_epoch.wrapping_add(1);
+    RESUME_EPOCH.store(epoch, Ordering::Relaxed);
+    REBOOTS.store(1, Ordering::Relaxed);
+    crate::info!(
+        "[power] booted state={} resume_epoch={epoch} reboots=1 cold why={}",
+        crate::kernel::config::facts::SLEEP_STATE_NAMES
+            .get(usize::from(left.state))
+            .copied()
+            .unwrap_or("?"),
+        match left.refused() {
+            Some(why) => why.name(),
+            None => "retains nothing",
+        },
+    );
 }
 
 /// The platform that waits after [`sleep`] returns calls this when it calls
@@ -323,6 +731,7 @@ pub fn sleep(core: usize, q: &QuietStatement) -> Option<WakeReason> {
 /// was not asleep.
 pub fn resumed(core: usize, woke: Woke) -> Option<WakeReason> {
     let c = slot(core);
+    chip_leave(c);
     if !IN_ENTER[c].swap(false, Ordering::SeqCst) {
         return None;
     }
@@ -332,7 +741,7 @@ pub fn resumed(core: usize, woke: Woke) -> Option<WakeReason> {
         u64::MAX => None,
         at => Some(at),
     };
-    Some(finish(c, state, since, wake_at, woke))
+    Some(finish(c, Some(state), since, wake_at, woke))
 }
 
 /// A sleep a host waits out after [`sleep`] returned: its state and wake
@@ -356,8 +765,15 @@ pub fn deferred(core: usize) -> Option<Deferred> {
     })
 }
 
-/// Name the wake, count it, and keep the sleep for its record.
-fn finish(c: usize, state: u8, since: u64, wake_at: Option<u64>, woke: Woke) -> WakeReason {
+/// Name the wake, count it against the state entered (a wait aborted at
+/// entry is not counted), and keep the sleep for its record.
+fn finish(
+    c: usize,
+    entered: Option<u8>,
+    since: u64,
+    wake_at: Option<u64>,
+    woke: Woke,
+) -> WakeReason {
     let word = RUNG[c].swap(0, Ordering::SeqCst);
     let now = hal::now_micros();
     let reason = match woke {
@@ -380,7 +796,9 @@ fn finish(c: usize, state: u8, since: u64, wake_at: Option<u64>, woke: Woke) -> 
     let deadline_in = wake_at.map_or(u32::MAX, |at| {
         u32::try_from(at.saturating_sub(since)).unwrap_or(u32::MAX - 1)
     });
-    stats::record(c, state, residency, reason, deadline_in);
+    if let Some(state) = entered {
+        stats::record(c, state, residency, reason, deadline_in);
+    }
     reason
 }
 
@@ -400,6 +818,8 @@ pub fn wait_for_ring(core: usize, bound_us: u32) {
         wake_at: Some(hal::now_micros().saturating_add(u64::from(bound_us))),
         slack_us: 0,
         wakes: Islands::ALL,
+        gated: Islands::NONE,
+        chip_word: None,
     };
     let _ = hal::power_enter(core, &entry, &RUNG[c]);
     if held != 0 {

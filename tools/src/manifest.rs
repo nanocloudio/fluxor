@@ -2624,6 +2624,16 @@ pub struct Manifest {
     /// `cadence_ms`, `cadence_param`). The composer writes it into the
     /// module's graph record. TOML-only, never serialized.
     pub wake: ModuleWake,
+    /// How the module holds its hardware handles' islands and which wake
+    /// sources it arms (`holds`, `reinit`, `wakes`). The composer writes
+    /// all three into the module's graph record and the power report reads
+    /// them. TOML-only, never serialized.
+    pub power: ModulePower,
+    /// `presence = "continuous"`: it needs its node reachable all the time
+    /// (a lease holder, a consensus member), so the composer refuses it on
+    /// a node whose platform suspends it or whose operating states withhold
+    /// it (docs/architecture/power.md §12). TOML-only, never serialized.
+    pub presence: fluxor_contracts::policy::Presence,
     /// `[execution]` — the module's step and dispatch cost facts and the
     /// profile they hold under. `None` when the module declares nothing;
     /// the composer's `validate_execution_profile` treats an undeclared
@@ -2682,6 +2692,8 @@ impl Default for Manifest {
             required_params: Vec::new(),
             timer_class: TimerClass::Unattested,
             wake: ModuleWake::default(),
+            power: ModulePower::default(),
+            presence: fluxor_contracts::policy::Presence::Any,
             execution: None,
         }
     }
@@ -2699,6 +2711,50 @@ pub struct ModuleWake {
     pub every_pass: bool,
     /// A static wall-clock window, `None` for none.
     pub cadence: Option<Cadence>,
+}
+
+/// How a driver holds the islands its hardware handles need, and the wake
+/// sources it arms (docs/architecture/power.md §10).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModulePower {
+    /// `holds`: from each handle's open to its close (`"instance"`, the
+    /// default), or only around its use (`"dynamic"`: a transfer in flight,
+    /// a receive armed), by `dev_power_hold`.
+    pub holds: Holds,
+    /// `reinit = true`: after a state stopped an island its device's state
+    /// sits on, it re-initialises in its next step. Only beside
+    /// `holds = "dynamic"`; without it those islands stay held while a
+    /// handle is open.
+    pub reinit: bool,
+    /// `wakes`: the block classes its armed events sit on, each with the
+    /// longest an event may wait to be served (default: its domain's tick).
+    /// A source of a class not declared here holds but wakes nothing.
+    pub wakes: Vec<WakeSource>,
+    /// `clock`: what its hardware's timing needs of the core clock while it
+    /// holds a handle whose block follows the clock: `"fixed"` (no change
+    /// at all) or `{ min_hz = N }` (any clock of at least N Hz). None where
+    /// unstated; the kernel holds such a module's clock fixed.
+    pub clock: Option<fluxor_contracts::power::point::ClockNeed>,
+}
+
+/// When a driver holds its handles' islands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Holds {
+    /// From each handle's open to its close.
+    #[default]
+    Instance,
+    /// Only while it says so.
+    Dynamic,
+}
+
+/// One wake source a module declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeSource {
+    /// The block class its events sit on (`gpio`, `<contract>.<family>`, …).
+    pub class: String,
+    /// The longest an event may wait to be served, in microseconds; `None`
+    /// takes the module's domain tick.
+    pub latency_us: Option<u32>,
 }
 
 /// A module's static window.
@@ -4331,6 +4387,22 @@ impl Manifest {
             toml_val.cadence_ms.as_ref(),
             toml_val.cadence_param.as_deref(),
         )?;
+        let power = module_power(
+            toml_val.holds.as_deref(),
+            toml_val.reinit,
+            toml_val.wakes.as_deref(),
+            toml_val.clock.as_ref(),
+        )?;
+        let presence = match toml_val.presence.as_deref() {
+            None => fluxor_contracts::policy::Presence::Any,
+            Some(p) => fluxor_contracts::policy::Presence::from_name(p).ok_or_else(|| {
+                Error::Module(format!(
+                    "manifest presence = \"{p}\": the one presence a module states is \
+                     \"continuous\" (it needs its node reachable all the time); leave it out \
+                     otherwise"
+                ))
+            })?,
+        };
         // Passes are not a clock: a module is stepped when something it
         // waits on changes. Counting steps as time holds only for a module
         // stepped in every pass.
@@ -4844,6 +4916,8 @@ impl Manifest {
             required_params,
             timer_class,
             wake,
+            power,
+            presence,
             execution,
         };
         // A host-provider module's schema is its `[[params]]`; a PIC module's is
@@ -5374,6 +5448,11 @@ impl Manifest {
             // The wake declaration rides the module's graph record, written
             // from the TOML at compose time.
             wake: ModuleWake::default(),
+            // Hold and wake facts ride the graph record and the power
+            // report, both written from the TOML.
+            power: ModulePower::default(),
+            // Presence is a compose-time fact, TOML-only.
+            presence: fluxor_contracts::policy::Presence::Any,
             // Timing facts are compose-time evidence, TOML-only: a
             // binary-loaded manifest claims no envelope.
             execution: None,
@@ -5658,6 +5737,17 @@ struct TomlManifest {
     cadence_ms: Option<TomlCadence>,
     /// `cadence_param = "<param>"`; see [`Cadence::Param`].
     cadence_param: Option<String>,
+    /// `holds = "instance" | "dynamic"`; see [`ModulePower::holds`].
+    holds: Option<String>,
+    /// `reinit = true`; see [`ModulePower::reinit`].
+    reinit: Option<bool>,
+    /// `wakes = ["<class>", { class = "<class>", latency_us = N }]`; see
+    /// [`ModulePower::wakes`].
+    wakes: Option<Vec<toml::Value>>,
+    /// `clock = "fixed" | { min_hz = N }`; see [`ModulePower::clock`].
+    clock: Option<toml::Value>,
+    /// `presence = "continuous"`; see [`Manifest::presence`].
+    presence: Option<String>,
     /// `[build]` table — per-module build knobs.
     build: Option<TomlBuild>,
     /// `[execution]` table — step / dispatch cost facts and their profile.
@@ -5734,6 +5824,133 @@ fn module_wake(
     Ok(ModuleWake {
         every_pass,
         cadence,
+    })
+}
+
+/// A manifest's `holds`, `reinit`, `wakes` and `clock`, checked: a hold mode
+/// other than instance or dynamic, `reinit` without dynamic holds, a wake
+/// class that is not a class name or is declared twice, a latency of 0, or
+/// a clock that is neither `"fixed"` nor `{ min_hz = N }` with N above 0, is
+/// refused.
+fn module_power(
+    holds: Option<&str>,
+    reinit: Option<bool>,
+    wakes: Option<&[toml::Value]>,
+    clock: Option<&toml::Value>,
+) -> Result<ModulePower> {
+    use fluxor_contracts::power::point::ClockNeed;
+    let clock_refused = || {
+        Error::Module(
+            "manifest clock is \"fixed\" (its hardware cannot follow a change of core clock) \
+             or { min_hz = N } (any core clock of at least N Hz, N above 0)"
+                .to_string(),
+        )
+    };
+    let clock = match clock {
+        None => None,
+        Some(toml::Value::String(s)) if s == "fixed" => Some(ClockNeed::FIXED),
+        Some(toml::Value::Table(t)) => {
+            if t.keys().any(|k| k != "min_hz") {
+                return Err(clock_refused());
+            }
+            let hz = t
+                .get("min_hz")
+                .and_then(toml::Value::as_integer)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0 && n != fluxor_contracts::graph::CLOCK_FIXED)
+                .ok_or_else(clock_refused)?;
+            Some(ClockNeed::at_least(hz))
+        }
+        Some(_) => return Err(clock_refused()),
+    };
+    let holds = match holds {
+        None | Some("instance") => Holds::Instance,
+        Some("dynamic") => Holds::Dynamic,
+        Some(other) => {
+            return Err(Error::Module(format!(
+                "manifest holds = \"{other}\" is not a hold mode: \"instance\" (the default: a \
+                 handle's islands are held from its open to its close) or \"dynamic\" (held \
+                 only around use, by dev_power_hold)"
+            )))
+        }
+    };
+    let reinit = reinit.unwrap_or(false);
+    if reinit && holds != Holds::Dynamic {
+        return Err(Error::Module(
+            "manifest reinit = true needs holds = \"dynamic\": a module that holds its \
+             handles' islands from open to close never loses one"
+                .to_string(),
+        ));
+    }
+    let class_ok = |c: &str| {
+        !c.is_empty()
+            && c.split('.').all(|p| {
+                !p.is_empty()
+                    && p.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+    };
+    let mut out: Vec<WakeSource> = Vec::new();
+    for v in wakes.unwrap_or_default() {
+        let (class, latency_us) = match v {
+            toml::Value::String(c) => (c.clone(), None),
+            toml::Value::Table(t) => {
+                for k in t.keys() {
+                    if k != "class" && k != "latency_us" {
+                        return Err(Error::Module(format!(
+                            "manifest wakes: `{k}` is not a key of a wake source (class, \
+                             latency_us)"
+                        )));
+                    }
+                }
+                let class = t
+                    .get("class")
+                    .and_then(toml::Value::as_str)
+                    .ok_or_else(|| {
+                        Error::Module("manifest wakes: a wake source names its `class`".into())
+                    })?
+                    .to_string();
+                let latency = match t.get("latency_us") {
+                    None => None,
+                    Some(l) => Some(
+                        l.as_integer()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .filter(|&n| n > 0)
+                            .ok_or_else(|| {
+                                Error::Module(format!(
+                                    "manifest wakes `{class}` latency_us is a whole number of \
+                                     microseconds above 0"
+                                ))
+                            })?,
+                    ),
+                };
+                (class, latency)
+            }
+            _ => {
+                return Err(Error::Module(
+                    "manifest wakes is a list of block classes, each a name or \
+                     { class, latency_us }"
+                        .to_string(),
+                ))
+            }
+        };
+        if !class_ok(&class) {
+            return Err(Error::Module(format!(
+                "manifest wakes: `{class}` is not a block class (lowercase names joined by `.`)"
+            )));
+        }
+        if out.iter().any(|w| w.class == class) {
+            return Err(Error::Module(format!(
+                "manifest wakes: `{class}` is declared twice"
+            )));
+        }
+        out.push(WakeSource { class, latency_us });
+    }
+    Ok(ModulePower {
+        holds,
+        reinit,
+        wakes: out,
+        clock,
     })
 }
 
@@ -6961,6 +7178,37 @@ mod tests {
             "a retired key is unknown"
         );
         assert_eq!(Cadence::of_period(1000), (1000, 1125));
+
+        // How a driver holds, and the wake sources it declares.
+        assert_eq!(one("").expect("default").power, ModulePower::default());
+        let p = one("holds = \"dynamic\"\nreinit = true\n\
+             wakes = [\"gpio\", { class = \"uart.rx\", latency_us = 2000 }]\n")
+        .expect("dynamic")
+        .power;
+        assert_eq!(p.holds, Holds::Dynamic);
+        assert!(p.reinit);
+        assert_eq!(
+            p.wakes,
+            [
+                WakeSource {
+                    class: "gpio".into(),
+                    latency_us: None
+                },
+                WakeSource {
+                    class: "uart.rx".into(),
+                    latency_us: Some(2000)
+                }
+            ]
+        );
+        assert!(one("holds = \"sometimes\"\n").is_err());
+        assert!(
+            one("reinit = true\n").is_err(),
+            "reinit beside instance holds is refused"
+        );
+        assert!(one("wakes = [\"gpio\", \"gpio\"]\n").is_err());
+        assert!(one("wakes = [\"GPIO\"]\n").is_err());
+        assert!(one("wakes = [{ class = \"gpio\", latency_us = 0 }]\n").is_err());
+        assert!(one("wakes = [{ class = \"gpio\", within = 5 }]\n").is_err());
 
         let port = |dir: &str, extra: &str| {
             one(&format!(

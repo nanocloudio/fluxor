@@ -87,16 +87,46 @@ pub struct Power {
     /// The look at `rung` and the wait are one step: a ring that lands
     /// between them ends the wait at once. A state the platform does not
     /// realise is waited in as state 0.
+    ///
+    /// It says what ended the wait and the state it actually waited in:
+    /// none when a wake pending at entry aborted it, a shallower state
+    /// where it could not enter the one asked (a wake too near for it).
     pub enter: fn(
         core: usize,
         entry: &crate::kernel::power::Entry,
         rung: &AtomicU32,
-    ) -> crate::kernel::power::Woke,
+    ) -> crate::kernel::power::Woken,
     /// End core `core`'s `enter` from anywhere: another core, an interrupt,
     /// a host callback. A ring that finds the core outside `enter` is not
     /// lost: the kernel marks the core's rung word first.
     pub ring: fn(core: usize),
+    /// The block class of a hardware handle the platform serves, where it
+    /// is not the handle's contract (a claimed block names its block):
+    /// `(contract, the platform's index)`. `None`, or an answer of none,
+    /// takes the contract's own name for a hardware contract.
+    pub block_of: Option<fn(contract: u16, inner: i32) -> Option<&'static str>>,
+    /// The block class of interrupt line `irq`, for a module that binds it;
+    /// `None`, or an answer of none, maps the line to no class (it holds,
+    /// and wakes from, every island).
+    pub irq_block: Option<fn(irq: u32) -> Option<&'static str>>,
+    /// Run the chip at operating point `index` of the target's points
+    /// (`point`): with interrupts masked on the calling core, every other
+    /// core parked. Whether the chip runs at it now; false leaves the clock
+    /// as it was. `None`: the platform does not switch.
+    pub set_point: Option<fn(index: usize, point: &fluxor_contracts::power::point::Point) -> bool>,
+    /// Arm (`on`) or disarm board wake input `index` of the board's inputs,
+    /// on its pin or interrupt line `line`, asserting as `active`: once
+    /// armed, its assertion calls `power::policy::input_fired(index)`, from
+    /// interrupt context where it comes there, and wakes the chip from every
+    /// state the platform enters. Whether the input is armed; false where
+    /// its line is another's (a module claimed the pin) or the platform has
+    /// no such line. `None`: the platform arms no board input.
+    pub arm_input: Option<ArmInput>,
 }
+
+/// Arms or disarms one board wake input: `(index, line, active, on)`.
+pub type ArmInput =
+    fn(index: u8, line: u32, active: fluxor_contracts::policy::InputActive, on: bool) -> bool;
 
 /// The interrupt controller.
 #[derive(Clone, Copy)]
@@ -271,6 +301,15 @@ pub struct Smp {
     /// work is owed again (a log to move to the console, a lockup watch), µs:
     /// a kernel deadline the domain's sleep merges. `None`: nothing is owed.
     pub upkeep_within: fn(domain_id: usize) -> Option<u32>,
+    /// Start the core that runs domain `domain_id`'s loop, which no core
+    /// runs now (a graph rebuilt after boot gives the domain modules):
+    /// whether a core runs it now, or will once it sees the graph. `None`:
+    /// the platform starts its cores only at boot.
+    pub start_core: Option<fn(domain_id: usize) -> bool>,
+    /// Take the calling core, `core_id`, out of the node: it has left its
+    /// domain loop because its domain has no modules, and runs again only
+    /// once `start_core` starts it. `None`: the core stays in its loop.
+    pub stop_core: Option<fn(core_id: usize) -> !>,
     /// After each pass of a domain's loop, on the domain's core, with the
     /// passes the loop has made: the console drain, periodic reports, the
     /// uptime limit, and on the core that runs domain 0 from the shared loop,
@@ -515,8 +554,40 @@ pub fn power_enter(
     core: usize,
     entry: &crate::kernel::power::Entry,
     rung: &AtomicU32,
-) -> crate::kernel::power::Woke {
+) -> crate::kernel::power::Woken {
     (ops().power.enter)(core, entry, rung)
+}
+
+/// See [`Power::block_of`].
+#[inline]
+pub fn power_block_of(contract: u16, inner: i32) -> Option<&'static str> {
+    ops().power.block_of.and_then(|f| f(contract, inner))
+}
+
+/// See [`Power::irq_block`].
+#[inline]
+pub fn power_irq_block(irq: u32) -> Option<&'static str> {
+    ops().power.irq_block.and_then(|f| f(irq))
+}
+
+/// See [`Power::set_point`]; false where the platform does not switch.
+#[inline]
+pub fn set_point(index: usize, point: &fluxor_contracts::power::point::Point) -> bool {
+    ops().power.set_point.is_some_and(|f| f(index, point))
+}
+
+/// See [`Power::arm_input`]; false where the platform arms no board input.
+#[inline]
+pub fn arm_input(
+    index: u8,
+    line: u32,
+    active: fluxor_contracts::policy::InputActive,
+    on: bool,
+) -> bool {
+    ops()
+        .power
+        .arm_input
+        .is_some_and(|f| f(index, line, active, on))
 }
 
 /// See [`Power::ring`]; nothing before the HAL is installed (the first pass

@@ -121,7 +121,7 @@ fn descriptor_for(setup: &crate::platform::rp::usb::control::Setup) -> Option<&'
 /// rarely is dropped by the host before it answers anything. Polled from the
 /// domain loop rather than driven by its interrupt, the stack has to say what
 /// it needs.
-pub(crate) fn step() -> u32 {
+pub(crate) fn step(now: u64) -> u32 {
     use crate::platform::rp::usb::controller as dcd;
 
     let usb = usb();
@@ -145,6 +145,7 @@ pub(crate) fn step() -> u32 {
     let mut n = 0;
     dcd::drain(events.len() as u32, |e| {
         usb_diag_count(&e);
+        link().saw(&e);
         if n < events.len() {
             // EP0's transferred length is read at drain time, while the
             // buffer-control word still describes the completed transfer,
@@ -239,11 +240,137 @@ pub(crate) fn step() -> u32 {
 
     usb_diag_report(pump);
 
+    let live = pump.is_configured() || pump.address() != 0;
+    if !link().keep(now, live) {
+        return Link::RETRY_US;
+    }
     if pump.address() == 0 {
         ENUMERATING_US
     } else {
         ADDRESSED_US
     }
+}
+
+/// The console's hold on the bus (`console.usb`): held while the pull-up is
+/// raised and the bus is live (configured or being enumerated, and not
+/// suspended). A bus that is suspended, or that no host enumerates within
+/// [`Link::ENUMERATE_US`] of the pull-up, is let go: the pull-up drops (a
+/// disconnect the host sees) and the hold ends, so the chip may stop the USB
+/// clock. The pull-up is raised again [`Link::RETRY_US`] later, at the first
+/// pass after it (a stay that stopped the bus ends in such a pass), and the
+/// host enumerates the device afresh.
+struct Link {
+    /// The pull-up is raised.
+    attached: bool,
+    /// The host suspended the bus since the last reset or resume.
+    suspended: bool,
+    /// When the pull-up last went up or down.
+    since: u64,
+    /// The hold is taken.
+    held: bool,
+    /// The last step: a raised pull-up nobody pumped (boot, a long step)
+    /// is not a host that failed to enumerate, and its wait starts again.
+    stepped: u64,
+}
+
+impl Link {
+    /// How long a raised pull-up waits for a host to enumerate it.
+    const ENUMERATE_US: u64 = 1_000_000;
+    /// How long a dropped pull-up stays down.
+    const RETRY_US: u32 = 5_000_000;
+    /// A gap between steps past which the device was not answering.
+    const UNPUMPED_US: u64 = 50_000;
+
+    /// Follow the controller's report of the bus.
+    fn saw(&mut self, e: &crate::platform::rp::usb::controller::Event) {
+        use crate::platform::rp::usb::controller::Event;
+        match e {
+            Event::Suspended => self.suspended = true,
+            Event::Resumed | Event::BusReset => self.suspended = false,
+            _ => {}
+        }
+    }
+
+    /// The link at `now`, the bus `live` (addressed or configured): whether
+    /// the pull-up is up after it, the hold following.
+    fn keep(&mut self, now: u64, live: bool) -> bool {
+        use crate::platform::rp::usb::controller as dcd;
+        if now.saturating_sub(self.stepped) > Self::UNPUMPED_US {
+            self.since = now;
+        }
+        self.stepped = now;
+        let since = now.saturating_sub(self.since);
+        if self.attached {
+            let want = !self.suspended && (live || since < Self::ENUMERATE_US);
+            if !want {
+                dcd::detach();
+                self.attached = false;
+                self.since = now;
+            }
+        } else if since >= u64::from(Self::RETRY_US) {
+            dcd::attach();
+            self.attached = true;
+            self.suspended = false;
+            self.since = now;
+        }
+        if self.held != self.attached {
+            self.held = self.attached;
+            crate::kernel::power::holds::hold_service(
+                crate::kernel::power::holds::service::CONSOLE_BUS,
+                self.held,
+            );
+        }
+        self.attached
+    }
+}
+
+static mut LINK: Link = Link {
+    attached: false,
+    suspended: false,
+    since: 0,
+    held: false,
+    stepped: 0,
+};
+
+/// The link state: the step loop is its only user.
+fn link() -> &'static mut Link {
+    let p: *mut Link = &raw mut LINK;
+    // SAFETY: single-threaded runtime; only `step` and `attached` take it,
+    // one after the other, never nested.
+    unsafe { &mut *p }
+}
+
+/// The pull-up went up at boot, at `now`: the console holds the bus.
+pub(crate) fn attached(now: u64) {
+    let l = link();
+    l.attached = true;
+    l.suspended = false;
+    l.since = now;
+    l.stepped = now;
+    l.held = true;
+    crate::kernel::power::holds::hold_service(
+        crate::kernel::power::holds::service::CONSOLE_BUS,
+        true,
+    );
+}
+
+/// The console after the switched core powered up again
+/// (`providers::KERNEL_PROVIDERS`): the controller back in device mode with
+/// its pull-up down, and the device stack from its start. A state that
+/// powers the core off is entered only with the console's hold let go, so
+/// the link is detached; it raises the pull-up at its next retry and the
+/// host enumerates the device afresh.
+#[cfg(not(feature = "chip-rp2040"))]
+pub(crate) fn warm_restore() {
+    if !crate::platform::rp::usb::controller::init() {
+        crate::warn!("[usb] controller did not leave reset after power-up");
+    }
+    let u = usb();
+    u.pump = crate::platform::rp::usb::device::DevicePump::new();
+    u.controller = crate::platform::rp::usb::controller::RpDeviceController::new();
+    let l = link();
+    l.attached = false;
+    l.suspended = false;
 }
 
 /// The device stack's state, as one object rather than two statics — they

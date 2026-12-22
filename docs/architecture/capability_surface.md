@@ -368,6 +368,7 @@ Replication and streaming:
 | `request.record` | Substitutable record-query surface (a table, a key-value store) |
 | `sensor.sample` | Produces `SensorSample` records. What a consumer requires to bind a thermometer, a light sensor, a replay module or a simulator alike; the quantity, cadence and payload ceiling are facts the composer checks against what the consumer asked for |
 | `measurement.stream` | Produces `MeasurementStream` records: a block per acquisition, from a producer whose individual readings are not separately meaningful. The block's shape — encoding, channels, samples per channel — are facts, so the composer refuses a consumer that would de-interleave it wrongly |
+| `power.battery` | A fuel gauge: hands each report of charge, power flow, external power and its own time-to-empty estimate to the kernel with `POWER_BATTERY` (`crates/fluxor-abi/src/contracts/battery.rs`), where the node's operating-state policy reads it (`power.md`). A policy with a transition on `low_charge` or `charged` is refused in a graph without one |
 
 The last four are application-EFFECT surfaces: what a graph binds when a
 stage publishes, subscribes, or calls out, as opposed to the transport it

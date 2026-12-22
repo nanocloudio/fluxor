@@ -55,17 +55,29 @@ const SIO_FIFO_RD: usize = SIO_BASE + 0x58;
 const FIFO_VLD: u32 = 1 << 0;
 const FIFO_RDY: u32 = 1 << 1;
 
+// ── SIO doorbells ────────────────────────────────────────────────────────
+//
+// A write to `DOORBELL_OUT_SET` raises the other core's doorbell interrupt,
+// `SIO_IRQ_BELL` (26, the same number on each core, local to it), which
+// stays raised until that core clears its `DOORBELL_IN_CLR` bits. A pending
+// interrupt ends `WFI` with PRIMASK set and in deep sleep, where `SEV` does
+// not.
+
+const SIO_DOORBELL_OUT_SET: usize = SIO_BASE + 0x180;
+const SIO_DOORBELL_IN_CLR: usize = SIO_BASE + 0x18c;
+/// The doorbell's interrupt line on each core.
+pub const BELL_IRQ: u16 = 26;
+
 /// How long core 1 has to answer the launch sequence and reach its wait.
 const LAUNCH_BOUND_US: u64 = 10_000;
-
-/// The longest core 1 sleeps with nothing to do, so its heartbeat keeps
-/// moving on an idle domain.
-const IDLE_BOUND_US: u32 = 250_000;
 
 // ── State shared by the two cores ────────────────────────────────────────
 
 /// Core 1 answered the launch sequence and reached its RAM wait.
 static LAUNCHED: AtomicBool = AtomicBool::new(false);
+/// Core 1 took itself out of the node ([`stop_self`]) and is held in reset
+/// until it is launched again.
+static HELD: AtomicBool = AtomicBool::new(false);
 /// 0 until core 0 lets core 1 enter its domain loop; the word core 1's first
 /// RAM wait watches.
 static GO: AtomicU32 = AtomicU32::new(0);
@@ -89,6 +101,35 @@ static LINES_RELEASED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 static APPLY_GEN: AtomicU32 = AtomicU32::new(0);
 /// The generation core 1 last applied. Core 1 only.
 static APPLIED_GEN: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Whether core 1 waits in the bootrom: not running a loop, and not held.
+fn in_bootrom() -> bool {
+    !launched() && !HELD.load(Ordering::Acquire)
+}
+
+/// Hold core 1 in reset through the power-on state machine, for a chip
+/// state's stay: a core waiting in the bootrom is not asleep, and the chip
+/// gates its clocks only while both are. Only for a core 1 in the bootrom;
+/// [`release_hold`] lets it go again, back into the bootrom's wait, before
+/// anything else runs.
+pub fn hold_off() {
+    if !in_bootrom() {
+        return;
+    }
+    // SAFETY: a PSM register through its atomic alias: only processor 1's
+    // bit changes.
+    unsafe { crate::platform::rp::regs::set_bits(PSM_FRCE_OFF, PSM_PROC1) };
+}
+
+/// Let a core 1 [`hold_off`] held go: it boots the bootrom again into its
+/// wait. The force bit is never left set past a stay.
+pub fn release_hold() {
+    if !in_bootrom() {
+        return;
+    }
+    // SAFETY: as `hold_off`.
+    unsafe { crate::platform::rp::regs::clear_bits(PSM_FRCE_OFF, PSM_PROC1) };
+}
 
 /// Whether core 1 was launched and waits for, or runs, a domain.
 pub fn launched() -> bool {
@@ -270,7 +311,11 @@ pub fn launch() -> bool {
     if launched() {
         return true;
     }
+    // Core 0's half of the doorbell: core 1 rings it to end this core's
+    // deep-sleep wait.
+    crate::arch::cortex_m::nvic_unmask(BELL_IRQ);
     let launched = launch_sequence();
+    HELD.store(false, Ordering::Release);
     if launched {
         LAUNCHED.store(true, Ordering::Release);
     } else {
@@ -398,6 +443,8 @@ unsafe extern "C" fn core1_entry() -> ! {
     }
     crate::platform::rp::counters::enable_cycle_counter();
     crate::platform::rp::protection::init_core();
+    // Core 1's half of the doorbell.
+    crate::arch::cortex_m::nvic_unmask(BELL_IRQ);
     // This core's alarms quiet, their lines enabled here, where only this
     // core can enable them.
     for (idx, irq) in [
@@ -558,6 +605,51 @@ pub(super) fn disarm_wake() {
     SECONDARY.ack(idx);
 }
 
+/// Ring the other core's doorbell: it ends that core's deep-sleep wait.
+pub fn doorbell() {
+    // SAFETY: SIO's doorbell register, this core's side.
+    unsafe { write32(SIO_DOORBELL_OUT_SET, 1) };
+}
+
+/// # Safety
+/// ISR vector entry, on either core: this core's doorbell. Acknowledged
+/// here; the woken core re-reads what it waits for.
+#[no_mangle]
+pub unsafe extern "C" fn SIO_IRQ_BELL() {
+    // SAFETY: SIO's doorbell register, this core's side.
+    unsafe {
+        let bells = read32(SIO_DOORBELL_IN_CLR);
+        write32(SIO_DOORBELL_IN_CLR, bells);
+    }
+}
+
+/// `hal::Smp::stop_core`: core 1 takes itself out of the node, its domain
+/// emptied. Its alarms quiet, its marks say it runs nothing, and it holds
+/// itself in reset through the power-on state machine until core 0
+/// launches it again ([`launch`]).
+fn stop_self(_core_id: usize) -> ! {
+    // SAFETY: this core's own mask: nothing runs here again.
+    unsafe { core::arch::asm!("cpsid i", options(nomem, nostack, preserves_flags)) };
+    for idx in [
+        chip::SECONDARY_TIMER_ALARM_STEP_GUARD,
+        chip::SECONDARY_TIMER_ALARM_SCHEDULER,
+        chip::SECONDARY_TIMER_ALARM_MODULE_TIMER,
+    ] {
+        SECONDARY.set_enabled(idx, false);
+        SECONDARY.ack(idx);
+    }
+    GO.store(0, Ordering::Release);
+    LAUNCHED.store(false, Ordering::Release);
+    HELD.store(true, Ordering::Release);
+    crate::arch::cortex_m::dmb();
+    // SAFETY: a PSM register through its atomic alias: processor 1's bit,
+    // set by processor 1, which stops here.
+    unsafe { crate::platform::rp::regs::set_bits(PSM_FRCE_OFF, PSM_PROC1) };
+    loop {
+        crate::arch::cortex_m::wfe();
+    }
+}
+
 fn after_pass(_domain_id: usize, _core_id: usize, _mode: ExecMode, _passes: u32) {
     HEARTBEAT.fetch_add(1, Ordering::Relaxed);
     crate::platform::rp::step_guard::pass_ended();
@@ -577,9 +669,13 @@ pub static SMP: crate::kernel::sys::hal::Smp = crate::kernel::sys::hal::Smp {
     counter: crate::platform::rp::timer::now_us,
     us_to_ticks: |us| us,
     has_core: |domain_id| domains::domain_core(domain_id) == 1 && launched(),
-    // Core 0 feeds the watchdog only while core 1's heartbeat moves.
-    upkeep_within: |_| Some(IDLE_BOUND_US),
+    // Core 0 feeds the watchdog while core 1's heartbeat moves or core 1 is
+    // quiet ([`alive`]): an idle core 1 owes no wake for it.
+    upkeep_within: |_| None,
     after_pass,
+    // Core 0 launches core 1 itself, in each graph's setup.
+    start_core: None,
+    stop_core: Some(stop_self),
 };
 
 /// Where the shared loop is, in the trail a reset leaves in place.
@@ -778,6 +874,11 @@ pub fn alive() -> bool {
     }
     UNSERVED_SINCE.store(0, Ordering::Relaxed);
     if quiesce::STRUCTURAL.parked(1) || quiesce::STEP.parked(1) {
+        return true;
+    }
+    // Quiet in its sleep: it takes no interrupt until it leaves, and leaves
+    // on any wake.
+    if crate::kernel::power::chip_quiet(1) {
         return true;
     }
     let beat = heartbeat();

@@ -16,7 +16,7 @@
 // a second or more, beyond ten slacks, is reported as an imposed wake.
 
 use crate::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
-use crate::kernel::power::{Entry, Woke};
+use crate::kernel::power::{Entry, Woke, Woken};
 
 /// The `CLOCK_BOOTTIME` timer in the wait set; -1 until the first sleep
 /// creates it, or when it could not be.
@@ -90,10 +90,15 @@ pub fn now_us() -> u64 {
 
 /// `hal::Power::enter`: wait in `wait` until a source fires, the core is
 /// rung, or the entry's wake time.
-pub fn enter(_core: usize, entry: &Entry, rung: &AtomicU32) -> Woke {
+pub fn enter(_core: usize, entry: &Entry, rung: &AtomicU32) -> Woken {
     if rung.load(Ordering::SeqCst) != 0 {
-        return Woke::Rung;
+        return Woke::Rung.not_entered();
     }
+    waited(entry, rung).in_state(entry.state)
+}
+
+/// The wait of [`enter`], once it has looked at `rung`.
+fn waited(entry: &Entry, _rung: &AtomicU32) -> Woke {
     let now = now_us();
     let boot0 = clock_us(libc::CLOCK_BOOTTIME);
     let mono0 = clock_us(libc::CLOCK_MONOTONIC);

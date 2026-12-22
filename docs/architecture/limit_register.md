@@ -328,7 +328,6 @@ CTRL_PAYLOAD_MAX + FMP_HDR_SIZE <= CTRL_RING_BYTES | modules/foundation/link/mod
 | early-boot log ring | `LOG_RING_CAPACITY` | src/kernel/config.rs | 65536 | Sized to cover boot until a consumer reaches its transport, and NOT raised past it: the whole ring is replayed in one burst when the consumer attaches, and on the Pi 5 rig a 256 KiB ring outran the collector's socket buffer, losing the oldest datagrams — the exact ones the replay exists to deliver. Growing this needs a paced replay first. Then per-profile because the ring is static `.bss` charged against the whole SRAM: 16 KiB on wasm, 8 KiB on the RP parts (the smallest that still holds a whole boot until a host opens the USB console), where a host-class ring is a quarter of an RP2040's linker RAM region and an eighth of an RP2350's, and on both pushes `.bss` past that region once the state and buffer arenas are placed beside it. The RP kernels take the figure from their silicon TOML (`[kernel] log_ring_kb`), which `profile_mcu` re-exports, so there is one figure. A consumer a full ring overruns is lapped: it loses its own oldest lines, counted in lines and reported where the gap falls, and no other consumer's; the producer never moves a tail |
 | boot log hold | `LOG_BOOT_HOLD` | src/kernel/config.rs | — | Derived, not chosen: a quarter of `LOG_RING_CAPACITY` on every profile (16 KiB on bcm2712 and uefi, 2 KiB on the RP parts): the static part of the hold, the lines logged before the boot plan can extend it. The hold keeps the whole records the kernel logs from power-on until boot completes (`log_ring::close_hold`, after the boot record), for a consumer that attaches from the backlog after the ring has wrapped past them (`log_net` once its datagrams can leave, a console opened after boot): it is given the hold, then the ring, the lines lost between counted where they fall. So the lines boot says once (instantiation, the readiness gates, the boot record) survive a slow network |
 | boot log hold per module | `LOG_HOLD_PER_MODULE` | src/kernel/config.rs | 1024 | Policy: the bytes the boot plan adds to the hold per module instance (`log_ring::size_hold`), carved from the zone: a few lines of instantiation and readiness per instance at most, so the hold covers boot to its end on a graph of any size. 1024 on the process, soc and server profiles; 0 on wasm and the RP parts, whose static pool and graphs are small and whose consumers attach early. A boot that logs past it closes the hold early and counts the lines lost |
-| longest idle sleep | `LONGEST_SLEEP_US` | src/kernel/config.rs | — | Policy, per profile: how long a domain with nothing due sleeps before passing anyway (`pacer::settle_deadline` clamps every deadline to it). Unbounded (`u32::MAX`) on the process and static profiles, whose host wait ends on a wake and on nothing else; 10 s on soc and server, the backstop on a wake that never reached its core and the idle cadence of the heartbeat that repeats the boot record; 2 s on mcu, half the RP watchdog's 4 s timeout, so the loop feeds it with time to spare (a const assert in `rp/watchdog.rs` holds it there). Lower costs wakeups on an idle node; higher delays the heartbeat and lengthens how long a lost wake goes unseen |
 | Capability chain length | `MAX_CHAIN_LINKS` | crates/fluxor-abi/src/contracts/mesh/capability.rs | 8 | Policy: the root's grant plus seven delegations. Every link is one Ed25519 verification and a chain is verified on every presentation, so this is what one presentation can cost a verifier. A longer chain is refused (`ChainTooLong`), never truncated |
 | Capability chain bytes | `MAX_CHAIN_BYTES` | crates/fluxor-abi/src/contracts/mesh/capability.rs | 1026 | Derived, not chosen: `CHAIN_HDR + MAX_CHAIN_LINKS * LINK_LEN` — the largest chain a receiver must be able to hold |
 | Capability roots per verifier | `MAX_ROOTS` | crates/fluxor-abi/src/contracts/mesh/capability.rs | 2 | Policy: the deployment's root and its successor during a rotation; a chain signed by either verifies |
@@ -440,6 +439,13 @@ cannot be evaluated from its own file reads `—` and says why.
 | Power islands | `MAX_ISLANDS` | crates/fluxor-contracts/src/power.rs | 64 | Policy: the islands one target names — its silicon's or host's, then those its board attaches — one bit each of the `u64` every sleep state's `stops`, `wakes_from` and `retains`, every quiet statement and every driver hold is a set in. The kernel build and the tools refuse a target naming more, naming its file (`[power] islands`, or a board's `islands_add`) |
 | Sleep states per ladder | `MAX_SLEEP_STATES` | crates/fluxor-contracts/src/power.rs | 16 | Sanity bound: the states one target's ladder lists; a selection names its state by a `u8` index, and the deepest real ladder lists four |
 | Ladder clocks | `MAX_CLOCKS` | crates/fluxor-contracts/src/power.rs | 8 | Sanity bound: the clocks one ladder lists, which its states name by a `u8` index |
+| Owned deadlines per statement | `MAX_OWNED` | crates/fluxor-contracts/src/power.rs | 4 | Policy: the deadlines one quiet statement carries that lapse when the island their owner runs on stops (a watchdog's feed, a service's period); deadlines with the same islands share a slot, and one finding no slot is owed whatever runs (shallower, never late) |
+| Wake sources per module | `MAX_WAKE_SOURCES` | crates/fluxor-contracts/src/graph.rs | 4 | Policy: the block classes one module record lists as the events it may arm to wake it (a driver arms one or two: its interrupt, a pin edge); a manifest declaring more is refused by the composer, a record listing more by the kernel |
+| Port index per edge end | `MAX_PORT_INDEX` | crates/fluxor-contracts/src/graph.rs | 15 | Policy: the largest port index an edge names at either end, so a module has at most 16 ports of a direction; the graph codec refuses an edge naming one past it, encoding at build and decoding in the kernel. Host-provider channels (`MAX_CHANNELS`) follow from it |
+| Residency groups per graph | `MAX_GROUPS` | crates/fluxor-contracts/src/graph.rs | 8 | Policy: the residency groups one graph names (`groups:`), the implicit retained group of the modules no group names included: one bit each of a module record's `resume_after` mask. A graph naming more is refused by the composer, a record naming a group past it by the kernel |
+| Memory ranges per target | `MAX_MEMORY` | crates/fluxor-contracts/src/power.rs | 8 | Policy: the memory ranges one target states (`[[power.memory]]`), where the memory its reboot states keep lies: one per memory island on the parts that have them (two on RP2350). The kernel build and the tools refuse a target stating more |
+| Operating points per target | `MAX_POINTS` | crates/fluxor-contracts/src/power/point.rs | 8 | Policy: the operating points one silicon lists (`[[power.points]]`), fastest first: four on RP2350. The kernel build and the tools refuse a target listing more |
+| Simulated wakes per hour | `MAX_SIMULATED_WAKES` | tools/src/power_report.rs | 10000000 | Sanity bound: the wakes the power report's hour simulates before it reports the count as past the bound (a wake every 360 us); the battery gate refuses such a graph by its rule 3 whatever its board's ceiling |
 | Wait-set sources | `wait_set_max` | a target's `[power]` | — | Target fact, stated where a target's wait set holds a fixed number of sources beside the kernel's own (`[power] wait_set_max`): a process host states it, and its figure, in its host register. The composer admits a graph's host-bound wake sources against it rather than losing one at run time; a bare-metal target's wait set is its interrupt controller and a browser's its event loop, and neither states one |
 | Scheduler module range | `MAX_MODULES` | src/kernel/exec/scheduler/mod.rs | — | Derived, not chosen: the scheduler's name for `kernel::config::MAX_MODULES` (the module-index range on the process host, the static table elsewhere). Not value-checked here: it is written in terms of the config's symbol, whose rows hold the value |
 | Scheduler edge range | `MAX_CHANNELS` | src/kernel/exec/scheduler/mod.rs | — | Derived, not chosen: the scheduler's name for `MAX_GRAPH_EDGES`, the edge-index range the per-edge tables are typed by; the tables themselves are sized at boot on the process host |
@@ -449,7 +455,7 @@ cannot be evaluated from its own file reads `—` and says why.
 | `timer` modules | `MAX_TIMER_MODULES` | src/kernel/exec/timer.rs | 4 | Policy: slots for modules in `timer` mode, each a hardware-timer handler the kernel runs from its interrupt; a fifth registration is refused at instantiation (`[timer] full`) and the module fails to load |
 | `irq` modules | `MAX_IRQ_MODULES` | src/kernel/exec/irq.rs | 4 | Policy: slots for modules in `irq` mode, each bound to one hardware IRQ; a fifth registration is refused at instantiation (`[irq] full`) and the module fails to load |
 | Step deadline cap | `STEP_BUDGET_HARD_CAP_US` | src/kernel/exec/scheduler/live.rs | 100000 | Sanity bound: the longest step or burst deadline a module may declare on a node, whatever its domain's tick; a graph declaring past it is refused at admission (`admit_step_budget`). Mirrors the build's `HARD_BURST_CAP_US` (tools/src/config/builder.rs), which refuses such a graph at `fluxor build` |
-| Pre-pass modules | `MAX_PRE_PASS_PER_DOMAIN` | src/kernel/exec/scheduler/mod.rs | 4 | Policy: pre-pass modules per `tick` domain — a NIC RX drain and an ARP cache with headroom |
+| Pre-pass modules | `MAX_PRE_PASS_PER_DOMAIN` | crates/fluxor-contracts/src/graph.rs | 4 | Policy: pre-pass modules per `tick` domain — a NIC RX drain and an ARP cache with headroom |
 | Pre-pass budget share | `PRE_PASS_BUDGET_SHARE` | src/kernel/exec/scheduler/mod.rs | 20 | Policy: the pre-pass modules of a domain together may take 1/20 of its tick before the cooperative pass (5 µs of a 100 µs tick, 50 µs of a 1 ms one) |
 | Buffer groups | `BUFFER_GROUPS` | src/kernel/exec/scheduler/mod.rs | — | Derived, not chosen: the `buffer_group` values the scheduler's per-group tables span (`ring_size::buffer_groups`) — the whole `u8` (256) where the edge range exceeds 128, half of it elsewhere, where those tables are on the stack. Groups 1–31 are the config's; from `RECORD_FAN_GROUP_FIRST` (32) up each is one edge around a record fan, so it bounds those edges per graph. A record fan that finds no free group fails graph preparation (`no buffer group left`); the composer's fan pass searches the same range (`fluxor_contracts::graph::plan`) |
 | Secondary cores | `MAX_SECONDARIES` | src/arch/aarch64/smp.rs | 3 | Policy: cores an AArch64 kernel brings up beside the boot core, one per execution domain past domain 0 (`MAX_DOMAINS` is 4); the BCM2712 has four Cortex-A76 cores, and a machine with more runs the rest idle |
@@ -605,11 +611,6 @@ LOG_HOLD_PER_MODULE | src/kernel/config.rs | 1024 | soc
 LOG_HOLD_PER_MODULE | src/kernel/config.rs | 1024 | server
 LOG_HOLD_PER_MODULE | src/kernel/config.rs | 0 | static
 LOG_HOLD_PER_MODULE | src/kernel/config.rs | 0 | mcu
-LONGEST_SLEEP_US | src/kernel/config.rs | u32::MAX | process
-LONGEST_SLEEP_US | src/kernel/config.rs | 10_000_000 | soc
-LONGEST_SLEEP_US | src/kernel/config.rs | 10_000_000 | server
-LONGEST_SLEEP_US | src/kernel/config.rs | u32::MAX | static
-LONGEST_SLEEP_US | src/kernel/config.rs | 2_000_000 | mcu
 TELEMETRY_RING_CAPACITY | src/kernel/config.rs | super::telemetry_ring_for(MAX_MODULES) | process
 TELEMETRY_RING_CAPACITY | src/kernel/config.rs | super::telemetry_ring_for(MAX_MODULES) | soc
 TELEMETRY_RING_CAPACITY | src/kernel/config.rs | super::telemetry_ring_for(MAX_MODULES) | server
@@ -981,6 +982,13 @@ MAX_DOMAINS | src/kernel/exec/scheduler/mod.rs | 4 | *
 MAX_ISLANDS | crates/fluxor-contracts/src/power.rs | 64 | *
 MAX_SLEEP_STATES | crates/fluxor-contracts/src/power.rs | 16 | *
 MAX_CLOCKS | crates/fluxor-contracts/src/power.rs | 8 | *
+MAX_OWNED | crates/fluxor-contracts/src/power.rs | 4 | *
+MAX_WAKE_SOURCES | crates/fluxor-contracts/src/graph.rs | 4 | *
+MAX_GROUPS | crates/fluxor-contracts/src/graph.rs | 8 | *
+MAX_PORT_INDEX | crates/fluxor-contracts/src/graph.rs | 15 | *
+MAX_MEMORY | crates/fluxor-contracts/src/power.rs | 8 | *
+MAX_POINTS | crates/fluxor-contracts/src/power/point.rs | 8 | *
+MAX_SIMULATED_WAKES | tools/src/power_report.rs | 10_000_000 | *
 MAX_MODULES | src/kernel/exec/scheduler/mod.rs | CONFIG_MAX_MODULES | *
 MAX_CHANNELS | src/kernel/exec/scheduler/mod.rs | MAX_GRAPH_EDGES | *
 MAX_BURST_STEPS | src/kernel/exec/scheduler/pass.rs | 16384 | *
@@ -989,7 +997,7 @@ MAX_DRAIN_MS | src/kernel/exec/scheduler/fault.rs | 30_000 | *
 MAX_TIMER_MODULES | src/kernel/exec/timer.rs | 4 | *
 MAX_IRQ_MODULES | src/kernel/exec/irq.rs | 4 | *
 STEP_BUDGET_HARD_CAP_US | src/kernel/exec/scheduler/live.rs | 100_000 | *
-MAX_PRE_PASS_PER_DOMAIN | src/kernel/exec/scheduler/mod.rs | 4 | *
+MAX_PRE_PASS_PER_DOMAIN | crates/fluxor-contracts/src/graph.rs | 4 | *
 PRE_PASS_BUDGET_SHARE | src/kernel/exec/scheduler/mod.rs | 20 | *
 BUFFER_GROUPS | src/kernel/exec/scheduler/mod.rs | rings::buffer_groups(MAX_GRAPH_EDGES) | *
 MAX_SECONDARIES | src/arch/aarch64/smp.rs | 3 | *
@@ -1076,6 +1084,7 @@ protocol constants, mirrors of a registered symbol — are excluded from
 the coverage report here, each with the reason it is not a row.
 
 ```limit-register-exempt
+MAX_RATE_CLASS | crates/fluxor-contracts/src/graph.rs | protocol: the largest `RateClass` byte an edge record carries, the enum's last discriminant, not a capacity
 OWNER_TABLE_SLOTS | src/kernel/workload/owner.rs | derived: an owner-keyed table's compiled size, the static profile's owner figure (wasm) or MAX_OWNERS
 STATUS_NO_CAPACITY | crates/fluxor-abi/src/contracts/net/session_ctrl.rs | protocol: a continuity reply's status code, not a capacity
 SIG_MAX | crates/fluxor-abi/src/contracts/net/session_ctrl.rs | format: the longest custody-evidence signature (a P-256 DER signature) the evidence layout holds

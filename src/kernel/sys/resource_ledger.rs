@@ -124,8 +124,10 @@ fn sample_cur(pool: u16) -> u64 {
         }
     }
     match pool {
-        res::POOL_STATE_ARENA => arena::STATE.usage().0 as u64,
-        res::POOL_BUFFER_ARENA => arena::BUFFER.usage().0 as u64,
+        // On a pool laid over two zones both state arenas, the channel
+        // buffers they hold counted as the buffer arena's.
+        res::POOL_STATE_ARENA => arena::state_usage().0 as u64,
+        res::POOL_BUFFER_ARENA => (arena::BUFFER.usage().0 + arena::state_ring_bytes()) as u64,
         res::POOL_CODE_REGION => arena::CODE.usage().0 as u64,
         // Module params are borrowed from the config blob in place, so the
         // pool reports the params the graph carries against the blob's
@@ -138,14 +140,14 @@ fn sample_cur(pool: u16) -> u64 {
             crate::kernel::exec::scheduler::ownership::owners().active_workload_count() as u64
         }
         res::POOL_MODULE_SLOTS => crate::kernel::exec::scheduler::active_module_count() as u64,
-        res::POOL_ELASTIC_REGION => arena::STATE.granted_to_modules().0 as u64,
-        res::POOL_ELASTIC_GRANTS => arena::STATE.granted_to_modules().1 as u64,
+        res::POOL_ELASTIC_REGION => arena::state_granted().0 as u64,
+        res::POOL_ELASTIC_GRANTS => arena::state_granted().1 as u64,
         res::POOL_HANDLES => crate::kernel::module::provider::routed_handles_in_use() as u64,
         res::POOL_LENDS => crate::kernel::ipc::lend::in_use() as u64,
         res::POOL_ISOLATED_SLOTS => {
             crate::kernel::sys::hal::isolation_slots().map_or(0, |(used, _)| used as u64)
         }
-        res::POOL_STATE_FREE_LIST => arena::STATE.free_list_usage().0 as u64,
+        res::POOL_STATE_FREE_LIST => arena::state_free_lists().0 as u64,
         res::POOL_BUFFER_FREE_LIST => arena::BUFFER.free_list_usage().0 as u64,
         _ => 0,
     }
@@ -159,7 +161,7 @@ fn observed_cap(pool: u16) -> Option<u64> {
     match pool {
         res::POOL_CONFIG_ARENA => Some(crate::kernel::boot::config::config_params_usage().1 as u64),
         // Before a split has placed it, the arena is its plan's ceiling.
-        res::POOL_STATE_ARENA => Some(arena::STATE.usage().1 as u64).filter(|&n| n > 0),
+        res::POOL_STATE_ARENA => Some(arena::state_usage().1 as u64).filter(|&n| n > 0),
         _ => None,
     }
 }

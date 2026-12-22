@@ -89,6 +89,7 @@ struct TomlKernelConfig {
     ram_static_max_kb: Option<u32>,
     kernel_stack_reserve_kb: Option<u32>,
     kernel_stack_kb: Option<u32>,
+    tables_max_kb: Option<u32>,
 }
 
 /// `[smp]`: the cores that run a domain loop and the core of each domain.
@@ -563,10 +564,43 @@ struct TomlBoardFile {
     counters: Option<TomlCounters>,
     /// `[device_key] provisioned`: this board holds a device-unique key.
     device_key: Option<TomlBoardDeviceKey>,
+    /// `[battery]`: the cell the board runs from.
+    battery: Option<TomlBattery>,
     /// Platform stack defaults (e.g. [platform.net] phy="wifi", nic="cyw43").
     /// `toml::Value` values so structured sections parse (see SiliconToml).
     platform:
         Option<std::collections::HashMap<String, std::collections::HashMap<String, toml::Value>>>,
+}
+
+/// `[battery]`: a board powered from a cell, and what its graphs may spend.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TomlBattery {
+    battery_mah: u32,
+    max_wakes_per_hour: u32,
+    budget_ua: Option<u32>,
+}
+
+impl TomlBattery {
+    fn check(&self, path: &Path) -> Result<crate::power_report::Battery> {
+        for (key, v) in [
+            ("battery_mah", Some(self.battery_mah)),
+            ("max_wakes_per_hour", Some(self.max_wakes_per_hour)),
+            ("budget_ua", self.budget_ua),
+        ] {
+            if v == Some(0) {
+                return Err(Error::Config(format!(
+                    "{}: [battery] {key} must be at least 1",
+                    path.display()
+                )));
+            }
+        }
+        Ok(crate::power_report::Battery {
+            battery_mah: self.battery_mah,
+            max_wakes_per_hour: self.max_wakes_per_hour,
+            budget_ua: self.budget_ua,
+        })
+    }
 }
 
 /// Board-level build overrides. Unspecified fields inherit from silicon; a
@@ -736,9 +770,34 @@ impl CatalogTarget {
 /// adds. The first refusal names its file and field.
 pub fn check_power_catalog() -> Result<()> {
     for t in catalog() {
-        t.power()?;
+        let facts = t.power()?;
+        for b in &facts.blocks {
+            if !is_block_class(&b.class) {
+                return Err(Error::Config(format!(
+                    "{}: [[power.blocks]] `{}`: not a class the kernel tracks: a registry \
+                     contract, a claim class `<contract>.<family>`, an op grant, or a kernel \
+                     service ({})",
+                    t.path(),
+                    b.class,
+                    fluxor_contracts::power::SERVICES.join(", ")
+                )));
+            }
+        }
     }
     Ok(())
+}
+
+/// Whether `class` names a class of handle the kernel tracks: a registry
+/// contract, a claim class under one (`<contract>.<family>`), an op grant,
+/// or a kernel service.
+pub fn is_block_class(class: &str) -> bool {
+    use fluxor_abi::registry;
+    let contract = |c: &str| registry::contract_id(c).is_some();
+    let grant = |g: &str| (0..64u8).any(|b| registry::grant::name(b) == Some(g));
+    fluxor_contracts::power::SERVICES.contains(&class)
+        || contract(class)
+        || grant(class)
+        || class.split_once('.').is_some_and(|(c, _)| contract(c))
 }
 
 /// The table at a dotted path of `doc`.
@@ -952,6 +1011,10 @@ pub struct TargetDescriptor {
     /// kernel_stack_kb`), on a target whose kernel stack is not what its RAM
     /// region leaves over.
     pub kernel_stack_kb: Option<u32>,
+    /// The most a graph's plan carves for the kernel's tables, in KiB
+    /// (`[kernel] tables_max_kb`), where the build places a graph's data in
+    /// the kernel pool's zones.
+    pub tables_max_kb: Option<u32>,
     /// The stack an isolated module runs on, in KiB
     /// (`[isolation] isolated_stack_kb`). Pinned to the kernel's
     /// `ISOLATED_STACK_BYTES`.
@@ -965,6 +1028,12 @@ pub struct TargetDescriptor {
     pub smp: SmpFacts,
     /// Whether the target holds a device-unique key (`[device_key]`).
     pub device_key: DeviceKey,
+    /// Its power ladder and block map (`[power]`; a board's with what it
+    /// attaches), where its files state one.
+    pub power: Option<crate::target_power::PowerFacts>,
+    /// The battery a board runs from (`[battery]`): every graph built for
+    /// it is held to the battery gate.
+    pub battery: Option<crate::power_report::Battery>,
 }
 
 /// The contracts a target's platform answers (`[providers]`), named as a
@@ -1411,7 +1480,7 @@ fn load_silicon_target(path: &Path, kind: TargetKind) -> Result<TargetDescriptor
         .map_err(|e| Error::Config(format!("Failed to read {}: {}", path.display(), e)))?;
     let silicon: TomlSiliconFile = toml::from_str(&content)
         .map_err(|e| Error::Config(format!("Failed to parse {}: {}", path.display(), e)))?;
-    check_power_section(path, &content, None)?;
+    let power = check_power_section(path, &content, None)?;
 
     let build = silicon.build.map(|b| {
         let uf2_id = parse_hex_u32(&b.uf2_family_id).unwrap_or(0);
@@ -1556,20 +1625,27 @@ fn load_silicon_target(path: &Path, kind: TargetKind) -> Result<TargetDescriptor
         has_mmu: isolation.region_model == RegionModel::Pages,
         isolation,
         kernel_stack_kb: silicon.kernel.as_ref().and_then(|k| k.kernel_stack_kb),
+        tables_max_kb: silicon.kernel.as_ref().and_then(|k| k.tables_max_kb),
         isolated_stack_kb: silicon.isolation.as_ref().and_then(|i| i.isolated_stack_kb),
         providers,
         counters,
         smp,
         device_key,
+        power,
+        battery: None,
     })
 }
 
 /// Hold the `[power]` section of the description at `path` (its text
 /// `text`; a board's with the description of its base at `base`) to the
-/// ladder rules, where the files state one. Every catalog target states one
-/// ([`check_power_catalog`]); a project's own target that states none is not
-/// refused here.
-fn check_power_section(path: &Path, text: &str, base: Option<&Path>) -> Result<()> {
+/// ladder rules, where the files state one, and return it. Every catalog
+/// target states one ([`check_power_catalog`]); a project's own target that
+/// states none is not refused here.
+fn check_power_section(
+    path: &Path,
+    text: &str,
+    base: Option<&Path>,
+) -> Result<Option<crate::target_power::PowerFacts>> {
     let read = |p: &Path, text: &str| {
         toml::from_str::<toml::Table>(text)
             .map_err(|e| Error::Config(format!("Failed to parse {}: {e}", p.display())))
@@ -1586,12 +1662,12 @@ fn check_power_section(path: &Path, text: &str, base: Option<&Path>) -> Result<(
     let stated =
         doc.contains_key("power") || base_doc.as_ref().is_some_and(|d| d.contains_key("power"));
     if !stated {
-        return Ok(());
+        return Ok(None);
     }
     let base_name = base.map(|b| b.display().to_string());
     let base_arg = base_name.as_deref().zip(base_doc.as_ref());
     crate::target_power::parse(&path.display().to_string(), &doc, base_arg)
-        .map(|_| ())
+        .map(Some)
         .map_err(Error::Config)
 }
 
@@ -1644,7 +1720,12 @@ fn load_board_target(board_path: &Path, targets_dir: &Path) -> Result<TargetDesc
     }
 
     let mut desc = load_silicon_target(&base_path, base_kind)?;
-    check_power_section(board_path, &content, Some(&base_path))?;
+    desc.power = check_power_section(board_path, &content, Some(&base_path))?;
+    desc.battery = board
+        .battery
+        .as_ref()
+        .map(|b| b.check(board_path))
+        .transpose()?;
     desc.kind = TargetKind::Board;
 
     // Overlay board info
@@ -1905,10 +1986,10 @@ mod tests {
     fn rp_boards_partition_their_own_flash() {
         let root = repo_root();
         for (target, flash, slot_a, slot_size) in [
-            ("pico2w", 0x40_0000u32, 0x1B_E000u32, 0x11_E000u32),
-            ("rp2350", 0x40_0000, 0x1B_E000, 0x11_E000),
-            ("picow", 0x20_0000, 0x10_2000, 0x7_C000),
-            ("pico", 0x20_0000, 0x10_2000, 0x7_C000),
+            ("pico2w", 0x40_0000u32, 0x1C_A000u32, 0x11_8000u32),
+            ("rp2350", 0x40_0000, 0x1C_A000, 0x11_8000),
+            ("picow", 0x20_0000, 0x10_A000, 0x7_8000),
+            ("pico", 0x20_0000, 0x10_A000, 0x7_8000),
         ] {
             let g = super::load_target(target, &root)
                 .expect("target loads")

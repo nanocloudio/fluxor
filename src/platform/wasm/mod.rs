@@ -277,8 +277,7 @@ pub extern "C" fn kernel_step() -> u32 {
         return 0;
     }
     let now = crate::kernel::sys::hal::now_micros();
-    let quiet =
-        scheduler::pass::quiet_statement(crate::kernel::exec::domains::core_domains(0), &pass, now);
+    let quiet = scheduler::pass::quiet_statement(&pass, now);
     crate::kernel::power::sleep(0, &quiet);
     match crate::kernel::power::deferred(0) {
         // Rung before it could sleep: the next pass runs at once.
@@ -318,6 +317,36 @@ pub extern "C" fn kernel_host_event(module_index: u32) {
     if crate::kernel::ipc::event::latch_module_wake(module_index as usize) {
         crate::kernel::power::wake_for(module_index as u16);
     }
+}
+
+/// The page's surface `surface` became `visibility` (0 focused, 1 visible,
+/// 2 hidden): the node's operating state follows its policy's `Seen` and
+/// `Hidden`. The host reports each change and once at boot; a value past
+/// hidden is ignored.
+#[no_mangle]
+pub extern "C" fn kernel_surface_visibility(surface: u32, visibility: u32) {
+    let Some(v) = u8::try_from(visibility)
+        .ok()
+        .and_then(fluxor_contracts::policy::Visibility::from_u8)
+    else {
+        return;
+    };
+    crate::kernel::power::policy::surface_visibility(surface as usize, v);
+}
+
+/// Audio sink `module_index` began (`on` nonzero) or stopped carrying
+/// audible sound: the modules of its group with the `audio` background
+/// policy run in a background state only while it does.
+#[no_mangle]
+pub extern "C" fn kernel_audio_audible(module_index: u32, on: u32) {
+    crate::kernel::power::policy::audible(module_index as usize, on != 0);
+}
+
+/// The node's operating state and how many times it was entered:
+/// `state | epoch << 8`.
+#[no_mangle]
+pub extern "C" fn kernel_operating_state() -> u32 {
+    crate::kernel::power::policy::current()
 }
 
 /// The module the kernel is stepping, instantiating or serving a provider

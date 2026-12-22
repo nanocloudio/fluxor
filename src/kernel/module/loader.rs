@@ -568,13 +568,23 @@ unsafe fn call_drain(f: ModuleDrainFn, state: *mut u8) -> i32 {
 // Every module's state buffer, heap and (on a protection target) isolated or
 // private memory comes from the state arena (`kernel::mem::arena::STATE`):
 // a state buffer of the module's declared size followed by a guard word, a
-// heap committed whole or carved as an elastic heap grows. The arena is
+// heap committed whole or carved as an elastic heap grows. On a pool laid
+// over two zones a module of a cold residency group draws from the cold
+// zone's (`arena::state_for_module`, keyed on the module being instantiated)
+// and every free returns to the arena that holds the memory. The arenas are
 // reset wholesale at a rebuild ([`reset_state_arena`]).
-use crate::kernel::mem::arena::{STATE, STATE_ALIGN};
+use crate::kernel::mem::arena::{state_holding, STATE, STATE_ALIGN};
+
+/// The state arena the module being instantiated draws from.
+fn module_arena() -> &'static crate::kernel::mem::arena::StateArena {
+    crate::kernel::mem::arena::state_for_module(
+        crate::kernel::exec::scheduler::current_module_index(),
+    )
+}
 
 /// A module state buffer of `size` bytes, zeroed, with its guard word.
 fn alloc_state(size: usize) -> Result<*mut u8, LoaderError> {
-    STATE
+    module_arena()
         .alloc_guarded(size, STATE_ALIGN)
         .ok_or(LoaderError::StatePoolExhausted)
 }
@@ -586,7 +596,7 @@ fn alloc_state(size: usize) -> Result<*mut u8, LoaderError> {
 /// map any region that is not page-clean, so a shortfall here fails closed.
 #[cfg(feature = "kernel-vm")]
 fn alloc_isolated(size: usize) -> Result<(*mut u8, usize), LoaderError> {
-    STATE
+    module_arena()
         .alloc_guarded_pages(size)
         .ok_or(LoaderError::StatePoolExhausted)
 }
@@ -597,7 +607,7 @@ fn alloc_isolated(size: usize) -> Result<(*mut u8, usize), LoaderError> {
 /// going leaves nothing behind.
 #[cfg(feature = "kernel-mpu")]
 pub fn alloc_private(size: usize, align: usize) -> Result<*mut u8, LoaderError> {
-    STATE
+    module_arena()
         .alloc(size, align, crate::kernel::mem::arena::Owner::Kernel)
         .ok_or(LoaderError::StatePoolExhausted)
 }
@@ -610,7 +620,7 @@ pub fn alloc_private(size: usize, align: usize) -> Result<*mut u8, LoaderError> 
 #[cfg(feature = "kernel-mpu")]
 pub unsafe fn free_private(ptr: *mut u8, size: usize) {
     // SAFETY: the caller's contract.
-    unsafe { STATE.free(ptr, size) };
+    unsafe { state_holding(ptr).free(ptr, size) };
 }
 
 /// Return a state buffer or heap of `size` bytes the loader allocated.
@@ -620,7 +630,7 @@ pub unsafe fn free_private(ptr: *mut u8, size: usize) {
 /// freed since, referenced by nothing any more.
 unsafe fn free_state_range(ptr: *mut u8, size: usize) {
     // SAFETY: the caller's contract.
-    unsafe { STATE.free_guarded(ptr, size) };
+    unsafe { state_holding(ptr).free_guarded(ptr, size) };
 }
 
 /// The memory a torn-down module held: its state buffer, the heap arena it
@@ -713,6 +723,7 @@ pub fn reset_state_arena() {
     crate::kernel::ipc::lend::reset();
     crate::kernel::mem::heap::reset_all();
     STATE.reset();
+    crate::kernel::mem::arena::COLD_STATE.reset();
 }
 // ============================================================================
 // Table types
@@ -2588,8 +2599,8 @@ impl DynamicModule {
                          used={}, cap={})",
                         name,
                         if raw { "arena" } else { "declared heap" },
-                        STATE.usage().0,
-                        STATE.usage().1
+                        module_arena().usage().0,
+                        module_arena().usage().1
                     );
                     return Err(LoaderError::StatePoolExhausted);
                 }
@@ -2649,8 +2660,8 @@ impl DynamicModule {
                              module's heap",
                             name,
                             arena_size,
-                            STATE.usage().0,
-                            STATE.usage().1,
+                            module_arena().usage().0,
+                            module_arena().usage().1,
                         );
                         return Err(e);
                     }

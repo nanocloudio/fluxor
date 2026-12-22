@@ -587,6 +587,8 @@ pub fn reset_handle_tracking() {
     // SAFETY: called from scheduler::reset between graph rebuilds; no
     // module observes ROUTES at this point.
     unsafe { (*core::ptr::addr_of_mut!(ROUTES)).clear() };
+    // What the dropped routes held ends with them.
+    crate::kernel::power::holds::reset_modules();
 }
 
 /// Function signature for a kernel-internal contract provider: the vtable
@@ -2190,7 +2192,48 @@ fn mint(m: Mint) -> i32 {
             return rc;
         }
     }
-    handle::encode(route.contract, generation, idx)
+    let h = handle::encode(route.contract, generation, idx);
+    if let Some(class) = hardware_class(&route) {
+        crate::kernel::power::holds::opened(h, minter, class);
+    }
+    h
+}
+
+/// The contracts whose platform handles drive hardware the kernel serves
+/// itself: a handle of one holds the islands its block class needs.
+const HARDWARE_CONTRACTS: [ContractId; 12] = {
+    use crate::abi::registry as r;
+    [
+        r::gpio::ID,
+        r::spi::ID,
+        r::i2c::ID,
+        r::pio::ID,
+        r::uart::ID,
+        r::adc::ID,
+        r::pwm::ID,
+        r::usb_host::ID,
+        r::pcie_device::ID,
+        r::platform_dma::ID,
+        r::platform_dma_handle::ID,
+        r::metal_device::ID,
+    ]
+};
+
+/// The block class route `r` holds through: the platform's name for what
+/// its index names (a claimed block), else its contract's for a hardware
+/// contract; none for a route that names no hardware the platform serves
+/// (a module provider's handle holds nothing: its provider's own hardware
+/// handles hold for it).
+fn hardware_class(r: &Route) -> Option<&'static str> {
+    if r.module_idx != ROUTE_PLATFORM || r.bound {
+        return None;
+    }
+    crate::kernel::sys::hal::power_block_of(r.contract, r.inner).or_else(|| {
+        HARDWARE_CONTRACTS
+            .contains(&r.contract)
+            .then(|| crate::abi::registry::contract_name(r.contract))
+            .flatten()
+    })
 }
 
 /// Ask route `r`'s provider to close its index (the contract's default close
@@ -2271,6 +2314,9 @@ fn retire_route(idx: u32, generation: u16) {
     if let Some(r) = routes_mut().release(idx, generation) {
         if r.event >= 0 {
             crate::kernel::ipc::event::doorbell_release(r.event);
+        }
+        if hardware_class(&r).is_some() {
+            crate::kernel::power::holds::closed(handle::encode(r.contract, generation, idx));
         }
     }
 }

@@ -1,5 +1,5 @@
 // ============================================================================
-// Device access: DMA memory, cache maintenance and PCIe config/BAR helpers
+// Device access: DMA memory, cache maintenance, PCIe config/BAR and power holds
 // ============================================================================
 //
 // Thin SDK wrappers over the `metal_device` and `pcie_device` contracts.
@@ -352,6 +352,70 @@ pub unsafe fn dev_raw_claim(sys: &SyscallTable, family: u8, instance: u8) -> i32
         abi::registry::rp_raw::CLAIM,
         arg.as_mut_ptr(),
         2,
+        core::ptr::null_mut(),
+        0,
+    )
+}
+
+/// Hold (`on`) or release the islands hardware handle `handle` needs
+/// (`kernel::POWER_HOLD`): a driver whose manifest says `holds = "dynamic"`
+/// holds around its use (a transfer in flight, an armed receive) and
+/// releases when its device may stop. Holds are counted per handle and end
+/// with it. Returns the handle's hold count after the call, or a negative
+/// answer (`BAD_HANDLE` for a handle that is not this module's hardware;
+/// `INVALID` for a release of a handle held from open to close).
+#[inline(always)]
+pub unsafe fn dev_power_hold(sys: &SyscallTable, handle: i32, on: bool) -> i32 {
+    let mut arg = [if on {
+        abi::kernel_abi::power::HOLD
+    } else {
+        abi::kernel_abi::power::RELEASE
+    }];
+    (sys.provider_call)(
+        handle,
+        abi::kernel_abi::POWER_HOLD,
+        arg.as_mut_ptr(),
+        1,
+        core::ptr::null_mut(),
+        0,
+    )
+}
+
+/// This module's power epochs (`kernel::POWER_STATE`): a driver compares
+/// `lost_epoch` with the last it saw and re-initialises its device when it
+/// moved. `None` when the kernel answers no record.
+#[inline(always)]
+pub unsafe fn dev_power_state(sys: &SyscallTable) -> Option<abi::kernel_abi::power::State> {
+    let mut arg = [0u8; abi::kernel_abi::power::STATE_LEN];
+    let rc = (sys.provider_call)(
+        -1,
+        abi::kernel_abi::POWER_STATE,
+        arg.as_mut_ptr(),
+        arg.len(),
+        core::ptr::null_mut(),
+        0,
+    );
+    if rc < 0 {
+        return None;
+    }
+    abi::kernel_abi::power::State::decode(&arg)
+}
+
+/// Hand the node's policy a fuel gauge's report (`kernel::POWER_BATTERY`,
+/// `contracts::battery`). 0, or a negative answer: `DENIED` to a module
+/// its graph does not mark a gauge (its manifest declares no
+/// `power.battery`), `INVALID` for a malformed report.
+#[inline(always)]
+pub unsafe fn dev_power_battery(
+    sys: &SyscallTable,
+    report: &abi::contracts::battery::Report,
+) -> i32 {
+    let mut arg = abi::contracts::battery::encode(report);
+    (sys.provider_call)(
+        -1,
+        abi::kernel_abi::POWER_BATTERY,
+        arg.as_mut_ptr(),
+        arg.len(),
         core::ptr::null_mut(),
         0,
     )

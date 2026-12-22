@@ -669,6 +669,45 @@ route = "class"
   op = 0x5A
   gate = { handle = "global", arg = "none", max = 0, data = "out", data_max = "any" }
 
+  # Hold or release the islands a hardware handle the caller minted needs
+  # (a pin, a bus, a claimed block, a DMA channel): `arg` = `[on u8]`, 1 to
+  # hold, 0 to release. A module whose manifest says `holds = "dynamic"`
+  # holds nothing on its handles until it asks; any other holds each handle
+  # from its open to its close, and a release is refused (`INVALID`) while
+  # its handle needs them. Holds are counted per handle, so a hold asked
+  # twice is released once; every hold ends with its handle (close, fault,
+  # restart, teardown, Done). Returns the handle's hold count after the
+  # call; `BAD_HANDLE` for a handle that is not the caller's or names no
+  # hardware.
+  [[contract.op]]
+  name = "POWER_HOLD"
+  op = 0x5B
+  gate = { handle = "minted", arg = "in", max = 1 }
+
+  # The caller's power epochs: `arg` out = `[lost_epoch u32][resume_epoch
+  # u32]`. `lost_epoch` moves each time a state stopped an island the
+  # caller's hardware needs and loses what sits on it while the caller did
+  # not hold it (`reinit = true`): the driver compares it with the last
+  # value it saw and re-initialises its device on a change. `resume_epoch`
+  # moves on every resume from a chip state. Nothing is read-and-clear.
+  [[contract.op]]
+  name = "POWER_STATE"
+  op = 0x5C
+  gate = { handle = "global", arg = "out", max = 8 }
+
+  # A fuel gauge's report (`contracts::battery`, `power.battery`): `arg` in
+  # = one 12-byte report, `[charge_permille u16][flags u8][0 u8][rate_mw
+  # i32][time_to_empty_s u32]`. The node's operating-state policy reads the
+  # latest: below the graph's low-charge threshold, off external power, it
+  # fires `low_charge`; back above it, or on external power, `charged`.
+  # Answered only to a module whose graph marks it a gauge (its manifest
+  # declares `power.battery`): `DENIED` to any other, `INVALID` for a
+  # malformed report.
+  [[contract.op]]
+  name = "POWER_BATTERY"
+  op = 0x5D
+  gate = { handle = "global", arg = "in", max = 12 }
+
 [[contract]]
 # The channel: a ring (FIFO) or a one-record mailbox between a producer and a
 # consumer. `channel_read` / `channel_write` / `channel_peek` /

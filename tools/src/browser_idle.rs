@@ -18,6 +18,13 @@
 //! - `node_graph`: a draw list, the rasteriser and the page's canvas, the
 //!   shape of an application that draws its own interface; once its frame is
 //!   shown, no pass and no host callback.
+//! - `surface_cadence`: the 100 ms cadence beside a canvas, so the graph
+//!   has a surface and runs under the built-in foreground and background
+//!   policy; seen, 40 to 51 passes, as `cadence`.
+//! - `hidden_cadence`: the same graph in a hidden page: nothing in it runs
+//!   in the background, so no pass and no host callback.
+//! - `reshown_cadence`: the same graph hidden and then seen again: its
+//!   cadence resumes, 40 to 51 passes.
 //!
 //! The counts are structural, never current: a pass the node did not need
 //! is a defect whatever it costs.
@@ -58,13 +65,30 @@ pub enum Expect {
     Passes { least: u64, most: u64 },
 }
 
-/// One case: its name, its graph (in [`DIR`]) and what it must show.
+/// The page's visibility while a case is counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    /// The focused tab throughout.
+    Shown,
+    /// Hidden once the kernel starts, before the node settles.
+    Hidden,
+    /// Hidden once the kernel starts, then shown again a second later,
+    /// before the node settles.
+    Reshown,
+}
+
+/// Virtual time a [`Page::Reshown`] page is hidden for.
+const HIDDEN_FOR_MS: u64 = 1_000;
+
+/// One case: its name, its graph (in [`DIR`]), the page's visibility and
+/// what it must show.
 pub struct Case {
     pub name: &'static str,
     pub graph: &'static str,
     /// The graph's `scenario: name`: its document root is
     /// `target/scenarios/<scenario>/root`.
     pub scenario: &'static str,
+    pub page: Page,
     pub expect: Expect,
 }
 
@@ -74,12 +98,14 @@ pub const CASES: &[Case] = &[
         name: "idle",
         graph: "idle.yaml",
         scenario: "browser_idle",
+        page: Page::Shown,
         expect: Expect::Quiet,
     },
     Case {
         name: "cadence",
         graph: "cadence.yaml",
         scenario: "browser_idle_cadence",
+        page: Page::Shown,
         // A 100 ms period is the window 100..=112 ms: 5 s holds at most 50
         // windows (51 with the one the window opens on) and at least 44; 40
         // leaves room for the windows the browser's timer clamp merges.
@@ -92,7 +118,35 @@ pub const CASES: &[Case] = &[
         name: "node_graph",
         graph: "node_graph.yaml",
         scenario: "browser_idle_node_graph",
+        page: Page::Shown,
         expect: Expect::Quiet,
+    },
+    Case {
+        name: "surface_cadence",
+        graph: "surface_cadence.yaml",
+        scenario: "browser_idle_surface_cadence",
+        page: Page::Shown,
+        expect: Expect::Passes {
+            least: 40,
+            most: 51,
+        },
+    },
+    Case {
+        name: "hidden_cadence",
+        graph: "surface_cadence.yaml",
+        scenario: "browser_idle_surface_cadence",
+        page: Page::Hidden,
+        expect: Expect::Quiet,
+    },
+    Case {
+        name: "reshown_cadence",
+        graph: "surface_cadence.yaml",
+        scenario: "browser_idle_surface_cadence",
+        page: Page::Reshown,
+        expect: Expect::Passes {
+            least: 40,
+            most: 51,
+        },
     },
 ];
 
@@ -240,7 +294,14 @@ pub fn run(
         let serve = stage(project_root, fluxor, &graph, case.scenario)?;
         let server = crate::gpu_browser::Server::start(&serve)?;
         let url = format!("http://127.0.0.1:{}/", server.port);
-        let measured = measure(browser, &serve.join("profile"), &url, &counters, verbose);
+        let measured = measure(
+            browser,
+            &serve.join("profile"),
+            &url,
+            &counters,
+            case.page,
+            verbose,
+        );
         drop(server);
         match measured? {
             None => {
@@ -296,13 +357,15 @@ fn stage(
     Ok(serve)
 }
 
-/// Load `url`, wait for its kernel, let it settle and count it over the
-/// window. `None` when the kernel exports no power counters.
+/// Load `url`, wait for its kernel, set the page's visibility as `page`
+/// says, let it settle and count it over the window. `None` when the kernel
+/// exports no power counters.
 fn measure(
     browser: &Path,
     profile: &Path,
     url: &str,
     counters: &str,
+    page: Page,
     verbose: bool,
 ) -> Result<Option<Counts>, String> {
     let mut cdp = Cdp::launch(browser, profile)?;
@@ -347,6 +410,13 @@ fn measure(
                     ))
                 }
             }
+        }
+        if page != Page::Shown {
+            cdp.page("hide", s)?;
+        }
+        if page == Page::Reshown {
+            cdp.advance(HIDDEN_FOR_MS, s)?;
+            cdp.page("show", s)?;
         }
         cdp.advance(SETTLE_MS, s)?;
         let Snapshot::Counts(before) = cdp.snapshot(s)? else {
@@ -534,6 +604,22 @@ impl Cdp {
         snapshot_of(&r["result"]["value"])
     }
 
+    /// Call the counters' `hide` or `show`: the page's visibility.
+    fn page(&mut self, what: &str, session: Option<&str>) -> Result<(), String> {
+        let r = self.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": format!("globalThis.__fluxorIdle.{what}()"),
+                "returnByValue": true,
+            }),
+            session,
+        )?;
+        if let Some(e) = r.get("exceptionDetails") {
+            return Err(format!("{what} the page: {e}"));
+        }
+        Ok(())
+    }
+
     /// Let `ms` of virtual time pass: the page runs every task due in it,
     /// as fast as it can, and time skips ahead whenever it is idle.
     fn advance(&mut self, ms: u64, session: Option<&str>) -> Result<(), String> {
@@ -672,9 +758,16 @@ mod tests {
         .expect("the counter script");
         let server = crate::gpu_browser::Server::start(dir.path()).expect("a server");
         let url = format!("http://127.0.0.1:{}/", server.port);
-        let w = measure(&browser, &dir.path().join("profile"), &url, &counters, true)
-            .expect("measured")
-            .expect("the stand-in exports its counters");
+        let w = measure(
+            &browser,
+            &dir.path().join("profile"),
+            &url,
+            &counters,
+            Page::Shown,
+            true,
+        )
+        .expect("measured")
+        .expect("the stand-in exports its counters");
         assert!((49..=51).contains(&w.passes), "{}", w.describe());
         assert_eq!(w.sleeps, vec![w.passes]);
         assert_eq!(w.timers[0], w.passes, "{}", w.describe());

@@ -104,13 +104,25 @@ node admits.
 | **core statement** | The quiet statements of every domain a core runs, merged: the least deadline, the union of wakes and holds, the least latency. | What selection reads for that core. |
 | **cadence** | A module's static wall-clock window (`cadence_ms`, or `cadence_param` naming a period param). | One source of a module's window; `dev_wake_at` arms a dynamic one ([scheduler.md](scheduler.md#when-a-module-is-stepped)). |
 | **window** | A time range `earliest..latest`: work in it is not useful before `earliest` and is owed by `latest`. | The kernel wakes once for every window it can merge. |
-| **hold** | An island a module keeps running while its core sleeps. A module with a hardware grant (an interrupt, register-window or PIO claim) holds every island; a compute module holds none. | Selection never picks a state that stops a held island. |
+| **hold** | An island a module keeps running while its core sleeps: the needs of each hardware handle it has open, from the target's block map, from open to close (`holds = "instance"`) or between its `dev_power_hold` calls (`holds = "dynamic"`); a compute module holds none. | Selection stops a held gate of no state, and picks no state that stops a held island. |
+| **block map** | A target's map from each class of hardware handle and each kernel service to the islands it needs while held and those its events wake from (`[[power.blocks]]`, [power.md](power.md#9-the-block-map)). | A class it does not name needs every island. |
 | **wait set** | What a sleeping core's wait can be ended by: interrupt lines on bare metal, handles a host hands the node. Its capacity, where fixed, is the target fact `wait_set_max`. | A graph's host-bound wake sources are admitted against it. |
 | **wake source** | Anything that can end a sleep: a deadline, an interrupt line or handle in the wait set, a core doorbell. | A sleep returns the source that ended it. |
 | **core doorbell** | The signal one core rings to end another core's sleep (`RING_CORE` raises one of its lines for a test). | Its island is in the `wakes_from` of every state it can end. |
 | **completion wake** | A provider's notice that work it answered "call again" about may now succeed (`dev_notify_waiters`); it wakes every module waiting on that provider. | One of the reasons a module is stepped. |
 | **wake threshold** | The unread bytes on an edge that wake its reader (`wake_bytes`), with the edge's latency bound (`latency_us`). | Set per port; defaults by rate class. |
 | **imposed suspension** | Time the platform took from the node while it waited (a host suspending the process or the machine), measured, never assumed. | Deadlines that passed during it are due at once. |
+| **operating state** | Which of a node's modules run: one of up to eight states of the node's policy (the built-in `foreground` and `background`, or a graph's `operating_states:`), entered on its transitions ([power.md](power.md#13-operating-states-and-visibility)). | Never a power state or an activation state, and never a field of either. |
+| **withheld** | A module the current operating state does not run: not stepped, owing no window, its wakes set aside until a state that runs it is entered. | Its cadence resynchronises on return; it is never caught up. |
+| **visibility** | Whether a surface is seen: `focused`, `visible` or `hidden`, as its authority reports it (SurfaceTraits byte 23). | The node is seen while any surface is focused or visible; `Seen` and `Hidden` are policy triggers. |
+| **background policy** | Why a group runs while the node is not seen: `audio` (while its sink is audible), `call`, `transfer`, or `sync` (timed windows at the background floor). | A group's key; under the built-in policy a module of no such group is withheld in the background. |
+| **audible** | An audio sink's sound above the floor within its silence run (`SILENCE_RELEASE_MS`). | An `audio` group runs in the background only while its sink is audible. |
+| **presence** | A module's need to keep running while its node is unseen (`presence = "continuous"` in its manifest). | Refused on a target whose platform suspends its nodes when the graph's states withhold it. |
+| **intermittent node** | A node that comes and goes with its surface (a browser tab, a phone application): its platform suspends it when unseen. | Continuous work it needs lives on an always-present node it reaches as a peer. |
+| **asleep state** | An operating state with `asleep: true`: the board's wake inputs armed, the withheld modules holding no islands. | A background state; it is how a node reaches chip idle, the deepest sleep its inputs can end. |
+| **board wake input** | A board's lid, power button or keyboard line (`[[power.inputs]]`): a name, a block class, a pin or interrupt line, how it asserts. | Armed only in chip idle. |
+| **fuel gauge** | A module serving `power.battery`: charge per mille, rate, external power, time to empty, reported with `POWER_BATTERY`. | Its reports fire `low_charge` and `charged` against the graph's `low_charge_permille`. |
+| **background wake** | What an intermittent node still runs while unseen: the groups its policy runs in the background, at their floor. | Measured by the browser idle gate's hidden cases. |
 
 ### Words kept apart
 

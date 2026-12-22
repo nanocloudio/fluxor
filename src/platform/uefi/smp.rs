@@ -28,6 +28,8 @@ static mut PERIOD_TICKS: u32 = 0;
 /// The `CORE_TICKS` slot each secondary counts its ticks in: the core number
 /// the architecture code derives from its MPIDR (`cpu::current_core_id`).
 static mut TICK_SLOT: [usize; MAX_SECONDARIES + 1] = [0; MAX_SECONDARIES + 1];
+/// Each secondary's MPIDR, for starting it again after it stopped.
+static mut MPIDR: [u64; MAX_SECONDARIES + 1] = [0; MAX_SECONDARIES + 1];
 
 /// Whether secondary `n` (1-based) came up.
 pub fn online(n: usize) -> bool {
@@ -72,6 +74,7 @@ pub unsafe fn start(
         }
         taken |= 1u64 << slot;
         TICK_SLOT[next] = slot;
+        MPIDR[next] = listed.mpidr;
         match arch_smp::start(next, listed.mpidr, secondary_main, START_WAIT_US) {
             Ok(()) => running += 1,
             Err(arch_smp::StartError::Refused(rc)) => {
@@ -84,9 +87,33 @@ pub unsafe fn start(
     (machine.cpu_count, running)
 }
 
+/// Start secondary `n` for domain `n` after boot (`hal::Smp::start_core`):
+/// again, where it stopped when its domain emptied; a core still waiting
+/// for its domain runs it once it sees the graph.
+pub fn start_core(n: usize) -> bool {
+    // SAFETY: written by the boot core before any core was woken.
+    let Some(mpidr) = unsafe { MPIDR }.get(n).copied().filter(|_| n != 0) else {
+        return false;
+    };
+    // SAFETY: the boot core, from the rebuild, with every other loop parked.
+    let started = unsafe {
+        arch_smp::start_again(n, mpidr, secondary_main, START_WAIT_US, || {
+            domains::in_loop(n)
+        })
+    };
+    match started {
+        Ok(()) => true,
+        Err(why) => {
+            crate::warn!("[smp] core={n} not started again: {why:?}");
+            false
+        }
+    }
+}
+
 /// A secondary once it is up: its own half of the interrupt controller and
-/// its tick, then, once its domain has modules and the graph is released,
-/// the shared domain loop.
+/// its tick, then, once the graph is released, the shared domain loop where
+/// its domain has modules; where it has none, the core turns itself off
+/// until a graph gives it some (`start_core`).
 fn secondary_main(n: usize) -> ! {
     // SAFETY: written by the boot core before this core was woken, published
     // by its barrier; this core's own GIC half and timer.
@@ -105,7 +132,10 @@ fn secondary_main(n: usize) -> ! {
     loop {
         // SAFETY: parks until the tick.
         unsafe { core::arch::asm!("wfi") };
-        if domains::released() && domains::is_active(n) {
+        if domains::released() {
+            if !domains::is_active(n) {
+                arch_smp::stop(n)
+            }
             crate::info!("[smp] core={n} running domain={n}");
             domains::run(n, &super::entry::SMP)
         }
@@ -133,7 +163,7 @@ impl Watch {
         // SAFETY: written before any core was woken.
         let tick_slots = unsafe { TICK_SLOT };
         for (n, &tick_slot) in tick_slots.iter().enumerate().skip(1) {
-            if !arch_smp::online(n) {
+            if !arch_smp::online(n) || arch_smp::stopped(n) {
                 continue;
             }
             let slot = tick_slot.min(exception::CORE_TICKS.len() - 1);

@@ -698,6 +698,11 @@ pub fn latch_module_wake(module_idx: usize) -> bool {
         defer_masked_wake(module_idx);
         return false;
     }
+    if crate::kernel::power::policy::active() && crate::kernel::power::policy::withheld(module_idx)
+    {
+        crate::kernel::power::policy::defer(module_idx);
+        return false;
+    }
     EVENT_WAKE_PENDING[module_idx / 64].fetch_or(1u64 << (module_idx % 64), Ordering::Release);
     true
 }
@@ -734,6 +739,11 @@ pub fn latch_module_wake_new(module_idx: usize) -> bool {
         defer_masked_wake(module_idx);
         return false;
     }
+    if crate::kernel::power::policy::active() && crate::kernel::power::policy::withheld(module_idx)
+    {
+        crate::kernel::power::policy::defer(module_idx);
+        return false;
+    }
     let word = &EVENT_WAKE_PENDING[module_idx / 64];
     let bit = 1u64 << (module_idx % 64);
     if word.load(Ordering::Relaxed) & bit != 0 {
@@ -748,11 +758,17 @@ pub fn latch_module_wake_new(module_idx: usize) -> bool {
 static LATENCY_DUE: [AtomicU64; MAX_MODULES] = [const { AtomicU64::new(0) }; MAX_MODULES];
 
 /// Owe `module_idx` a pass within `latency_us` from now, keeping a sooner
-/// one owed.
+/// one owed. A module the operating state withholds is owed nothing now:
+/// its wake is set aside until it runs.
 pub fn owe_pass_within(module_idx: usize, latency_us: u32) {
     let Some(due) = LATENCY_DUE.get(module_idx) else {
         return;
     };
+    if crate::kernel::power::policy::active() && crate::kernel::power::policy::withheld(module_idx)
+    {
+        crate::kernel::power::policy::defer(module_idx);
+        return;
+    }
     let at = hal::now_micros().wrapping_add(u64::from(latency_us)).max(1);
     let mut cur = due.load(Ordering::Relaxed);
     while cur == 0 || cur > at {

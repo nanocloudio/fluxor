@@ -156,6 +156,7 @@ fn power(acc: &mut u32, b: &[u8]) {
         island: 0,
         resolution_us: word(b, 8) as u32,
         drift_ppm: word(b, 12) as u32,
+        calibrated_ppm: None,
         alarm_step_us: 1,
         alarm_max_us: u32::MAX,
         provenance: Provenance::Datasheet,
@@ -164,6 +165,7 @@ fn power(acc: &mut u32, b: &[u8]) {
     let idle = SleepState {
         scope: Scope::Core,
         stops: Islands::NONE,
+        gates: Islands::NONE,
         wakes_from: Islands::one(0),
         resume: Resume::InPlace,
         retains: Islands::NONE,
@@ -173,12 +175,14 @@ fn power(acc: &mut u32, b: &[u8]) {
         abortable_entry: true,
         break_even_us: 0,
         current_ua: None,
+        wake_slots: None,
         provenance: Provenance::Estimate,
     };
     let clocks = [clock];
     let states = [idle];
     let ladder = Ladder {
         islands: 1,
+        loses_state: Islands::NONE,
         clocks: &clocks,
         states: &states,
         wake_kinds: wake_kind::ALL,
@@ -196,6 +200,104 @@ fn power(acc: &mut u32, b: &[u8]) {
     let chosen = power::select(&ladder, &q, Scope::Core, word(b, 40), word(b, 48));
     fold(acc, u64::from(chosen.state));
     some(acc, chosen.wake_at);
+    ladders(acc, b, &ladder, &idle, q);
+}
+
+/// The ladder's memory, block map, owned work and the chip state across
+/// cores.
+fn ladders(
+    acc: &mut u32,
+    b: &[u8],
+    ladder: &c::power::Ladder<'_>,
+    idle: &c::power::SleepState,
+    q: c::power::QuietStatement,
+) {
+    use c::power::{self, chip, Block, Islands, Memory, QuietStatement, Window};
+    let a = Islands::one(usize::from(byte(b, 0) & 7));
+    let mem = Memory {
+        island: 0,
+        base: word(b, 0) >> 8,
+        len: word(b, 8) >> 8,
+    };
+    fold(acc, Memory::end(&mem));
+    fold(
+        acc,
+        u64::from(Memory::holds(&mem, word(b, 16) >> 8, word(b, 24) >> 8)),
+    );
+    let memory = [mem];
+    ok(acc, power::validate_memory(ladder, &memory));
+    fold(
+        acc,
+        power::islands_of(&memory, word(b, 16) >> 8, word(b, 24) >> 8).0,
+    );
+    let blocks = [Block {
+        needs: a,
+        wakes: a,
+        period_us: word(b, 32) as u32,
+        follows: Islands::NONE,
+    }];
+    let classes = [text(b, 2, 9)];
+    some(acc, power::block_of(&classes, &blocks, text(b, 3, 9)));
+    let owned = QuietStatement::owned_by(
+        a,
+        Window {
+            earliest: word(b, 24),
+            latest: word(b, 32),
+        },
+    );
+    some(acc, QuietStatement::window_in(&owned, a));
+    fold(
+        acc,
+        power::margin_at(word(b, 12) as u32, word(b, 8) as u32, word(b, 40)),
+    );
+    fold(acc, power::running_in(1, idle, a).0);
+    let cores = [
+        chip::Quiet {
+            statement: q,
+            since: word(b, 40),
+        },
+        chip::Quiet::IDLE,
+    ];
+    fold(acc, chip::fold(cores).since);
+    fold(
+        acc,
+        u64::from(chip::select_chip(ladder, cores, word(b, 48)).state),
+    );
+    fold(
+        acc,
+        u64::from(chip::reached(ladder, &cores[0], &cores, word(b, 48)).state),
+    );
+    points(acc, b);
+}
+
+/// Operating points and the governor's choice among them.
+fn points(acc: &mut u32, b: &[u8]) {
+    use c::power::point::{self, ClockNeed, Demand, Duty, Point};
+    use c::power::{Islands, Provenance};
+    let at = |hz: u32, ua: u32| Point {
+        clock_hz: hz,
+        supply_mv: None,
+        switch_us: 200,
+        disturbs: Islands::one(0),
+        run_ua: Some(ua),
+        provenance: Provenance::Estimate,
+    };
+    let points = [at(150_000_000, 11_000), at(48_000_000, 4_200)];
+    ok(acc, point::validate(&points));
+    let need = ClockNeed::merge(ClockNeed::at_least(word(b, 0) as u32), ClockNeed::NONE);
+    let duties = [Duty {
+        busy_us: word(b, 8) >> 40,
+        window_us: 1_000_000,
+    }];
+    let demand = Demand {
+        need,
+        duties: &duties,
+        missed: byte(b, 3) & 1 != 0,
+        carried_burst: byte(b, 3) & 2 != 0,
+        idle_ua: Some(1_000),
+        headroom_permille: point::DEFAULT_HEADROOM_PERMILLE,
+    };
+    fold(acc, point::choose(&points, 0, &demand) as u64);
 }
 
 fn checks(acc: &mut u32, b: &[u8]) {
@@ -289,6 +391,7 @@ fn graphs(acc: &mut u32, b: &[u8], out: &mut [u8]) {
         every_pass: false,
         fault_policy: graph::FaultPolicy::Skip,
         params: b.get(32..32 + usize::from(byte(b, 25) & 63)).unwrap_or(&[]),
+        ..graph::ModuleRecord::default()
     };
     let order = [0u16];
     let modules = [record];
@@ -501,6 +604,7 @@ fn configs(acc: &mut u32, b: &[u8]) {
                 BootConfig::total_len(&cfg) as u64 + u64::from(BootConfig::checksum(&cfg)),
             );
             some(acc, BootConfig::hardware(&cfg));
+            some(acc, BootConfig::policy(&cfg));
             if let Some(w) = BootConfig::workloads(&cfg) {
                 fold(acc, u64::from(Workloads::count(&w)));
                 for r in Workloads::iter(&w) {
@@ -722,6 +826,96 @@ fn facts(acc: &mut u32, b: &[u8]) {
     some(acc, bound_endpoints::read_head(b));
 }
 
+/// The node's operating-state policy: its names, the built-in policy and a
+/// decoded one.
+fn policies(acc: &mut u32, b: &[u8]) {
+    use c::policy::{
+        self, InputActive, OperatingState, Policy, Presence, Reason, Trigger, Visibility,
+    };
+    let n = usize::from(byte(b, 0) & 7);
+    if let Some(v) = Visibility::from_u8(byte(b, 1) & 3) {
+        fold(
+            acc,
+            u64::from(Visibility::seen(v)) + Visibility::name(v).len() as u64,
+        );
+    }
+    if let Some(r) = Reason::from_u8(byte(b, 2) & 7) {
+        fold(
+            acc,
+            Reason::name(r).len() as u64 + u64::from(policy::builtin_runs_in(r)),
+        );
+    }
+    some(acc, Reason::from_name(text(b, 3, n)));
+    if let Some(t) = Trigger::from_u8(byte(b, 4) & 15) {
+        fold(acc, Trigger::name(t).len() as u64);
+    }
+    some(acc, Trigger::from_name(text(b, 5, n)));
+    some(acc, Presence::from_name(text(b, 6, n)));
+    some(acc, InputActive::from_name(text(b, 7, n)));
+    let (states, transitions) = policy::builtin();
+    fold(
+        acc,
+        u64::from(OperatingState::background(&states[1])) + u64::from(transitions[0].to),
+    );
+    if let Ok(p) = policy::decode(b) {
+        fold(
+            acc,
+            Policy::as_bytes(&p).len() as u64
+                + u64::from(Policy::state_count(&p))
+                + u64::from(Policy::module_count(&p)),
+        );
+        some(acc, Policy::state(&p, 0));
+        some(acc, Policy::transition(&p, 0));
+        some(acc, Policy::next(&p, 0, Trigger::Hidden));
+        fold(acc, u64::from(Policy::module(&p, 0).runs_in));
+        fold(acc, u64::from(Policy::runs(&p, 0, 0, word(b, 8) as u16)));
+    }
+}
+
+/// A module record's wake sources, the pool's zones and the grant written
+/// into a boot config.
+fn residency(acc: &mut u32, b: &[u8], out: &mut [u8]) {
+    use c::boot_config;
+    use c::power::Islands;
+    use graph::{WakeSource, WakeSources};
+    use plan::{PoolZone, ZoneDemand};
+    let list = [WakeSource {
+        class_hash: word(b, 0) as u32 | 1,
+        latency_us: word(b, 4) as u32,
+    }];
+    if let Ok(w) = WakeSources::from_slice(&list) {
+        fold(
+            acc,
+            WakeSources::as_slice(&w).len() as u64 + WakeSources::wire_len(&w) as u64,
+        );
+        some(acc, WakeSources::of(&w, word(b, 0) as u32 | 1));
+    }
+    let retained = PoolZone {
+        island: 0,
+        base: word(b, 8) >> 40,
+        len: word(b, 16) >> 48,
+    };
+    let cold = PoolZone {
+        island: 1,
+        base: retained.base + retained.len,
+        len: word(b, 24) >> 48,
+    };
+    let memory = [c::power::Memory {
+        island: 0,
+        base: retained.base,
+        len: retained.len,
+    }];
+    ok(acc, plan::check_zones(&memory, &retained, &cold));
+    let demand = ZoneDemand {
+        retained: word(b, 32) >> 50,
+        cold: word(b, 40) >> 50,
+        every_group_cold: byte(b, 0) & 1 != 0,
+    };
+    ok(acc, plan::carve_zones(&retained, &cold, &demand));
+    fold(acc, plan::layout_of(Islands(word(b, 48)), &cold) as u64);
+    ok(acc, boot_config::set_retain(out, Islands(word(b, 48))));
+}
+
 fn probe(s: &mut State) {
     let input = black_box(&s.input[..]);
     let out = black_box(&mut s.out[..]);
@@ -742,6 +936,8 @@ fn probe(s: &mut State) {
     tables(&mut acc, input);
     lanes(&mut acc, input, out);
     facts(&mut acc, input);
+    policies(&mut acc, input);
+    residency(&mut acc, input, out);
     s.acc = black_box(acc);
 }
 

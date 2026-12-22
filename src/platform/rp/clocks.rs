@@ -79,8 +79,35 @@ pub use rp::*;
 #[cfg(feature = "rp")]
 mod rp {
     use super::{addr, result_khz, Source, STATUS_DONE};
+    use crate::arch::atomic::{AtomicU32, Ordering};
     use crate::platform::chip::{CLOCKS_BASE, CLOCKS_FC0_OFFSET, XOSC_HZ};
     use crate::platform::rp::regs::{read32, wait_until, write32};
+
+    /// The system clock the tree runs at now, in Hz: the boot clock until an
+    /// operating point moves it ([`bringup::switch_sys`]).
+    static SYS_HZ: AtomicU32 = AtomicU32::new(crate::platform::chip::SYS_CLK_HZ);
+    /// [`SYS_HZ`] in whole megahertz, for the cycle count scaled from the
+    /// microsecond timer.
+    static SYS_MHZ: AtomicU32 = AtomicU32::new(crate::platform::chip::SYS_CLK_HZ / 1_000_000);
+
+    /// The system clock now, in Hz: what a conversion between core cycles
+    /// and time divides by.
+    #[inline(always)]
+    pub fn sys_hz() -> u32 {
+        SYS_HZ.load(Ordering::Relaxed)
+    }
+
+    /// The system clock now, in whole megahertz.
+    #[inline(always)]
+    pub fn sys_mhz() -> u32 {
+        SYS_MHZ.load(Ordering::Relaxed)
+    }
+
+    /// The tree runs clk_sys at `hz` from here.
+    pub(super) fn set_sys_hz(hz: u32) {
+        SYS_HZ.store(hz, Ordering::Relaxed);
+        SYS_MHZ.store(hz / 1_000_000, Ordering::Relaxed);
+    }
 
     /// Poll budget for a measurement to complete.
     ///
@@ -153,7 +180,7 @@ mod rp {
     pub fn measured_sys_hz() -> u32 {
         measure_khz(Source::Sys)
             .map(|khz| khz * 1000)
-            .unwrap_or(crate::platform::chip::SYS_CLK_HZ)
+            .unwrap_or_else(sys_hz)
     }
 
     /// Compare the clock tree against what was asked for, logging each one.
@@ -162,13 +189,13 @@ mod rp {
     /// tell "the PLL is at 150 MHz" from "we asked for 150 MHz", and the
     /// distinction is invisible until something downstream misbehaves.
     pub fn verify() {
-        use crate::platform::chip::{SYS_CLK_HZ, USB_CLK_HZ, XOSC_HZ};
+        use crate::platform::chip::{USB_CLK_HZ, XOSC_HZ};
         // 5% covers FC0's resolution and crystal tolerance together, while
         // still failing a clock that is out by a divider or a PLL multiple.
         const TOLERANCE_PERMILLE: u32 = 50;
 
         for (name, src, expected) in [
-            ("sys", Source::Sys, SYS_CLK_HZ),
+            ("sys", Source::Sys, sys_hz()),
             ("usb", Source::Usb, USB_CLK_HZ),
             ("xosc", Source::Xosc, XOSC_HZ),
         ] {
@@ -416,16 +443,18 @@ pub mod bringup {
         pub const SYS_SRC_AUX: u32 = 0x1;
         /// `CLK_SYS_CTRL.AUXSRC` = PLL_SYS.
         pub const SYS_AUXSRC_PLL: u32 = 0x0;
-        /// `CLK_PERI_CTRL.AUXSRC` = clk_sys. The peripheral mux has its own
+        /// `CLK_PERI_CTRL.AUXSRC` = PLL_USB. The peripheral mux has its own
         /// numbering; it is not the clk_sys mux's, and the two disagree from
         /// entry 1 onwards.
-        pub const PERI_AUXSRC_SYS: u32 = 0x0;
+        pub const PERI_AUXSRC_PLL_USB: u32 = 0x2;
         /// `CLK_PERI_CTRL.AUXSRC` = XOSC.
         pub const PERI_AUXSRC_XOSC: u32 = 0x4;
         /// `AUXSRC` position in both CTRL registers.
         pub const AUXSRC_LSB: u32 = 5;
         /// `ENABLE` in the peripheral and USB clock controls.
         pub const ENABLE: u32 = 1 << 11;
+        /// `ENABLED` in the peripheral clock control: the generator runs.
+        pub const ENABLED: u32 = 1 << 28;
     }
 
     /// Spin budget for a bring-up step: an oscillator stabilising, a PLL
@@ -599,6 +628,11 @@ pub mod bringup {
     /// cleanly, it computes wrongly under load.
     pub const DEFAULT_VOLTAGE_MAX_HZ: u32 = crate::platform::chip::DEFAULT_VOLTAGE_MAX_HZ;
 
+    /// The rate clk_peri runs at once the tree is up, in Hz: the USB PLL's
+    /// fixed 48 MHz, not clk_sys, so the UARTs, SPI and I2C keep their
+    /// rates whatever operating point clk_sys runs at.
+    pub const PERI_HZ: u32 = pll::USB.output_hz(crate::platform::chip::XOSC_HZ) as u32;
+
     /// Start the crystal and run the peripherals from it, at `ref_hz`.
     ///
     /// **This exists so the console can speak before the PLLs.** `clk_peri`
@@ -712,15 +746,92 @@ pub mod bringup {
                 return Err(ClockError::MuxNotSelected);
             }
 
-            // Peripherals follow clk_sys; USB takes its own PLL, because 48
-            // MHz is not a division of every system frequency.
+            // clk_peri onto the USB PLL ([`PERI_HZ`]). Its AUXSRC glitches
+            // when switched, so the generator stops first, with nothing on
+            // it running: the UART is re-initialised against [`PERI_HZ`]
+            // after this. USB takes the same PLL, because 48 MHz is not a
+            // division of every system frequency.
+            let peri_src = clk::PERI_AUXSRC_PLL_USB;
+            // Bounded, and not a failure: the generator stops within a few
+            // cycles of its source, and the switch below must happen
+            // whatever, so the console has a clock afterwards.
+            modify32(clocks + clk::CLK_PERI_CTRL, |v| v & !clk::ENABLE);
+            let _ = wait_until(LIMIT, || {
+                read32(clocks + clk::CLK_PERI_CTRL) & clk::ENABLED == 0
+            });
+            write32(clocks + clk::CLK_PERI_CTRL, peri_src << clk::AUXSRC_LSB);
             write32(
                 clocks + clk::CLK_PERI_CTRL,
-                clk::ENABLE | (clk::PERI_AUXSRC_SYS << clk::AUXSRC_LSB),
+                clk::ENABLE | (peri_src << clk::AUXSRC_LSB),
             );
             write32(clocks + CLOCKS_CLK_USB_CTRL_OFFSET as usize, clk::ENABLE);
         }
 
+        super::rp::set_sys_hz(sys_hz);
         Ok(sys)
+    }
+
+    /// Move clk_sys to `sys_hz`, from a crystal of `ref_hz`: clk_sys onto
+    /// clk_ref through the glitchless mux, the system PLL powered down and
+    /// locked again at the new dividers, clk_sys back onto it. The aux mux
+    /// keeps the PLL selected throughout, so only the glitchless mux moves.
+    ///
+    /// clk_ref, and the microsecond timer and watchdog ticks it drives, stay
+    /// on the crystal. The QMI's flash divisor counts system clock cycles,
+    /// so at a lower clock the flash runs at a lower SCK with every delay it
+    /// sets as long or longer: a divisor valid at the boot clock is valid at
+    /// every slower one (it would have to rise first only for a faster
+    /// clock).
+    ///
+    /// # Safety
+    /// Interrupts masked on the calling core, every other core parked, no
+    /// peripheral whose timing follows clk_sys in the middle of a transfer.
+    pub unsafe fn switch_sys(ref_hz: u32, sys_hz: u32) -> Result<Config, ClockError> {
+        use crate::platform::chip::{CLOCKS_BASE, PLL_SYS_BASE, RESETS_PLL_SYS_BIT};
+        if sys_hz > DEFAULT_VOLTAGE_MAX_HZ {
+            return Err(ClockError::NeedsRaisedCoreVoltage);
+        }
+        let cfg = pll::solve(ref_hz, sys_hz).ok_or(ClockError::Unattainable)?;
+        if !pll::is_valid(&cfg, ref_hz) {
+            return Err(ClockError::Unattainable);
+        }
+        let clocks = CLOCKS_BASE as usize;
+        let pll_sys = PLL_SYS_BASE as usize;
+        // SAFETY: the generated CLOCKS and PLL_SYS bases for this silicon;
+        // the caller's contract keeps everything else off them.
+        unsafe {
+            modify32(clocks + clk::CLK_SYS_CTRL, |v| {
+                (v & !0x3) | clk::SYS_SRC_REF
+            });
+            if !wait_until(LIMIT, || read32(clocks + clk::CLK_SYS_SELECTED) & 1 != 0) {
+                return Err(ClockError::MuxNotSelected);
+            }
+            modify32(pll_sys + pll_reg::PWR, |v| {
+                v | pll_reg::PD | pll_reg::POSTDIVPD | pll_reg::VCOPD
+            });
+        }
+        // On a failed lock clk_sys stays on clk_ref, where it runs.
+        let locked = start_pll(pll_sys, RESETS_PLL_SYS_BIT, &cfg);
+        if locked.is_err() {
+            super::rp::set_sys_hz(ref_hz);
+            return locked.map(|()| cfg);
+        }
+        // SAFETY: as above.
+        unsafe {
+            modify32(clocks + clk::CLK_SYS_CTRL, |v| {
+                (v & !(0x7 << clk::AUXSRC_LSB)) | (clk::SYS_AUXSRC_PLL << clk::AUXSRC_LSB)
+            });
+            modify32(clocks + clk::CLK_SYS_CTRL, |v| {
+                (v & !0x3) | clk::SYS_SRC_AUX
+            });
+            if !wait_until(LIMIT, || {
+                read32(clocks + clk::CLK_SYS_SELECTED) & (1 << clk::SYS_SRC_AUX) != 0
+            }) {
+                super::rp::set_sys_hz(ref_hz);
+                return Err(ClockError::MuxNotSelected);
+            }
+        }
+        super::rp::set_sys_hz(sys_hz);
+        Ok(cfg)
     }
 }

@@ -121,3 +121,43 @@ entry_us = 200
 exit_us = 120000
 abortable_entry = false
 provenance = "estimate"
+
+# The block map, data only until the part has a kernel: the APB clock runs
+# from the PLL (or the crystal) and clocks every peripheral; the UART's wake
+# in light sleep counts edges on its own island; a GPIO wakes with the
+# digital clocks stopped. Estimates against the technical reference.
+[[power.blocks]]
+class = "gpio"
+needs = []
+wakes = ["gpio"]
+provenance = "estimate"
+
+[[power.blocks]]
+class = "uart"
+needs = ["clk_apb", "pll", "xtal"]
+wakes = ["uart"]
+provenance = "estimate"
+
+[[power.blocks]]
+class = "spi"
+needs = ["clk_apb", "pll", "xtal"]
+wakes = ["clk_apb"]
+provenance = "estimate"
+
+[[power.blocks]]
+class = "i2c"
+needs = ["clk_apb", "pll", "xtal"]
+wakes = ["clk_apb"]
+provenance = "estimate"
+
+[[power.blocks]]
+class = "pwm"
+needs = ["clk_apb", "pll", "xtal"]
+wakes = ["clk_apb"]
+provenance = "estimate"
+
+[[power.blocks]]
+class = "adc"
+needs = ["clk_apb", "pll", "xtal"]
+wakes = ["clk_apb"]
+provenance = "estimate"

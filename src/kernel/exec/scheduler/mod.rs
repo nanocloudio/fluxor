@@ -156,12 +156,9 @@ pub const DEFAULT_TICK_US: u32 = 1000;
 /// worst, so steady-state tracks the current worst and only stale spikes decay.
 pub const WORST_STEP_DECAY_SHIFT: u32 = 8;
 
-/// Maximum number of pre-pass drain modules per domain.
-/// Sized for NIC RX + ARP cache drain + headroom — enough for the
-/// canonical use case (single NIC driver per domain) without
-/// bloating `SchedulerState` (each domain costs
-/// `MAX_PRE_PASS_PER_DOMAIN` bytes in `domain_pre_pass_order`).
-pub const MAX_PRE_PASS_PER_DOMAIN: usize = 4;
+/// Maximum number of pre-pass drain modules per domain: the graph
+/// contract's figure, which sizes each domain's `pre_pass_order`.
+pub use fluxor_contracts::graph::MAX_PRE_PASS_PER_DOMAIN;
 
 /// The share of its domain's tick the pre-pass slot may take, as a
 /// divisor: the slot's modules together run for at most `tick_us / 20`
@@ -428,6 +425,15 @@ pub fn open_channels(edges: &mut [Edge]) -> i32 {
         rings::edge_request(from_size, to_size, edge.buffer_bytes)
     };
 
+    // Both ends are modules of the node graph's cold residency groups
+    // (`zone::cold`); a lane end or a tap's is not.
+    let cold_ends = |e: &Edge| {
+        e.lane == LaneEnd::None
+            && !e.tap
+            && crate::kernel::mem::zone::cold(e.from_module)
+            && crate::kernel::mem::zone::cold(e.to_module)
+    };
+
     // A group's ring is its largest member's request; a member aliases the
     // ring the group's latest member before it took. Both are found among
     // the edges themselves, so no table spans the group domain on the stack.
@@ -453,6 +459,19 @@ pub fn open_channels(edges: &mut [Edge]) -> i32 {
             group_max_size(edges, edges[i].buffer_group)
         } else {
             0
+        };
+        // On a pool laid over two zones a channel both of whose ends are
+        // modules of cold residency groups — every edge of its mailbox group,
+        // for an aliased one — has its buffer in the cold zone; any other is
+        // retained.
+        let cold = if edges[i].buffer_group > 0 {
+            let group = edges[i].buffer_group;
+            edges
+                .iter()
+                .filter(|e| e.buffer_group == group)
+                .all(cold_ends)
+        } else {
+            cold_ends(&edges[i])
         };
         let edge = &mut edges[i];
         // Check for buffer group aliasing
@@ -535,9 +554,9 @@ pub fn open_channels(edges: &mut [Edge]) -> i32 {
         // default ring; a sized one passes its granted ring, which
         // `channel_open` accepts only as a power of two in range.
         let chan = if buf_size > 0 {
-            channel::channel_open(&granted.to_le_bytes())
+            channel::channel_open_edge(&granted.to_le_bytes(), cold)
         } else {
-            channel::channel_open(&[])
+            channel::channel_open_edge(&[], cold)
         };
 
         if chan < 0 {
@@ -644,7 +663,7 @@ pub use native::{NativeInit, NativeModule, NativeVtable};
 
 /// Composed graphs spliced into the schedule, boot and live.
 pub mod splice;
-pub use splice::{AddAuthority, AddError, StagedAdd};
+pub use splice::{restart_cold_groups, AddAuthority, AddError, StagedAdd};
 
 // ── Scheduler body: responsibility modules ──────────────────────────────────
 // Each names what it gives the rest of the kernel below, explicitly.
@@ -726,12 +745,13 @@ pub use state::caller_serving_index;
 #[cfg(feature = "process-host")]
 pub(crate) use state::swap_caller_serving;
 pub use state::{
-    arm_retry, caller_module_index, clear_instantiation_state, copy_module_params,
+    arm_retry, bump_lost_epoch, caller_module_index, clear_instantiation_state, copy_module_params,
     current_module_grants, current_module_id, current_module_index, domain_adaptive_flags,
     domain_tick_max_us, domain_tick_min_us, domain_tick_us, domain_worst_step_us, edge_peer,
-    get_module_port, graph_sample_rate, in_module_step, module_code_region, module_params,
-    module_port, module_program, module_program_region, module_slot_generation,
-    module_state_footprint, module_type_hash, module_type_name, sched_mut, set_caller_module,
+    get_module_port, graph_sample_rate, in_module_step, lost_epoch, module_clock_need,
+    module_code_region, module_domain, module_params, module_port, module_power_facts,
+    module_program, module_program_region, module_slot_generation, module_state_footprint,
+    module_type_hash, module_type_name, module_wake_source, sched_mut, set_caller_module,
     set_current_module, set_instantiation_state, set_module_arena, set_module_grants,
     set_module_params, set_module_type_hash, set_wake_at, store_dynamic_module,
     syscall_flow_budget, syscall_input_flow_budget, take_module_arena, take_step_peaks, tick_us,

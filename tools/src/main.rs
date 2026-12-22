@@ -53,6 +53,7 @@ pub(crate) use fluxor_tools::observability;
 // `config.rs` calls `crate::presentation_shell::validate`; re-export the
 // lib's single copy (dependency-light, no bin-only refs) rather than
 // `mod` it twice.
+pub(crate) use fluxor_tools::power_report;
 pub(crate) use fluxor_tools::presentation_shell;
 // `ci.rs` runs the placement lint as `crate::presentation_resolver`; re-export
 // the lib's copy for the bin (same pattern as observability/presentation_shell).

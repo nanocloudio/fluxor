@@ -73,10 +73,34 @@ pub(crate) fn module_wake_of(
             manifest::Cadence::of_period(period)
         }
     };
+    let sources: Vec<graph::WakeSource> = m
+        .power
+        .wakes
+        .iter()
+        .map(|w| graph::WakeSource {
+            class_hash: graph::name_hash(w.class.as_bytes()),
+            latency_us: w.latency_us.unwrap_or(0),
+        })
+        .collect();
+    let wakes = graph::WakeSources::from_slice(&sources).map_err(|why| {
+        Error::Config(format!(
+            "module '{name}': its manifest's wakes cannot be carried ({why}; at most {} \
+             classes)",
+            graph::MAX_WAKE_SOURCES
+        ))
+    })?;
     Ok(crate::add_subgraph::ModuleWake {
         every_pass: m.wake.every_pass,
         cadence_earliest_ms,
         cadence_latest_ms,
+        holds_dynamic: m.power.holds == manifest::Holds::Dynamic,
+        reinit: m.power.reinit,
+        wakes,
+        min_clock_hz: match m.power.clock {
+            None => 0,
+            Some(c) if c.fixed => graph::CLOCK_FIXED,
+            Some(c) => c.min_hz,
+        },
     })
 }
 

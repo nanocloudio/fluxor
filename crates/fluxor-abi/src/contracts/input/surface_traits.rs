@@ -39,7 +39,7 @@
 //                             controls only.
 //   [22]      dpr_eighths     surface pixels per logical pixel, in eighths:
 //                             8 = 1x, 12 = 1.5x, 18 = 2.25x; 0 = unreported
-//   [23]      0               must be zero
+//   [23]      visibility      VIS_*: focused, visible or hidden
 //
 // TWO PIXEL SPACES. Logical pixels are `viewport_w_px` / `viewport_h_px`
 // (CSS pixels in a browser); size classes and layout key on these. Surface
@@ -49,6 +49,13 @@
 // raster to be presented 1:1: render at `viewport × dpr_eighths / 8`. A
 // change of `dpr_eighths` bumps `epoch` under the same coalescing as a
 // resize. A consumer reading 0 keeps its configured ratio.
+//
+// VISIBILITY. Whether the user can see the surface: `VIS_FOCUSED` (seen,
+// and receiving input), `VIS_VISIBLE` (seen, input going elsewhere) or
+// `VIS_HIDDEN` (not seen). An authority that cannot tell writes
+// `VIS_FOCUSED`. A change bumps `epoch`. The node's operating state follows
+// it on its own (`docs/architecture/power.md` §13); a consumer reads it to
+// redraw once from its current state when the surface is seen again.
 
 /// Total record size in bytes. Fixed-width so consumers can stride
 /// channel reads without parsing.
@@ -69,7 +76,7 @@ pub const OFF_EPOCH: usize = 16;
 pub const OFF_AUTHORITY: usize = 20;
 pub const OFF_DISPLAY_COUNT: usize = 21;
 pub const OFF_DPR_EIGHTHS: usize = 22;
-pub const OFF_RESERVED: usize = 23;
+pub const OFF_VISIBILITY: usize = 23;
 
 // ── Downstream: authority → consumer ─────────────────────────────────
 
@@ -137,6 +144,17 @@ pub const fn dpr_eighths_for(ratio_milli: u32) -> u8 {
         eighths as u8
     }
 }
+
+// ── Visibility (record.visibility) ───────────────────────────────────
+
+/// Seen, and receiving input; what an authority that cannot tell reports.
+pub const VIS_FOCUSED: u8 = 0;
+/// Seen, with input going elsewhere: a window beside the focused one, a
+/// page behind a dialog.
+pub const VIS_VISIBLE: u8 = 1;
+/// Not seen: a background tab, a minimised window, a locked screen, a
+/// panel with its backlight off.
+pub const VIS_HIDDEN: u8 = 2;
 
 // ── Size-class thresholds (px) with hysteresis ───────────────────────
 // Single source of truth for every authority. The browser shim mirrors
@@ -219,12 +237,14 @@ pub struct Traits {
     /// Surface pixels per logical pixel in eighths; `DPR_UNREPORTED` when
     /// the authority reports none.
     pub dpr_eighths: u8,
+    /// One of `VIS_*`.
+    pub visibility: u8,
 }
 
 /// Read a record. `None` for a message type other than `MSG_TRAITS` or a
-/// non-zero reserved byte.
+/// visibility no `VIS_*` names.
 pub const fn decode(b: &[u8; EVENT_SIZE]) -> Option<Traits> {
-    if b[OFF_MSG_TYPE] != MSG_TRAITS || b[OFF_RESERVED] != 0 {
+    if b[OFF_MSG_TYPE] != MSG_TRAITS || b[OFF_VISIBILITY] > VIS_HIDDEN {
         return None;
     }
     Some(Traits {
@@ -251,6 +271,7 @@ pub const fn decode(b: &[u8; EVENT_SIZE]) -> Option<Traits> {
         authority: b[OFF_AUTHORITY],
         display_count: b[OFF_DISPLAY_COUNT],
         dpr_eighths: b[OFF_DPR_EIGHTHS],
+        visibility: b[OFF_VISIBILITY],
     })
 }
 
@@ -285,7 +306,7 @@ pub const fn encode(traits: &Traits) -> [u8; EVENT_SIZE] {
         traits.authority,
         traits.display_count,
         traits.dpr_eighths,
-        0,
+        traits.visibility,
     ]
 }
 
@@ -303,5 +324,5 @@ const _: () = assert!(OFF_AUDIO_RATE_HZ + 4 == OFF_EPOCH);
 const _: () = assert!(OFF_EPOCH + 4 == OFF_AUTHORITY);
 const _: () = assert!(OFF_AUTHORITY + 1 == OFF_DISPLAY_COUNT);
 const _: () = assert!(OFF_DISPLAY_COUNT + 1 == OFF_DPR_EIGHTHS);
-const _: () = assert!(OFF_DPR_EIGHTHS + 1 == OFF_RESERVED);
-const _: () = assert!(OFF_RESERVED + 1 == EVENT_SIZE);
+const _: () = assert!(OFF_DPR_EIGHTHS + 1 == OFF_VISIBILITY);
+const _: () = assert!(OFF_VISIBILITY + 1 == EVENT_SIZE);

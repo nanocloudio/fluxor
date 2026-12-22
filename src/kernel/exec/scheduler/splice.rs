@@ -1085,6 +1085,12 @@ fn stage_add(
         s.domain_id[slot] = m.domain;
         s.pre_pass[slot] = m.pre_pass;
         s.every_pass[slot] = m.every_pass;
+        s.power_dynamic[slot] = m.holds_dynamic;
+        s.wake_sources[slot] = m.wakes;
+        s.clock_need[slot] = m.min_clock_hz;
+        s.power_reinit[slot] = m.reinit;
+        s.lost_epoch[slot] = 0;
+        s.resume_wait[slot].clear_all();
         s.cadence_earliest_us[slot] = m.cadence_earliest_ms.saturating_mul(1000);
         s.cadence_latest_us[slot] = m.cadence_latest_ms.saturating_mul(1000);
         s.cadence_next_us[slot] = 0;
@@ -1580,6 +1586,8 @@ fn leave_out(st: &mut StagedAdd, k: usize, why: &'static str, behind: Option<usi
     let name_hash = module_at(&st.graph, k).name_hash;
     free_slot(slot);
     left_out_mask().set(slot);
+    // Whatever takes the slot later is not of the node graph's cold groups.
+    crate::kernel::mem::zone::not_cold(slot);
     match behind {
         Some(b) => crate::warn!(
             "[splice] node module {name_hash:#010x} at slot {slot} left out: it depends on slot {b}"
@@ -1616,6 +1624,105 @@ fn free_slot(slot: usize) {
     super::free_module_state(slot);
     s.type_hash[slot] = 0;
     s.slot_generation[slot] = s.slot_generation[slot].wrapping_add(1);
+}
+
+// ── Cold residency groups ───────────────────────────────────────────────────
+
+/// Calls on a load that completes later a cold restart makes before it
+/// leaves the module stopped: the warm boot waits on no other module.
+const COLD_LOAD_TRIES: u32 = 64;
+
+/// After a warm boot out of a state that boots the node again: every module
+/// of the node's graph in a cold residency group starts again from nothing,
+/// group by group in `resume_after` order (`power::resume::restart_order`),
+/// and every module waits, before its next step, for the modules of the
+/// groups its group resumes after to be ready. How many started again.
+pub fn restart_cold_groups() -> usize {
+    use super::MAX_MODULES;
+    use crate::kernel::power::resume::{self, Member};
+    // SAFETY: the scheduler thread, between passes: the config is the
+    // node's, read only.
+    let config = unsafe { &*core::ptr::addr_of!(super::STATIC_CONFIG) };
+    let Some(graph) = config.composed() else {
+        return 0;
+    };
+    let n = usize::from(graph.module_count()).min(MAX_MODULES);
+    let mut members = [Member::default(); MAX_MODULES];
+    for (k, m) in graph.modules().enumerate().take(n) {
+        members[k] = Member {
+            cold: m.cold,
+            group: m.group,
+            resume_after: m.resume_after,
+        };
+    }
+    let s = sched();
+    for k in 0..n {
+        s.resume_wait[k] = resume::waits_on(&members[..n], k);
+    }
+    let mut order = [0u16; MAX_MODULES];
+    let count = resume::restart_order(&members[..n], &mut order);
+    let mut started = 0;
+    for &slot in &order[..count] {
+        let slot = usize::from(slot);
+        if s.finished[slot] || left_out_mask().test(slot) || s.type_hash[slot] == 0 {
+            continue;
+        }
+        let entry = entry_of(&module_at(&graph, slot), slot);
+        // SAFETY: the scheduler thread; `modules` is the table `sched`'s
+        // other columns describe, borrowed apart from them as a pass does.
+        let modules: &mut [super::ModuleSlot] =
+            unsafe { &mut (*core::ptr::addr_of_mut!(super::SCHED)).modules };
+        let back = super::fault::restart_cold(s, modules, slot, || rebuild(&entry, slot));
+        if back {
+            started += 1;
+        } else {
+            crate::error!("[power] cold group: module {slot} did not start again; it stops");
+            s.finished[slot] = true;
+        }
+    }
+    started
+}
+
+/// Free what `slot` holds and construct its module there again from
+/// `entry`: its memory from nothing, its construction run again. A load
+/// that completes later is called again a bounded number of times.
+fn rebuild(entry: &ModuleEntry, slot: usize) -> bool {
+    free_slot(slot);
+    let pending = match instantiate_one(entry, slot) {
+        Ok(None) => None,
+        Ok(Some(p)) => Some(p),
+        Err(e) => {
+            crate::error!("[power] cold group: module {slot}: {}", e.name());
+            return false;
+        }
+    };
+    if let Some(mut p) = pending {
+        let mut tries = 0;
+        loop {
+            // SAFETY: the load `instantiate_one` just started for `slot`.
+            match unsafe { p.try_complete() } {
+                Ok(Some(dynamic)) => {
+                    super::store_dynamic_module(slot, dynamic);
+                    break;
+                }
+                Ok(None) if tries < COLD_LOAD_TRIES => tries += 1,
+                Ok(None) => {
+                    // SAFETY: the load just polled, never completed.
+                    unsafe { p.abort() };
+                    return false;
+                }
+                Err(e) => {
+                    e.log("scheduler");
+                    return false;
+                }
+            }
+        }
+    }
+    super::set_module_type_hash(slot, entry.name_hash);
+    let s = sched();
+    s.ready[slot] = !s.deferred_ready[slot];
+    s.finished[slot] = false;
+    true
 }
 
 /// Instantiate one module into `slot`: `Some` with a load that completes

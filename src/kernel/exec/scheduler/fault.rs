@@ -522,7 +522,43 @@ pub(crate) fn restart(
         modules[module_idx].type_name(),
         sched.fault_info[module_idx].restart_count
     );
+    release_for_restart(sched, module_idx);
+    resume_restarted(sched, modules, module_idx)
+}
 
+/// Start a module of a cold residency group again from nothing, after a
+/// warm boot out of a state that boots the node again: [`restart`]'s
+/// release (handles, holds, bound lines, waits, its channels flushed, its
+/// readiness reset), then `rebuild`, which frees the slot's memory and
+/// constructs the module in it again, then `restart`'s resumption. `false`
+/// when the module did not come back; the caller terminates it.
+pub(crate) fn restart_cold(
+    sched: &mut SchedulerState,
+    modules: &mut [ModuleSlot],
+    module_idx: usize,
+    rebuild: impl FnOnce() -> bool,
+) -> bool {
+    sched.fault_info[module_idx].state = FaultState::Recovering;
+    crate::info!(
+        "[power] cold group: module {} ({}) starts again",
+        module_idx,
+        modules[module_idx].type_name(),
+    );
+    release_for_restart(sched, module_idx);
+    if !rebuild() {
+        sched.fault_info[module_idx].state = FaultState::Terminated;
+        return false;
+    }
+    if sched.deferred_ready[module_idx] {
+        sched.ready[module_idx] = false;
+    }
+    resume_restarted(sched, modules, module_idx)
+}
+
+/// What a restart releases: everything the module registered or opened,
+/// its waits, and what its channels held; its readiness and its first step
+/// as at instantiation.
+fn release_for_restart(sched: &mut SchedulerState, module_idx: usize) {
     syscalls::release_module_handles(module_idx as ModuleId);
     crate::kernel::ipc::event::clear_waits(module_idx);
 
@@ -554,7 +590,16 @@ pub(crate) fn restart(
     // Outstanding telemetry snapshots taken before the restart refer to the
     // pre-restart occupancy.
     sched.slot_generation[module_idx] = sched.slot_generation[module_idx].wrapping_add(1);
+}
 
+/// A released module runs again: an interrupt-mode module registered with
+/// its dispatcher again, its fault state `Running`. `false` when it could
+/// not be registered.
+fn resume_restarted(
+    sched: &mut SchedulerState,
+    modules: &mut [ModuleSlot],
+    module_idx: usize,
+) -> bool {
     let domain = sched.domain_id[module_idx] as usize;
     if domain < MAX_DOMAINS
         && sched.domains[domain].exec_mode.is_interrupt()

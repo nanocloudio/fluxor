@@ -670,12 +670,8 @@ pub fn main() {
         // heartbeat (which repeats the boot record).
         let now = crate::kernel::sys::hal::now_micros();
         let as_us = |d: Duration| u32::try_from(d.as_micros()).unwrap_or(u32::MAX - 1);
-        let mut quiet = scheduler::pass::quiet_statement(
-            crate::kernel::exec::domains::core_domains(0),
-            &pass,
-            now,
-        )
-        .merge(crate::kernel::power::heartbeat(now, 1));
+        let mut quiet = scheduler::pass::quiet_statement(&pass, now)
+            .merge(crate::kernel::power::heartbeat(now, 1));
         if let Some(due) = housekeeping.owed_within() {
             quiet = quiet.merge(crate::kernel::power::due_in(now, as_us(due)));
         }

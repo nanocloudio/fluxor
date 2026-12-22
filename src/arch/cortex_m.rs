@@ -74,6 +74,15 @@ pub fn wfe() {
     unsafe { asm!("wfe", options(nomem, nostack, preserves_flags)) }
 }
 
+/// Wait For Interrupt. Sleeps the core until an interrupt is pending, taken
+/// or not: with interrupts masked (PRIMASK) a pending one still ends it, and
+/// is taken when the mask lifts. An `sev` does not end it.
+#[inline(always)]
+pub fn wfi() {
+    // SAFETY: `wfi` may return early; the caller's loop re-checks.
+    unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) }
+}
+
 /// Send Event, waking any core parked in [`wfe`].
 #[inline(always)]
 pub fn sev() {

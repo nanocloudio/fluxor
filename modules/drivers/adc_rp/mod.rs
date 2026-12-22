@@ -172,6 +172,13 @@ pub unsafe extern "C" fn adc_dispatch(
                 return abi::answer::INVALID;
             }
             (*s.handles.as_mut_ptr().add(idx)).in_use = 0;
+            // A conversion still in flight held the ADC's clocks: closing
+            // the handle gives them back.
+            let tp = s.transfers.as_mut_ptr().add(idx);
+            if (*tp).active != 0 {
+                (*tp).active = 0;
+                dev_power_hold(sys, s.claim, false);
+            }
             0
         }
         ADC_READ => {
@@ -190,6 +197,12 @@ pub unsafe extern "C" fn adc_dispatch(
             }
 
             let ch = (*s.handles.as_ptr().add(idx)).channel;
+            // The ADC's clocks run while a conversion is in flight and may
+            // stop between them (`holds = "dynamic"`).
+            let held = dev_power_hold(sys, s.claim, true);
+            if held < 0 {
+                return held;
+            }
             // Select channel and start conversion
             let cs = CS_EN | CS_START_ONCE | ((ch as u32) << 12);
             adc_reg_write(sys, s.claim, ADC_CS, cs);
@@ -216,6 +229,7 @@ pub unsafe extern "C" fn adc_dispatch(
             if (cs & CS_READY) != 0 {
                 (*tp).result = adc_reg_read(sys, s.claim, ADC_RESULT) as i32 & 0xFFF;
                 (*tp).active = 0;
+                dev_power_hold(sys, s.claim, false);
                 (*tp).result
             } else {
                 0 // still converting

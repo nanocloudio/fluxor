@@ -536,6 +536,7 @@ fn rewrite_entries(blob: &[u8], rewrite: &mut Extend<'_>) -> Result<(Vec<u8>, Wi
     let out = boot_config::encode(&BootConfigSpec {
         tick_us: section.tick_us,
         graph_sample_rate: section.graph_sample_rate,
+        retain: section.retain,
         domains: &domains,
         graph: GraphSpec {
             order: &order,
@@ -548,6 +549,7 @@ fn rewrite_entries(blob: &[u8], rewrite: &mut Extend<'_>) -> Result<(Vec<u8>, Wi
         envelope: envelope.as_deref(),
         demand: demand.as_deref(),
         assets: None,
+        policy: cfg.policy().map(|p| p.as_bytes()),
     })
     .map_err(|e| e.to_string())?;
     Ok((out, widened))
@@ -721,7 +723,14 @@ mod tests {
             cadence_earliest_ms: 100,
             cadence_latest_ms: 112,
             every_pass: false,
+            holds_dynamic: false,
+            reinit: false,
+            wakes: graph::WakeSources::NONE,
             fault_policy: graph::FaultPolicy::Tolerate,
+            group: 0,
+            cold: false,
+            resume_after: 0,
+            min_clock_hz: 0,
             params: &e.params,
         }
     }
@@ -737,7 +746,14 @@ mod tests {
         cadence_earliest_ms: 0,
         cadence_latest_ms: 0,
         every_pass: true,
+        holds_dynamic: false,
+        reinit: false,
+        wakes: graph::WakeSources::NONE,
         fault_policy: graph::FaultPolicy::Tolerate,
+        group: 0,
+        cold: false,
+        resume_after: 0,
+        min_clock_hz: 0,
         params: &[],
     };
 
@@ -795,6 +811,7 @@ mod tests {
         boot_config::encode(&BootConfigSpec {
             tick_us: 1000,
             graph_sample_rate: 48_000,
+            retain: fluxor_contracts::power::Islands::ALL,
             graph: GraphSpec {
                 order: &order,
                 modules: &modules,
@@ -807,6 +824,7 @@ mod tests {
             envelope: Some(&ENVELOPE),
             demand: Some(&DEMAND),
             assets: None,
+            policy: None,
         })
         .expect("encodes")
     }

@@ -6,10 +6,12 @@
 //! header  magic u32 "FLXG" | flags u16 | module_count u16 | edge_count u16 | 0 u16
 //!         | owner_uid [16] | state_cap u32 | buffer_cap u32
 //! order   u16 × module_count | zero pad to 4
-//! module  entry_len u32 | flags u8 | domain u8 | fault_policy u8 | 0 u8
+//! module  entry_len u32 | flags u8 | domain u8 | fault_policy u8 | wake_count u8
 //!         | name_hash u32 | step_deadline_us u32 | burst_us u32
 //!         | cadence_earliest_ms u32 | cadence_latest_ms u32
-//!         | params [entry_len - 28] | zero pad to 4
+//!         | group u8 | resume_after u8 | 0 u16 | min_clock_hz u32
+//!         | (class_hash u32 | latency_us u32) × wake_count
+//!         | params [entry_len - 36 - 8 × wake_count] | zero pad to 4
 //! edge    from_kind u8 | from_port u8 | from_idx u16
 //!         | to_kind u8 | to_port u8 | to_idx u16
 //!         | class u8 | buffer_group u8 | rate_class u8 | flags u8 | buffer_bytes u32
@@ -25,8 +27,28 @@
 //!
 //! A module is stepped when something it waits on changes. Its record may
 //! add a static window, `cadence_earliest_ms..=cadence_latest_ms` after its
-//! last due time (0/0: none), or [`MODULE_FLAG_EVERY_PASS`], never both. An
-//! edge wakes its consumer when the unread bytes reach `wake_bytes` (at
+//! last due time (0/0: none), or [`MODULE_FLAG_EVERY_PASS`], never both. It
+//! may hold its hardware handles' islands only while it says so
+//! ([`MODULE_FLAG_HOLDS_DYNAMIC`]), and re-initialise after losing one
+//! ([`MODULE_FLAG_REINIT`], only beside the first). It lists the block
+//! classes whose events it may arm to wake it ([`WakeSource`], at most
+//! [`MAX_WAKE_SOURCES`], each class once): the kernel refuses to arm a
+//! source of any other class.
+//!
+//! A module belongs to one residency group, `group` (below [`MAX_GROUPS`];
+//! a graph that names none has every module in group 0). A group is
+//! retained, or cold ([`MODULE_FLAG_COLD`]): across a reboot state its
+//! modules start again from nothing. `resume_after` is a mask over groups:
+//! after such a state the module's group waits for each group it names to
+//! be ready first. Every module of a group carries the same flag and mask,
+//! a group never names itself, and the masks form no cycle.
+//!
+//! `min_clock_hz` is the module's clock need (`power::point::ClockNeed`):
+//! the least core clock its hardware's timing allows, in Hz, 0 for none
+//! stated, and [`CLOCK_FIXED`] for a module whose hardware cannot follow a
+//! change of clock at all.
+//!
+//! An edge wakes its consumer when the unread bytes reach `wake_bytes` (at
 //! least 1); with `latency_us` above 0, a remainder below the threshold
 //! wakes the consumer that long after its oldest byte arrived.
 //!
@@ -60,8 +82,17 @@ pub const MAGIC: u32 = u32::from_le_bytes(*b"FLXG");
 
 /// Bytes of the header.
 pub const HEADER_LEN: usize = 36;
-/// Bytes of a module record before its params.
-pub const MODULE_HEAD_LEN: usize = 28;
+/// Bytes of a module record before its wake sources and params.
+pub const MODULE_HEAD_LEN: usize = 36;
+/// `min_clock_hz` of a module whose hardware cannot follow a change of
+/// core clock.
+pub const CLOCK_FIXED: u32 = u32::MAX;
+/// Residency groups one graph names: one bit each of a `resume_after` mask.
+pub const MAX_GROUPS: usize = 8;
+/// Bytes of one wake source in a module record.
+pub const WAKE_SOURCE_LEN: usize = 8;
+/// The most wake sources one module record lists.
+pub const MAX_WAKE_SOURCES: usize = 4;
 /// Bytes of one edge record.
 pub const EDGE_LEN: usize = 28;
 /// Every module record and the edge table start on this boundary.
@@ -81,8 +112,24 @@ pub const MODULE_FLAG_HOST_PROVIDER: u8 = 0x02;
 /// it waits on (a scheduler measurement fixture, hardware with no
 /// interrupt).
 pub const MODULE_FLAG_EVERY_PASS: u8 = 0x04;
-const MODULE_FLAGS_KNOWN: u8 =
-    MODULE_FLAG_PRE_PASS | MODULE_FLAG_HOST_PROVIDER | MODULE_FLAG_EVERY_PASS;
+/// Module flag: the module holds the islands its hardware handles need only
+/// while it says so (`holds = "dynamic"` in its manifest), not from each
+/// handle's open to its close.
+pub const MODULE_FLAG_HOLDS_DYNAMIC: u8 = 0x08;
+/// Module flag: the module re-initialises its hardware after a state that
+/// stopped an island its device's state sits on (`reinit = true`); stated
+/// only beside [`MODULE_FLAG_HOLDS_DYNAMIC`].
+pub const MODULE_FLAG_REINIT: u8 = 0x10;
+/// Module flag: the module's residency group is cold: across a state that
+/// boots the node again its state is not kept, and it starts again from
+/// nothing.
+pub const MODULE_FLAG_COLD: u8 = 0x20;
+const MODULE_FLAGS_KNOWN: u8 = MODULE_FLAG_PRE_PASS
+    | MODULE_FLAG_HOST_PROVIDER
+    | MODULE_FLAG_EVERY_PASS
+    | MODULE_FLAG_HOLDS_DYNAMIC
+    | MODULE_FLAG_REINIT
+    | MODULE_FLAG_COLD;
 
 /// Edge flag: the consumer port keeps its own copy of what it sends.
 pub const EDGE_FLAG_RETAINS_SEND: u8 = 0x02;
@@ -164,9 +211,105 @@ pub struct ModuleRecord<'a> {
     pub cadence_latest_ms: u32,
     /// Stepped in every pass ([`MODULE_FLAG_EVERY_PASS`]).
     pub every_pass: bool,
+    /// Holds its handles' islands only while it says so
+    /// ([`MODULE_FLAG_HOLDS_DYNAMIC`]).
+    pub holds_dynamic: bool,
+    /// Re-initialises after losing an island ([`MODULE_FLAG_REINIT`]).
+    pub reinit: bool,
+    /// Its residency group, below [`MAX_GROUPS`].
+    pub group: u8,
+    /// Its group is cold ([`MODULE_FLAG_COLD`]).
+    pub cold: bool,
+    /// The groups its group waits on to be ready after a state that boots
+    /// the node again, one bit per group.
+    pub resume_after: u8,
+    /// Its clock need: the least core clock it allows, in Hz; 0 for none
+    /// stated, [`CLOCK_FIXED`] for none other than the current one.
+    pub min_clock_hz: u32,
     pub fault_policy: FaultPolicy,
+    /// The block classes whose events it may arm to wake it.
+    pub wakes: WakeSources,
     /// The module's params TLV, borrowed from wherever the record lives.
     pub params: &'a [u8],
+}
+
+/// A block class a module may arm events of to wake it, and the longest one
+/// of its events may wait to be served.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WakeSource {
+    /// [`name_hash`] of the class name (`"gpio"`, `"rp_raw.uart"`).
+    pub class_hash: u32,
+    /// The longest an event may wait to be served, in µs; 0 takes the
+    /// module's domain tick.
+    pub latency_us: u32,
+}
+
+/// A module's wake sources: at most [`MAX_WAKE_SOURCES`], each class once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WakeSources {
+    len: u8,
+    items: [WakeSource; MAX_WAKE_SOURCES],
+}
+
+impl WakeSources {
+    /// No wake sources.
+    pub const NONE: Self = Self {
+        len: 0,
+        items: [WakeSource {
+            class_hash: 0,
+            latency_us: 0,
+        }; MAX_WAKE_SOURCES],
+    };
+
+    /// The sources `list` names, or why a record cannot carry them: more
+    /// than [`MAX_WAKE_SOURCES`], or a class named twice.
+    pub const fn from_slice(list: &[WakeSource]) -> Result<Self, &'static str> {
+        if list.len() > MAX_WAKE_SOURCES {
+            return Err("more wake sources than a module record carries");
+        }
+        let mut out = Self::NONE;
+        let mut i = 0;
+        while i < list.len() {
+            let mut j = 0;
+            while j < i {
+                if list[j].class_hash == list[i].class_hash {
+                    return Err("a wake source class named twice");
+                }
+                j += 1;
+            }
+            out.items[i] = list[i];
+            i += 1;
+        }
+        out.len = list.len() as u8;
+        Ok(out)
+    }
+
+    /// The sources, in record order.
+    #[must_use]
+    pub fn as_slice(&self) -> &[WakeSource] {
+        &self.items[..usize::from(self.len)]
+    }
+
+    /// The source of class `class_hash`, if the module lists it.
+    #[must_use]
+    pub fn of(&self, class_hash: u32) -> Option<WakeSource> {
+        self.as_slice()
+            .iter()
+            .copied()
+            .find(|w| w.class_hash == class_hash)
+    }
+
+    /// Bytes the sources take in a record.
+    #[must_use]
+    pub const fn wire_len(&self) -> usize {
+        self.len as usize * WAKE_SOURCE_LEN
+    }
+}
+
+/// Bytes of a module record before its params: its head and its wake
+/// sources, as the record at `r` lists them.
+pub(crate) fn record_params_at(r: &[u8]) -> usize {
+    MODULE_HEAD_LEN + usize::from(r[7]) * WAKE_SOURCE_LEN
 }
 
 /// An end of an edge.
@@ -528,6 +671,19 @@ impl<'a> Iterator for Modules<'a> {
         let len = le::read_u32(self.bytes, 0) as usize;
         let r = &self.bytes[..len];
         self.bytes = &self.bytes[aligned(len)..];
+        let params_at = record_params_at(r);
+        let mut wakes = WakeSources::NONE;
+        // `decode` bounded the count and refused a class named twice.
+        wakes.len = r[7];
+        let mut k = 0;
+        while k < usize::from(r[7]) {
+            let at = MODULE_HEAD_LEN + k * WAKE_SOURCE_LEN;
+            wakes.items[k] = WakeSource {
+                class_hash: le::read_u32(r, at),
+                latency_us: le::read_u32(r, at + 4),
+            };
+            k += 1;
+        }
         Some(ModuleRecord {
             name_hash: le::read_u32(r, 8),
             domain: r[5],
@@ -538,9 +694,16 @@ impl<'a> Iterator for Modules<'a> {
             cadence_earliest_ms: le::read_u32(r, 20),
             cadence_latest_ms: le::read_u32(r, 24),
             every_pass: r[4] & MODULE_FLAG_EVERY_PASS != 0,
+            holds_dynamic: r[4] & MODULE_FLAG_HOLDS_DYNAMIC != 0,
+            reinit: r[4] & MODULE_FLAG_REINIT != 0,
+            group: r[28],
+            cold: r[4] & MODULE_FLAG_COLD != 0,
+            resume_after: r[29],
+            min_clock_hz: le::read_u32(r, 32),
             // `decode` refused every byte that names no policy.
             fault_policy: FaultPolicy::from_u8(r[6]).unwrap_or_default(),
-            params: &r[MODULE_HEAD_LEN..],
+            wakes,
+            params: &r[params_at..],
         })
     }
 
@@ -661,11 +824,28 @@ pub fn decode(bytes: &[u8]) -> Result<ComposedGraph<'_>, DecodeError> {
             le::read_u32(bytes, off + 24),
         )
         .map_err(|what| DecodeError::Module { index, what })?;
-        zeros(bytes, off + 7, off + 8)?;
+        check_holds(
+            bytes[off + 4] & MODULE_FLAG_HOLDS_DYNAMIC != 0,
+            bytes[off + 4] & MODULE_FLAG_REINIT != 0,
+        )
+        .map_err(|what| DecodeError::Module { index, what })?;
+        check_wake_sources(&bytes[off..off + len])
+            .map_err(|what| DecodeError::Module { index, what })?;
+        check_group(bytes[off + 28], bytes[off + 29])
+            .map_err(|what| DecodeError::Module { index, what })?;
+        zeros(bytes, off + 30, off + 32)?;
         zeros(bytes, off + len, off + aligned(len))?;
         off += aligned(len);
     }
+    // Each record's residency read in place: `decode` holds no record.
     let modules = &bytes[modules_start..off];
+    let mut rest = modules;
+    check_groups((0..header.module_count).map(|_| {
+        let r = &rest[..MODULE_HEAD_LEN];
+        rest = &rest[aligned(le::read_u32(r, 0) as usize)..];
+        (r[28], r[4] & MODULE_FLAG_COLD != 0, r[29])
+    }))
+    .map_err(|(index, what)| DecodeError::Module { index, what })?;
 
     let edges_len = e * EDGE_LEN;
     if bytes.len() - off < edges_len {
@@ -742,6 +922,115 @@ const fn check_wake(
     Ok(())
 }
 
+/// A module record's wake sources: no more than [`MAX_WAKE_SOURCES`], all
+/// within the record, each class once and no class hash 0.
+fn check_wake_sources(r: &[u8]) -> Result<(), &'static str> {
+    let n = usize::from(r[7]);
+    if n > MAX_WAKE_SOURCES {
+        return Err("more wake sources than a module record carries");
+    }
+    if r.len() < MODULE_HEAD_LEN + n * WAKE_SOURCE_LEN {
+        return Err("wake sources past the record's end");
+    }
+    for k in 0..n {
+        let h = le::read_u32(r, MODULE_HEAD_LEN + k * WAKE_SOURCE_LEN);
+        if h == 0 {
+            return Err("a wake source with no class");
+        }
+        for j in 0..k {
+            if le::read_u32(r, MODULE_HEAD_LEN + j * WAKE_SOURCE_LEN) == h {
+                return Err("a wake source class named twice");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A module's group fields: a group below [`MAX_GROUPS`] that does not
+/// wait on itself.
+const fn check_group(group: u8, resume_after: u8) -> Result<(), &'static str> {
+    if group as usize >= MAX_GROUPS {
+        return Err("a residency group past the most a graph names");
+    }
+    if resume_after & (1 << group) != 0 {
+        return Err("a residency group that resumes after itself");
+    }
+    Ok(())
+}
+
+/// The residency groups of `modules`, as the records state them: per group
+/// `(seen, cold, resume_after)`.
+type GroupTable = [(bool, bool, u8); MAX_GROUPS];
+
+/// One module's residency: `(group, cold, resume_after)`.
+type Residency = (u8, bool, u8);
+
+/// The graph's residency groups: every module of a group states the same
+/// retention and `resume_after`, and the masks form no cycle. The refusal
+/// names the first module that breaks a rule.
+fn check_groups(
+    modules: impl Iterator<Item = Residency>,
+) -> Result<GroupTable, (usize, &'static str)> {
+    let mut groups: GroupTable = [(false, false, 0); MAX_GROUPS];
+    let mut first = [0usize; MAX_GROUPS];
+    for (index, (group, is_cold, resume_after)) in modules.enumerate() {
+        let g = usize::from(group);
+        check_group(group, resume_after).map_err(|what| (index, what))?;
+        match groups[g] {
+            (false, _, _) => {
+                groups[g] = (true, is_cold, resume_after);
+                first[g] = index;
+            }
+            (true, cold, after) if cold == is_cold && after == resume_after => {}
+            _ => {
+                return Err((
+                    index,
+                    "a residency group whose modules disagree on its retention or resume_after",
+                ))
+            }
+        }
+    }
+    // Kahn's order over the groups: a group is ready once every group it
+    // waits on is. One left over sits on a cycle.
+    let mut ready = 0u8;
+    loop {
+        let mut moved = false;
+        for (g, &(seen, _, after)) in groups.iter().enumerate() {
+            let bit = 1u8 << g;
+            if seen && ready & bit == 0 && after & !ready == 0 {
+                ready |= bit;
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    for (g, &(seen, _, after)) in groups.iter().enumerate() {
+        if seen && ready & (1 << g) == 0 {
+            let what = if after.count_ones() > 0
+                && (0..MAX_GROUPS).any(|h| after & (1 << h) != 0 && !groups[h].0)
+            {
+                "a residency group resumes after a group no module is in"
+            } else {
+                "residency groups resume after each other in a cycle"
+            };
+            return Err((first[g], what));
+        }
+    }
+    Ok(groups)
+}
+
+/// A module's hold declaration: re-initialising is stated only of a module
+/// that holds dynamically (one that holds for its handles' lifetime never
+/// loses an island).
+const fn check_holds(holds_dynamic: bool, reinit: bool) -> Result<(), &'static str> {
+    if reinit && !holds_dynamic {
+        return Err("reinit on a module that holds for its handles' lifetime");
+    }
+    Ok(())
+}
+
 /// An edge's wake threshold: at least one byte. The ring is sized from the
 /// ports as well as `buffer_bytes`, so the kernel caps a threshold at the
 /// ring it builds.
@@ -796,7 +1085,7 @@ pub fn encoded_len(spec: &GraphSpec<'_>) -> usize {
         + spec
             .modules
             .iter()
-            .map(|m| aligned(MODULE_HEAD_LEN + m.params.len()))
+            .map(|m| aligned(MODULE_HEAD_LEN + m.wakes.wire_len() + m.params.len()))
             .sum::<usize>()
         + spec.edges.len() * EDGE_LEN
 }
@@ -814,11 +1103,21 @@ fn check_spec(spec: &GraphSpec<'_>) -> Result<(u16, u16), EncodeError> {
         }
     }
     for m in spec.modules {
-        if u32::try_from(MODULE_HEAD_LEN + m.params.len()).is_err() {
+        if u32::try_from(MODULE_HEAD_LEN + m.wakes.wire_len() + m.params.len()).is_err() {
             return Err(field("module params"));
         }
+        if m.wakes.as_slice().iter().any(|w| w.class_hash == 0) {
+            return Err(field("wake source class"));
+        }
         check_wake(m.every_pass, m.cadence_earliest_ms, m.cadence_latest_ms).map_err(field)?;
+        check_holds(m.holds_dynamic, m.reinit).map_err(field)?;
     }
+    check_groups(
+        spec.modules
+            .iter()
+            .map(|m| (m.group, m.cold, m.resume_after)),
+    )
+    .map_err(|(_, what)| field(what))?;
     for edge in spec.edges {
         for end in [edge.from, edge.to] {
             if end.new_index().is_some_and(|i| i >= spec.modules.len()) {
@@ -882,7 +1181,8 @@ pub fn encode_into(spec: &GraphSpec<'_>, out: &mut [u8]) -> Result<usize, Encode
 
     let mut off = aligned(HEADER_LEN + 2 * spec.modules.len());
     for m in spec.modules {
-        let len = MODULE_HEAD_LEN + m.params.len();
+        let params_at = MODULE_HEAD_LEN + m.wakes.wire_len();
+        let len = params_at + m.params.len();
         // `check_spec` bounded every record to a u32.
         put32(out, off, len as u32);
         out[off + 4] = if m.pre_pass { MODULE_FLAG_PRE_PASS } else { 0 }
@@ -895,16 +1195,31 @@ pub fn encode_into(spec: &GraphSpec<'_>, out: &mut [u8]) -> Result<usize, Encode
                 MODULE_FLAG_EVERY_PASS
             } else {
                 0
-            };
+            }
+            | if m.holds_dynamic {
+                MODULE_FLAG_HOLDS_DYNAMIC
+            } else {
+                0
+            }
+            | if m.reinit { MODULE_FLAG_REINIT } else { 0 }
+            | if m.cold { MODULE_FLAG_COLD } else { 0 };
         out[off + 5] = m.domain;
         out[off + 6] = m.fault_policy as u8;
-        out[off + 7] = 0;
+        out[off + 7] = m.wakes.len;
         put32(out, off + 8, m.name_hash);
         put32(out, off + 12, m.step_deadline_us);
         put32(out, off + 16, m.burst_us);
         put32(out, off + 20, m.cadence_earliest_ms);
         put32(out, off + 24, m.cadence_latest_ms);
-        out[off + MODULE_HEAD_LEN..off + len].copy_from_slice(m.params);
+        out[off + 28] = m.group;
+        out[off + 29] = m.resume_after;
+        put32(out, off + 32, m.min_clock_hz);
+        for (k, w) in m.wakes.as_slice().iter().enumerate() {
+            let at = off + MODULE_HEAD_LEN + k * WAKE_SOURCE_LEN;
+            put32(out, at, w.class_hash);
+            put32(out, at + 4, w.latency_us);
+        }
+        out[off + params_at..off + len].copy_from_slice(m.params);
         off += aligned(len);
     }
     for edge in spec.edges {

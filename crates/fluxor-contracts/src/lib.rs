@@ -7,8 +7,9 @@
 //! channel ring sizing rule, the state arena's carve rule, the params TLV,
 //! the provisioning record and the references to it a module's params carry,
 //! a host provider's argument words, the host lane a host provider is
-//! reached over, the owner-log ring format, and the power ladder a target
-//! states with the rule that selects a sleep state from it. Downstream
+//! reached over, the owner-log ring format, the power ladder a target
+//! states with the rule that selects a sleep state from it, and the
+//! operating states a node's policy names. Downstream
 //! implementers — sibling projects authoring module manifests, host
 //! tools — depend on this crate and use these names directly instead of
 //! duplicating them.
@@ -38,6 +39,7 @@ pub mod node_facts;
 pub mod observability;
 pub mod owner_plan;
 pub mod params_tlv;
+pub mod policy;
 pub mod power;
 #[cfg(feature = "alloc")]
 pub mod provider_args;

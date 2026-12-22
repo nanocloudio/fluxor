@@ -204,7 +204,7 @@ mod tests {
     #[test]
     fn an_application_uf2_leaves_the_record_and_the_stores_untouched() {
         // A Pico 2 W: 4 MiB, the rp2350 kernel reserve.
-        let g = graph_flash(4 * 1024 * 1024, 0xA0000);
+        let g = graph_flash(4 * 1024 * 1024, 0xB0000);
         let mut board = vec![0xA5u8; g.flash_size as usize];
         // An application image filling the whole firmware region, its last
         // block ending exactly at slot A.

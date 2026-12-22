@@ -1753,8 +1753,9 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
                 return answer::INVALID;
             };
             let _ = base;
-            // SPI's ceiling is Fsys/2, so it moves with the system clock.
-            let mf = (chip::SYS_CLK_HZ / 2).to_le_bytes();
+            // SPI's ceiling is half its clock, clk_peri, which keeps its
+            // rate across operating points.
+            let mf = (super::clocks::bringup::PERI_HZ / 2).to_le_bytes();
             arg[..8].copy_from_slice(&[tx_dreq, rx_dreq, 0, 0, mf[0], mf[1], mf[2], mf[3]]);
             0
         }
@@ -2011,6 +2012,106 @@ fn init_rp_providers() {
     register_system_extension(rp_system_extension_dispatch);
 }
 
+/// A provider the kernel itself serves on this platform, and how its
+/// hardware comes back after the switched core powered up again.
+#[cfg(not(feature = "chip-rp2040"))]
+pub(super) struct KernelProvider {
+    /// What it serves: the contract or kernel service, as the target's
+    /// block map names it.
+    pub class: &'static str,
+    /// Its hardware after the power-up, as it was before the power-down.
+    pub warm_restore: fn(),
+}
+
+/// Every provider the kernel serves on this platform: each contract whose
+/// vtable [`init_rp_providers`] registers, each kernel service, and the
+/// boot plan's pins. The warm path (`power::reboot`) calls their
+/// `warm_restore` in this order, once the clocks, the kernel's clock and
+/// the reset releases are back and before any module steps; each pad an
+/// entry configures is released from its isolation by that entry.
+/// Hardware a module programs itself (a raw claim's block, a DMA channel's
+/// registers, a bound line's device) is that module's to set up again: its
+/// class needs the switched core, so its lost epoch moves.
+#[cfg(not(feature = "chip-rp2040"))]
+pub(super) const KERNEL_PROVIDERS: &[KernelProvider] = &[
+    // GPIO_VTABLE: claimed pins, their levels and their edge watches.
+    KernelProvider {
+        class: "gpio",
+        warm_restore: gpio::warm_restore,
+    },
+    // The boot plan's PIO pins: their function and pads.
+    KernelProvider {
+        class: "pio.pins",
+        warm_restore: super::entry::restore_plan_pins,
+    },
+    // DMA_VTABLE, DMA_HANDLE_VTABLE: the channel table is in retained
+    // memory; a scan list that ran stops, its owner starts it again.
+    KernelProvider {
+        class: "platform_dma",
+        warm_restore: dma_warm_restore,
+    },
+    // RAW_VTABLE: the claim table is in retained memory and the claimed
+    // block is its holder's; its pins are released from isolation by the
+    // holder's own pin ops, which write each pad whole.
+    KernelProvider {
+        class: "rp_raw",
+        warm_restore: raw_warm_restore,
+    },
+    KernelProvider {
+        class: "console.uart",
+        warm_restore: uart_warm_restore,
+    },
+    KernelProvider {
+        class: "console.usb",
+        warm_restore: super::usb::console::warm_restore,
+    },
+    KernelProvider {
+        class: "entropy",
+        warm_restore: super::entropy::warm_restore,
+    },
+    KernelProvider {
+        class: "timer",
+        warm_restore: timer_warm_restore,
+    },
+    KernelProvider {
+        class: "watchdog",
+        warm_restore: super::watchdog::arm,
+    },
+];
+
+/// `platform_dma` after the power-up: every scan list that ran is stopped,
+/// its channels and blocks given back; the channels' registers came up
+/// reset.
+#[cfg(not(feature = "chip-rp2040"))]
+fn dma_warm_restore() {
+    for index in 0..MAX_DMA_HANDLES {
+        if list_running(index) {
+            dma_list_stop(index);
+        }
+    }
+}
+
+/// `rp_raw` after the power-up: nothing of the kernel's lies in a claimed
+/// block. The claims stand; their holders program the blocks again.
+#[cfg(not(feature = "chip-rp2040"))]
+fn raw_warm_restore() {}
+
+/// The serial console after the power-up: the UART from its reset, at
+/// clk_peri's rate, its pins and pads.
+#[cfg(not(feature = "chip-rp2040"))]
+fn uart_warm_restore() {
+    super::uart::init(super::clocks::bringup::PERI_HZ);
+}
+
+/// The kernel's timer after the power-up (the count itself is stitched
+/// before this): the step guard's line, and the module timer's alarm where
+/// it ran.
+#[cfg(not(feature = "chip-rp2040"))]
+fn timer_warm_restore() {
+    super::step_guard::rp_step_guard_init();
+    super::step_guard::rp_module_timer_arm_this_core();
+}
+
 // HAL GPIO: open-style opcodes (CLAIM, SET_INPUT, SET_OUTPUT) answer the
 // pin, WATCH_EDGE a watch index; close is RELEASE on either.
 static GPIO_VTABLE: crate::kernel::module::provider::ProviderVTable =
@@ -2107,6 +2208,23 @@ const fn family_count(f: u8) -> usize {
         family::UART => chip::UART_COUNT as usize,
         family::ADC => 1,
         _ => 0,
+    }
+}
+
+/// The power block class of a platform handle where it is not the handle's
+/// contract: a raw claim names its family (`hal::Power::block_of`).
+pub(super) fn power_block_of(contract: u16, inner: i32) -> Option<&'static str> {
+    if contract != crate::abi::registry::rp_raw::ID || inner < 0 {
+        return None;
+    }
+    match (inner >> 8) as u8 {
+        family::PIO => Some("rp_raw.pio"),
+        family::PWM => Some("rp_raw.pwm"),
+        family::SPI => Some("rp_raw.spi"),
+        family::I2C => Some("rp_raw.i2c"),
+        family::UART => Some("rp_raw.uart"),
+        family::ADC => Some("rp_raw.adc"),
+        _ => None,
     }
 }
 

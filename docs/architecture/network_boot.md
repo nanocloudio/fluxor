@@ -351,8 +351,8 @@ kernel and the graph it was deployed with. Each slot is a third of what
 the regions above it and the kernel's reserve leave, sector-aligned, so the
 firmware region holds the kernel and a graph as large as a slot: any
 graph a board can be deployed with can also be sent over the air, and
-the reverse. A 4 MB Pico 2 W has two 1,144 KiB slots at `0x1BE000` and
-`0x2DC000`; a 2 MB Pico W two of 496 KiB at `0x102000` and `0x17E000`; a
+the reverse. A 4 MB Pico 2 W has two 1,120 KiB slots at `0x1CA000` and
+`0x2E2000`; a 2 MB Pico W two of 480 KiB at `0x10A000` and `0x182000`; a
 16 MB board two of some 5 MiB. A flash too small to leave two slots has
 none, and every OTA request on such a board is refused.
 

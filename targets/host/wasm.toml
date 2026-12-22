@@ -128,6 +128,10 @@ code_region_kb = 0
 [power]
 islands = ["host_events", "timer"]
 wake_kinds = ["handle"]
+# The browser suspends the node on its own: a hidden tab's timers are
+# throttled and a frozen page runs nothing. The background floor is left to
+# its default (`policy::DEFAULT_BACKGROUND_FLOOR_MS`).
+suspension = "imposed"
 
 # setTimeout on the worker: its alarm step is the browser's timer clamp, and
 # `performance.now()` is coarsened to 100 us.

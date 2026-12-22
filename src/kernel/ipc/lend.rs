@@ -472,8 +472,9 @@ pub fn pump() {
         }
     });
     for (module, memory) in done.into_iter().flatten() {
-        crate::kernel::mem::arena::STATE
-            .release_owner(crate::kernel::mem::arena::Owner::Module(module), |_, _| {});
+        crate::kernel::mem::arena::release_state_owner(crate::kernel::mem::arena::Owner::Module(
+            module,
+        ));
         // SAFETY: no lend rides on this module's memory, the module was torn
         // down before it was quarantined and is not stepped, and its slot has
         // not been handed out since (`slot_quarantined`).

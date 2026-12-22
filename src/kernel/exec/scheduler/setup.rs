@@ -33,6 +33,17 @@ pub unsafe fn size_kernel_tables(
 unsafe fn size_tables(config: &Config) -> Result<(), crate::kernel::sys::resource_ledger::Refused> {
     use crate::abi::contracts::resource as res;
     use crate::kernel::sys::resource_ledger as ledger;
+    // The plan's layout over the target's pool zones, before the first
+    // table is carved: laid split, the tables come off the retained zone's
+    // top. The node graph's module `k` is slot `k`.
+    let cold = config.composed().into_iter().flat_map(|g| {
+        g.modules()
+            .enumerate()
+            .filter(|(_, m)| m.cold)
+            .map(|(k, _)| k)
+    });
+    let layout = crate::kernel::mem::zone::lay(config.retain, cold)?;
+    let split = layout == crate::kernel::mem::zone::ZoneLayout::Split;
     ledger::plan(config);
     // The boot log's hold covers boot to its end: its extension is sized from
     // the module instances boot will log.
@@ -134,14 +145,28 @@ unsafe fn size_tables(config: &Config) -> Result<(), crate::kernel::sys::resourc
     // an isolated module's page-padded memory takes a grant row.
     {
         use crate::kernel::mem::arena;
+        // Laid split, each zone's state arena also holds its channel
+        // buffers, and so their returned extents; the buffer arena is not
+        // placed.
+        let (state_free, buffer_free, cold_rows) = if split {
+            let free = whole(res::POOL_STATE_FREE_LIST) + whole(res::POOL_BUFFER_FREE_LIST);
+            (free, 0, (free, arena::state_grant_rows()))
+        } else {
+            (
+                whole(res::POOL_STATE_FREE_LIST),
+                whole(res::POOL_BUFFER_FREE_LIST),
+                (0, 0),
+            )
+        };
         // SAFETY: graph preparation, as the caller's contract: no allocation
         // is in flight and no domain zeroes in its slack.
-        unsafe {
-            arena::STATE.size_lists(whole(res::POOL_STATE_FREE_LIST), arena::state_grant_rows())
-        }
-        .map_err(|e| refused(res::POOL_STATE_FREE_LIST, e))?;
+        unsafe { arena::STATE.size_lists(state_free, arena::state_grant_rows()) }
+            .map_err(|e| refused(res::POOL_STATE_FREE_LIST, e))?;
         // SAFETY: as above.
-        unsafe { arena::BUFFER.size_lists(whole(res::POOL_BUFFER_FREE_LIST), 0) }
+        unsafe { arena::COLD_STATE.size_lists(cold_rows.0, cold_rows.1) }
+            .map_err(|e| refused(res::POOL_STATE_FREE_LIST, e))?;
+        // SAFETY: as above.
+        unsafe { arena::BUFFER.size_lists(buffer_free, 0) }
             .map_err(|e| refused(res::POOL_BUFFER_FREE_LIST, e))?;
         // SAFETY: as above.
         unsafe { arena::CODE.size_lists(arena::code_rows(), arena::code_rows()) }
@@ -341,6 +366,8 @@ pub fn prepare_graph() -> Result<super::splice::StagedAdd, i32> {
     // Wakes owed to, and waits held by, the previous graph's modules name
     // slots the new graph reuses.
     crate::kernel::ipc::event::reset_wakes();
+
+    crate::kernel::power::set_retain(config.retain);
 
     // Store graph-level sample rate from config header
     sched.graph_sample_rate = config.header.graph_sample_rate;

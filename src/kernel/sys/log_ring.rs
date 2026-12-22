@@ -262,6 +262,11 @@ impl LogRing {
         self.ring.deactivate(&self.ring.lock(), LOCAL);
     }
 
+    /// Whether anything reads the ring: the local console or the net side.
+    pub fn has_reader(&self) -> bool {
+        self.ring.is_active(LOCAL) || self.ring.is_active(NET)
+    }
+
     /// Publish one record: a whole log line, or the whole of what one caller
     /// writes at once. Non-blocking. A record overrunning an active consumer
     /// laps it.
@@ -528,6 +533,11 @@ pub fn activate_local_from_backlog() {
 /// [`LogRing::disable_local`] on the kernel's ring, [`LOG`].
 pub fn disable_local() {
     LOG.disable_local()
+}
+
+/// [`LogRing::has_reader`] on the kernel's ring, [`LOG`].
+pub fn has_reader() -> bool {
+    LOG.has_reader()
 }
 
 /// [`LogRing::push_record`] on the kernel's ring, [`LOG`].

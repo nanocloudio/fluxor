@@ -183,6 +183,7 @@ pub fn request_quiesce() {
 /// otherwise the core parks until the quiesce is released. A step quiesce is
 /// honoured here too, so a core whose domain has nothing to step still
 /// parks for it.
+#[inline(never)]
 fn park_if_requested(core_id: usize, platform: &Smp) {
     STRUCTURAL.park_if_requested(core_id, platform.park);
     STEP.park_if_requested(core_id, platform.park);
@@ -241,6 +242,11 @@ pub fn quiesce_peers() -> bool {
     request_quiesce();
     wait_parked_watching(p.watch);
     true
+}
+
+/// Whether no core but the primary runs a domain loop: nothing to park.
+pub fn alone() -> bool {
+    (1..quiesce::MAX_CORES).all(|c| !STRUCTURAL.in_loop(c))
 }
 
 /// Whether core `core_id` has entered its domain loop: from here both
@@ -456,6 +462,39 @@ fn poll_rebuild(domain_id: usize, platform: &Smp) {
     release_quiesce();
 }
 
+/// Start the core of every domain the graph gives modules whose core runs
+/// no loop: one held off since boot, or one that stopped when its domain
+/// emptied. It joins the quiesce in flight, and runs once it is released.
+fn start_cores(platform: &Smp) {
+    let Some(start) = platform.start_core else {
+        return;
+    };
+    for d in (1..MAX_DOMAINS).filter(|&d| is_active(d)) {
+        let core = domain_core(d);
+        if core == 0 || STRUCTURAL.in_loop(core) {
+            continue;
+        }
+        if start(d) {
+            crate::info!("[reconfigure] domain {d}: core {core} started");
+        } else {
+            crate::warn!("[reconfigure] domain {d}: core {core} did not start");
+        }
+    }
+}
+
+/// Leave domain `domain_id`'s loop on core `core_id` and take the core out
+/// of the node (`stop`, the platform's): the domain has no modules. From
+/// here no quiesce waits for the core, and the chip's quiet no longer counts
+/// it.
+#[inline(never)]
+fn stop_core(domain_id: usize, core_id: usize, stop: fn(usize) -> !) -> ! {
+    crate::info!("[domain] {domain_id} core={core_id}: no modules; core stops");
+    power::set_online(core_id, false);
+    STRUCTURAL.leave_loop(core_id);
+    STEP.leave_loop(core_id);
+    stop(core_id)
+}
+
 /// Prepare, bridge and instantiate the installed config, with every other
 /// domain parked: `(modules loaded, bridges)`, or why it could not.
 fn rebuild(platform: &Smp) -> Result<(usize, usize), &'static str> {
@@ -471,6 +510,7 @@ fn rebuild(platform: &Smp) -> Result<(usize, usize), &'static str> {
         InstantiateError::OwnerPlan(_) => "the staged owner plan is invalid",
         InstantiateError::Refused(_) => "a module failed to instantiate",
     })?;
+    start_cores(platform);
     if coreless_domain(platform).is_some() {
         return Err("a domain with modules has no core to run it");
     }
@@ -521,6 +561,14 @@ pub fn busy_ticks(domain_id: usize) -> u64 {
         .map_or(0, |b| b.load(crate::atomic::Ordering::Relaxed))
 }
 
+/// A loop of the platform's own (the primary's, where it runs one) spent
+/// `ticks` of the platform's counter in a pass of domain `domain_id`.
+pub fn add_busy(domain_id: usize, ticks: u64) {
+    if let Some(b) = BUSY_TICKS.get(domain_id) {
+        b.fetch_add(ticks, crate::atomic::Ordering::Relaxed);
+    }
+}
+
 fn count_busy(domain_id: usize, since: u64, platform: &Smp) {
     BUSY_TICKS[domain_id].fetch_add(
         (platform.counter)().wrapping_sub(since),
@@ -544,13 +592,14 @@ pub fn take_domain0_max_deadline_us() -> u32 {
 /// `timer` domain's period, the polled module timer's period while it runs
 /// (a `tick` domain's loop fires it), on domain 0 the heartbeat its upkeep
 /// repeats, and the platform's after-pass work (`Smp::upkeep_within`).
+#[inline(never)]
 fn domain_quiet(
     domain_id: usize,
     mode: ExecMode,
     pass: &scheduler::PassResult,
     now: u64,
 ) -> power::QuietStatement {
-    let mut q = scheduler::pass::quiet_statement(1 << domain_id, pass, now);
+    let mut q = scheduler::pass::quiet_statement(pass, now);
     match mode {
         ExecMode::Timer => {
             q = q.merge(power::due_in(now, scheduler::domain_tick_us(domain_id)));
@@ -591,29 +640,21 @@ pub fn run(domain_id: usize, platform: &'static Smp) -> ! {
         // its loop, which is this one.
         unsafe { &mut (*core::ptr::addr_of_mut!(DOMAIN_METRICS))[d] }
     };
-    // From here the primary's quiesces wait for this core to park.
+    // From here the primary's quiesces wait for this core to park, and the
+    // chip is quiet only while this core is too.
     STRUCTURAL.enter_loop(core_id);
     STEP.enter_loop(core_id);
-    match mode {
-        ExecMode::Tick => crate::info!(
-            "[domain] {} core={} exec=tick tick_us={}",
-            domain_id,
-            core_id,
-            scheduler::domain_tick_us(domain_id)
-        ),
-        ExecMode::Poll => crate::info!("[domain] {domain_id} core={core_id} exec=poll"),
-        ExecMode::Timer => crate::info!(
-            "[domain] {} core={} exec=timer period_us={}",
-            domain_id,
-            core_id,
-            scheduler::domain_tick_us(domain_id)
-        ),
-        ExecMode::Irq => crate::info!("[domain] {domain_id} core={core_id} exec=irq"),
-    }
+    power::set_online(core_id, true);
+    announce(domain_id, core_id, mode);
     let mut last_report_ms = crate::kernel::sys::hal::now_millis();
     loop {
         mark(LoopPoint::Loop, scheduler::pass_count(domain_id));
         park_if_requested(core_id, platform);
+        if domain_id != 0 && !is_active(domain_id) {
+            if let Some(stop) = platform.stop_core {
+                stop_core(domain_id, core_id, stop);
+            }
+        }
         let woke = (platform.counter)();
         if mode == ExecMode::Timer {
             // The dispatcher's modules: fired when the period has elapsed.
@@ -645,6 +686,10 @@ pub fn run(domain_id: usize, platform: &'static Smp) -> ! {
             DOMAIN0_MAX_DEADLINE_US.fetch_max(pass.deadline_us, Ordering::Relaxed);
         }
         count_busy(domain_id, woke, platform);
+        power::point::note_pass(pass.burst, scheduler::pass::take_missed_latest(domain_id));
+        if domain_id == 0 {
+            power::point::upkeep(crate::kernel::sys::hal::now_micros());
+        }
         // Every ~10 s of wall clock, however often the domain passes.
         let now_ms = crate::kernel::sys::hal::now_millis();
         if now_ms.wrapping_sub(last_report_ms) >= 10_000 {
@@ -655,21 +700,51 @@ pub fn run(domain_id: usize, platform: &'static Smp) -> ! {
         if mode == ExecMode::Poll && pass.burst {
             continue;
         }
-        let now = crate::kernel::sys::hal::now_micros();
-        let quiet = domain_quiet(domain_id, mode, &pass, now);
         m.waits = m.waits.wrapping_add(1);
-        mark(
-            LoopPoint::Wait,
-            quiet.deadline.map_or(u32::MAX, |w| {
-                w.latest.saturating_sub(now).min(u64::from(u32::MAX - 1)) as u32
-            }),
-        );
-        power::sleep(core_id, &quiet);
+        idle(domain_id, core_id, mode, &pass);
         mark(LoopPoint::Woke, 0);
     }
 }
 
-/// The loop's periodic line, by mode.
+/// This core's sleep after a pass: its quiet statement, to the next wake.
+#[inline(never)]
+fn idle(domain_id: usize, core_id: usize, mode: ExecMode, pass: &scheduler::PassResult) {
+    let now = crate::kernel::sys::hal::now_micros();
+    let quiet = domain_quiet(domain_id, mode, pass, now);
+    mark(
+        LoopPoint::Wait,
+        quiet.deadline.map_or(u32::MAX, |w| {
+            w.latest.saturating_sub(now).min(u64::from(u32::MAX - 1)) as u32
+        }),
+    );
+    power::sleep(core_id, &quiet);
+}
+
+/// The loop's opening line, by mode.
+#[inline(never)]
+fn announce(domain_id: usize, core_id: usize, mode: ExecMode) {
+    match mode {
+        ExecMode::Tick => crate::info!(
+            "[domain] {} core={} exec=tick tick_us={}",
+            domain_id,
+            core_id,
+            scheduler::domain_tick_us(domain_id)
+        ),
+        ExecMode::Poll => crate::info!("[domain] {domain_id} core={core_id} exec=poll"),
+        ExecMode::Timer => crate::info!(
+            "[domain] {} core={} exec=timer period_us={}",
+            domain_id,
+            core_id,
+            scheduler::domain_tick_us(domain_id)
+        ),
+        ExecMode::Irq => crate::info!("[domain] {domain_id} core={core_id} exec=irq"),
+    }
+}
+
+/// The loop's periodic line, by mode. Out of line, as is every part of the
+/// loop that runs between passes, so its locals never sit under a module's
+/// step on this core's stack.
+#[inline(never)]
 fn report(domain_id: usize, mode: ExecMode, passes: u32, m: &DomainMetrics) {
     match mode {
         ExecMode::Tick => crate::info!(

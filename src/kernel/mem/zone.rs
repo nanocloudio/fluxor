@@ -60,14 +60,50 @@
 //! extents. On RP carves last until the next plan, which frees the whole
 //! pool.
 //!
+//! **Two zones.** A target whose reboot states keep only part of its memory
+//! splits the pool into a retained zone and a cold zone directly above it
+//! (`facts::POOL_ZONES`). Each graph's plan is laid over them by
+//! `graph::plan::layout_of` its boot config's `retain` — the rule the build
+//! placed the graph by — and the graph's cold residency groups
+//! ([`lay`]). Laid [`ZoneLayout::Whole`], or on a target with no zones, the
+//! pool is the one zone above. Laid [`ZoneLayout::Split`], everything a
+//! reboot state must keep lies in the retained zone and the rest in the cold
+//! zone ([`split_zones`]):
+//!
+//! ```text
+//!  retained lo                          retained hi = cold lo        cold hi
+//!  ┌────────────┬──────────────────────┬──────────┬───────────────────────┐
+//!  │ CODE       │ STATE (grows ↑)      │ tables ↓ │ COLD_STATE (grows ↑)  │
+//!  └────────────┴──────────────────────┴──────────┴───────────────────────┘
+//! ```
+//!
+//! - The tables are carved off the retained zone's top: the scheduler's
+//!   rows, the channels and the arenas' own bookkeeping are what a warm boot
+//!   continues from.
+//! - The code region stays in the retained zone: a warm boot re-derives no
+//!   code, it checks the image the record names and continues in it.
+//! - The state arena holds the memory of the modules of retained groups, and
+//!   the channel buffers of every channel with an end outside the cold
+//!   groups; the cold state arena (`arena::COLD_STATE`) the memory of the
+//!   modules of cold groups and the buffers of channels both of whose ends
+//!   are in cold groups. Each zone's buffers come from its state arena, so
+//!   each zone holds exactly its share of the graph's data, the share the
+//!   build placed; the buffer arena is not placed. A warm boot starts the
+//!   cold groups again from nothing, so what the cold zone lost is rebuilt.
+//!
+//! What lands where is decided by whom it is for, never by what is free: an
+//! allocation for a retained module that the retained zone cannot seat is
+//! refused, never placed in the cold zone.
+//!
 //! All of it runs while a graph is prepared or a subgraph is added, never on
 //! a module's step. The bookkeeping is serialised by one lock, held only over
 //! bounded work.
 
 use crate::abi::contracts::resource as res;
 use crate::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use crate::kernel::mem::arena::{note, Note, SpinGuard, SpinLock, BUFFER, CODE, STATE};
+use crate::kernel::mem::arena::{note, Note, SpinGuard, SpinLock, BUFFER, CODE, COLD_STATE, STATE};
 use crate::kernel::sys::resource_ledger as ledger;
+pub use fluxor_contracts::graph::plan::{PoolZone, ZoneLayout};
 
 pub use super::extents::carve_down;
 
@@ -186,6 +222,80 @@ pub const fn split(
     })
 }
 
+/// Where a pool laid over two zones placed its arenas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZoneSplit {
+    /// The retained zone up to the tables' floor: the code region at its
+    /// bottom and the state arena the rest; no buffer arena.
+    pub retained: Split,
+    /// The cold state arena: the whole cold zone.
+    pub cold_at: usize,
+    pub cold: usize,
+}
+
+/// The layout a graph that retains `retain` takes over the pool zones
+/// `zones`: [`fluxor_contracts::graph::plan::layout_of`], the rule the build
+/// placed it by; whole where the target has no zones.
+pub const fn layout(
+    zones: Option<(PoolZone, PoolZone)>,
+    retain: crate::kernel::power::Islands,
+) -> ZoneLayout {
+    match zones {
+        Some((_, cold)) => fluxor_contracts::graph::plan::layout_of(retain, &cold),
+        None => ZoneLayout::Whole,
+    }
+}
+
+/// Split a pool laid over two zones: of the retained zone `[lo, floor)` the
+/// tables left, `code` bytes of code region at its bottom and the state
+/// arena the rest; the cold zone `[cold_lo, cold_hi)` the cold state arena
+/// whole. Channel buffers come from the state arenas of the two zones, so
+/// `buffer`, the plan's buffer ceiling, and `state_asked`, the deployment's
+/// state-arena entry when it has one, are held against the two state arenas
+/// together: a buffer ceiling past them is refused naming the buffer arena,
+/// a state entry past what the buffers leave naming the state arena. A code
+/// region past the retained zone is refused naming the code region: it is
+/// never placed in the cold zone. Pure, so a host test lays a target's zones
+/// with the very arithmetic the kernel runs.
+pub const fn split_zones(
+    lo: usize,
+    floor: usize,
+    cold_lo: usize,
+    cold_hi: usize,
+    code: usize,
+    buffer: usize,
+    state_asked: Option<usize>,
+) -> Result<ZoneSplit, Refusal> {
+    let retained = match split(lo, floor, code, 0, None) {
+        Ok(s) => s,
+        Err(r) => return Err(r),
+    };
+    let cold = cold_hi.saturating_sub(cold_lo);
+    let room = retained.state.saturating_add(cold);
+    let rings = buffer.next_multiple_of(BUFFER_ALIGN);
+    if rings > room {
+        return Err(Refusal {
+            over: Over::BufferArena,
+            asked: buffer,
+            room,
+        });
+    }
+    if let Some(asked) = state_asked {
+        if asked > room - rings {
+            return Err(Refusal {
+                over: Over::StateArena,
+                asked,
+                room: room - rings,
+            });
+        }
+    }
+    Ok(ZoneSplit {
+        retained,
+        cold_at: cold_lo,
+        cold,
+    })
+}
+
 /// Bytes of a zone that holds exactly `code` bytes of code region, `buffer`
 /// bytes of channel buffer arena and `state` bytes of module state arena,
 /// with no tables: what a process host maps ([`split`] of
@@ -218,14 +328,28 @@ static REFUSED: AtomicUsize = AtomicUsize::new(0);
 /// again.
 static SIZED_TAG: AtomicU32 = AtomicU32::new(2);
 
+/// The plan lays the pool over its two zones ([`ZoneLayout::Split`]).
+static SPLIT: AtomicBool = AtomicBool::new(false);
+
+/// Words of [`COLD`]: one bit per module slot.
+const COLD_WORDS: usize = crate::kernel::boot::config::MAX_MODULES.div_ceil(32);
+
+/// The node graph's modules of cold residency groups, by slot, while the
+/// plan is split: their memory goes in the cold zone. Written at graph
+/// install, read on any core.
+static COLD: [AtomicU32; COLD_WORDS] = [const { AtomicU32::new(0) }; COLD_WORDS];
+
 /// RP: the kernel's one static pool, split per graph between its tables and
-/// its arenas. Zero-initialised `.bss`, so the state arena starts known-zero.
-/// Aligned for the MPU's smallest region granule and the channel buffers'
-/// cache-line alignment alike.
+/// its arenas. Zero-initialised: the link places its section last in
+/// `.bss`, which `Reset` zeroes, so the state arena starts known-zero; and,
+/// where the silicon splits the pool into zones, at the retained zone's base
+/// (`linker/link-rp.x`). Aligned for the MPU's smallest region granule and
+/// the channel buffers' cache-line alignment alike.
 #[cfg(feature = "pool-zone")]
 #[repr(C, align(256))]
 struct Pool([u8; crate::kernel::config::KERNEL_POOL_SIZE]);
 #[cfg(feature = "pool-zone")]
+#[link_section = ".kernel_pool"]
 static mut POOL: Pool = Pool([0; crate::kernel::config::KERNEL_POOL_SIZE]);
 
 /// A kernel planned at compile time: the zone, the profile's arenas side by
@@ -527,6 +651,82 @@ impl Drop for PlanWindow {
 #[cfg(feature = "pool-zone")]
 static REPLANNED: AtomicBool = AtomicBool::new(false);
 
+/// Whether the plan lays the pool over its two zones.
+#[inline]
+pub fn is_split() -> bool {
+    SPLIT.load(Ordering::Acquire)
+}
+
+/// Whether module slot `idx`'s memory goes in the cold zone: the plan is
+/// split and the slot holds a module of one of the node graph's cold
+/// residency groups.
+#[inline]
+pub fn cold(idx: usize) -> bool {
+    is_split()
+        && COLD
+            .get(idx / 32)
+            .is_some_and(|w| w.load(Ordering::Relaxed) & (1 << (idx % 32)) != 0)
+}
+
+/// Module slot `idx` no longer holds a module of a cold group (the node
+/// graph left it out): whatever takes the slot is retained.
+pub fn not_cold(idx: usize) {
+    if let Some(w) = COLD.get(idx / 32) {
+        w.fetch_and(!(1 << (idx % 32)), Ordering::Relaxed);
+    }
+}
+
+/// Lay the plan of a graph that retains `retain`, whose modules of cold
+/// residency groups are the slots `cold`, over the target's pool zones
+/// ([`layout`]), before the plan carves its first table: laid split, the
+/// tables are carved off the retained zone's top. Graph preparation, inside
+/// the plan ([`begin_plan`] on RP). `Err` has logged the refusal: a target
+/// that declares pool zones its kernel pool does not lie over.
+pub fn lay(
+    retain: crate::kernel::power::Islands,
+    cold: impl Iterator<Item = usize>,
+) -> Result<ZoneLayout, ledger::Refused> {
+    for w in &COLD {
+        w.store(0, Ordering::Relaxed);
+    }
+    let zones = crate::kernel::config::facts::POOL_ZONES;
+    let laid = layout(zones, retain);
+    let Some((retained, cold_zone)) = zones.filter(|_| laid == ZoneLayout::Split) else {
+        SPLIT.store(false, Ordering::Release);
+        return Ok(ZoneLayout::Whole);
+    };
+    let retained_hi = (retained.base + retained.len) as usize;
+    let over_zones = {
+        let _g = Guard::acquire();
+        #[cfg(feature = "pool-zone")]
+        ensure_zone();
+        let (lo, hi) = zone();
+        let fits = cfg!(feature = "pool-zone")
+            && lo == retained.base as usize
+            && hi == (cold_zone.base + cold_zone.len) as usize
+            && FLOOR.load(Ordering::Relaxed) == hi;
+        if fits {
+            FLOOR.store(retained_hi, Ordering::Release);
+        }
+        fits
+    };
+    if !over_zones {
+        SPLIT.store(false, Ordering::Release);
+        ledger::refuse(
+            res::POOL_STATE_ARENA,
+            "the kernel pool does not lie over the target's pool zones",
+        );
+        return Err(ledger::Refused);
+    }
+    for idx in cold {
+        if let Some(w) = COLD.get(idx / 32) {
+            w.fetch_or(1 << (idx % 32), Ordering::Relaxed);
+        }
+    }
+    SPLIT.store(true, Ordering::Release);
+    Ok(ZoneLayout::Split)
+}
+
 /// RP: start planning the pool for a graph: every table and arena of the
 /// previous plan is forgotten and the whole pool is free again. Graph
 /// preparation only — no module runs, and nothing the previous graph held is
@@ -543,6 +743,7 @@ pub fn begin_plan() -> PlanWindow {
         SIZED_TAG.fetch_add(1, Ordering::AcqRel);
     }
     STATE.uninstall();
+    COLD_STATE.uninstall();
     CODE.uninstall();
     BUFFER.uninstall();
     PlanWindow { irq }
@@ -610,11 +811,23 @@ pub fn finish_plan() -> Result<Split, ledger::Refused> {
         return Ok(placed_split());
     }
     match place(code, buffer, state_asked) {
+        Ok(split) if is_split() => {
+            let (cold_at, cold) = COLD_STATE.range();
+            note(0, Note::Zones, cold_at - split.floor, split.state, cold);
+            Ok(split)
+        }
         Ok(split) => {
             let (lo, hi) = zone();
             let arenas = split.state + split.code + split.buffer;
             note(0, Note::Split, hi - lo - arenas, arenas, hi - lo);
             Ok(split)
+        }
+        Err(r) if is_split() => {
+            ledger::refuse(
+                r.over.pool(),
+                "past what the pool's zones hold beside the tables",
+            );
+            Err(ledger::Refused)
         }
         Err(r) => {
             ledger::refuse(r.over.pool(), "past what the zone holds beside the tables");
@@ -639,8 +852,10 @@ fn placed_split() -> Split {
     }
 }
 
-/// Place the arenas: `buffer` and `code` off the carve floor, the state arena
-/// the rest of the zone below them.
+/// Place the arenas: `buffer` and `code` at the zone's bottom, the state
+/// arena the rest of the zone up to the carve floor; on a plan laid over two
+/// zones, [`split_zones`]: the code region and the state arena in the
+/// retained zone, the cold state arena the cold zone.
 fn place(code: usize, buffer: usize, state_asked: Option<usize>) -> Result<Split, Refusal> {
     let _placing = PLACING.lock();
     if PLACED.load(Ordering::Acquire) {
@@ -658,27 +873,36 @@ fn place(code: usize, buffer: usize, state_asked: Option<usize>) -> Result<Split
             });
         }
     }
-    let split = {
+    let (split, cold) = {
         let _g = Guard::acquire();
         #[cfg(feature = "pool-zone")]
         ensure_zone();
         let lo = ZONE_LO.load(Ordering::Relaxed);
         let floor = FLOOR.load(Ordering::Relaxed);
-        split(lo, floor, code, buffer, state_asked)?
+        match crate::kernel::config::facts::POOL_ZONES.filter(|_| is_split()) {
+            Some((_, c)) => {
+                let (cold_lo, cold_hi) = (c.base as usize, (c.base + c.len) as usize);
+                let zs = split_zones(lo, floor, cold_lo, cold_hi, code, buffer, state_asked)?;
+                (zs.retained, Some((zs.cold_at, zs.cold)))
+            }
+            None => (split(lo, floor, code, buffer, state_asked)?, None),
+        }
     };
     // RP: after the first plan, the previous one's tables and arenas may
-    // have written anywhere the new state arena lies.
+    // have written anywhere the new state arenas lie.
     #[cfg(feature = "pool-zone")]
-    let dirty_from = if REPLANNED.swap(true, Ordering::AcqRel) {
-        0
-    } else {
-        split.state
-    };
+    let replanned = REPLANNED.swap(true, Ordering::AcqRel);
     #[cfg(not(feature = "pool-zone"))]
-    let dirty_from = split.state;
-    STATE.install(split.state_at, split.state, dirty_from);
+    let replanned = false;
+    let dirty_from = |cap: usize| if replanned { 0 } else { cap };
+    STATE.install(split.state_at, split.state, dirty_from(split.state));
+    if let Some((at, len)) = cold {
+        COLD_STATE.install(at, len, dirty_from(len));
+    }
     CODE.install(split.code_at, split.code, split.code);
-    BUFFER.install(split.buffer_at, split.buffer, split.buffer);
+    if cold.is_none() {
+        BUFFER.install(split.buffer_at, split.buffer, split.buffer);
+    }
     PLACED.store(true, Ordering::Release);
     Ok(split)
 }

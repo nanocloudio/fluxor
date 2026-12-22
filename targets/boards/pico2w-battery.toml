@@ -1,0 +1,100 @@
+# Raspberry Pi Pico 2 W on a cell — the battery board.
+#
+# The same board as `pico2w.toml`, powered from a battery through VSYS, with
+# the radio left off: no network stack is placed on it (the CYW43 driver is
+# stepped every pass, which a battery board refuses). Its console is the USB
+# device console, held only while a host has the bus configured; the board's
+# VBUS sense sits on the radio chip, so a USB attach is seen at the next timed
+# wake. Every graph built for it is held to the battery gate
+# (docs/architecture/power.md §11).
+
+[board]
+id = "pico2w-battery"
+silicon = "rp2350"
+description = "Raspberry Pi Pico 2 W on a cell"
+
+# Default PIO: gSPI cmd (CYW43) on PIO1, I2S stream on PIO0
+[[hardware.pio]]
+pio_idx = 1
+data_pin = 24
+clk_pin = 29
+extra_pin = 255
+
+[[hardware.pio]]
+pio_idx = 0
+data_pin = 28
+clk_pin = 26
+extra_pin = 27
+
+# Crystal frequency -- a BOARD fact, not silicon: the die takes whatever
+# crystal the board fits. Every RP board in this tree fits 12 MHz, which is
+# what the Pico family schematic specifies. clk_ref runs from XOSC undivided
+# after clock init, so this is also clk_ref.
+# Fallback console pins -- a BOARD fact: which header pins carry UART0 is
+# wiring, not silicon. GP0/GP1 on the Pico family, which is where a USB-serial
+# adapter goes. This is the log path that survives a USB stack that will not
+# enumerate, so it exists to make that failure diagnosable.
+[hardware.console_uart]
+tx_pin = 0
+rx_pin = 1
+baud = 115200
+
+[hardware.xosc]
+hz = 12000000
+
+
+# The flash this board fits -- a BOARD fact: the die has none, and two boards
+# over one silicon differ. The graph slots and the parameter store are
+# partitioned from it (`flash_layout::graph_flash`), so it must not be more
+# than the part has: XIP aliases past the end, into the firmware.
+[hardware.flash]
+size = "0x400000"
+
+# The console's reset interface reboots the board on a host's request (into
+# BOOTSEL, or to flash) with no further check: the development posture
+# picotool's `load -f` against a running board needs.
+[console]
+bootsel_reset = "open"
+
+[gpio]
+# QFN-60 package: GPIO 0-29 only (silicon pin tables are QFN-80).
+max_pin = 29
+reserved_pins = [23, 24, 25, 29]
+
+[gpio.reserved_reasons]
+23 = "WL_GPIO_ON (wireless power)"
+24 = "WL_GPIO_CS (wireless SPI CS)"
+25 = "WL_GPIO_CLK (wireless SPI CLK)"
+29 = "WL_CLK (wireless SPI clock) / VSYS sense (ADC3)"
+
+# Public hardware-rig contract. Board-level facts only — which board is
+# attached and how it is reached is a private rig profile.
+#
+# All three deploy routes are physically available, but only picotool
+# needs nobody at the bench: it takes a running board into BOOTSEL over
+# the reset interface, writes the image and reboots it. Mounting the UF2
+# drive means holding the button, and SWD means a second board wired as a
+# probe, so an unattended run prefers picotool.
+[rig]
+artifact = "uf2"
+deploy = ["deploy.uf2_mount", "deploy.picotool", "deploy.swd"]
+preferred_deploy = "deploy.picotool"
+console = ["console.usb_cdc", "console.serial"]
+preferred_console = "console.usb_cdc"
+observe = ["observe.console_regex", "observe.usb_enumeration"]
+power = ["power.cycle", "power.off", "power.on"]
+default_timeout_s = 20
+
+# Islands the board attaches, after the silicon's (docs/architecture/power.md):
+# the CYW43 radio's supply, which its driver holds while the radio is in use.
+[power]
+islands_add = ["cyw43"]
+
+# The cell and what its graphs may spend: `fluxor build` refuses a graph
+# stepped every pass, one whose holds keep it from the floor its demand
+# allows, or one past `max_wakes_per_hour` timed wakes. `budget_ua` is shown
+# beside the current estimate and decides nothing.
+[battery]
+battery_mah = 2000
+max_wakes_per_hour = 120
+budget_ua = 50

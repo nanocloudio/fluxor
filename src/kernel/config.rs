@@ -120,9 +120,6 @@ mod profile_process {
     pub const LOG_RING_CAPACITY: usize = 65536;
     /// Boot-log hold bytes carved per module instance at boot (`log_ring::size_hold`).
     pub const LOG_HOLD_PER_MODULE: usize = 1024;
-    /// Longest a domain sleeps with nothing due: unbounded; the host's
-    /// wait ends on a wake.
-    pub const LONGEST_SLEEP_US: u32 = u32::MAX;
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
@@ -220,10 +217,6 @@ mod profile_soc {
     pub const LOG_RING_CAPACITY: usize = 65536;
     /// Boot-log hold bytes carved per module instance at boot (`log_ring::size_hold`).
     pub const LOG_HOLD_PER_MODULE: usize = 1024;
-    /// Longest a domain sleeps with nothing due: the backstop on a wake
-    /// that never reached its core, and the idle cadence of the heartbeat
-    /// a late-joining collector hears the boot record on.
-    pub const LONGEST_SLEEP_US: u32 = 10_000_000;
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
@@ -308,10 +301,6 @@ mod profile_server {
     pub const LOG_RING_CAPACITY: usize = 65536;
     /// Boot-log hold bytes carved per module instance at boot (`log_ring::size_hold`).
     pub const LOG_HOLD_PER_MODULE: usize = 1024;
-    /// Longest a domain sleeps with nothing due: the backstop on a wake
-    /// that never reached its core, and the idle cadence of the heartbeat
-    /// a late-joining collector hears the boot record on.
-    pub const LONGEST_SLEEP_US: u32 = 10_000_000;
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
@@ -384,9 +373,6 @@ mod profile_static {
     pub const LOG_RING_CAPACITY: usize = 16384;
     /// Boot-log hold bytes carved per module instance at boot (`log_ring::size_hold`).
     pub const LOG_HOLD_PER_MODULE: usize = 0;
-    /// Longest a domain sleeps with nothing due: unbounded; the host's
-    /// wait ends on a wake.
-    pub const LONGEST_SLEEP_US: u32 = u32::MAX;
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
@@ -491,9 +477,6 @@ mod profile_mcu {
     pub const LOG_RING_CAPACITY: usize = facts::LOG_RING_CAPACITY;
     /// Boot-log hold bytes carved per module instance at boot (`log_ring::size_hold`).
     pub const LOG_HOLD_PER_MODULE: usize = 0;
-    /// Longest a domain sleeps with nothing due: half the watchdog's
-    /// timeout, so the loop feeds it with time to spare.
-    pub const LONGEST_SLEEP_US: u32 = 2_000_000;
     /// The telemetry ring, from `[kernel] telemetry_ring_kb`. Must be a power
     /// of two and hold one PSTATUS round.
     pub const TELEMETRY_RING_CAPACITY: usize = facts::TELEMETRY_RING_CAPACITY;

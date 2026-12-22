@@ -47,6 +47,7 @@ let cachedAudioReady = false; // page AudioContext running + worklet connected
 let booted = false;
 let pump = null;              // the kernel step pump, once booted
 let hostImports = null;       // the host imports, once built
+let pageVisibility = null;    // the page's last visibility report, until the kernel takes it
 
 
 function workerErrorText(e) {
@@ -84,6 +85,17 @@ self.onmessage = async (e) => {
     }
     // Input ends an idle sleep even when no bound module drains its class.
     if (pump) pump.wake();
+    return;
+  }
+  // The page's visibility (`fluxor.pageVisibility`) and its sound's
+  // audibility: the kernel's operating state follows both.
+  if (m.type === 'visibility') {
+    if (kernel && hostImports) hostImports.setVisibility(m.visibility);
+    else pageVisibility = m.visibility;
+    return;
+  }
+  if (m.type === 'audible') {
+    if (kernel && hostImports) hostImports.setAudible(!!m.on);
     return;
   }
   if (m.type === 'audio-lead') {
@@ -156,6 +168,7 @@ self.onmessage = async (e) => {
     hostImports = imports;
     kernel = await WebAssembly.instantiate(m.module, imports);
     const initRet = kernel.exports.kernel_init();
+    if (pageVisibility !== null) { hostImports.setVisibility(pageVisibility); pageVisibility = null; }
     postMessage({ type: 'log', level: 2, msg: `[worker] kernel_init() -> ${initRet}` });
     // Wait for the namespace index (manifest + OPFS) to hydrate before the
     // first kernel_step, so a boot scanner's LIST sees the full shipped tree

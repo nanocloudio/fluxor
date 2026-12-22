@@ -183,5 +183,6 @@ pub fn extent_record(width: u32, height: u32, epoch: u32) -> [u8; surface_traits
         authority: surface_traits::AUTHORITY_HOST,
         display_count: 1,
         dpr_eighths: surface_traits::DPR_1X,
+        visibility: surface_traits::VIS_FOCUSED,
     })
 }

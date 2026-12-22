@@ -11,7 +11,11 @@
 //!
 //! Buffers come from the buffer arena (`kernel::mem::arena::BUFFER`), whose
 //! one spin lock serialises them: channels open and close at graph build, on
-//! live graph changes and from module calls on any core. Each `BUFFER_REGISTRY` slot is touched
+//! live graph changes and from module calls on any core. On a pool laid over
+//! two zones (`kernel::mem::zone`) they come from the state arena of the zone
+//! the channel's ends put it in, under that arena's lock: the cold zone's
+//! when both ends are modules of cold residency groups, the retained zone's
+//! otherwise. Each `BUFFER_REGISTRY` slot is touched
 //! on every step from any core, so its fields are atomic. See
 //! `docs/architecture/concurrency.md`.
 //!
@@ -62,6 +66,7 @@ use crate::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ord
 
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 use crate::kernel::mem::arena::{Owner, BUFFER};
+use crate::kernel::mem::zone;
 
 use crate::kernel::ipc::channel::MAX_CHANNELS;
 use crate::kernel::sys::answer;
@@ -118,11 +123,16 @@ static ABANDONED: AtomicUsize = AtomicUsize::new(0);
 /// buffers below it included, [`buffer_free_list_usage`] reports them — and
 /// its capacity.
 pub fn arena_usage() -> (usize, usize) {
+    if zone::is_split() {
+        return (crate::kernel::mem::arena::state_ring_bytes(), 0);
+    }
     (BUFFER.mark(), BUFFER.usage().1)
 }
 
 /// Returned-buffer occupancy: `(extents, extent_bytes, leaked_bytes)`, where
 /// leaked is what the free extents dropped plus what was written off lent.
+/// On a pool laid over two zones the buffers' returned extents are the state
+/// arenas' (`arena::state_free_lists`).
 pub fn buffer_free_list_usage() -> (usize, usize, usize) {
     let (n, bytes, dropped) = BUFFER.free_list_usage();
     (n, bytes, dropped + ABANDONED.load(Ordering::Relaxed))
@@ -130,22 +140,45 @@ pub fn buffer_free_list_usage() -> (usize, usize, usize) {
 
 /// Allocate a zeroed, `BUFFER_ALIGN`-aligned buffer of `size` bytes from the
 /// buffer arena (`kernel::mem::arena::BUFFER`): the smallest returned extent
-/// that holds it, otherwise the bump mark.
-fn alloc_buffer(size: usize) -> Option<*mut u8> {
-    let ptr = BUFFER.alloc(size, BUFFER_ALIGN, Owner::Kernel)?;
+/// that holds it, otherwise the bump mark. On a pool laid over two zones,
+/// from the state arena of the cold zone when `cold`, of the retained zone
+/// otherwise, held against the deployment's buffer-arena entry when it has
+/// one.
+fn alloc_buffer(size: usize, cold: bool) -> Option<*mut u8> {
+    let ptr = if zone::is_split() {
+        use crate::abi::contracts::resource as res;
+        use crate::kernel::sys::resource_ledger as ledger;
+        if let Some(env) = ledger::enforced(res::POOL_BUFFER_ARENA) {
+            let held = crate::kernel::mem::arena::state_ring_bytes();
+            let need = crate::kernel::mem::arena::footprint(size, BUFFER_ALIGN)?;
+            if (held as u64).saturating_add(need as u64) > env {
+                ledger::deny_said(res::POOL_BUFFER_ARENA, "exhausted (deployment envelope)");
+                return None;
+            }
+        }
+        crate::kernel::mem::arena::state_for(cold).alloc_ring(size, BUFFER_ALIGN)?
+    } else {
+        BUFFER.alloc(size, BUFFER_ALIGN, Owner::Kernel)?
+    };
     // SAFETY: the arena handed `size` bytes at `ptr` to this caller alone.
     unsafe { core::ptr::write_bytes(ptr, 0, size) };
     Some(ptr)
 }
 
-/// Return a buffer `alloc_buffer` handed out for `size` bytes.
+/// Return a buffer `alloc_buffer` handed out for `size` bytes, to the arena
+/// that holds it.
 ///
 /// # Safety
-/// `ptr` came from `alloc_buffer(size)` and nothing reaches it any more: no
-/// registry slot names it and no lend of it is outstanding.
+/// `ptr` came from `alloc_buffer(size, _)` and nothing reaches it any more:
+/// no registry slot names it and no lend of it is outstanding.
 unsafe fn release_buffer(ptr: *mut u8, size: usize) {
-    // SAFETY: the caller's contract.
-    unsafe { BUFFER.free(ptr, size) };
+    if BUFFER.holds(ptr as usize) {
+        // SAFETY: the caller's contract.
+        unsafe { BUFFER.free(ptr, size) };
+    } else {
+        // SAFETY: the caller's contract: a state arena's channel buffer.
+        unsafe { crate::kernel::mem::arena::state_holding(ptr).free_ring(ptr, size) };
+    }
 }
 
 /// Account a buffer that cannot be returned (it is still lent out) as leaked
@@ -341,11 +374,19 @@ fn valid_slot(slot: i32) -> bool {
 /// Returns buffer slot index, `NO_SPACE` when no slot is free, or `NO_MEMORY` when
 /// the arena has no room.
 /// `channel` is the channel the buffer is for, named in the warning a full
-/// registry logs: the registry keeps no back-reference to it.
+/// registry logs: the registry keeps no back-reference to it. The buffer is
+/// retained ([`alloc_streaming_in`]).
 pub fn alloc_streaming(channel: i16, capacity: usize) -> i32 {
+    alloc_streaming_in(channel, capacity, false)
+}
+
+/// [`alloc_streaming`], the buffer in the cold zone of a pool laid over two
+/// zones when `cold`: both ends of its channel are modules of cold residency
+/// groups.
+pub fn alloc_streaming_in(channel: i16, capacity: usize, cold: bool) -> i32 {
     for (i, slot) in BUFFER_REGISTRY.iter().enumerate() {
         if slot.cas(STATE_FREE, STATE_IDLE) {
-            let buf = alloc_buffer(capacity);
+            let buf = alloc_buffer(capacity, cold);
             match buf {
                 Some(ptr) => {
                     slot.assign(ptr, capacity);

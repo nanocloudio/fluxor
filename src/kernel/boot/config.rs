@@ -155,6 +155,8 @@ impl HardwareContext {
 /// Where the admitted node image's regions lie in memory.
 #[derive(Debug, Clone, Copy)]
 pub struct FlashLayout {
+    /// Address of the image header.
+    pub header_addr: u32,
     /// Address of the module table.
     pub modules_addr: u32,
     /// Bytes of the module table, as the image header states it: the
@@ -181,6 +183,7 @@ impl FlashLayout {
     /// The regions of an admitted image whose header lies at `base`.
     pub fn of(base: u32, header: &crate::abi::wire::node_image::Header) -> FlashLayout {
         FlashLayout {
+            header_addr: base,
             modules_addr: base + header.modules_offset,
             modules_size: header.modules_size,
             config_addr: base + header.config_offset,
@@ -581,6 +584,10 @@ pub struct Config {
     pub graph_edges: crate::kernel::mem::table::ParseTable<Option<GraphEdge>, MAX_GRAPH_EDGES>,
     pub module_count: u16,
     pub edge_count: u16,
+    /// The memory islands the graph's retained data occupies, as the build
+    /// placed it: what a quiet must keep powered. Every island for a config
+    /// not parsed from a blob.
+    pub retain: crate::kernel::power::Islands,
     /// Per-domain tick_us. 0 = use global.
     pub domain_tick_us: [u16; MAX_DOMAINS],
     /// Per-domain execution mode.
@@ -625,6 +632,7 @@ impl Config {
             graph_edges: crate::kernel::mem::table::ParseTable::new(None),
             module_count: 0,
             edge_count: 0,
+            retain: crate::kernel::power::Islands::ALL,
             domain_tick_us: [0; MAX_DOMAINS],
             domain_exec_mode: [fluxor_contracts::boot_config::ExecMode::Tick; MAX_DOMAINS],
             domain_adaptive_flags: [0; MAX_DOMAINS],
@@ -660,7 +668,15 @@ pub fn read_config_into(dest: &mut Config) -> bool {
         super::provision::install(record_window());
     }
     match layout_config_window() {
-        Some(blob) => read_config_from_slice(blob, dest),
+        Some(blob) => {
+            if !read_config_from_slice(blob, dest) {
+                return false;
+            }
+            // SAFETY: the admitted image's config window is mapped and
+            // unchanged for the life of the node; boot context, core 0.
+            unsafe { crate::kernel::power::policy::install_from(blob) };
+            true
+        }
         None => {
             crate::error!("[config] no config window in the flash layout");
             false
@@ -825,6 +841,7 @@ fn fill(blob: &'static [u8], config: &mut Config) -> Result<(), Refusal> {
         tick_us: graph.tick_us,
         graph_sample_rate: graph.graph_sample_rate,
     };
+    config.retain = graph.retain;
     config.module_count = composed.module_count();
     config.edge_count = composed.edge_count();
     config.domain_count = graph.domain_count();

@@ -575,6 +575,9 @@ pub extern "C" fn main(dtb_phys: u64) -> ! {
 
     crate::info!("[cross] channels={}", cross::cross_edge_count());
 
+    // Which core suspends the firmware offers, before any core sleeps.
+    crate::arch::aarch64::power::probe();
+
     // Wake a core for each domain with modules; each waits for the release.
     // A domain whose core did not come up would hold its modules unstepped,
     // so the graph is refused instead.
@@ -615,7 +618,40 @@ pub(super) static SMP: Smp = Smp {
     has_core: bcm_has_core,
     upkeep_within: bcm_upkeep_within,
     after_pass: bcm_after_pass,
+    start_core: Some(bcm_start_core),
+    stop_core: Some(bcm_stop_core),
 };
+
+/// Start core N for domain N after boot: again, where it stopped when its
+/// domain emptied; for the first time, where no graph gave it modules
+/// before.
+fn bcm_start_core(domain_id: usize) -> bool {
+    use crate::arch::aarch64::smp;
+    let core_id = domains::domain_core(domain_id);
+    if !(1..=smp::MAX_SECONDARIES).contains(&core_id) {
+        return false;
+    }
+    let mpidr = crate::arch::aarch64::cpu::mpidr_for_core(core_id as u8);
+    // SAFETY: the boot core, from the rebuild, with every other loop parked.
+    let started = unsafe {
+        smp::start_again(
+            core_id,
+            mpidr,
+            secondary_core_main,
+            CORE_START_WAIT_US,
+            || domains::in_loop(core_id),
+        )
+    };
+    if let Err(why) = started {
+        crate::warn!("[wake] core {core_id} for domain {domain_id}: {why:?}");
+    }
+    started.is_ok()
+}
+
+/// Turn the calling core off: its domain emptied.
+fn bcm_stop_core(core_id: usize) -> ! {
+    crate::arch::aarch64::smp::stop(core_id)
+}
 
 /// How soon core 0 moves the log to the UART again after a pass of its
 /// domain, µs.

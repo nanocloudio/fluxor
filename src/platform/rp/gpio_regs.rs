@@ -242,6 +242,27 @@ mod rp {
         };
     }
 
+    /// Release a pad's isolation latch: what IO_BANK0 and the pad's own
+    /// configuration present reaches the pin again. A pad comes out of the
+    /// switched core's power-up isolated, holding what it drove before the
+    /// power-down, and is released by its owner once that owner has
+    /// configured it again.
+    ///
+    /// # Safety
+    /// As [`set_function`].
+    #[cfg(not(feature = "chip-rp2040"))]
+    #[inline]
+    pub unsafe fn release_isolation(pin: u8) {
+        // SAFETY: the generated PADS_BANK0 base, indexed by an owned pin;
+        // the atomic clear alias changes only the latch bit.
+        unsafe {
+            crate::platform::rp::regs::clear_bits(
+                addr::pad(PADS_BANK0_BASE as usize, pin as usize),
+                1 << pad_field::ISO,
+            )
+        };
+    }
+
     /// Configure a pin's pad as a push-pull output driver.
     ///
     /// Clears `ISO` on RP2350, which is not optional: pads come out of reset

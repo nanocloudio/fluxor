@@ -110,12 +110,22 @@ impl StepBudget {
 }
 
 /// When a module is stepped beyond what it waits on, as its record carries
-/// it: stepped every pass, or a static window (`0, 0`: none).
+/// it: stepped every pass, or a static window (`0, 0`: none); and how it
+/// holds its hardware handles' islands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct ModuleWake {
     pub every_pass: bool,
     pub cadence_earliest_ms: u32,
     pub cadence_latest_ms: u32,
+    /// `holds = "dynamic"`: it holds only while it says so.
+    pub holds_dynamic: bool,
+    /// `reinit = true`: it re-initialises after losing an island.
+    pub reinit: bool,
+    /// `wakes`: the block classes whose events it may arm.
+    pub wakes: fluxor_contracts::graph::WakeSources,
+    /// `clock`: the least core clock its hardware allows, in Hz; 0 for none
+    /// stated, `graph::CLOCK_FIXED` for `clock = "fixed"`.
+    pub min_clock_hz: u32,
 }
 
 /// The threshold and latency bound of an edge into `consumer`'s port, of
@@ -250,7 +260,14 @@ impl Composition {
                 cadence_earliest_ms: m.wake.cadence_earliest_ms,
                 cadence_latest_ms: m.wake.cadence_latest_ms,
                 every_pass: m.wake.every_pass,
+                holds_dynamic: m.wake.holds_dynamic,
+                reinit: m.wake.reinit,
+                wakes: m.wake.wakes,
                 fault_policy: m.budget.fault_policy,
+                group: 0,
+                cold: false,
+                resume_after: 0,
+                min_clock_hz: m.wake.min_clock_hz,
                 params: &m.params,
             })
             .collect()
@@ -655,6 +672,7 @@ mod tests {
             every_pass: false,
             cadence_earliest_ms: 100,
             cadence_latest_ms: 112,
+            ..ModuleWake::default()
         };
         let b = encode_workload(&workload(vec![m], vec![])).unwrap();
         let g = graph::decode(&b).expect("the codec takes it");

@@ -432,6 +432,14 @@ mod rp {
         took
     }
 
+    /// The pool after the switched core powered up again
+    /// (`providers::KERNEL_PROVIDERS`): it lies in retained memory and
+    /// stays seeded. RP2350's TRNG is configured on each draw, so its block
+    /// coming up reset leaves nothing to restore; RP2040 has no state that
+    /// powers the core off.
+    #[cfg(not(feature = "chip-rp2040"))]
+    pub fn warm_restore() {}
+
     /// One pass's share of the background collection: a `RANDOMBIT` sample
     /// if the interval since the last has passed, which reseeds the pool
     /// every 2,048. Core 0's domain loop calls it every pass. RP2350's draws

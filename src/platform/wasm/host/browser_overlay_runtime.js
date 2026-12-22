@@ -1149,7 +1149,10 @@
       const dpr = v
         ? (v.dpr || 1)
         : ((typeof w.devicePixelRatio === 'number' && w.devicePixelRatio > 0) ? w.devicePixelRatio : 1);
-      return { vw, vh, coarse, fine, touch, pads, audioCh, audioHz, physBtns, dpr };
+      // Visibility: 0 focused, 1 visible, 2 hidden (`fluxor.pageVisibility`).
+      const vis = (v && typeof v.visibility === 'number') ? (v.visibility | 0)
+        : ((w.fluxor && typeof w.fluxor.pageVisibility === 'function') ? w.fluxor.pageVisibility(w) : 0);
+      return { vw, vh, coarse, fine, touch, pads, audioCh, audioHz, physBtns, dpr, vis };
     }
 
     function recompute() {
@@ -1171,7 +1174,7 @@
       // far out still reports its smallest step.
       const dpr8 = Math.max(1, Math.min(255, Math.floor((p.dpr || 1) * 8 + 0.5)));
       const key = [orientation, scW, scH, p.vw, p.vh, modalities, p.pads,
-        p.audioCh, p.audioHz, dpr8].join(',');
+        p.audioCh, p.audioHz, dpr8, p.vis].join(',');
       if (key === lastKey) return false;
       lastKey = key;
       epoch = (epoch + 1) >>> 0;
@@ -1179,7 +1182,7 @@
         orientation, sizeClassW: scW, sizeClassH: scH,
         viewportW: p.vw, viewportH: p.vh, modalities,
         gamepadCount: p.pads, audioChannels: p.audioCh,
-        audioRateHz: p.audioHz, displayCount: 1, epoch, dpr8,
+        audioRateHz: p.audioHz, displayCount: 1, epoch, dpr8, visibility: p.vis,
       });
       // The publisher is installed for every runtime, but only the
       // `wasm_browser_surface_traits` module drains the queue. A scenario
@@ -1216,6 +1219,17 @@
         w.addEventListener(evt, onChange);
         listeners.push([evt, w]);
       }
+      // A change of visibility is published at once: a hidden page runs no
+      // animation frame to coalesce it in.
+      const onVisibility = () => { recompute(); };
+      for (const evt of ['focus', 'blur']) {
+        w.addEventListener(evt, onVisibility);
+        listeners.push([evt, w, onVisibility]);
+      }
+      if (w.document && w.document.addEventListener) {
+        w.document.addEventListener('visibilitychange', onVisibility);
+        listeners.push(['visibilitychange', w.document, onVisibility]);
+      }
       // A window moved to a screen of another density, or a page zoom,
       // changes the device pixel ratio without a `resize`. A media query
       // for the ratio in force stops matching when it changes; it names one
@@ -1236,7 +1250,7 @@
       }
       armDpr();
       stop = () => {
-        for (const [evt, tgt] of listeners) tgt.removeEventListener(evt, onChange);
+        for (const [evt, tgt, fn] of listeners) tgt.removeEventListener(evt, fn || onChange);
         disarmDpr();
       };
     }

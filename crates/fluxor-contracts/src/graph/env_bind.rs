@@ -34,7 +34,7 @@
 //! default). A graph the values do not fit (a module's params past a `u16`,
 //! or the output buffer) fails [`BindError::TooBig`].
 
-use super::{decode, HEADER_LEN, MODULE_HEAD_LEN, RECORD_ALIGN};
+use super::{decode, HEADER_LEN, RECORD_ALIGN};
 use crate::params_tlv::{self, TLV_END};
 
 /// The params TLV tag of an env bind record: reserved, below the kernel's
@@ -262,8 +262,9 @@ pub fn bind<'v>(
     for _ in 0..g.module_count() {
         let len = usize::from(u16::from_le_bytes([src[at], src[at + 1]]));
         let record_at = o.at;
-        o.put(&src[at..at + MODULE_HEAD_LEN])?;
-        bind_params(&src[at + MODULE_HEAD_LEN..at + len], &value, &mut o)?;
+        let params_at = super::record_params_at(&src[at..at + len]);
+        o.put(&src[at..at + params_at])?;
+        bind_params(&src[at + params_at..at + len], &value, &mut o)?;
         let written = u16::try_from(o.at - record_at).map_err(|_| BindError::TooBig)?;
         o.buf[record_at..record_at + 2].copy_from_slice(&written.to_le_bytes());
         while !o.at.is_multiple_of(RECORD_ALIGN) {

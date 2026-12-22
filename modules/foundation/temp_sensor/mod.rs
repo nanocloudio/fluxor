@@ -5,7 +5,8 @@
 //! (i32 LE) to the output channel.
 //!
 //! **Params:**
-//! - `interval_ms`: Read interval in milliseconds (default 5000)
+//! - `interval_ms`: Read interval in milliseconds (default 5000): the
+//!   module's cadence (`cadence_param`), on which the kernel steps it
 //!
 //! **Output:** 4 bytes i32 LE — temperature in millidegrees Celsius
 //!   e.g., 27000 = 27.000 C
@@ -35,7 +36,9 @@ struct TempState {
     syscalls: *const SyscallTable,
     out_chan: i32,
     adc_handle: i32,
-    timer_handle: i32,
+    /// The time before which a step starts no reading: a step its cadence
+    /// did not bring (an output drained) waits for the next.
+    due_us: u64,
     interval_ms: u32,
     /// Which sensor this is, stamped on every reading. A graph may place several
     /// of these against different ADC channels, and a consumer folding them into
@@ -118,7 +121,7 @@ pub unsafe extern "C" fn module_new(
         s.syscalls = syscalls as *const SyscallTable;
         s.out_chan = out_chan;
         s.adc_handle = -1;
-        s.timer_handle = -1;
+        s.due_us = 0;
         s.reading = false;
         s.initialized = false;
         s.sensor_id = 0;
@@ -152,9 +155,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         let sys = &*s.syscalls;
 
-        // Lazy init: open ADC handle + create timer on first step.
-        // Both go through the handle-scoped provider API so the
-        // kernel tracks the returned handles against their contracts.
+        // Lazy init: open the ADC handle on the first step, through the
+        // handle-scoped provider API so the kernel tracks it against its
+        // contract.
         if !s.initialized {
             // Open ADC channel 4 (temp sensor)
             let mut ch = [TEMP_CHANNEL];
@@ -163,38 +166,16 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 return StepReturn::error(handle);
             }
             s.adc_handle = handle;
-
-            // Create timer handle
-            let timer_handle =
-                (sys.provider_open)(TIMER_CONTRACT, TIMER_CREATE, core::ptr::null_mut(), 0);
-            if timer_handle < 0 {
-                return StepReturn::error(timer_handle);
-            }
-            s.timer_handle = timer_handle;
-
-            // Arm timer for first read
-            let mut delay = s.interval_ms.to_le_bytes();
-            (sys.provider_call)(
-                s.timer_handle,
-                TIMER_SET,
-                delay.as_mut_ptr(),
-                4,
-                core::ptr::null_mut(),
-                0,
-            );
-
             s.initialized = true;
-            return StepReturn::Continue;
         }
 
-        // Not currently reading: wait for timer to expire
+        // Not currently reading: a step of its cadence starts one.
         if !s.reading {
-            let poll = dev_handle_poll(sys, s.timer_handle, POLL_IN);
-            if poll <= 0 || ((poll as u32) & POLL_IN) == 0 {
+            let now = dev_micros(sys);
+            if now < s.due_us {
                 return StepReturn::Continue;
             }
-            // Timer expired — start ADC read
-            (sys.provider_call)(
+            let rc = (sys.provider_call)(
                 s.adc_handle,
                 ADC_READ,
                 core::ptr::null_mut(),
@@ -202,6 +183,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 core::ptr::null_mut(),
                 0,
             );
+            if rc < 0 {
+                return StepReturn::error(rc);
+            }
+            // The next reading is its cadence's, an eighth of the period
+            // early at most.
+            let period_us = u64::from(s.interval_ms) * 1000;
+            s.due_us = now.saturating_add(period_us - (period_us >> 3));
             s.reading = true;
             // The conversion takes microseconds and raises no event.
             dev_wake_in(sys, CONVERSION_US);
@@ -211,7 +199,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // ADC read in progress — poll for result
         let result = (sys.provider_call)(
             s.adc_handle,
-            ADC_READ,
+            ADC_POLL,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
@@ -256,16 +244,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
-        // Re-arm timer for next read
-        let mut delay = s.interval_ms.to_le_bytes();
-        (sys.provider_call)(
-            s.timer_handle,
-            TIMER_SET,
-            delay.as_mut_ptr(),
-            4,
-            core::ptr::null_mut(),
-            0,
-        );
         s.reading = false;
 
         StepReturn::Continue
@@ -277,11 +255,9 @@ const CONVERSION_US: u32 = 100;
 
 // Contract ids + opcodes (mirror kernel::module::provider::contract + abi paths).
 const HAL_ADC_CONTRACT: u32 = abi::registry::adc::ID as u32;
-const TIMER_CONTRACT: u32 = abi::registry::timer::ID as u32;
 const ADC_OPEN: u32 = abi::registry::adc::OPEN;
 const ADC_READ: u32 = abi::registry::adc::READ;
-const TIMER_CREATE: u32 = abi::registry::timer::CREATE;
-const TIMER_SET: u32 = abi::registry::timer::SET;
+const ADC_POLL: u32 = abi::registry::adc::POLL;
 
 // ============================================================================
 // Panic Handler

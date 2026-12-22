@@ -722,6 +722,10 @@ pub(super) static BCM2712_HAL_OPS: HalOps = HalOps {
     power: crate::kernel::sys::hal::Power {
         enter: crate::arch::aarch64::power::enter,
         ring: crate::arch::aarch64::power::ring,
+        block_of: None,
+        irq_block: None,
+        set_point: None,
+        arm_input: None,
     },
     mem: Mem {
         flash_base: bcm_flash_base,

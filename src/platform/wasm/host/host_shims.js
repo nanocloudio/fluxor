@@ -340,11 +340,83 @@ registerProcessor('pcm-ring', PcmRing);
     return pump;
   }
 
+  // The page's visibility, as `kernel_surface_visibility` takes it: focused
+  // (the page has input focus), visible (shown, focus elsewhere) or hidden
+  // (a background tab, a minimised window, a locked phone, a frozen or
+  // cached page).
+  const VIS_FOCUSED = 0, VIS_VISIBLE = 1, VIS_HIDDEN = 2;
+  function pageVisibility(win) {
+    const d = win && win.document;
+    if (!d) return VIS_FOCUSED;
+    if (d.visibilityState === 'hidden') return VIS_HIDDEN;
+    return (typeof d.hasFocus === 'function' && !d.hasFocus()) ? VIS_VISIBLE : VIS_FOCUSED;
+  }
+  // `cb(visibility)` once now and on each change of `pageVisibility(win)`.
+  // A frozen page, or one leaving for the back-forward cache, is hidden
+  // until it resumes. Returns the function that removes the listeners.
+  function watchVisibility(win, cb) {
+    let last = -1, frozen = false;
+    const check = (e) => {
+      const t = e && e.type;
+      if (t === 'freeze' || t === 'pagehide') frozen = true;
+      else if (t === 'resume' || t === 'pageshow') frozen = false;
+      const v = frozen ? VIS_HIDDEN : pageVisibility(win);
+      if (v === last) return;
+      last = v;
+      cb(v);
+    };
+    const on = [];
+    const listen = (tgt, evt) => { if (tgt && tgt.addEventListener) { tgt.addEventListener(evt, check); on.push([tgt, evt]); } };
+    for (const evt of ['visibilitychange', 'freeze', 'resume']) listen(win.document, evt);
+    for (const evt of ['focus', 'blur', 'pagehide', 'pageshow']) listen(win, evt);
+    check();
+    return () => { for (const [tgt, evt] of on) tgt.removeEventListener(evt, check); };
+  }
+
   // `onReady()` runs when the renderer becomes able to consume (the context
   // runs and a ring node is connected): the host wakes the audio sink, which
-  // holds its PCM upstream until then.
-  function createAudioScheduler(onLog, onReady) {
+  // holds its PCM upstream until then. `onAudible(on)` runs when the sound
+  // the sink sends starts being audible, and when it has been silent for
+  // SILENCE_RELEASE_MS: the kernel runs an audio group in the background
+  // only while it is audible. A hidden page whose sound has stopped
+  // suspends its context, so the audio thread stops too; sound or the page
+  // being seen again resumes it.
+  function createAudioScheduler(onLog, onReady, onAudible) {
     onLog = onLog || (() => {});
+    // Sample magnitude (of 32768) above which a block is sound, not
+    // silence or dither.
+    const AUDIBLE_FLOOR = 8;
+    const SILENCE_RELEASE_MS = 3000;
+    let audible = false, lastSoundT = 0, silenceTimer = 0;
+    let pageHidden = false, suspendedForSilence = false;
+    function noteBlock(peak) {
+      if (peak <= AUDIBLE_FLOOR) return;
+      lastSoundT = performance.now();
+      if (!audible) {
+        audible = true;
+        if (onAudible) onAudible(true);
+      }
+      if (!silenceTimer) silenceTimer = setTimeout(checkSilence, SILENCE_RELEASE_MS);
+    }
+    function checkSilence() {
+      silenceTimer = 0;
+      if (!audible) return;
+      const left = SILENCE_RELEASE_MS - (performance.now() - lastSoundT);
+      if (left > 0) { silenceTimer = setTimeout(checkSilence, left); return; }
+      audible = false;
+      if (onAudible) onAudible(false);
+      suspendIfIdle();
+    }
+    function suspendIfIdle() {
+      if (audible || !pageHidden || !audioCtx || audioCtx.state !== 'running') return;
+      suspendedForSilence = true;
+      audioCtx.suspend().catch(() => {});
+    }
+    function resumeFromIdle() {
+      if (!suspendedForSilence) return;
+      suspendedForSilence = false;
+      if (audioCtx && audioCtx.state !== 'closed') audioCtx.resume().catch(() => {});
+    }
     const readyNow = () => { if (onReady && audioCtx && audioCtx.state === 'running' && workletNode) onReady(); };
     let audioCtx = null;
     let workletNode = null;       // the 'pcm-ring' AudioWorkletNode
@@ -390,7 +462,7 @@ registerProcessor('pcm-ring', PcmRing);
             removeUnlockListeners();
             flushPending();
             readyNow();
-          } else {
+          } else if (!suspendedForSilence) {
             // WebKit may require a new trusted gesture after an interruption.
             installUnlockListeners();
             audioCtx.resume().catch(() => {});
@@ -565,6 +637,15 @@ registerProcessor('pcm-ring', PcmRing);
       wire,
       // Whether `wire` has run.
       wired: () => wired,
+      // Whether the sink's sound is audible now.
+      audible: () => audible,
+      // The page became `visibility` (`pageVisibility`): hidden and silent
+      // suspends the context; seen again resumes it.
+      visibility(v) {
+        pageHidden = v === VIS_HIDDEN;
+        if (pageHidden) suspendIfIdle();
+        else resumeFromIdle();
+      },
       // Schedule a block of interleaved Int16 PCM. `bytes` = the source byte count
       // for the stats (the in-process path passes the wasm byte length; the Worker
       // bridge can omit it). Converts to stereo-interleaved Float32 and hands it to
@@ -576,7 +657,7 @@ registerProcessor('pcm-ring', PcmRing);
         // A suspended context never resumes itself; the gesture-unlock handles it,
         // but resume() here is harmless (no-op when not allowed) and recovers if a
         // gesture already happened before the first PCM arrived.
-        if (ctx.state !== 'running' && ctx.state !== 'closed') ctx.resume().catch(() => {});
+        if (ctx.state !== 'running' && ctx.state !== 'closed' && !suspendedForSilence) ctx.resume().catch(() => {});
         const len = bytes != null ? bytes : i16.byteLength;
         const ch = Math.max(1, channels | 0);
         const rateHz = ctx.sampleRate | 0;
@@ -589,15 +670,19 @@ registerProcessor('pcm-ring', PcmRing);
         if (!frames) { surfaceAudioStats(); return; }
         // interleaved Int16 (any channel count) -> stereo-interleaved Float32
         const f32 = new Float32Array(frames * 2);
+        let blockPeak = 0;
         for (let f = 0; f < frames; f++) {
           const sl = i16[f * ch];
           const sr = ch > 1 ? i16[f * ch + 1] : sl;
           f32[f * 2] = sl / 32768;
           f32[f * 2 + 1] = sr / 32768;
           const al = sl < 0 ? -sl : sl, ar = sr < 0 ? -sr : sr;
-          if (al > audioPeakAbs) audioPeakAbs = al;
-          if (ar > audioPeakAbs) audioPeakAbs = ar;
+          if (al > blockPeak) blockPeak = al;
+          if (ar > blockPeak) blockPeak = ar;
         }
+        if (blockPeak > audioPeakAbs) audioPeakAbs = blockPeak;
+        noteBlock(blockPeak);
+        if (blockPeak > AUDIBLE_FLOOR) resumeFromIdle();
         const msg = { pcm: f32, rate: sampleRate };
         if (workletNode && ctx.state === 'running') {
           workletNode.port.postMessage(msg, [f32.buffer]);
@@ -2373,6 +2458,24 @@ registerProcessor('pcm-ring', PcmRing);
       const set = modulesByName.get(name);
       if (set) for (const m of set) hostEvent(m);
     }
+    // The page's one surface became `visibility` (`pageVisibility`): the
+    // kernel's operating state follows, and a local audio context with it.
+    function setVisibility(visibility) {
+      const k = getKernel();
+      if (k && typeof k.exports.kernel_surface_visibility === 'function') {
+        k.exports.kernel_surface_visibility(0, visibility >>> 0);
+      }
+      if (audioSched && typeof audioSched.visibility === 'function') audioSched.visibility(visibility);
+      wakeScheduler();
+    }
+    // The audio sink's sound became audible (`on`) or fell silent.
+    function setAudible(on) {
+      const k = getKernel();
+      const set = modulesByName.get('wasm_browser_audio');
+      if (!k || !set || typeof k.exports.kernel_audio_audible !== 'function') return;
+      for (const m of set) k.exports.kernel_audio_audible(m >>> 0, on ? 1 : 0);
+      wakeScheduler();
+    }
     // The module that drains each input class.
     const INPUT_CLASS_MODULE = {
       keyboard: 'wasm_browser_keyboard',
@@ -3473,7 +3576,7 @@ registerProcessor('pcm-ring', PcmRing);
         view.setUint8(20, 0);                            // AUTHORITY_BROWSER
         view.setUint8(21, (ev.displayCount == null ? 1 : ev.displayCount) & 0xFF); // a browser always has a display
         view.setUint8(22, (ev.dpr8 || 0) & 0xFF);        // dpr_eighths; 0 = unreported
-        view.setUint8(23, 0);
+        view.setUint8(23, (ev.visibility || 0) & 0xFF);  // 0 focused, 1 visible, 2 hidden
         return 24;
       },
     };
@@ -3905,7 +4008,7 @@ registerProcessor('pcm-ring', PcmRing);
     //    Worker's, which forwards PCM to the page's scheduler, so pacing never
     //    drifts between paths.
     const audioSched = o.audioOut
-      || createAudioScheduler(onLog, () => hostEventNamed('wasm_browser_audio'));
+      || createAudioScheduler(onLog, () => hostEventNamed('wasm_browser_audio'), (on) => setAudible(on));
     const audioShim = {
       host_audio_play: (ptr, len, sampleRate, channels) => {
         const i16 = new Int16Array(cbuf().slice(ptr, ptr + len));
@@ -6821,6 +6924,10 @@ registerProcessor('pcm-ring', PcmRing);
       // Wake every instance of the module `name`: host state that arrives by
       // message (the Worker's audio-lead report) and names no handle.
       wakeModulesNamed: hostEventNamed,
+      // The page's visibility (`pageVisibility`) and the audio sink's
+      // audibility, which reach the kernel by message in a Worker.
+      setVisibility,
+      setAudible,
     };
   }
 
@@ -6894,6 +7001,8 @@ registerProcessor('pcm-ring', PcmRing);
   window.fluxor.parseAssetBank = parseAssetBank;
   window.fluxor.createAudioScheduler = createAudioScheduler; // shared by the Worker bridge
   window.fluxor.makePump = makePump;
+  window.fluxor.pageVisibility = pageVisibility;
+  window.fluxor.watchVisibility = watchVisibility;
   window.fluxor.installGamepadPoller = installGamepadPoller;
   window.fluxor.pushInput = pushInput;                       // every page-side producer
   window.fluxor.noteInput = noteInput;                       // a producer that pushes itself

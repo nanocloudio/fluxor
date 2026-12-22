@@ -64,3 +64,42 @@ pub fn quiesce_peers() -> bool {
 /// Release the cores [`quiesce_peers`] parked: none on a one-core kernel.
 #[cfg(not(feature = "smp"))]
 pub fn release_quiesce() {}
+
+/// Whether no core but the primary runs a domain loop: always, on a
+/// one-core kernel.
+#[cfg(not(feature = "smp"))]
+pub fn alone() -> bool {
+    true
+}
+
+/// Whether domain `domain_id`'s time is counted: on a one-core kernel the
+/// primary's one loop passes every domain, and its time is domain 0's.
+#[cfg(not(feature = "smp"))]
+pub fn is_active(domain_id: usize) -> bool {
+    domain_id == 0
+}
+
+/// Counter ticks the primary's loop has spent in its passes since boot,
+/// counted against domain 0 ([`add_busy`]).
+#[cfg(not(feature = "smp"))]
+static BUSY_TICKS: crate::atomic::AtomicU64 = crate::atomic::AtomicU64::new(0);
+
+/// Counter ticks domain `domain_id`'s core has spent in its passes since
+/// boot.
+#[cfg(not(feature = "smp"))]
+pub fn busy_ticks(domain_id: usize) -> u64 {
+    if domain_id == 0 {
+        BUSY_TICKS.load(crate::atomic::Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
+/// A loop of the platform's own spent `ticks` of its counter in a pass of
+/// domain `domain_id`.
+#[cfg(not(feature = "smp"))]
+pub fn add_busy(domain_id: usize, ticks: u64) {
+    if domain_id == 0 {
+        BUSY_TICKS.fetch_add(ticks, crate::atomic::Ordering::Relaxed);
+    }
+}

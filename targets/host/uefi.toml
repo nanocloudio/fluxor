@@ -174,6 +174,35 @@ exit_us = 10
 abortable_entry = true
 provenance = "estimate"
 
+# The core's retention state (PSCI CPU_SUSPEND, a standby power state): the
+# core's clocks stop and its logic keeps its state; any interrupt ends it.
+[[power.states]]
+name = "retention"
+scope = "core"
+stops = []
+wakes_from = ["gic", "generic_timer"]
+resume = "in_place"
+clock = "generic_timer"
+entry_us = 5
+exit_us = 50
+abortable_entry = true
+provenance = "estimate"
+
+# The core powered down (PSCI CPU_SUSPEND, a power-down state): it comes
+# back at the kernel's entry with memory intact, and only an interrupt routed
+# through the distributor ends it; its timer interrupt does not.
+[[power.states]]
+name = "power_down"
+scope = "core"
+stops = []
+wakes_from = ["gic"]
+resume = "reentry"
+entry_us = 100
+exit_us = 1000
+abortable_entry = false
+break_even_us = 5000
+provenance = "estimate"
+
 # This host's own mechanism names: the vocabulary rule refuses them in the portable
 # surface, the kernel, the power surface and the architecture docs.
 [vocabulary]

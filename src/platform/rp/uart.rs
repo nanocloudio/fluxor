@@ -129,6 +129,14 @@ pub fn init(peri_hz: u32) {
 
             gpio_regs::set_function(CONSOLE_UART_TX_PIN, FUNCSEL_UART);
             gpio_regs::set_function(CONSOLE_UART_RX_PIN, FUNCSEL_UART);
+            // The pads come out of a switched-core power-up isolated, holding
+            // the line as it was: the console releases its own once its
+            // function is selected.
+            #[cfg(not(feature = "chip-rp2040"))]
+            {
+                gpio_regs::release_isolation(CONSOLE_UART_TX_PIN);
+                gpio_regs::release_isolation(CONSOLE_UART_RX_PIN);
+            }
         }
     }
 }
@@ -188,6 +196,39 @@ pub fn write_str(s: &str) {
         write_byte(b);
     }
 }
+
+/// Whether the console UART is still sending (its FIFO or shift register
+/// holds bytes).
+#[cfg(feature = "rp")]
+pub fn busy() -> bool {
+    use crate::platform::chip::UART0_BASE;
+    use crate::platform::rp::regs::read32;
+    // SAFETY: the generated UART base for this silicon; FR is read-only.
+    unsafe { read32(UART0_BASE as usize + reg::FR) & fr::BUSY != 0 }
+}
+
+/// The console UART's hold (`console.uart`), following [`busy`]: taken
+/// while bytes remain to send, so no sleep gates clk_peri under them, and
+/// let go once the FIFO is empty. The UART raises no interrupt here, so
+/// while it sends the loop looks again within [`SENDING_US`].
+#[cfg(feature = "rp")]
+pub fn hold_while_sending() -> Option<u32> {
+    use crate::arch::atomic::{AtomicBool, Ordering};
+    static HELD: AtomicBool = AtomicBool::new(false);
+    let sending = busy();
+    if HELD.swap(sending, Ordering::Relaxed) != sending {
+        crate::kernel::power::holds::hold_service(
+            crate::kernel::power::holds::service::CONSOLE_SERIAL,
+            sending,
+        );
+    }
+    sending.then_some(SENDING_US)
+}
+
+/// How soon the loop looks at a sending UART again: a 32-byte FIFO at
+/// 115200 baud empties in about 2.8 ms.
+#[cfg(feature = "rp")]
+pub const SENDING_US: u32 = 3_000;
 
 /// Wait for the transmitter to drain.
 ///

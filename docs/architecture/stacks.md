@@ -492,7 +492,7 @@ without running a build step.
 **Limits on a board.** Assets count as programs: 255 a node image and 256
 an instance, and the refusal names the asset that crossed. An RP node
 image, assets included, fits one graph slot of the board's flash
-(`flash_layout::graph_flash`; 1,144 KiB on a 4 MiB part with the RP2350
+(`flash_layout::graph_flash`; 1,120 KiB on a 4 MiB part with the RP2350
 kernel reserve), and an image past it is refused naming the slot, the
 image and its three largest programs. An `isolated` instance reads its
 programs through one MPU region: the RP2350 draws any 32-byte-granular

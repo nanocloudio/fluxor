@@ -1,0 +1,31 @@
+version = "1.0.0"
+hardware_targets = ["linux"]
+timer_class = "agnostic"
+
+# A fuel gauge read from a host file: the fixture gauge of a Linux node,
+# and the shape of every gauge driver. Every `period_ms` the file at `path`
+# is read whole through the node's `fs` provider; its lines are
+# `key=value`:
+#
+#   charge_permille=420     # 0..=1000, required
+#   rate_mw=3500            # out of the battery; negative while charging
+#   external=1              # 1 on external power
+#   time_to_empty_s=7200    # the gauge's estimate, where it has one
+#
+# Each report that differs from the last goes to the node's policy
+# (`POWER_BATTERY`), which moves to its low-charge operating state below
+# the graph's `low_charge_permille`. A file that is absent or malformed is
+# logged once and reports nothing.
+capabilities = ["power.battery"]
+
+[[params]]
+name = "path"
+required = true
+asset = true
+
+[[resources]]
+requires_contract = "fs"
+access = "read"
+
+[observability]
+exempt = "fixture fuel gauge — reports go to the kernel's policy, observed through its operating state"

@@ -648,7 +648,14 @@ const fn interrupt_table() -> [Vector; crate::platform::chip::IRQ_COUNT] {
             Vector::isr(crate::platform::rp::core1::TIMER0_IRQ_2);
         t[SECONDARY_TIMER_IRQ_MODULE_TIMER as usize] =
             Vector::isr(crate::platform::rp::step_guard::TIMER0_IRQ_3);
+        // Each core's doorbell, which the other core rings.
+        t[crate::platform::rp::core1::BELL_IRQ as usize] =
+            Vector::isr(crate::platform::rp::core1::SIO_IRQ_BELL);
     }
+    // The GPIO edges, on core 0: a watched pin's edge is latched by its
+    // interrupt, never polled.
+    t[crate::platform::rp::io::gpio::IO_IRQ_BANK0 as usize] =
+        Vector::isr(crate::platform::rp::io::gpio::io_bank0_irq);
     // The DMA's two lines: the scan lists' completion interrupt, on core 0
     // and on a second core.
     {

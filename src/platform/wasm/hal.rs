@@ -38,8 +38,8 @@ fn wasm_power_enter(
     _core: usize,
     _entry: &crate::kernel::power::Entry,
     _rung: &crate::atomic::AtomicU32,
-) -> crate::kernel::power::Woke {
-    crate::kernel::power::Woke::Deferred
+) -> crate::kernel::power::Woken {
+    crate::kernel::power::Woke::Deferred.not_entered()
 }
 
 /// `hal::Power::ring`: end the host pump's wait.
@@ -191,6 +191,10 @@ pub static WASM_HAL_OPS: HalOps = HalOps {
     power: crate::kernel::sys::hal::Power {
         enter: wasm_power_enter,
         ring: wasm_power_ring,
+        block_of: None,
+        irq_block: None,
+        set_point: None,
+        arm_input: None,
     },
     mem: Mem {
         flash_base: wasm_flash_base,

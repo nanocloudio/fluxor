@@ -223,9 +223,11 @@ impl ChannelSlot {
     }
 
     /// Claim the slot (Free → Open) with a buffer of `buf_capacity` bytes,
-    /// both ends `end`. No handle names the slot at its current generation
-    /// until this returns: the close before it moved the generation on.
-    fn try_claim(&self, idx: usize, buf_capacity: usize, end: ModuleId) -> SlotClaim {
+    /// both ends `end`; the buffer in the cold zone when `cold`
+    /// (`buffer_pool::alloc_streaming_in`). No handle names the slot at its
+    /// current generation until this returns: the close before it moved the
+    /// generation on.
+    fn try_claim(&self, idx: usize, buf_capacity: usize, end: ModuleId, cold: bool) -> SlotClaim {
         if self
             .state
             .compare_exchange(
@@ -238,7 +240,7 @@ impl ChannelSlot {
         {
             return SlotClaim::Taken;
         }
-        let buf_slot = buffer_pool::alloc_streaming(idx as i16, buf_capacity);
+        let buf_slot = buffer_pool::alloc_streaming_in(idx as i16, buf_capacity, cold);
         if buf_slot < 0 {
             self.state
                 .store(ChannelState::Free as u8, Ordering::Release);
@@ -475,12 +477,26 @@ fn ring_capacity(config: &[u8]) -> Option<usize> {
 /// Open a channel the kernel's own code holds: both ends `NO_MODULE` until
 /// [`channel_bind_edge`] names them.
 pub fn channel_open(config: &[u8]) -> i32 {
-    channel_open_for_module(config, NO_MODULE)
+    channel_open_placed(config, NO_MODULE, false)
+}
+
+/// [`channel_open`] for an edge both of whose ends are modules of cold
+/// residency groups when `cold`: on a pool laid over two zones its buffer
+/// goes in the cold zone.
+pub fn channel_open_edge(config: &[u8], cold: bool) -> i32 {
+    channel_open_placed(config, NO_MODULE, cold)
 }
 
 /// Open a channel whose producer and consumer are both `opener` (a module's
-/// own `channel::OPEN`).
+/// own `channel::OPEN`). Its buffer is retained: the module may hand the
+/// channel on to any other.
 pub fn channel_open_for_module(config: &[u8], opener: ModuleId) -> i32 {
+    channel_open_placed(config, opener, false)
+}
+
+/// Open a channel, both ends `opener`, its buffer in the cold zone when
+/// `cold`.
+fn channel_open_placed(config: &[u8], opener: ModuleId, cold: bool) -> i32 {
     // interrupt-mode (`timer`/`irq`) modules must not open channels — their I/O
     // rides bridge channels registered ahead of time. The build-time
     // validator already rejects this shape; the runtime check is defense in
@@ -505,7 +521,7 @@ pub fn channel_open_for_module(config: &[u8], opener: ModuleId) -> i32 {
     loop {
         let live = CHANNELS.len();
         for (idx, slot) in CHANNELS.iter().enumerate().skip(from) {
-            match slot.try_claim(idx, buf_capacity, opener) {
+            match slot.try_claim(idx, buf_capacity, opener, cold) {
                 SlotClaim::Claimed => {
                     debug!("channel_open: channel {idx} buf_size={buf_capacity}");
                     return handle_of(idx, slot);

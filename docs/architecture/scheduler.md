@@ -506,8 +506,9 @@ Source: `fluxor_rt::provider` (`dev_wake_at`, `dev_wake_in`,
 A module that returns `Continue` with none of these armed is faulted as
 stranded. Idle is inherent: a domain with no module due sleeps to its next
 deadline, on every target, the node's graph included. The sleep is bounded
-by the profile's `LONGEST_SLEEP_US` (see the
-[limit register](limit_register.md)); a wake from another core rings the
+only by the kernel's own deadlines (the watchdog's feed while its clock
+runs, a bus's service time while it is held: see [power.md](power.md)); a
+wake from another core rings the
 sleeping core's doorbell, which ends its sleep on every platform, and the
 state it sleeps in is chosen from the target's power ladder
 ([power.md](power.md)). A module that must be stepped while nothing writes

@@ -680,6 +680,51 @@ pub unsafe fn init_v3_cpu(rd: usize) {
     core::arch::asm!("msr s3_0_c12_c12_7, {}", "isb", in(reg) 1u64, options(nomem, nostack));
 }
 
+/// Before the calling core powers down with its context lost: on a GICv3
+/// its interrupt groups off and its redistributor told the core sleeps, so
+/// an interrupt for it asks the power controller to wake it instead. A
+/// GICv2's interface is the GIC's own, and needs nothing.
+///
+/// # Safety
+/// The calling core's own interface, with interrupts masked; [`cpu_wake`]
+/// follows, whether or not the core powered down.
+pub unsafe fn cpu_sleep() {
+    if !v3() {
+        return;
+    }
+    let Some(rd) = CORE_GICR
+        .get(super::cpu::current_core_id() as usize)
+        .map(|r| r.load(Ordering::Relaxed))
+        .filter(|&rd| rd != 0)
+    else {
+        return;
+    };
+    core::arch::asm!("msr s3_0_c12_c12_7, {}", "isb", in(reg) 0u64, options(nomem, nostack));
+    let waker = rd + GICR_WAKER;
+    mmio::write32(waker, mmio::read32(waker) | GICR_WAKER_PROCESSOR_SLEEP);
+    while mmio::read32(waker) & GICR_WAKER_CHILDREN_ASLEEP == 0 {
+        core::hint::spin_loop();
+    }
+}
+
+/// After [`cpu_sleep`]: the calling core's half of the interrupt controller
+/// up again, as at its bring-up.
+///
+/// # Safety
+/// As [`cpu_sleep`].
+pub unsafe fn cpu_wake() {
+    if !v3() {
+        init_secondary();
+        return;
+    }
+    let rd = CORE_GICR
+        .get(super::cpu::current_core_id() as usize)
+        .map_or(0, |r| r.load(Ordering::Relaxed));
+    if rd != 0 {
+        init_v3_cpu(rd);
+    }
+}
+
 /// Enable the distributor and this core's CPU interface, with the timer
 /// PPI at the highest priority and the SGIs enabled.
 ///

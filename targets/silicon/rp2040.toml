@@ -201,10 +201,11 @@ flash_program_size = "0x100"
 # (`flash_layout::graph_flash`) leaves it before it splits the rest three
 # ways: two slots and the firmware region's own graph. The gate holds every
 # board's kernel image under it; raising it costs each board that much slot.
-# 528 KiB: each slot gives up a third of the 16 KiB past 512. The kernel
-# image is ~414 KiB now that the key vault is a module; lowering the reserve
-# moves every slot and is the owner's call.
-kernel_flash_reserve = "0x84000"
+# 576 KiB: the kernel image is ~549 KiB with the power ladder's sleep and
+# dormant states, operating states and points; each slot gives up a third of
+# the 64 KiB past 512. Lowering the reserve moves every slot and is the
+# owner's call.
+kernel_flash_reserve = "0x90000"
 ram_base = "0x20000000"
 # The striped 256 KiB the linker's RAM region covers, where the kernel's
 # statics and its stack live. SRAM4 and SRAM5 sit outside it.
@@ -464,12 +465,14 @@ exit_us = 1
 abortable_entry = true
 provenance = "estimate"
 
-# The chip asleep with the clocks not enabled for sleep gated.
+# The chip asleep (SLEEPDEEP) with the peripheral, USB and ADC clock
+# generators off unless a driver holds them; every clk_sys block stays enabled.
 [[power.states]]
 name = "sleep"
 scope = "chip"
-stops = ["clk_peri", "clk_usb", "clk_adc"]
-wakes_from = ["sio", "timer", "clk_sys", "clk_rtc", "gpio"]
+stops = []
+gates = ["clk_peri", "clk_usb", "clk_adc"]
+wakes_from = ["sio", "timer", "clk_sys", "clk_peri", "clk_usb", "clk_adc", "clk_rtc", "gpio"]
 resume = "in_place"
 clock = "timer"
 entry_us = 5
@@ -489,6 +492,113 @@ resume = "in_place"
 entry_us = 50
 exit_us = 1500
 abortable_entry = false
+provenance = "estimate"
+
+# The block map: what each class of hardware handle and each kernel service
+# needs running while held, and where its armed events wake. From the
+# datasheet's clock tree (its Clocks chapter) as the kernel sets it up:
+# clk_sys runs from pll_sys; clk_peri, clk_usb and clk_adc from pll_usb (the
+# kernel moves clk_peri there at boot); clk_ref from the
+# crystal, and the timer's and the watchdog's tick from clk_ref; UART and SPI
+# are clocked by clk_peri, I2C, PWM, PIO and DMA by clk_sys, the ADC by
+# clk_adc and the USB controller by clk_usb. A GPIO edge is detected in the
+# pad bank with every clock stopped (the dormant wake).
+[[power.blocks]]
+class = "gpio"
+needs = []
+wakes = ["gpio"]
+provenance = "datasheet"
+
+[[power.blocks]]
+class = "platform_dma"
+needs = ["clk_sys", "pll_sys", "xosc"]
+wakes = ["clk_sys"]
+provenance = "datasheet"
+
+[[power.blocks]]
+class = "rp_raw.pio"
+needs = ["clk_sys", "pll_sys", "xosc"]
+wakes = ["clk_sys"]
+follows = ["clk_sys"]
+provenance = "datasheet"
+
+[[power.blocks]]
+class = "rp_raw.pwm"
+needs = ["clk_sys", "pll_sys", "xosc"]
+wakes = ["clk_sys"]
+follows = ["clk_sys"]
+provenance = "datasheet"
+
+[[power.blocks]]
+class = "rp_raw.i2c"
+needs = ["clk_sys", "pll_sys", "xosc"]
+wakes = ["clk_sys"]
+follows = ["clk_sys"]
+provenance = "datasheet"
+
+[[power.blocks]]
+class = "rp_raw.spi"
+needs = ["clk_peri", "clk_sys", "pll_usb", "xosc"]
+wakes = ["clk_peri"]
+provenance = "datasheet"
+
+[[power.blocks]]
+class = "rp_raw.uart"
+needs = ["clk_peri", "clk_sys", "pll_usb", "xosc"]
+wakes = ["clk_peri"]
+provenance = "datasheet"
+
+[[power.blocks]]
+class = "rp_raw.adc"
+needs = ["clk_adc", "pll_usb", "xosc"]
+wakes = ["clk_adc"]
+provenance = "datasheet"
+
+# An interrupt line a module binds is raised by a block on clk_sys or
+# clk_peri; the block's own claim names the clock it needs.
+[[power.blocks]]
+class = "event.bind_irq"
+needs = []
+wakes = ["clk_sys", "clk_peri"]
+provenance = "estimate"
+
+# The USB device console, held while a host has configured the bus and not
+# suspended it; addressed, it is serviced every eight frames.
+[[power.blocks]]
+class = "console.usb"
+needs = ["clk_usb", "pll_usb", "xosc"]
+wakes = ["clk_usb"]
+held = "attached"
+period_us = 8000
+provenance = "estimate"
+
+# The fallback serial console, held until its transmit FIFO is empty.
+[[power.blocks]]
+class = "console.uart"
+needs = ["clk_peri", "clk_sys", "pll_usb", "xosc"]
+wakes = ["clk_peri"]
+held = "sending"
+provenance = "datasheet"
+
+# The watchdog counts on the clk_ref tick, so it stops with the crystal: it
+# holds nothing, and the kernel feeds it at half its 4 s timeout while it
+# counts.
+[[power.blocks]]
+class = "watchdog"
+needs = ["xosc"]
+wakes = []
+held = "never"
+period_us = 2000000
+provenance = "datasheet"
+
+# The heartbeat that repeats the boot record, owed only while a sink
+# subscribes.
+[[power.blocks]]
+class = "heartbeat"
+needs = []
+wakes = []
+held = "subscribed"
+period_us = 30000000
 provenance = "estimate"
 
 # This silicon's own mechanism names: the vocabulary rule refuses them in the portable

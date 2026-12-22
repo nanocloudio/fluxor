@@ -40,7 +40,12 @@ EXTERN(__INTERRUPTS);
 
 ENTRY(Reset);
 
+/* Core 0's stack grows down from the top of RAM to the last static, unless
+ * the silicon's memory map places it (`memory-rp2350.x`, which defines
+ * these and `__ram_statics`, where the statics then start). */
 PROVIDE(__stack_top = ORIGIN(RAM) + LENGTH(RAM));
+PROVIDE(__stack_limit = __statics_end);
+PROVIDE(__ram_statics = ORIGIN(RAM));
 
 SECTIONS
 {
@@ -118,17 +123,7 @@ SECTIONS
 
     __sidata = LOADADDR(.data);
 
-    ASSERT(__kernel_ro_start == ORIGIN(RAM), "the kernel's read-only RAM must open RAM, aligned for its MPU region")
-
-    .bss (NOLOAD) : ALIGN(4)
-    {
-        . = ALIGN(4);
-        __sbss = .;
-        *(.bss .bss.*);
-        *(COMMON);
-        . = ALIGN(4);
-        __ebss = .;
-    } > RAM
+    ASSERT(__kernel_ro_start == __ram_statics, "the kernel's read-only RAM must open the statics, aligned for its MPU region")
 
     /* Deliberately NOT zeroed by `Reset`: the crash record lives here so it
      * survives a reset and can be read by the next boot. Zeroing it would
@@ -138,8 +133,29 @@ SECTIONS
         . = ALIGN(4);
         *(.uninit .uninit.*);
         . = ALIGN(8);
-        /* One past the last static byte: where the stack may grow down to. */
-        __stack_limit = .;
+    } > RAM
+
+    /* The kernel's pool (`kernel::mem::zone`, section `.kernel_pool`) is
+     * the last of `.bss`, so `Reset` zeroes it with the rest: at
+     * `__kernel_pool_base` where the silicon's memory map fixes it, so a
+     * graph's plan finds its zones where the target facts say. */
+    .bss (NOLOAD) : ALIGN(4)
+    {
+        . = ALIGN(4);
+        __sbss = .;
+        *(.bss .bss.*);
+        *(COMMON);
+        . = ALIGN(256);
+        ASSERT(!DEFINED(__kernel_pool_base) || . <= __kernel_pool_base,
+               "the kernel's fixed statics reach __kernel_pool_base");
+        . = DEFINED(__kernel_pool_base) ? __kernel_pool_base : .;
+        __skernel_pool = .;
+        KEEP(*(.kernel_pool));
+        __ekernel_pool = .;
+        . = ALIGN(8);
+        __ebss = .;
+        /* One past the last static byte. */
+        __statics_end = .;
     } > RAM
 
     /* The end marker the image tools look for. */

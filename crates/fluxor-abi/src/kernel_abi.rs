@@ -900,6 +900,59 @@ pub use super::registry::kernel::MODULE_DIGESTS;
 /// One [`MODULE_DIGESTS`] record: `[name_hash u32][sha256 32]`.
 pub const MODULE_DIGEST_RECORD: usize = 36;
 
+/// Hold or release the islands a hardware handle needs: `handle` = a
+/// hardware handle the caller minted, `arg` = `[on u8]` ([`power::HOLD`] or
+/// [`power::RELEASE`]). Returns the handle's hold count after the call.
+pub use super::registry::kernel::POWER_HOLD;
+
+/// The caller's power epochs: `handle = -1`, `arg` out =
+/// [`power::STATE_LEN`] bytes, `[lost_epoch u32][resume_epoch u32]`.
+pub use super::registry::kernel::POWER_STATE;
+
+/// A fuel gauge's report: `handle = -1`, `arg` in = one
+/// `contracts::battery` report ([`crate::contracts::battery::REPORT_SIZE`]
+/// bytes). `DENIED` to a module that is not its graph's gauge.
+pub use super::registry::kernel::POWER_BATTERY;
+
+/// [`POWER_HOLD`]'s argument and [`POWER_STATE`]'s record.
+pub mod power {
+    /// `[on u8]`: hold.
+    pub const HOLD: u8 = 1;
+    /// `[on u8]`: release.
+    pub const RELEASE: u8 = 0;
+    /// [`super::POWER_STATE`]'s record: `[lost_epoch u32][resume_epoch u32]`.
+    pub const STATE_LEN: usize = 8;
+
+    /// A driver's power epochs, as [`super::POWER_STATE`] answers them.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct State {
+        /// Moves each time a state stopped, unheld, an island the driver's
+        /// hardware needs and loses what sits on it: re-initialise on a
+        /// change.
+        pub lost_epoch: u32,
+        /// Moves on every resume from a chip state.
+        pub resume_epoch: u32,
+    }
+
+    impl State {
+        /// The record's bytes.
+        pub const fn encode(&self) -> [u8; STATE_LEN] {
+            let l = self.lost_epoch.to_le_bytes();
+            let r = self.resume_epoch.to_le_bytes();
+            [l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]]
+        }
+
+        /// The record from `b`; none when it is short.
+        pub fn decode(b: &[u8]) -> Option<Self> {
+            let b = b.get(..STATE_LEN)?;
+            Some(Self {
+                lost_epoch: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                resume_epoch: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            })
+        }
+    }
+}
+
 /// [`COMPOSITION_RECORD`]'s flags.
 pub mod composition {
     /// Record magic.

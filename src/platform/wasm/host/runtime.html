@@ -1021,6 +1021,7 @@
     let loopHandle = null;
     let stepRunning = false;   // cooperative-pump run flag (teardown clears it)
     let mainPump = null;       // the main-thread step pump (teardown stops it)
+    let stopVisibility = null; // removes the page-visibility report (teardown)
     let pumpWakeInstalled = false;
     let workerRef = null;      // emulation Worker (?worker=1 mode), if any
     let currentAssetUrl = null;
@@ -1081,6 +1082,7 @@
       if (mainPump) { mainPump.stop(); mainPump = null; }
       if (loopHandle) { cancelAnimationFrame(loopHandle); loopHandle = null; }
       if (workerRef) { workerRef.terminate(); workerRef = null; }
+      if (stopVisibility) { stopVisibility(); stopVisibility = null; }
       kernel = null;
     }
 
@@ -1096,7 +1098,17 @@
       const offscreen = canvas.transferControlToOffscreen();
       // The SAME adaptive scheduler host_shims uses in-process — no drift, no naive
       // reimplementation. The Worker forwards PCM here; the page owns the AudioContext.
-      const audio = window.fluxor.createAudioScheduler((lvl, msg) => { append(`[wasm] ${msg}`, lvl >= 3 ? 'err' : ''); if (lvl >= 2) console.log('[wasm] ' + msg); });
+      // The sound's audibility crosses to the Worker, whose kernel runs an
+      // audio group in the background only while it is audible; the lead
+      // reports run while it is, or while the page is seen.
+      let hidden = false;
+      const audio = window.fluxor.createAudioScheduler(
+        (lvl, msg) => { append(`[wasm] ${msg}`, lvl >= 3 ? 'err' : ''); if (lvl >= 2) console.log('[wasm] ' + msg); },
+        null,
+        (on) => {
+          if (workerRef) workerRef.postMessage({ type: 'audible', on });
+          if (on) startLeadReports(); else if (hidden) stopLeadReports();
+        });
       const worker = new Worker(window.__fluxorBase + 'fluxor-worker.js');
       workerRef = worker;
       worker.onmessage = (e) => {
@@ -1139,8 +1151,12 @@
       // so (`audio-wire`) when it binds one, and an idle page without audio is
       // not woken every 10 ms.
       let leadTimer = 0;
+      function stopLeadReports() {
+        if (leadTimer) clearInterval(leadTimer);
+        leadTimer = 0;
+      }
       function startLeadReports() {
-        if (leadTimer) return;
+        if (leadTimer || !audio.wired()) return;
         leadTimer = setInterval(() => {
           if (!workerRef) { clearInterval(leadTimer); return; }
           // Also push the audio frame cursor: the Worker owns the GPU present (the
@@ -1154,12 +1170,30 @@
       // button, gamepad, action, surface traits, the mirror's text edits and
       // accessibility actions) to the Worker; it repopulates the queues
       // host_shims' *_pop functions drain.
+      // A hidden page takes no input: the forwarding stops there, after one
+      // last batch (the hidden surface's traits), and starts again when the
+      // page is seen.
+      let fwdTimer = 0;
       const fwd = () => {
+        fwdTimer = 0;
         if (!workerRef) return;
         window.fluxor.postInputBatch(window, (m) => worker.postMessage(m));
-        setTimeout(fwd, 16);
+        if (!hidden) fwdTimer = setTimeout(fwd, 16);
       };
       fwd();
+      stopVisibility = window.fluxor.watchVisibility(window, (v) => {
+        hidden = v === 2;
+        worker.postMessage({ type: 'visibility', visibility: v });
+        audio.visibility(v);
+        if (hidden) {
+          if (fwdTimer) { clearTimeout(fwdTimer); fwdTimer = 0; }
+          fwd();
+          if (!audio.audible()) stopLeadReports();
+        } else {
+          if (!fwdTimer) fwd();
+          startLeadReports();
+        }
+      });
       append('[shell] emulation running in Worker (off main thread)', 'info');
     }
 
@@ -1247,6 +1281,9 @@
       append(`[wasm] kernel exports: ${Object.keys(kernel.exports).filter(k => k.startsWith('kernel_')).join(', ')}`, 'info');
       const initRet = kInit();
       append(`[wasm] kernel_init() → ${initRet}`, 'info');
+      // The kernel's operating state follows the page's visibility: reported
+      // now and on each change.
+      stopVisibility = window.fluxor.watchVisibility(window, (v) => imports.setVisibility(v));
 
       // Cooperative scheduler pump (`fluxor.makePump`, host_shims.js), as the
       // Worker runs it: kernel_step in TIME-BUDGETED bursts that YIELD to the

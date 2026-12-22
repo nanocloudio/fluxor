@@ -17,11 +17,16 @@
 //! Sections:
 //!
 //! ```text
-//! GRPH  domain_count u8 | 0 u8 | tick_us u16 | graph_sample_rate u32
+//! GRPH  domain_count u8 | 0 u8 | tick_us u16 | graph_sample_rate u32 | retain u64
 //!       domain × domain_count:  tick_us u16 | tick_min_us u16 | tick_max_us u16
 //!                               | exec_mode u8 | adaptive_flags u8
 //!       the composed graph (`crate::graph`), owned by the system: no owner,
 //!       no caps, no flags
+//!       `retain` is the memory islands (`crate::power::Islands`) the
+//!       node's retained data occupies as the build placed it
+//!       (`crate::graph::plan::carve_zones`): what a state that boots the
+//!       node again must keep. Every island where the build grants no such
+//!       state.
 //! HWRP  the platform's hardware payload, decoded by the platform that
 //!       declares one; the codec carries it as bytes
 //! WKLD  count u16 | (blob_len u32 | 0 u8 | endpoint_count u8
@@ -74,13 +79,16 @@ pub mod tag {
     pub const DEMAND: u32 = u32::from_le_bytes(*b"DMND");
     /// The asset table: each asset name's file on a process host.
     pub const ASSETS: u32 = u32::from_le_bytes(*b"ASST");
+    /// The node's operating states and what runs in each
+    /// (`crate::policy`).
+    pub const POLICY: u32 = u32::from_le_bytes(*b"PLCY");
 
     /// Every tag a blob may carry, each at most once.
-    pub const ALL: [u32; 6] = [GRAPH, HARDWARE, WORKLOADS, ENVELOPE, DEMAND, ASSETS];
+    pub const ALL: [u32; 7] = [GRAPH, HARDWARE, WORKLOADS, ENVELOPE, DEMAND, ASSETS, POLICY];
 }
 
 /// Bytes of the graph section's own header.
-pub const GRAPH_HEAD_LEN: usize = 8;
+pub const GRAPH_HEAD_LEN: usize = 16;
 /// Bytes of one domain record.
 pub const DOMAIN_LEN: usize = 8;
 /// Bytes of one envelope or demand entry.
@@ -400,6 +408,7 @@ pub struct BootConfig<'a> {
     envelope: Option<PoolEntries<'a>>,
     demand: Option<PoolEntries<'a>>,
     assets: Option<Assets<'a>>,
+    policy: Option<crate::policy::Policy<'a>>,
 }
 
 impl<'a> BootConfig<'a> {
@@ -449,6 +458,13 @@ impl<'a> BootConfig<'a> {
     pub const fn assets(&self) -> Option<Assets<'a>> {
         self.assets
     }
+
+    /// The node's operating states, if the blob carries a `PLCY` section:
+    /// absent, the node has one operating state and every module runs.
+    #[must_use]
+    pub const fn policy(&self) -> Option<crate::policy::Policy<'a>> {
+        self.policy
+    }
 }
 
 /// The graph section.
@@ -456,6 +472,8 @@ impl<'a> BootConfig<'a> {
 pub struct Graph<'a> {
     pub tick_us: u16,
     pub graph_sample_rate: u32,
+    /// The memory islands the node's retained data occupies.
+    pub retain: crate::power::Islands,
     domain_count: u8,
     domains: &'a [u8],
     composed: crate::graph::ComposedGraph<'a>,
@@ -697,7 +715,7 @@ pub fn decode(bytes: &[u8]) -> Result<BootConfig<'_>, DecodeError> {
         return Err(DecodeError::TrailingBytes { offset: off });
     }
 
-    let [graph, hardware, workloads, envelope, demand, assets] = found;
+    let [graph, hardware, workloads, envelope, demand, assets, policy] = found;
     Ok(BootConfig {
         total_len,
         checksum: stored,
@@ -711,6 +729,9 @@ pub fn decode(bytes: &[u8]) -> Result<BootConfig<'_>, DecodeError> {
             .map(|p| decode_pool_entries(tag::DEMAND, p))
             .transpose()?,
         assets: assets.map(decode_assets).transpose()?,
+        policy: policy
+            .map(|p| crate::policy::decode(p).map_err(|what| malformed(tag::POLICY, what)))
+            .transpose()?,
     })
 }
 
@@ -729,6 +750,9 @@ fn decode_graph(p: &[u8]) -> Result<Graph<'_>, DecodeError> {
     }
     let tick_us = le::read_u16(p, 2);
     let graph_sample_rate = le::read_u32(p, 4);
+    let retain = crate::power::Islands(
+        u64::from(le::read_u32(p, 8)) | (u64::from(le::read_u32(p, 12)) << 32),
+    );
     let domains_end = GRAPH_HEAD_LEN + usize::from(domain_count) * DOMAIN_LEN;
     if domains_end > p.len() {
         return Err(bad("domain records past the section"));
@@ -754,6 +778,7 @@ fn decode_graph(p: &[u8]) -> Result<Graph<'_>, DecodeError> {
     Ok(Graph {
         tick_us,
         graph_sample_rate,
+        retain,
         domain_count,
         domains,
         composed,
@@ -858,13 +883,38 @@ fn decode_assets(p: &[u8]) -> Result<Assets<'_>, DecodeError> {
     Ok(Assets { count, records })
 }
 
+/// Write `retain` into a valid blob's graph section ([`Graph::retain`]) and
+/// its checksum again: the build places the retained data once the modules'
+/// state sizes are known, after the blob is encoded.
+///
+/// # Errors
+/// What [`decode`] refuses of `blob`.
+pub fn set_retain(blob: &mut [u8], retain: crate::power::Islands) -> Result<(), DecodeError> {
+    decode(blob)?;
+    let total_len = le::read_u32(blob, 4) as usize;
+    let mut off = HEADER_LEN;
+    // `decode` found the graph section among the stated ones.
+    while le::read_u32(blob, off) != tag::GRAPH {
+        let len = le::read_u32(blob, off + 4) as usize;
+        off = padded(off + SECTION_HEAD_LEN + len);
+    }
+    let at = off + SECTION_HEAD_LEN + 8;
+    blob[at..at + 8].copy_from_slice(&retain.0.to_le_bytes());
+    let crc = crc32(&blob[CRC_START..total_len]);
+    blob[8..12].copy_from_slice(&crc.to_le_bytes());
+    Ok(())
+}
+
 // ── Encode ──────────────────────────────────────────────────────────────────
 
 /// What [`encode`] builds a blob from.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct BootConfigSpec<'a> {
     pub tick_us: u16,
     pub graph_sample_rate: u32,
+    /// The memory islands the node's retained data occupies
+    /// ([`Graph::retain`]).
+    pub retain: crate::power::Islands,
     pub domains: &'a [DomainRecord],
     /// The composed graph; its owner, caps and authority flag are written
     /// as the system's (zero) whatever the spec says.
@@ -879,6 +929,28 @@ pub struct BootConfigSpec<'a> {
     pub demand: Option<&'a [PoolEntry]>,
     /// `None` leaves the `ASST` section out.
     pub assets: Option<&'a [AssetFile<'a>]>,
+    /// The `PLCY` payload (`crate::policy::encode`); `None` leaves it out.
+    pub policy: Option<&'a [u8]>,
+}
+
+impl Default for BootConfigSpec<'_> {
+    /// An empty graph that keeps every island: no reboot state is granted
+    /// until the build places the graph's data and says what it occupies.
+    fn default() -> Self {
+        Self {
+            tick_us: 0,
+            graph_sample_rate: 0,
+            retain: crate::power::Islands::ALL,
+            domains: &[],
+            graph: crate::graph::GraphSpec::default(),
+            hardware: None,
+            workloads: None,
+            envelope: None,
+            demand: None,
+            assets: None,
+            policy: None,
+        }
+    }
 }
 
 /// Why [`encode`] could not represent a spec: the field that does not fit.
@@ -925,6 +997,10 @@ pub fn encode(spec: &BootConfigSpec<'_>) -> Result<Vec<u8>, EncodeError> {
     if let Some(a) = spec.assets {
         sections.push((tag::ASSETS, encode_assets(a)?));
     }
+    if let Some(p) = spec.policy {
+        crate::policy::decode(p).map_err(|_| EncodeError("policy"))?;
+        sections.push((tag::POLICY, p.to_vec()));
+    }
 
     let mut out = Vec::new();
     out.extend_from_slice(&MAGIC.to_le_bytes());
@@ -951,6 +1027,7 @@ fn encode_graph(spec: &BootConfigSpec<'_>) -> Result<Vec<u8>, EncodeError> {
     p.push(0);
     p.extend_from_slice(&spec.tick_us.to_le_bytes());
     p.extend_from_slice(&spec.graph_sample_rate.to_le_bytes());
+    p.extend_from_slice(&spec.retain.0.to_le_bytes());
     for d in spec.domains {
         if d.adaptive_flags & !ADAPTIVE_FLAGS_KNOWN != 0 {
             return Err(EncodeError("domain adaptive flags"));

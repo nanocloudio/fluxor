@@ -9287,7 +9287,14 @@ mod config_decode_tests {
                 cadence_earliest_ms: 250,
                 cadence_latest_ms: 281,
                 every_pass: false,
+                holds_dynamic: false,
+                reinit: false,
+                wakes: fluxor_contracts::graph::WakeSources::NONE,
                 fault_policy: FaultPolicy::Tolerate,
+                group: 0,
+                cold: false,
+                resume_after: 0,
+                min_clock_hz: 0,
                 params: &params,
             },
             ModuleRecord {
@@ -9332,6 +9339,7 @@ mod config_decode_tests {
         encode(&BootConfigSpec {
             tick_us: 1000,
             graph_sample_rate: 48_000,
+            retain: fluxor_contracts::power::Islands::ALL,
             graph: GraphSpec {
                 order: &[1, 0],
                 modules: &modules,
@@ -9347,6 +9355,7 @@ mod config_decode_tests {
             envelope: Some(&[PoolEntry { pool: 5, n: 40 }]),
             demand: Some(&[PoolEntry { pool: 10, n: 3 }]),
             assets: None,
+            policy: None,
         })
         .expect("encodes")
     }
@@ -9437,10 +9446,10 @@ mod config_decode_tests {
         // composed graph's header and order; the checksum re-computed so the
         // length check is what refuses it.
         let mut d = blob();
-        let at = 16 + 8 + 8 + 8 + 40;
+        let at = 16 + 8 + 16 + 8 + 40;
         assert_eq!(
             u16::from_le_bytes([d[at], d[at + 1]]),
-            31,
+            39,
             "the first record's length"
         );
         d[at..at + 2].copy_from_slice(&u16::MAX.to_le_bytes());

@@ -83,6 +83,9 @@ pub struct Waited {
     pub rung: bool,
     /// The wake time had come.
     pub deadline: bool,
+    /// It waited at least once: false when the word or the wake time was
+    /// already there at the first look.
+    pub waited: bool,
 }
 
 /// Wait until `rung` is set or the clock reaches `wake_at`, whichever comes
@@ -112,6 +115,7 @@ pub fn check_and_wait(
     mut unmask: impl FnMut(u32),
     mut wait: impl FnMut(),
 ) -> Waited {
+    let mut waited = false;
     loop {
         let saved = mask();
         let rang = rung.load(Ordering::SeqCst) != 0;
@@ -121,9 +125,11 @@ pub fn check_and_wait(
             return Waited {
                 rung: rang,
                 deadline: due,
+                waited,
             };
         }
         wait();
+        waited = true;
         unmask(saved);
     }
 }

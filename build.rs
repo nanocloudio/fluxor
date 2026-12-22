@@ -1707,8 +1707,10 @@ fn emit_kernel_facts(out: &Path, toml_path: &str, board: Option<&BoardToml>) {
 /// board adds, appended to `g` as the ladder the kernel selects sleep states
 /// from: `LADDER` (`fluxor_contracts::power::Ladder`), `WAIT_SET_MAX`, and
 /// the names of its islands, clocks and states for reports and telemetry
-/// (`ISLAND_NAMES`, `CLOCK_NAMES`, `SLEEP_STATE_NAMES`). A ladder the rules refuse fails the
-/// build naming the file and field.
+/// (`ISLAND_NAMES`, `CLOCK_NAMES`, `SLEEP_STATE_NAMES`), its block map
+/// (`BLOCKS`, `BLOCK_CLASSES`), where the memory its reboot states keep lies
+/// (`MEMORY`) and the kernel pool's zones (`POOL_ZONES`). A ladder the rules
+/// refuse fails the build naming the file and field.
 fn emit_power(g: &mut String, toml_path: &str, doc: &toml::Table) {
     use std::fmt::Write as _;
     println!("cargo:rerun-if-changed=tools/src/target_power.rs");
@@ -1731,16 +1733,24 @@ fn emit_power(g: &mut String, toml_path: &str, doc: &toml::Table) {
         g,
         "\n/// The power ladder of this target (`[power]` of {toml_path}{from}): its\n\
          /// islands, clocks and sleep states, shallowest first.\n\
-         pub static LADDER: {P}::Ladder<'static> = {P}::Ladder {{\n    islands: {},\n    clocks: &[",
-        facts.islands.len()
+         pub static LADDER: {P}::Ladder<'static> = {P}::Ladder {{\n    islands: {},\n    \
+         loses_state: {P}::Islands({:#x}),\n    clocks: &[",
+        facts.islands.len(),
+        facts.loses_state.0
     )
     .unwrap();
     for c in &facts.clocks {
         writeln!(
             g,
-            "        {P}::Clock {{ island: {}, resolution_us: {}, drift_ppm: {}, alarm_step_us: {}, \
-             alarm_max_us: {}, provenance: {P}::Provenance::{:?} }},",
-            c.island, c.resolution_us, c.drift_ppm, c.alarm_step_us, c.alarm_max_us, c.provenance
+            "        {P}::Clock {{ island: {}, resolution_us: {}, drift_ppm: {}, calibrated_ppm: {:?}, \
+             alarm_step_us: {}, alarm_max_us: {}, provenance: {P}::Provenance::{:?} }},",
+            c.island,
+            c.resolution_us,
+            c.drift_ppm,
+            c.calibrated_ppm,
+            c.alarm_step_us,
+            c.alarm_max_us,
+            c.provenance
         )
         .unwrap();
     }
@@ -1749,12 +1759,13 @@ fn emit_power(g: &mut String, toml_path: &str, doc: &toml::Table) {
         writeln!(
             g,
             "        {P}::SleepState {{ scope: {P}::Scope::{:?}, stops: {P}::Islands({:#x}), \
-             wakes_from: {P}::Islands({:#x}), resume: {P}::Resume::{:?}, \
+             gates: {P}::Islands({:#x}), wakes_from: {P}::Islands({:#x}), resume: {P}::Resume::{:?}, \
              retains: {P}::Islands({:#x}), clock: {:?}, entry_us: {}, exit_us: {}, \
-             abortable_entry: {}, break_even_us: {}, current_ua: {:?}, \
+             abortable_entry: {}, break_even_us: {}, current_ua: {:?}, wake_slots: {:?}, \
              provenance: {P}::Provenance::{:?} }},",
             s.scope,
             s.stops.0,
+            s.gates.0,
             s.wakes_from.0,
             s.resume,
             s.retains.0,
@@ -1764,6 +1775,7 @@ fn emit_power(g: &mut String, toml_path: &str, doc: &toml::Table) {
             s.abortable_entry,
             s.break_even_us,
             s.current_ua,
+            s.wake_slots,
             s.provenance
         )
         .unwrap();
@@ -1791,6 +1803,120 @@ fn emit_power(g: &mut String, toml_path: &str, doc: &toml::Table) {
     g.push_str(&names("islands", "ISLAND_NAMES", &facts.islands));
     g.push_str(&names("clocks", "CLOCK_NAMES", &facts.clock_names));
     g.push_str(&names("states", "SLEEP_STATE_NAMES", &facts.state_names));
+    let classes: Vec<String> = facts.blocks.iter().map(|b| b.class.clone()).collect();
+    writeln!(
+        g,
+        "/// The block map (`[[power.blocks]]`, then the board's `blocks_add`): what each\n\
+         /// class of hardware handle and each kernel service needs while held, and where its\n\
+         /// events wake, by the index of its class in `BLOCK_CLASSES`. A class it does not\n\
+         /// name needs every island (`power::block_of` answers none).\n\
+         pub static BLOCKS: &[{P}::Block] = &["
+    )
+    .unwrap();
+    for b in &facts.blocks {
+        writeln!(
+            g,
+            "    {P}::Block {{ needs: {P}::Islands({:#x}), wakes: {P}::Islands({:#x}), \
+             period_us: {}, follows: {P}::Islands({:#x}) }},",
+            b.block.needs.0, b.block.wakes.0, b.block.period_us, b.block.follows.0
+        )
+        .unwrap();
+    }
+    writeln!(
+        g,
+        "];\n/// The classes of `BLOCKS`, by index.\npub static BLOCK_CLASSES: &[&str] = &{classes:?};"
+    )
+    .unwrap();
+    g.push_str(
+        "/// Where the memory the ladder's reboot states keep lies (`[[power.memory]]`):\n\
+         /// each range's island and bounds.\n",
+    );
+    writeln!(g, "pub static MEMORY: &[{P}::Memory] = &[").unwrap();
+    for m in &facts.memory {
+        writeln!(
+            g,
+            "    {P}::Memory {{ island: {}, base: {:#x}, len: {:#x} }},",
+            m.island, m.base, m.len
+        )
+        .unwrap();
+    }
+    g.push_str("];\n");
+    const Z: &str = "::fluxor_contracts::graph::plan::PoolZone";
+    match &facts.pool_zones {
+        Some((r, c)) => writeln!(
+            g,
+            "/// The kernel pool's retained and cold zones (`[[power.pool_zones]]`): a\n\
+             /// graph's plan is laid over them by `graph::plan::layout_of` its boot config's\n\
+             /// `retain`.\n\
+             pub const POOL_ZONES: Option<({Z}, {Z})> = Some((\n    \
+             {Z} {{ island: {}, base: {:#x}, len: {:#x} }},\n    \
+             {Z} {{ island: {}, base: {:#x}, len: {:#x} }},\n));",
+            r.island, r.base, r.len, c.island, c.base, c.len
+        )
+        .unwrap(),
+        None => writeln!(
+            g,
+            "/// The kernel pool's zones: one, the whole pool.\n\
+             pub const POOL_ZONES: Option<({Z}, {Z})> = None;"
+        )
+        .unwrap(),
+    }
+    const PT: &str = "::fluxor_contracts::power::point::Point";
+    g.push_str(
+        "/// The operating points (`[[power.points]]`), fastest first: the first is the\n\
+         /// clock the chip boots at; none for a target that runs at one clock.\n",
+    );
+    writeln!(g, "pub static POINTS: &[{PT}] = &[").unwrap();
+    for p in &facts.points {
+        writeln!(
+            g,
+            "    {PT} {{ clock_hz: {}, supply_mv: {:?}, switch_us: {}, disturbs: {P}::Islands({:#x}), \
+             run_ua: {:?}, provenance: {P}::Provenance::{:?} }},",
+            p.clock_hz, p.supply_mv, p.switch_us, p.disturbs.0, p.run_ua, p.provenance
+        )
+        .unwrap();
+    }
+    g.push_str("];\n");
+    writeln!(
+        g,
+        "/// The names of `POINTS`, by index.\npub static POINT_NAMES: &[&str] = &{:?};",
+        facts.point_names
+    )
+    .unwrap();
+    const PL: &str = "::fluxor_contracts::policy";
+    g.push_str(
+        "/// The board's wake inputs (`[[power.inputs]]`): what an operating state that\n\
+         /// sleeps arms, by name hash, block class, pin or interrupt line, and how each\n\
+         /// asserts.\n",
+    );
+    writeln!(g, "pub static POWER_INPUTS: &[{PL}::BoardInput] = &[").unwrap();
+    for i in &facts.inputs {
+        writeln!(
+            g,
+            "    {PL}::BoardInput {{ name_hash: {:#010x}, block: {:?}, line: {}, active: \
+             {PL}::InputActive::{:?} }},",
+            fluxor_contracts::graph::name_hash(i.name.as_bytes()),
+            i.block,
+            i.line,
+            i.active
+        )
+        .unwrap();
+    }
+    g.push_str("];\n");
+    g.push_str("/// The board's device power controls (`[[power.devices]]`), for their drivers.\n");
+    writeln!(g, "pub static POWER_DEVICES: &[{P}::BoardDevice] = &[").unwrap();
+    for d in &facts.devices {
+        writeln!(
+            g,
+            "    {P}::BoardDevice {{ name_hash: {:#010x}, gpio: {}, on_high: {}, off_high: {} }},",
+            fluxor_contracts::graph::name_hash(d.name.as_bytes()),
+            d.gpio,
+            d.on_high,
+            d.off_high
+        )
+        .unwrap();
+    }
+    g.push_str("];\n");
 }
 
 /// The board file the build names (`FLUXOR_BOARD`) and its parsed TOML, when
@@ -2471,6 +2597,47 @@ enum Rp {
     Rp2350,
 }
 
+/// Hold the linker memory map to the silicon's pool zones
+/// (`[[power.pool_zones]]`): where a silicon splits the kernel pool, the map
+/// places the pool at the retained zone's base (`__kernel_pool_base`) and
+/// `kernel_pool_kb` is the two zones together, so the pool ends where the
+/// cold zone does; where it does not, the map places no pool of its own.
+fn check_pool_zones(toml_path: &str, toml_text: &str, script: &[u8], pool_kb: u32) {
+    let doc: toml::Table = toml::from_str(toml_text).unwrap_or_else(|e| panic!("{toml_path}: {e}"));
+    let facts = target_power::parse(toml_path, &doc, None).unwrap_or_else(|e| panic!("{e}"));
+    let text = std::str::from_utf8(script).expect("linker memory map is text");
+    let base = text.lines().map(str::trim).find_map(|l| {
+        let v = l.strip_prefix("__kernel_pool_base")?.trim_start();
+        let v = v.strip_prefix('=')?.trim().trim_end_matches(';').trim();
+        Some(parse_hex(v))
+    });
+    match (&facts.pool_zones, base) {
+        (Some((r, c)), Some(base)) => {
+            assert!(
+                u64::from(base) == r.base,
+                "{toml_path}: the linker map places the kernel pool at {base:#x}, and \
+                 [[power.pool_zones]] puts the retained zone at {:#x}",
+                r.base
+            );
+            assert!(
+                u64::from(pool_kb) * 1024 == r.len + c.len,
+                "{toml_path}: [kernel] kernel_pool_kb ({pool_kb}) is not the two pool zones \
+                 together ({} KiB)",
+                (r.len + c.len) / 1024
+            );
+        }
+        (None, None) => {}
+        (Some(_), None) => panic!(
+            "{toml_path}: [[power.pool_zones]] splits the kernel pool, and the linker map \
+             places no `__kernel_pool_base`"
+        ),
+        (None, Some(_)) => panic!(
+            "{toml_path}: the linker map places the kernel pool at `__kernel_pool_base`, and \
+             the silicon states no [[power.pool_zones]]"
+        ),
+    }
+}
+
 fn emit_rp(out: &Path, family: Rp) {
     let is_rp2040 = matches!(family, Rp::Rp2040);
     let linker_script = if is_rp2040 {
@@ -2515,6 +2682,7 @@ fn emit_rp(out: &Path, family: Rp) {
         "{toml_path}: [memory] ram_size {toml_ram:#x} is not the linker's RAM region \
          ({ram_bytes:#x}), which is where the kernel's statics and stack live"
     );
+    check_pool_zones(toml_path, &content, linker_script, kernel.kernel_pool_kb);
     let mut generated = generate_chip_rs(&kernel, is_rp2040, &peripherals, ram_bytes);
     let board = active_board(if is_rp2040 { "rp2040" } else { "rp2350" });
     emit_rp_board(out, toml_path, &kernel, !is_rp2040, board.as_ref());

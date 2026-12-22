@@ -543,5 +543,7 @@ pub fn format_record(args: &Args, epoch: u32) -> [u8; surface_traits::EVENT_SIZE
         authority: surface_traits::AUTHORITY_HOST,
         display_count: 0,
         dpr_eighths: surface_traits::DPR_UNREPORTED,
+        // No display: nothing to be seen or hidden.
+        visibility: surface_traits::VIS_FOCUSED,
     })
 }

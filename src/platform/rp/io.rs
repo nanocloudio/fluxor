@@ -11,6 +11,7 @@ pub mod gpio {
     use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 
     use crate::kernel::sys::answer;
+    use fluxor_contracts::policy::InputActive;
 
     /// Maximum GPIO pins on RP2350B (superset for array sizing).
     /// Always 48 — runtime detection gates which pins are usable.
@@ -78,6 +79,8 @@ pub mod gpio {
         mode: PinMode,
         /// Current pull setting.
         pull: PinPull,
+        /// The level an output drives.
+        level: bool,
     }
 
     impl GpioSlot {
@@ -85,6 +88,7 @@ pub mod gpio {
             Self {
                 mode: PinMode::Unconfigured,
                 pull: PinPull::None,
+                level: false,
             }
         }
     }
@@ -177,7 +181,7 @@ pub mod gpio {
         // CLAIMED atomic guard; `idx` is range-checked above.
         unsafe {
             SLOTS[idx].mode = PinMode::Unconfigured;
-            SLOTS[idx].mode = PinMode::Unconfigured;
+            SLOTS[idx].level = false;
         }
 
         CLAIMED[idx].store(false, Ordering::Release);
@@ -231,11 +235,9 @@ pub mod gpio {
         for i in 0..MAX_GPIO {
             if OWNER[i].load(Ordering::Acquire) == module_idx && CLAIMED[i].load(Ordering::Acquire)
             {
-                // SAFETY: IRQ_EDGE_CONFIG indexed by `i` (< MAX_GPIO from loop bound);
-                // gated by CLAIMED + module-owner check above.
-                unsafe {
-                    IRQ_EDGE_CONFIG[i] = 0;
-                }
+                set_edge_enables(edge_regs::PROC0_INTE0, i, 0);
+                IRQ_EDGE_CONFIG[i].store(0, Ordering::Release);
+                IRQ_PENDING[i].store(0, Ordering::Release);
                 EDGE_ACTIVE_MASK[edge_word(i)].fetch_and(!edge_bit(i), Ordering::Release);
                 GPIO_DOORBELL[i].store(NO_WATCH, Ordering::Release);
                 // SAFETY: SLOTS[i] mutated only while CLAIMED guard is true;
@@ -320,6 +322,7 @@ pub mod gpio {
         }
 
         slot.mode = mode;
+        slot.level = mode == PinMode::Output && initial_level;
         0
     }
 
@@ -365,6 +368,7 @@ pub mod gpio {
         if slot.mode == PinMode::Output {
             // SAFETY: the pin is claimed and configured as an output.
             unsafe { gpio_regs::set_level(idx as u8, high) };
+            slot.level = high;
             0
         } else {
             answer::WRONG_MODE // Not in output mode
@@ -484,23 +488,37 @@ pub mod gpio {
     }
 
     // ============================================================================
-    // Software-polled GPIO edge detection
+    // GPIO edge detection by interrupt
     // ============================================================================
     //
-    // Per-pin edge interest + last-level tracking. poll_gpio_edges() is called
-    // once per scheduler tick (~1ms) and compares current vs last level, setting
-    // pending flags when edges match registered interest.
+    // IO_BANK0 latches each pin's edges in its raw interrupt registers. A pin
+    // with edge interest has those edges enabled to core 0's IO_IRQ_BANK0,
+    // whose handler ([`io_bank0_irq`]) moves them into the pin's pending flags,
+    // acknowledges them, rings the pin's doorbell and wakes the scheduler.
+    // Nothing polls: a quiet board sleeps until an edge comes. In dormant the
+    // same pins are enabled as dormant wakes ([`arm_dormant_wakes`]), and the
+    // edge that woke the chip is moved into the pending flags on the way out
+    // ([`take_dormant_wakes`]), before its status is cleared.
+    //
+    // A wake pin needs a pull the pad's own input latch cannot leave stuck
+    // (RP2350-E9: with the internal pull-down the pad can latch high): a
+    // board states an external pull for each pin it wakes from.
+    //
+    // A board wake input an asleep operating state arms ([`arm_input`]) is
+    // the kernel's own watch: the kernel claims its pin, so no module can,
+    // and its doorbell word holds [`WATCH_INPUT`] less the input's index.
+    // Its assertion (an edge, or a level) goes to `power::policy`, once:
+    // the handler disables it until the policy arms it again. It is a
+    // dormant wake and a power-up wake like any watched pin.
 
     /// Edge interest: 0=disabled, 1=rising, 2=falling, 3=both
-    static mut IRQ_EDGE_CONFIG: [u8; MAX_GPIO] = [0; MAX_GPIO];
-    /// Last observed level for each pin (for edge detection)
-    static mut LAST_LEVEL: [u8; MAX_GPIO] = [0; MAX_GPIO];
-    /// Pending edge flags: bit 0 = rising detected, bit 1 = falling detected
-    static mut IRQ_PENDING: [u8; MAX_GPIO] = [0; MAX_GPIO];
+    static IRQ_EDGE_CONFIG: [AtomicU8; MAX_GPIO] = [const { AtomicU8::new(0) }; MAX_GPIO];
+    /// Pending edge flags: bit 0 = rising detected, bit 1 = falling detected.
+    /// Set from the interrupt handler, taken by `gpio_poll_irq`.
+    static IRQ_PENDING: [AtomicU8; MAX_GPIO] = [const { AtomicU8::new(0) }; MAX_GPIO];
 
     /// Bitmask of pins with active edge detection. Bit N set = pin N has
     /// non-zero IRQ_EDGE_CONFIG. Two words cover GPIO 0-31 and 32-47.
-    /// Avoids iterating all MAX_GPIO pins every tick.
     static EDGE_ACTIVE_MASK: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
     /// Which word of EDGE_ACTIVE_MASK a pin belongs to.
@@ -515,15 +533,425 @@ pub mod gpio {
         1u32 << (pin & 31)
     }
 
+    /// IO_BANK0's interrupt registers: eight pins a word, four bits a pin
+    /// (`LEVEL_LOW`, `LEVEL_HIGH`, `EDGE_LOW`, `EDGE_HIGH`, low to high).
+    /// Raw status is write-one-to-clear for the edge bits.
+    pub mod edge_regs {
+        /// RP2040: four words of raw status from 0x0f0, then core 0's
+        /// enable, force and status, core 1's, and the dormant wake's.
+        #[cfg(feature = "chip-rp2040")]
+        mod at {
+            pub const INTR0: usize = 0x0f0;
+            pub const PROC0_INTE0: usize = 0x100;
+            pub const PROC0_INTS0: usize = 0x120;
+            pub const DORMANT_WAKE_INTE0: usize = 0x160;
+            pub const DORMANT_WAKE_INTS0: usize = 0x180;
+            pub const WORDS: usize = 4;
+        }
+        /// RP2350: six words of raw status from 0x230, then core 0's enable,
+        /// force and status, core 1's, and the dormant wake's.
+        #[cfg(not(feature = "chip-rp2040"))]
+        mod at {
+            pub const INTR0: usize = 0x230;
+            pub const PROC0_INTE0: usize = 0x248;
+            pub const PROC0_INTS0: usize = 0x278;
+            pub const DORMANT_WAKE_INTE0: usize = 0x2d8;
+            pub const DORMANT_WAKE_INTS0: usize = 0x308;
+            pub const WORDS: usize = 6;
+        }
+        pub use at::*;
+
+        /// `LEVEL_LOW`: the line is low, within a pin's nibble.
+        pub const LEVEL_LOW: u32 = 1 << 0;
+        /// `LEVEL_HIGH`: the line is high, within a pin's nibble.
+        pub const LEVEL_HIGH: u32 = 1 << 1;
+        /// `EDGE_LOW`: a falling edge, within a pin's nibble.
+        pub const EDGE_LOW: u32 = 1 << 2;
+        /// `EDGE_HIGH`: a rising edge, within a pin's nibble.
+        pub const EDGE_HIGH: u32 = 1 << 3;
+
+        /// The word of register group `first` holding `pin`.
+        pub const fn word(first: usize, pin: usize) -> usize {
+            first + (pin / 8) * 4
+        }
+
+        /// The shift of `pin`'s nibble in its word.
+        pub const fn shift(pin: usize) -> u32 {
+            ((pin % 8) * 4) as u32
+        }
+
+        /// The nibble bits for edge interest `edge` (bit 0 rising, bit 1
+        /// falling).
+        pub const fn edge_bits(edge: u8) -> u32 {
+            (if edge & 1 != 0 { EDGE_HIGH } else { 0 }) | (if edge & 2 != 0 { EDGE_LOW } else { 0 })
+        }
+
+        /// The edge flags (bit 0 rising, bit 1 falling) a nibble reports.
+        pub const fn edges_of(nibble: u32) -> u8 {
+            (if nibble & EDGE_HIGH != 0 { 1 } else { 0 })
+                | (if nibble & EDGE_LOW != 0 { 2 } else { 0 })
+        }
+    }
+
+    /// Enable `pin`'s edges `edge` in the register group `first` (core 0's,
+    /// or the dormant wake's), clearing what it had; 0 disables.
+    fn set_edge_enables(first: usize, pin: usize, edge: u8) {
+        set_enables(first, pin, edge_regs::edge_bits(edge));
+    }
+
+    /// Enable `pin`'s interrupt nibble bits `nibble` (levels and edges) in
+    /// the register group `first`, clearing what it had; 0 disables.
+    fn set_enables(first: usize, pin: usize, nibble: u32) {
+        use crate::platform::chip::IO_BANK0_BASE;
+        use crate::platform::rp::regs::{clear_bits, set_bits};
+        let at = IO_BANK0_BASE as usize + edge_regs::word(first, pin);
+        let sh = edge_regs::shift(pin);
+        // SAFETY: IO_BANK0's own interrupt registers, through the atomic
+        // aliases: the other pins' bits keep their state.
+        unsafe {
+            clear_bits(at, 0xf << sh);
+            let bits = (nibble & 0xf) << sh;
+            if bits != 0 {
+                set_bits(at, bits);
+            }
+        }
+    }
+
+    /// Drop `pin`'s latched edges.
+    fn ack_edges(pin: usize, edges: u32) {
+        use crate::platform::chip::IO_BANK0_BASE;
+        let at = IO_BANK0_BASE as usize + edge_regs::word(edge_regs::INTR0, pin);
+        // SAFETY: raw status, write-one-to-clear: only these bits clear.
+        unsafe { crate::platform::rp::regs::write32(at, edges << edge_regs::shift(pin)) };
+    }
+
+    /// Latch `edges` (bit 0 rising, bit 1 falling) into `pin`'s pending
+    /// flags, as far as its interest goes, and ring its doorbell.
+    /// Interrupt-safe.
+    fn latch_edges(pin: usize, edges: u8) {
+        let edges = edges & IRQ_EDGE_CONFIG[pin].load(Ordering::Relaxed);
+        if edges == 0 {
+            return;
+        }
+        IRQ_PENDING[pin].fetch_or(edges, Ordering::AcqRel);
+        let doorbell = GPIO_DOORBELL[pin].load(Ordering::Acquire);
+        if doorbell >= 0 {
+            crate::kernel::ipc::event::doorbell_ring(doorbell);
+        }
+        crate::kernel::power::wake();
+    }
+
+    /// What `pin`'s interrupt nibble `nibble` reports: a board input's
+    /// assertion to the policy, a watched pin's edges into its pending
+    /// flags. Interrupt-safe.
+    fn deliver(pin: usize, nibble: u32) {
+        if let Some(index) = input_of(pin) {
+            if nibble & u32::from(INPUT_NIBBLE[pin].load(Ordering::Acquire)) != 0 {
+                // One assertion: a level would fire again at once.
+                set_enables(edge_regs::PROC0_INTE0, pin, 0);
+                crate::kernel::power::policy::input_fired(index);
+            }
+            return;
+        }
+        let edges = nibble & (edge_regs::EDGE_HIGH | edge_regs::EDGE_LOW);
+        latch_edges(pin, edge_regs::edges_of(edges));
+    }
+
+    /// Each word of the group at `first`'s status: every pin it reports, as
+    /// `(pin, nibble)`.
+    fn each_reported(first: usize, mut f: impl FnMut(usize, u32)) {
+        use crate::platform::chip::IO_BANK0_BASE;
+        for w in 0..edge_regs::WORDS {
+            // SAFETY: IO_BANK0's status registers are read-only views.
+            let mut v = unsafe {
+                crate::platform::rp::regs::read32(IO_BANK0_BASE as usize + first + w * 4)
+            };
+            while v != 0 {
+                let nib = (v.trailing_zeros() / 4) as usize;
+                let bits = (v >> (nib * 4)) & 0xf;
+                v &= !(0xf << (nib * 4));
+                let pin = w * 8 + nib;
+                if pin < MAX_GPIO {
+                    f(pin, bits);
+                }
+            }
+        }
+    }
+
+    /// IO_IRQ_BANK0 on core 0: every enabled edge latched since the last,
+    /// into its pin's pending flags.
+    ///
+    /// # Safety
+    /// ISR vector entry — invoked by the NVIC, never directly.
+    pub unsafe extern "C" fn io_bank0_irq() {
+        each_reported(edge_regs::PROC0_INTS0, |pin, bits| {
+            ack_edges(pin, bits & (edge_regs::EDGE_HIGH | edge_regs::EDGE_LOW));
+            deliver(pin, bits);
+        });
+    }
+
+    /// Enable every pin with edge interest as a dormant wake, on its edges,
+    /// and every armed board input on its level or edges.
+    pub fn arm_dormant_wakes() -> bool {
+        let mut any = false;
+        each_input(|pin, nibble| {
+            any = true;
+            set_enables(edge_regs::DORMANT_WAKE_INTE0, pin, nibble);
+        });
+        for (word, m) in EDGE_ACTIVE_MASK.iter().enumerate() {
+            let mut mask = m.load(Ordering::Acquire);
+            any |= mask != 0;
+            while mask != 0 {
+                let pin = word * 32 + mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                set_edge_enables(
+                    edge_regs::DORMANT_WAKE_INTE0,
+                    pin,
+                    IRQ_EDGE_CONFIG[pin].load(Ordering::Relaxed),
+                );
+            }
+        }
+        any
+    }
+
+    /// After dormant: the edges that woke the chip into their pins' pending
+    /// flags, before their status is cleared, then every dormant wake off.
+    pub fn take_dormant_wakes() {
+        each_reported(edge_regs::DORMANT_WAKE_INTS0, |pin, bits| {
+            deliver(pin, bits);
+            ack_edges(pin, bits & (edge_regs::EDGE_HIGH | edge_regs::EDGE_LOW));
+        });
+        for pin in 0..MAX_GPIO {
+            set_edge_enables(edge_regs::DORMANT_WAKE_INTE0, pin, 0);
+        }
+    }
+
+    /// Each pin whose edges wake a module, and each armed board input's, with
+    /// its edge interest (bit 0 rising, bit 1 falling; a level as the edge
+    /// into it), through `f`: the wakes a state that powers the switched core
+    /// off arms on the power manager.
+    #[cfg(not(feature = "chip-rp2040"))]
+    pub fn each_watched(mut f: impl FnMut(u8, u8)) {
+        each_input(|pin, nibble| {
+            let edges = edge_regs::edges_of(
+                nibble
+                    | if nibble & edge_regs::LEVEL_HIGH != 0 {
+                        edge_regs::EDGE_HIGH
+                    } else {
+                        0
+                    }
+                    | if nibble & edge_regs::LEVEL_LOW != 0 {
+                        edge_regs::EDGE_LOW
+                    } else {
+                        0
+                    },
+            );
+            f(pin as u8, edges);
+        });
+        for (word, m) in EDGE_ACTIVE_MASK.iter().enumerate() {
+            let mut mask = m.load(Ordering::Acquire);
+            while mask != 0 {
+                let pin = word * 32 + mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                f(pin as u8, IRQ_EDGE_CONFIG[pin].load(Ordering::Relaxed));
+            }
+        }
+    }
+
+    /// The level `pin` reads now.
+    #[cfg(not(feature = "chip-rp2040"))]
+    pub fn level(pin: u8) -> bool {
+        // SAFETY: SIO's input register; a read.
+        unsafe { gpio_regs::read_level(pin) }
+    }
+
+    /// `pin` moved to `high` while the edge watch could not see it (a state
+    /// that powered the switched core off, or its entry): the edge into its
+    /// pending flags, as far as its interest goes, and its doorbell rung; a
+    /// board input's assertion to the policy.
+    #[cfg(not(feature = "chip-rp2040"))]
+    pub fn moved(pin: u8, high: bool) {
+        if (pin as usize) < MAX_GPIO {
+            deliver(
+                pin as usize,
+                if high {
+                    edge_regs::EDGE_HIGH | edge_regs::LEVEL_HIGH
+                } else {
+                    edge_regs::EDGE_LOW | edge_regs::LEVEL_LOW
+                },
+            );
+        }
+    }
+
+    /// The kernel's GPIO provider after the switched core powered up again
+    /// (`providers::KERNEL_PROVIDERS`): every claimed pin configured as its
+    /// slot says (function, pad, output level and enable), every watched
+    /// pin's edge enables as they were, then each such pad's isolation
+    /// released. A pin claimed but unconfigured is its owner's to set up
+    /// again, and stays isolated until it does.
+    #[cfg(not(feature = "chip-rp2040"))]
+    pub fn warm_restore() {
+        for idx in 0..MAX_GPIO {
+            if !CLAIMED[idx].load(Ordering::Acquire) {
+                continue;
+            }
+            // SAFETY: the warm path, before any module steps: the slots'
+            // only user.
+            let slot = unsafe { &*core::ptr::addr_of!(SLOTS[idx]) };
+            let pin = idx as u8;
+            // SAFETY: a claimed pin, configured as its slot records.
+            unsafe {
+                match slot.mode {
+                    PinMode::Output => {
+                        gpio_regs::set_function(pin, FUNCSEL_SIO);
+                        gpio_regs::set_pad_output(pin, gpio_regs::Drive::Ma4);
+                        gpio_regs::set_level(pin, slot.level);
+                        gpio_regs::set_output_enable(pin, true);
+                    }
+                    PinMode::Input => {
+                        gpio_regs::set_function(pin, FUNCSEL_SIO);
+                        let cfg = slot
+                            .pull
+                            .apply(gpio_regs::PadConfig::default().input_enable(true));
+                        gpio_regs::write_pad(pin, cfg);
+                        gpio_regs::set_output_enable(pin, false);
+                    }
+                    PinMode::Unconfigured => continue,
+                }
+            }
+            let edge = IRQ_EDGE_CONFIG[idx].load(Ordering::Relaxed);
+            if edge != 0 {
+                set_edge_enables(edge_regs::PROC0_INTE0, idx, edge);
+            }
+            let input = INPUT_NIBBLE[idx].load(Ordering::Relaxed);
+            if input != 0 {
+                set_enables(edge_regs::PROC0_INTE0, idx, u32::from(input));
+            }
+            // SAFETY: as above; the pad is configured.
+            unsafe { gpio_regs::release_isolation(pin) };
+        }
+    }
+
     /// The doorbell of each pin's edge watch (`gpio::WATCH_EDGE`): rung by
-    /// poll_gpio_edges() on a detected edge. [`NO_WATCH`] when the pin is not
-    /// watched, [`WATCH_UNBOUND`] between the watch and the doorbell the
-    /// kernel hands it.
+    /// the edge interrupt. [`NO_WATCH`] when the pin is not watched,
+    /// [`WATCH_UNBOUND`] between the watch and the doorbell the kernel hands
+    /// it.
     static GPIO_DOORBELL: [AtomicI32; MAX_GPIO] = [const { AtomicI32::new(NO_WATCH) }; MAX_GPIO];
     /// [`GPIO_DOORBELL`]: no watch.
     const NO_WATCH: i32 = -1;
     /// [`GPIO_DOORBELL`]: watched, its doorbell not yet bound.
     const WATCH_UNBOUND: i32 = -2;
+    /// [`GPIO_DOORBELL`]: board input `index`'s pin, as `WATCH_INPUT - index`.
+    const WATCH_INPUT: i32 = -0x100;
+
+    /// Each board input pin's interrupt nibble (`edge_regs::LEVEL_LOW` ..
+    /// `EDGE_HIGH`): how its input asserts; 0 for a pin that is none.
+    static INPUT_NIBBLE: [AtomicU8; MAX_GPIO] = [const { AtomicU8::new(0) }; MAX_GPIO];
+    /// The board input pins, a bit each, words as [`EDGE_ACTIVE_MASK`].
+    static INPUT_MASK: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+    /// The board input `pin` is armed for, if it is one.
+    #[inline(always)]
+    fn input_of(pin: usize) -> Option<u8> {
+        let d = GPIO_DOORBELL[pin].load(Ordering::Acquire);
+        u8::try_from(WATCH_INPUT.checked_sub(d)?).ok()
+    }
+
+    /// Each armed board input's pin and interrupt nibble, through `f`.
+    fn each_input(mut f: impl FnMut(usize, u32)) {
+        for (word, m) in INPUT_MASK.iter().enumerate() {
+            let mut mask = m.load(Ordering::Acquire);
+            while mask != 0 {
+                let pin = word * 32 + mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                f(pin, u32::from(INPUT_NIBBLE[pin].load(Ordering::Relaxed)));
+            }
+        }
+    }
+
+    /// The interrupt nibble of an input asserting as `active`.
+    const fn nibble_of(active: InputActive) -> u32 {
+        match active {
+            InputActive::Low => edge_regs::LEVEL_LOW,
+            InputActive::High => edge_regs::LEVEL_HIGH,
+            InputActive::Falling => edge_regs::EDGE_LOW,
+            InputActive::Rising => edge_regs::EDGE_HIGH,
+            InputActive::Both => edge_regs::EDGE_LOW | edge_regs::EDGE_HIGH,
+        }
+    }
+
+    /// The pad pull of an input asserting as `active`: pulled away from its
+    /// assertion. A rising or high input on RP2350 takes the board's
+    /// external pull (RP2350-E9), as does one asserting on both edges.
+    const fn pull_of(active: InputActive) -> PinPull {
+        match active {
+            InputActive::Low | InputActive::Falling => PinPull::Up,
+            #[cfg(feature = "chip-rp2040")]
+            InputActive::High | InputActive::Rising => PinPull::Down,
+            #[cfg(not(feature = "chip-rp2040"))]
+            InputActive::High | InputActive::Rising => PinPull::None,
+            InputActive::Both => PinPull::None,
+        }
+    }
+
+    /// `hal::Power::arm_input`: arm (`on`) board input `index` on pin
+    /// `line` as a kernel watch (the pin claimed by the kernel, an input with
+    /// its pull, its level or edges enabled to core 0), or disarm it and
+    /// release the pin. False when the pin is past the chip's, or already
+    /// claimed (a module's, or the boot configuration's). Arming an input
+    /// armed already enables it again after its assertion.
+    pub fn arm_input(index: u8, line: u32, active: InputActive, on: bool) -> bool {
+        crate::platform::rp::providers::exclusive(|| arm_input_now(index, line, active, on))
+    }
+
+    fn arm_input_now(index: u8, line: u32, active: InputActive, on: bool) -> bool {
+        let Ok(pin) = u8::try_from(line) else {
+            return false;
+        };
+        if pin >= runtime_max_gpio() {
+            return false;
+        }
+        let idx = pin as usize;
+        let mine = WATCH_INPUT - i32::from(index);
+        let both = edge_regs::EDGE_HIGH | edge_regs::EDGE_LOW;
+        if !on {
+            if GPIO_DOORBELL[idx]
+                .compare_exchange(mine, NO_WATCH, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return false;
+            }
+            set_enables(edge_regs::PROC0_INTE0, idx, 0);
+            INPUT_MASK[edge_word(idx)].fetch_and(!edge_bit(idx), Ordering::AcqRel);
+            INPUT_NIBBLE[idx].store(0, Ordering::Release);
+            ack_edges(idx, both);
+            let _ = gpio_set_mode(i32::from(pin), PinMode::Unconfigured, false);
+            let _ = gpio_release(i32::from(pin));
+            return true;
+        }
+        let nibble = nibble_of(active);
+        if GPIO_DOORBELL[idx].load(Ordering::Acquire) == mine {
+            ack_edges(idx, both);
+            set_enables(edge_regs::PROC0_INTE0, idx, nibble);
+            return true;
+        }
+        if CLAIMED[idx]
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let _ = gpio_set_pull(i32::from(pin), pull_of(active));
+        let _ = gpio_set_mode(i32::from(pin), PinMode::Input, false);
+        set_enables(edge_regs::PROC0_INTE0, idx, 0);
+        ack_edges(idx, both);
+        INPUT_NIBBLE[idx].store(nibble as u8, Ordering::Release);
+        GPIO_DOORBELL[idx].store(mine, Ordering::Release);
+        INPUT_MASK[edge_word(idx)].fetch_or(edge_bit(idx), Ordering::AcqRel);
+        set_enables(edge_regs::PROC0_INTE0, idx, nibble);
+        crate::arch::cortex_m::nvic_unmask(IO_IRQ_BANK0);
+        true
+    }
 
     // Edge interest constants — re-exported from abi::gpio_edge.
     pub use crate::abi::contracts::hal::gpio::edge::BOTH as EDGE_BOTH;
@@ -532,7 +960,8 @@ pub mod gpio {
     pub use crate::abi::contracts::hal::gpio::edge::RISING as EDGE_RISING;
 
     /// Set edge detection interest for a claimed pin.
-    /// edge: 0=disable, 1=rising, 2=falling, 3=both
+    /// edge: 0=disable, 1=rising, 2=falling, 3=both. A pin with interest is
+    /// an armed wake source of the module that set it (`power::holds`).
     pub fn gpio_set_irq(handle: i32, edge: u8) -> i32 {
         if handle < 0 || handle as usize >= MAX_GPIO {
             return answer::FAILED;
@@ -544,22 +973,33 @@ pub mod gpio {
         if edge > 3 {
             return answer::INVALID;
         }
-        // SAFETY: IRQ_EDGE_CONFIG / IRQ_PENDING / LAST_LEVEL indexed by `idx`
-        // (< MAX_GPIO). Mutation is serial: kernel scheduler thread only.
-        unsafe {
-            IRQ_EDGE_CONFIG[idx] = edge;
-            IRQ_PENDING[idx] = 0;
-            // Sample current level as baseline
-            LAST_LEVEL[idx] = read_pin_level(idx);
-        }
-        // Update active mask
+        // Edges latched before the interest are not the module's.
+        set_edge_enables(edge_regs::PROC0_INTE0, idx, 0);
+        ack_edges(idx, edge_regs::EDGE_HIGH | edge_regs::EDGE_LOW);
+        IRQ_PENDING[idx].store(0, Ordering::Release);
+        IRQ_EDGE_CONFIG[idx].store(edge, Ordering::Release);
         if edge != 0 {
             EDGE_ACTIVE_MASK[edge_word(idx)].fetch_or(edge_bit(idx), Ordering::Release);
+            set_edge_enables(edge_regs::PROC0_INTE0, idx, edge);
+            crate::arch::cortex_m::nvic_unmask(IO_IRQ_BANK0);
         } else {
             EDGE_ACTIVE_MASK[edge_word(idx)].fetch_and(!edge_bit(idx), Ordering::Release);
         }
+        crate::kernel::power::holds::source(
+            crate::kernel::power::holds::PIN_SOURCES | idx as u32,
+            OWNER[idx].load(Ordering::Acquire),
+            "gpio",
+            edge != 0,
+        );
         0
     }
+
+    /// The NVIC line of IO_BANK0's interrupt to core 0.
+    #[cfg(feature = "chip-rp2040")]
+    pub const IO_IRQ_BANK0: u16 = 13;
+    /// The NVIC line of IO_BANK0's interrupt to core 0.
+    #[cfg(not(feature = "chip-rp2040"))]
+    pub const IO_IRQ_BANK0: u16 = 21;
 
     /// Poll and clear pending edge flags.
     /// Returns edge flags: bit 0 = rising, bit 1 = falling. 0 = no edge.
@@ -571,78 +1011,7 @@ pub mod gpio {
         if !CLAIMED[idx].load(Ordering::Acquire) {
             return answer::RETRY;
         }
-        // SAFETY: IRQ_PENDING indexed by `idx` (< MAX_GPIO); serial scheduler thread.
-        unsafe {
-            let pending = IRQ_PENDING[idx];
-            IRQ_PENDING[idx] = 0;
-            pending as i32
-        }
-    }
-
-    /// Read the raw level of a pin regardless of mode.
-    /// Returns 0 or 1.
-    unsafe fn read_pin_level(idx: usize) -> u8 {
-        let slot = &SLOTS[idx];
-        if slot.mode == PinMode::Input {
-            // SAFETY: the pin is claimed and configured as an input.
-            if unsafe { gpio_regs::read_level(idx as u8) } {
-                1
-            } else {
-                0
-            }
-        } else if slot.mode == PinMode::Output {
-            // SAFETY: as above; reports what the pin is driven to.
-            if unsafe { gpio_regs::read_driven_level(idx as u8) } {
-                1
-            } else {
-                0
-            }
-        } else {
-            0
-        }
-    }
-
-    /// Poll GPIO pins with active edge interest. Called once per scheduler tick.
-    /// Uses a bitmask to skip pins without edge detection — O(active pins) not O(MAX_GPIO).
-    pub fn poll_gpio_edges() {
-        // SAFETY: scheduler-thread-only entry point. `idx` is computed from
-        // `word * 32 + bit_pos` where `bit_pos < 32`; `word` is the
-        // EDGE_ACTIVE_MASK array index. EDGE_ACTIVE_MASK was sized so its
-        // bits cover MAX_GPIO indices, so `idx < MAX_GPIO` for any set bit.
-        // `IRQ_EDGE_CONFIG`/`IRQ_PENDING`/`LAST_LEVEL` are mutated only on
-        // this thread (and gpio_set_irq, also kernel scheduler thread).
-        unsafe {
-            for (word, mask_atomic) in EDGE_ACTIVE_MASK.iter().enumerate() {
-                let mut mask = mask_atomic.load(Ordering::Acquire);
-                while mask != 0 {
-                    let bit_pos = mask.trailing_zeros() as usize;
-                    mask &= mask - 1; // clear lowest set bit
-                    let idx = word * 32 + bit_pos;
-
-                    let config = IRQ_EDGE_CONFIG[idx];
-                    let current = read_pin_level(idx);
-                    let last = LAST_LEVEL[idx];
-                    if current != last {
-                        let mut edge_detected = false;
-                        if current > last && (config & EDGE_RISING) != 0 {
-                            IRQ_PENDING[idx] |= EDGE_RISING;
-                            edge_detected = true;
-                        }
-                        if current < last && (config & EDGE_FALLING) != 0 {
-                            IRQ_PENDING[idx] |= EDGE_FALLING;
-                            edge_detected = true;
-                        }
-                        LAST_LEVEL[idx] = current;
-                        if edge_detected {
-                            let doorbell = GPIO_DOORBELL[idx].load(Ordering::Relaxed);
-                            if doorbell >= 0 {
-                                crate::kernel::ipc::event::doorbell_ring(doorbell);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        i32::from(IRQ_PENDING[idx].swap(0, Ordering::AcqRel))
     }
 
     // ============================================================================
@@ -687,11 +1056,15 @@ pub mod gpio {
         }
     }
 
-    /// Stop watching a pin's edges and drop its doorbell.
+    /// Stop watching a pin's edges and drop its doorbell; a board input's
+    /// watch is the kernel's, and refused.
     pub fn gpio_unwatch(pin: u8) -> i32 {
         let Some(slot) = GPIO_DOORBELL.get(pin as usize) else {
             return answer::BAD_HANDLE;
         };
+        if input_of(pin as usize).is_some() {
+            return answer::BAD_HANDLE;
+        }
         if slot.swap(NO_WATCH, Ordering::AcqRel) == NO_WATCH {
             return answer::BAD_HANDLE;
         }

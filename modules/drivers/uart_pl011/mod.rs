@@ -140,9 +140,10 @@ unsafe fn configure_uart(sys: &SyscallTable, claim: i32, baud: u32) {
     // Disable UART
     uart_reg_write(sys, claim, UARTCR, 0);
 
-    // Baud rate: IBRD = Fsys / (16 * baud), FBRD = fractional * 64
-    // Use shift-based division to avoid panic_const_div_by_zero in PIC
-    let fsys = 150_000_000u32;
+    // Baud rate: IBRD = clk_peri / (16 * baud), FBRD = fractional * 64;
+    // the RP platform runs clk_peri from the USB PLL at 48 MHz whatever the
+    // core clock. Shift-based division avoids panic_const_div_by_zero in PIC.
+    let fsys = 48_000_000u32;
     let divisor = baud << 4; // baud * 16
                              // Integer division via repeated subtraction (baud rates are small)
     let mut ibrd = 0u32;

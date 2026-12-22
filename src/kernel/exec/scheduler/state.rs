@@ -323,6 +323,11 @@ scheduler_state! {
         /// declare itself done while a producer that can still feed it — including
         /// one reached through a feedback cycle — is alive.
         pub(crate) completion_mask: ModuleMask = ModuleMask::EMPTY,
+        /// Per-module modules it waits on after a warm boot out of a state
+        /// that boots the node again: every module of each residency group
+        /// its group names in `resume_after`. The readiness gate holds it
+        /// until they are all ready; empty until such a boot.
+        pub(crate) resume_wait: ModuleMask = ModuleMask::EMPTY,
         /// Per-module static window (`cadence_ms` in the module record), µs
         /// from one due to the next: due from `cadence_earliest_us`, owed by
         /// `cadence_latest_us`. Both 0 = no cadence.
@@ -338,6 +343,24 @@ scheduler_state! {
         /// Per-module `steps = "every_pass"`: stepped in every pass its
         /// domain runs, and named as its domain's floor.
         pub(crate) every_pass: bool = false,
+        /// Per-module `holds = "dynamic"`: its hardware handles hold only
+        /// around their use (`POWER_HOLD`).
+        pub(crate) power_dynamic: bool = false,
+        /// Per-module `reinit = true`: it re-initialises its hardware after a
+        /// state lost what the hardware held, so the islands that lose state
+        /// are not held for it from open to close.
+        pub(crate) power_reinit: bool = false,
+        /// Per-module lost epoch (`POWER_STATE`): moved each time a state
+        /// stopped, unheld, an island its hardware needs that loses state.
+        pub(crate) lost_epoch: u32 = 0,
+        /// Per-module wake sources: the block classes whose events it may
+        /// arm to wake it, each with the latency it owes them.
+        pub(crate) wake_sources: fluxor_contracts::graph::WakeSources =
+            fluxor_contracts::graph::WakeSources::NONE,
+        /// Per-module clock need (`min_clock_hz`): the least core clock its
+        /// hardware's timing allows, Hz; 0 for none stated,
+        /// `graph::CLOCK_FIXED` for hardware that cannot follow a switch.
+        pub(crate) clock_need: u32 = 0,
         /// Per-module first step taken since instantiation.
         pub(crate) stepped: bool = false,
         /// Per-module count of consecutive passes the readiness gate vetoed the
@@ -575,6 +598,10 @@ pub(crate) struct DomainState {
     pub(crate) burst_seen: AtomicBool,
     /// A module burst during the current graph's walk (pacer busy signal).
     pub(crate) pacer_burst: AtomicBool,
+    /// A module of the domain stepped for a cadence window after the
+    /// window's `latest`, since the domain's loop last asked
+    /// ([`super::pass::take_missed_latest`]).
+    pub(crate) missed_latest: AtomicBool,
     /// Monitor-line throttles (`MonLine`).
     mon: [Throttle; MON_LINES],
 }
@@ -603,6 +630,7 @@ impl DomainState {
             steps: 0,
             burst_seen: AtomicBool::new(false),
             pacer_burst: AtomicBool::new(false),
+            missed_latest: AtomicBool::new(false),
             mon: [Throttle::NEW; MON_LINES],
         }
     }
@@ -1125,7 +1153,7 @@ pub fn store_dynamic_module(idx: usize, dm: DynamicModule) {
         let (ptr, size) = sched.modules[idx].take_state_range();
         if !ptr.is_null() {
             // The range the vacated instance held; it is released.
-            crate::kernel::mem::arena::STATE.free_guarded(ptr, size);
+            crate::kernel::mem::arena::state_holding(ptr).free_guarded(ptr, size);
         }
         sched.modules[idx] = ModuleSlot::Dynamic(dm);
     }
@@ -1257,6 +1285,77 @@ pub fn syscall_input_flow_budget(port_index: u8) -> i32 {
         (class, sched.domain_id[idx] as usize)
     };
     flow_budget_for_class(class, domain)
+}
+
+/// The domain `module_idx` runs in; 0 for an index past the table.
+pub fn module_domain(module_idx: usize) -> u8 {
+    if module_idx >= module_slots() {
+        return 0;
+    }
+    // SAFETY: a byte read of the module's own column; written only while
+    // the module is seated.
+    unsafe { (&*core::ptr::addr_of!(SCHED)).domain_id[module_idx] }
+}
+
+/// `module_idx`'s power facts: `(holds dynamically, re-initialises)`.
+pub fn module_power_facts(module_idx: usize) -> (bool, bool) {
+    if module_idx >= module_slots() {
+        return (false, false);
+    }
+    // SAFETY: byte reads of the module's own columns; written only while
+    // the module is seated.
+    let sched = unsafe { &*core::ptr::addr_of!(SCHED) };
+    (
+        sched.power_dynamic[module_idx],
+        sched.power_reinit[module_idx],
+    )
+}
+
+/// `module_idx`'s clock need (`min_clock_hz`): 0 for none stated,
+/// `graph::CLOCK_FIXED` for hardware that cannot follow a switch.
+pub fn module_clock_need(module_idx: usize) -> u32 {
+    if module_idx >= module_slots() {
+        return 0;
+    }
+    // SAFETY: a word read of the module's own column; written only while
+    // the module is seated.
+    unsafe { (&*core::ptr::addr_of!(SCHED)).clock_need[module_idx] }
+}
+
+/// The wake source `module_idx` declares for the class hashed `class_hash`.
+pub fn module_wake_source(
+    module_idx: usize,
+    class_hash: u32,
+) -> Option<fluxor_contracts::graph::WakeSource> {
+    if module_idx >= module_slots() {
+        return None;
+    }
+    // SAFETY: a read of the module's own column; written only while the
+    // module is seated.
+    unsafe { (&*core::ptr::addr_of!(SCHED)).wake_sources[module_idx].of(class_hash) }
+}
+
+/// `module_idx`'s lost epoch (`POWER_STATE`).
+pub fn lost_epoch(module_idx: usize) -> u32 {
+    if module_idx >= module_slots() {
+        return 0;
+    }
+    // SAFETY: a word read of the module's own column.
+    unsafe { (&*core::ptr::addr_of!(SCHED)).lost_epoch[module_idx] }
+}
+
+/// Move `module_idx`'s lost epoch: a state lost what its hardware held.
+/// Called on the scheduler thread of the core that slept, after the sleep.
+pub fn bump_lost_epoch(module_idx: usize) {
+    if module_idx >= module_slots() {
+        return;
+    }
+    // SAFETY: the module's own column, written on the scheduler thread
+    // between passes.
+    unsafe {
+        let sched = &mut *core::ptr::addr_of_mut!(SCHED);
+        sched.lost_epoch[module_idx] = sched.lost_epoch[module_idx].wrapping_add(1);
+    }
 }
 
 pub fn domain_tick_us(domain_id: usize) -> u32 {

@@ -1163,7 +1163,20 @@ fn generate_config_impl(
         .map_err(Error::Config)?;
     crate::report::out(format_args!("{summary}"));
 
-    let records = composition.records();
+    // The node's operating states: the built-in foreground and background
+    // for a graph with a user surface, the declared ones, or none.
+    let policy_section = policy::section(&policy::Inputs {
+        config,
+        module_names: &module_names,
+        manifests: &manifests,
+        composition: &composition,
+        target: runtime_owned.as_deref().unwrap_or(target_name),
+        project_root,
+    })?;
+
+    let mut records = composition.records();
+    let residency = residency_groups(config, &module_names)?;
+    apply_residency(&mut records, &residency, &composition.edges);
     // A process host's asset table: what `asset://<name>` opens.
     let asset_files = crate::graph_assets::recorded_files(config);
     let asset_records: Vec<boot_config::AssetFile<'_>> = asset_files
@@ -1176,6 +1189,9 @@ fn generate_config_impl(
     boot_config::encode(&boot_config::BootConfigSpec {
         tick_us,
         graph_sample_rate,
+        // Every island until the build places the graph's data
+        // (`grant_retain`, once the modules' state sizes are known).
+        retain: fluxor_contracts::power::Islands::ALL,
         domains: &domain_records,
         graph: composition.spec(&records),
         hardware,
@@ -1183,6 +1199,7 @@ fn generate_config_impl(
         envelope: (!envelope_records.is_empty()).then_some(envelope_records.as_slice()),
         demand: (!demand_records.is_empty()).then_some(demand_records.as_slice()),
         assets: (!asset_records.is_empty()).then_some(asset_records.as_slice()),
+        policy: policy_section.as_deref(),
     })
     .map_err(|e| Error::Config(e.to_string()))
 }

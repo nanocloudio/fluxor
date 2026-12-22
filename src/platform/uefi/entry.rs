@@ -732,6 +732,8 @@ extern "C" fn uefi_main(info: *const BootInfo) -> ! {
     } else {
         psci::Conduit::Smc
     });
+    // Which core suspends the firmware offers, before any core sleeps.
+    crate::arch::aarch64::power::probe();
     // Before the timer and the controller: the tick's per-core slots and the
     // fault stacks are indexed by this field from the first interrupt on.
     cpu::configure_core_id(core_id_shift(&machine));
@@ -1114,6 +1116,8 @@ pub(super) static SMP: crate::kernel::sys::hal::Smp = crate::kernel::sys::hal::S
     // The boot core's upkeep: the log to the console and the lockup watch.
     upkeep_within: |domain_id| (domain_id == 0).then_some(WATCH_EVERY_US as u32),
     after_pass,
+    start_core: Some(smp::start_core),
+    stop_core: Some(crate::arch::aarch64::smp::stop),
 };
 
 /// After each pass: every domain's heartbeat and domain 0's pending rebuild;
