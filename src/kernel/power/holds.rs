@@ -90,7 +90,9 @@ pub enum Key {
 }
 
 /// The kernel's own services that hold, by their index in
-/// `fluxor_contracts::power::SERVICES`.
+/// `fluxor_contracts::power::SERVICES`. The watchdog's feed and the
+/// heartbeat hold nothing: each is a deadline its class's islands own
+/// (`super::owned_in`).
 pub mod service {
     /// The console on the device bus.
     pub const CONSOLE_BUS: u8 = 0;
@@ -98,10 +100,6 @@ pub mod service {
     pub const CONSOLE_SERIAL: u8 = 1;
     /// The clock calibration's window.
     pub const CLOCK_CALIBRATE: u8 = 2;
-    /// The watchdog's feed.
-    pub const WATCHDOG: u8 = 3;
-    /// The heartbeat a subscribed sink hears.
-    pub const HEARTBEAT: u8 = 4;
     /// A debug probe's standing request that the switched core stay
     /// powered: held while the probe asks it, so no state that powers the
     /// core off is selected under a probe.

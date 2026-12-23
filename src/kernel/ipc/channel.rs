@@ -224,7 +224,7 @@ impl ChannelSlot {
 
     /// Claim the slot (Free → Open) with a buffer of `buf_capacity` bytes,
     /// both ends `end`; the buffer in the cold zone when `cold`
-    /// (`buffer_pool::alloc_streaming_in`). No handle names the slot at its
+    /// (`buffer_pool::alloc_streaming`). No handle names the slot at its
     /// current generation until this returns: the close before it moved the
     /// generation on.
     fn try_claim(&self, idx: usize, buf_capacity: usize, end: ModuleId, cold: bool) -> SlotClaim {
@@ -240,7 +240,7 @@ impl ChannelSlot {
         {
             return SlotClaim::Taken;
         }
-        let buf_slot = buffer_pool::alloc_streaming_in(idx as i16, buf_capacity, cold);
+        let buf_slot = buffer_pool::alloc_streaming(idx as i16, buf_capacity, cold);
         if buf_slot < 0 {
             self.state
                 .store(ChannelState::Free as u8, Ordering::Release);

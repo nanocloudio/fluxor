@@ -79,10 +79,19 @@ close are runtime commands on a lane.
 
 ## Behaviour
 
-- An idle slot holds no buffer. Commands stop being acted on — back-pressure
-  on the lanes' rings, and through them on their producers — only while some
-  connection's backlog is full, so a peer slow to read is buffered up to
-  `write_buf_kib` without holding up the others.
+- An idle slot holds no buffer. A lane's commands stop being acted on —
+  back-pressure on its ring, and through it on its producer — only while one
+  of its connections' backlogs is full, so a peer slow to read is buffered
+  up to `write_buf_kib` without holding up the lane's other connections, and
+  never holds up another lane.
+- A consumer that asks for `flag::CREDIT` on a bind or a dial is granted it
+  and told how far it may send on each connection (`stream_credit`); within
+  its limits it never fills a backlog, so one peer that stops reading holds
+  up nothing else. The send block a limit counts over is `write_buf_kib`
+  less one largest command (48 KiB); below 96 KiB there is no whole command
+  of room and the credit is not granted. No other sideband is served.
+- A dial has 15 s, its name's lookup and every address tried included; past
+  that every attempt is closed and the dial answered `TIMED_OUT`.
 - Listener sockets set `SO_REUSEADDR`, so a graph that crashes mid-run
   rebinds on the next start without waiting out `TIME_WAIT`.
 - Sockets are non-blocking and level-triggered in one epoll set, which also

@@ -3263,6 +3263,10 @@ unsafe fn write_record_now(s: &mut TlsState, idx: usize, rec: *const u8, total: 
         if sess.cont.abandon_blocks() {
             return false;
         }
+        if sess.cipher_flags & flag::CREDIT != 0 && total > wire_room(sess) {
+            // Past the transport's limit it would hold the lane there.
+            return false;
+        }
         if retains(sess) && !retx_room(sess.retx_len, sess.retx_seq_anchored, RETX_BUF_SIZE, total)
         {
             s.retx_full = s.retx_full.wrapping_add(1);
@@ -3289,8 +3293,14 @@ unsafe fn write_record_now(s: &mut TlsState, idx: usize, rec: *const u8, total: 
         return false;
     }
     s.tlm.bytes_out = s.tlm.bytes_out.wrapping_add(4 + total as u32);
-    retx_push(&mut s.sessions[idx], rec, total as u16);
+    let sess = &mut s.sessions[idx];
+    sess.cipher_sent = sess.cipher_sent.wrapping_add(total as u32);
+    retx_push(sess, rec, total as u16);
     s.sessions[idx].wh.pop();
+    if peer_finished(s, idx) {
+        // The answer goes on, and its grace starts again.
+        s.sessions[idx].close_due_ms = dev_millis(sys).saturating_add(ANSWER_GRACE_MS);
+    }
     let c = &mut s.sessions[idx].cont;
     c.emitted_out = c.emitted_out.wrapping_add(1);
     true
@@ -5172,7 +5182,7 @@ unsafe fn activate_shadow(s: &mut TlsState, sh: usize, new_epoch: u32, conn_id: 
     let sess = &mut s.sessions[idx];
     sess.cont.reset();
     sess.cipher_flags = cipher_flags;
-    sess.clear_flags = clear_grant(asked, cipher_flags);
+    sess.clear_flags = clear_grant(asked, cipher_flags, false);
     sess.driver.reset();
     sess.driver.is_server = ck.is_server;
     sess.driver.suite = suite;

@@ -114,7 +114,11 @@ pub struct Power {
     /// core parked. Whether the chip runs at it now; false leaves the clock
     /// as it was. `None`: the platform does not switch.
     pub set_point: Option<fn(index: usize, point: &fluxor_contracts::power::point::Point) -> bool>,
-    /// Arm (`on`) or disarm board wake input `index` of the board's inputs,
+    /// The board's wake inputs, which an asleep operating state arms: the
+    /// board facts the build emits (`[[power.inputs]]`). Empty where the
+    /// board names none.
+    pub inputs: &'static [fluxor_contracts::policy::BoardInput],
+    /// Arm (`on`) or disarm board wake input `index` of [`Power::inputs`],
     /// on its pin or interrupt line `line`, asserting as `active`: once
     /// armed, its assertion calls `power::policy::input_fired(index)`, from
     /// interrupt context where it comes there, and wakes the chip from every
@@ -574,6 +578,12 @@ pub fn power_irq_block(irq: u32) -> Option<&'static str> {
 #[inline]
 pub fn set_point(index: usize, point: &fluxor_contracts::power::point::Point) -> bool {
     ops().power.set_point.is_some_and(|f| f(index, point))
+}
+
+/// See [`Power::inputs`].
+#[inline]
+pub fn power_inputs() -> &'static [fluxor_contracts::policy::BoardInput] {
+    ops().power.inputs
 }
 
 /// See [`Power::arm_input`]; false where the platform arms no board input.

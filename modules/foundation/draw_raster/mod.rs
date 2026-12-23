@@ -1265,6 +1265,7 @@ unsafe fn idle(s: &mut State) -> bool {
     };
     // No stream is taken until every held byte string has its digest.
     if !ingest.prepare(HASH_BYTES_PER_STEP) {
+        dev_wake_self(sys);
         return false;
     }
     if s.stale != 0 {
@@ -1337,7 +1338,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         }
     }
     let moved = if s.job.active { run_job(s) } else { idle(s) };
-    if moved && s.job.active {
+    if moved {
         StepReturn::Burst
     } else {
         StepReturn::Continue

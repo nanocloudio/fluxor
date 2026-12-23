@@ -374,16 +374,11 @@ fn valid_slot(slot: i32) -> bool {
 /// Returns buffer slot index, `NO_SPACE` when no slot is free, or `NO_MEMORY` when
 /// the arena has no room.
 /// `channel` is the channel the buffer is for, named in the warning a full
-/// registry logs: the registry keeps no back-reference to it. The buffer is
-/// retained ([`alloc_streaming_in`]).
-pub fn alloc_streaming(channel: i16, capacity: usize) -> i32 {
-    alloc_streaming_in(channel, capacity, false)
-}
-
-/// [`alloc_streaming`], the buffer in the cold zone of a pool laid over two
-/// zones when `cold`: both ends of its channel are modules of cold residency
-/// groups.
-pub fn alloc_streaming_in(channel: i16, capacity: usize, cold: bool) -> i32 {
+/// registry logs: the registry keeps no back-reference to it. In a pool laid
+/// over two zones the buffer lies in the cold one when `cold`, for a channel
+/// whose two ends are modules of cold residency groups, else in the retained
+/// one.
+pub fn alloc_streaming(channel: i16, capacity: usize, cold: bool) -> i32 {
     for (i, slot) in BUFFER_REGISTRY.iter().enumerate() {
         if slot.cas(STATE_FREE, STATE_IDLE) {
             let buf = alloc_buffer(capacity, cold);

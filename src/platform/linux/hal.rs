@@ -342,6 +342,7 @@ pub(super) static LINUX_HAL_OPS: HalOps = HalOps {
         block_of: None,
         irq_block: None,
         set_point: None,
+        inputs: crate::kernel::config::facts::POWER_INPUTS,
         arm_input: None,
     },
     mem: Mem {

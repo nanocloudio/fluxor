@@ -766,8 +766,9 @@ keyboard; each a name, the block class it wakes through, its pin or
 interrupt line and how it asserts) are armed, and the modules the state
 withholds hold no islands, the display and its backlight among them. With
 their holds gone and the inputs armed, the selector (§6) reaches the deepest
-state the inputs can end; nothing else is special about it. The platform
-arms each input as the kernel's own watch (`hal::Power::arm_input`): on RP its
+state the inputs can end; nothing else is special about it. The platform's
+power table names the inputs (`hal::Power::inputs`) and arms each as the
+kernel's own watch (`hal::Power::arm_input`): on RP its
 pin is claimed by the kernel, so no module can claim it, and an input whose
 pin a module or the boot configuration already claimed is not armed. An
 input's assertion, from interrupt context or after the chip wakes from

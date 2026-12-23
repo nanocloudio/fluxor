@@ -159,8 +159,6 @@ pub struct Record {
 
 /// Bytes the CRC covers: from `len` to `crc`.
 pub const RECORD_CRC_BYTES: usize = core::mem::offset_of!(Record, crc) - 4;
-/// Where the platform's words lie in a record.
-pub const RECORD_PLATFORM_OFFSET: usize = core::mem::offset_of!(Record, platform);
 /// Where the CRC lies in a record.
 pub const RECORD_CRC_OFFSET: usize = core::mem::offset_of!(Record, crc);
 const _: () = assert!(core::mem::offset_of!(Record, len) == 4);

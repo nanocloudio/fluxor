@@ -98,15 +98,6 @@ const NO_REPORT: u16 = u16::MAX;
 
 static BOUND_EXITS: AtomicU32 = AtomicU32::new(0);
 
-/// The board's wake inputs, when they are not the board facts. Written
-/// only by [`install_inputs`], in boot context, before any reader runs.
-struct InstalledInputs(core::cell::UnsafeCell<Option<&'static [BoardInput]>>);
-
-// SAFETY: as `Installed`.
-unsafe impl Sync for InstalledInputs {}
-
-static BOARD_INPUTS: InstalledInputs = InstalledInputs(core::cell::UnsafeCell::new(None));
-
 /// The most board inputs an asleep state arms: a bit each in [`ARMED`] and
 /// [`FIRED`].
 pub const MAX_INPUTS: usize = 32;
@@ -116,24 +107,11 @@ static ARMED: AtomicU32 = AtomicU32::new(0);
 /// interrupt context ([`input_fired`]), taken by [`at_pass`].
 static FIRED: AtomicU32 = AtomicU32::new(0);
 
-/// The board's wake inputs, which an asleep state arms: the board facts
-/// the build emits (`[[power.inputs]]`), or those a platform installed. A
-/// board that names none has none.
-pub fn inputs() -> &'static [BoardInput] {
-    // SAFETY: see `InstalledInputs`: no write overlaps a read.
-    let installed = unsafe { *BOARD_INPUTS.0.get() };
-    let all = installed.unwrap_or(crate::kernel::config::facts::POWER_INPUTS);
+/// The board's wake inputs, which an asleep state arms, as the platform
+/// names them (`hal::Power::inputs`), up to [`MAX_INPUTS`].
+fn inputs() -> &'static [BoardInput] {
+    let all = crate::kernel::sys::hal::power_inputs();
     &all[..all.len().min(MAX_INPUTS)]
-}
-
-/// Install `inputs` as the board's wake inputs in place of the board
-/// facts: a platform that learns its inputs at boot (from firmware tables).
-///
-/// # Safety
-/// As [`install`], and before it: no state is asleep.
-pub unsafe fn install_inputs(inputs: &'static [BoardInput]) {
-    // SAFETY: the caller's contract: nothing reads the cell now.
-    unsafe { *BOARD_INPUTS.0.get() = Some(inputs) };
 }
 
 /// Arm (`on`) or disarm every board input: its island held as a wake

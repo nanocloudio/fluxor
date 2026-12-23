@@ -1425,8 +1425,7 @@ unsafe fn dgram_take_ack_record(s: &mut TlsState, idx: usize, off: usize, len: u
 /// fails it.
 unsafe fn dgram_take_alert(s: &mut TlsState, idx: usize, description: u8) {
     if description == ALERT_CLOSE_NOTIFY {
-        s.sessions[idx].state = SessionState::Closed;
-        let _ = tell_session_ended(s, idx);
+        close_session(s, idx);
     } else {
         s.sessions[idx].state = SessionState::Error;
         s.sessions[idx].err_site = 64;
@@ -1911,8 +1910,7 @@ unsafe fn dgram_step(s: &mut TlsState, did_work: &mut bool) {
                 // Nothing heard: the peer is gone or silent. Told, best
                 // effort, and released.
                 send_alert(s, i, ALERT_CLOSE_NOTIFY, false);
-                s.sessions[i].state = SessionState::Closed;
-                let _ = tell_session_ended(s, i);
+                close_session(s, i);
                 i += 1;
                 continue;
             }

@@ -145,8 +145,12 @@ active_when_params = ["cert_file", "key_file", "identity_label"]
 # held `MSG_CONNECTED` once the handshake completes, or by a tagged
 # `MSG_ERROR` on the requester's tag — `REFUSED` when the handshake
 # fails or the transport loses the connection before it completes, and
-# `RETRY` (nothing dialled) while a client's `identity_label` holds no
-# certificate yet. Never a `MSG_CLOSED` for a connection the requester was
+# `RETRY` (nothing dialled) while another dial is in flight, while
+# `cipher_out` has no room for it, or while a client's `identity_label`
+# holds no certificate yet. Exactly one of them, once: an answer
+# `clear_out` has no room for is kept and written before anything after it.
+# An error on a connection already completed is untagged, named by its
+# conn_id. Never a `MSG_CLOSED` for a connection the requester was
 # not told of.
 
 # Variants. `full` is every role on every transport. `stream_client` is a
@@ -173,7 +177,7 @@ omit_capabilities = ["transport.anchor.stream.secure"]
 # The count is the module scope's.
 [variant.capacities]
 heap_per_param = { params = [
-    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 38030, aarch64 = 69758 } },
+    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 38052, aarch64 = 69772 } },
     { tag = 20, default = 0, bytes_each = 3496 },
 ] }
 
@@ -310,7 +314,7 @@ content_type = "OctetStream"
 # construct.
 [capacities]
 heap_per_param = { base = 256, params = [
-    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 39654, aarch64 = 71494 } },
+    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 39676, aarch64 = 71508 } },
     { tag = 31, default = { default = 2, aarch64 = 8 }, bytes_each = { default = 2050, aarch64 = 4098 } },
     { tag = 20, default = 0, bytes_each = 3496 },
 ] }

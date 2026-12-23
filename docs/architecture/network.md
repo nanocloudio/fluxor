@@ -303,7 +303,9 @@ connection's own block takes data. The first limit (one block) is queued
 with the stream's announcement, after `MSG_PEER` and `MSG_TRACE_CTX`; later
 ones go when a quarter of the block has been acknowledged since the last,
 and when everything sent has been, written straight onto an idle channel
-and otherwise retried by the sweep. A consumer that keeps the bytes it has
+and otherwise retried by the sweep. The host net provider grants it the same
+way, its block a connection's write backlog less one command. A consumer that
+keeps the bytes it has
 sent on each connection within its limit (`stream_credit::fits`) never
 holds its lane, so one peer whose window stays shut holds only its own
 stream. The limit is room in the connection's block. A connection that
@@ -974,17 +976,29 @@ exactly as it would when wired directly to the IP module. The TLS module
 owns the per-connection cipher state and maps cleartext `conn_id` values
 one-to-one with ciphertext `conn_id` values.
 
-A peer's close ends the session by default: its close_notify, or the FIN
-`ip` reports as MSG_CLOSED (`CLOSED_PEER_FIN`), closes it and the consumer is
-told MSG_CLOSED (`CLOSED_GONE`).
-With `half_close` (param 22) each ends only the peer's direction (RFC 8446
-§6.1): the consumer is told once, after everything the peer sent, and may
-still send until its own CMD_CLOSE sends our close_notify; records after the
-peer's close_notify are ignored. A connection that is gone (`CLOSED_GONE`)
-ends the session under `half_close` too. An established session whose
-connection goes before the peer's close_notify arrived was cut short, and its
-consumer is told so: MSG_CLOSED (`CLOSED_TRUNCATED`); after the peer's
-close_notify, or the consumer's own close, it is `CLOSED_GONE`.
+A peer's close ends only the peer's direction (RFC 8446 §6.1): its
+close_notify, or the FIN the transport reports as MSG_CLOSED
+(`CLOSED_PEER_FIN`). Records after the close_notify are ignored, and the
+consumer may go on answering until its own CMD_CLOSE sends our close_notify.
+By default the session is ended for it once nothing has been written to the
+peer for the contract's grace interval (`CLOSED_ID_GRACE_MS`, five seconds),
+counted again from each record written on, so an answer is finished as long as
+the peer takes it, and a peer that takes nothing holds a seat no longer than
+that. A session ended so sends no close_notify, which would tell the peer that
+an answer its consumer never finished was whole. When a new connection finds
+every seat taken, one of these with nothing left to send gives up its own, the
+one written to longest ago first. With `half_close` (param 22) there is no
+such limit, and no seat is given up. The consumer is told of the close_notify
+once, after everything the peer sent (`CLOSED_PEER_FIN`), and of the session's
+end (`CLOSED_GONE`). A FIN with no close_notify before it cut the stream
+short: by default the consumer is told nothing until the session ends, and
+then `CLOSED_TRUNCATED`, so it never takes such a stream for a whole one;
+under `half_close` it is told `CLOSED_PEER_FIN`. A FIN that comes behind a
+client's last handshake flight is taken the same way once the handshake
+completes; one that leaves the handshake unfinishable ends the session. A
+connection that is gone (`CLOSED_GONE`) ends the session at once, told as
+`CLOSED_TRUNCATED` when the peer's close_notify had not arrived and
+`CLOSED_GONE` when it had.
 
 A handshake has `handshake_deadline_ms` (param 14, default 10 s) on the
 module's wall clock to complete; past it the session ends and the transport
@@ -1006,6 +1020,23 @@ handshake flight that finds no room waits the same way. A session whose continui
 from either lane until the standby answers; other sessions' frames flow
 unless they are queued behind its own. The one head-of-line effect left is
 the lane itself: a frame cannot overtake the frame in front of it.
+
+A consumer that asks for `CREDIT` is free of that too. `tls` grants it over a
+transport that grants `RETX` or `CREDIT`, and asks its transport for `CREDIT`
+on the consumer's behalf. On such a stream what cannot be sealed and written
+yet is kept as plaintext, up to one record, in place of a sealed record; the
+limit counts clear bytes and is always that one record past what has been
+written on, so a command within it is taken whole whatever its size, and a
+peer that reads nothing holds only its own stream. (Limits counted from what
+the window or the transport can still hold would not do: each record costs 22
+bytes of its own, so enough small commands fill either well inside such a
+limit.) Application records leave room in the window and in the transport's
+limit for an alert and a KeyUpdate. The consumer's close waits for its
+stream's plaintext, not the lane for the close; a stream whose peer still
+takes nothing ten seconds later is reset. Not granted on a datagram
+instance, nor with continuity wired, where that plaintext would be missing
+from a checkpoint. A cleartext passthrough carries its transport's grant and
+limits as they come, since its bytes are the transport's one for one.
 
 KeyUpdate (RFC 8446 §4.6.3) is honoured and answered when requested. A
 record carrying one ends at that message, a peer rotating again within
@@ -1954,12 +1985,10 @@ rotation, and CT_TLS carries it
 as `key_update` bit 1. A `tls` activated from such a record sends its own
 KeyUpdate before anything else (its clear side frozen until it has gone).
 
-A half-closed connection: with `tls`'s `half_close`, the peer's
-close_notify and its FIN (`ip`'s MSG_CLOSED `CLOSED_PEER_FIN`) end the peer's
-direction only — the consumer is told once (MSG_CLOSED `CLOSED_PEER_FIN`, after
-everything the peer sent) and
-may still write until it closes; records after the peer's close_notify are
-ignored (RFC 8446 §6.1). Such a session moves: `ip` exports CLOSE_WAIT (its
+A half-closed connection: the peer's close_notify and its FIN (`ip`'s
+MSG_CLOSED `CLOSED_PEER_FIN`) end the peer's direction only (§TLS): the
+consumer may still write, with `tls`'s `half_close` until it closes. Such a
+session moves: `ip` exports CLOSE_WAIT (its
 FIN one sequence number past what it delivered), CT_TLS carries the peer's
 close_notify and FIN (`close_notify` bits 1 and 2), the record is
 `CloseWait` with `fin_rcvd` and `close_notify_rcvd`, and a standby's `tls`

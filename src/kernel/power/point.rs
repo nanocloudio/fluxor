@@ -29,17 +29,10 @@ static BUSY_AT_START: [AtomicU64; MAX_DOMAINS] = [const { AtomicU64::new(0) }; M
 static MISSED: AtomicBool = AtomicBool::new(false);
 /// A burst carried across passes in this window, on any domain.
 static CARRIED: AtomicBool = AtomicBool::new(false);
-/// Points switched to since boot.
-static SWITCHES: AtomicU64 = AtomicU64::new(0);
 
 /// The point the chip runs at.
 pub fn current() -> usize {
     usize::from(CURRENT.load(Ordering::Relaxed))
-}
-
-/// Switches since boot.
-pub fn switches() -> u64 {
-    SWITCHES.load(Ordering::Relaxed)
 }
 
 /// A domain's pass ended: whether its burst carries into the next pass and
@@ -125,7 +118,6 @@ fn switch_to(index: usize) {
     let points = crate::kernel::config::facts::POINTS;
     if hal::set_point(index, &points[index]) {
         CURRENT.store(index as u8, Ordering::Relaxed);
-        SWITCHES.fetch_add(1, Ordering::Relaxed);
         crate::info!(
             "[power] point {} ({} MHz)",
             index,
