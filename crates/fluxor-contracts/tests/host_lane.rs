@@ -4,10 +4,11 @@
 use fluxor_contracts::channel_table::Entry;
 use fluxor_contracts::host_lane::call::{CallHead, Caller, Span, CALL_HDR};
 use fluxor_contracts::host_lane::link::{self, OwnerFact};
+use fluxor_contracts::host_lane::note::{self, Note};
 use fluxor_contracts::host_lane::{
     dir, gate, handles, lane, owner_event, parse_slot_gen, ring, slot_gen, wants, Accept, Gate,
-    Hello, LaneEntry, LaneMsg, OwnerEvent, ACCEPT, GATE, HELLO, LANE, OWNER_EVENT, OWNER_RELEASED,
-    PACKET_MAX, RELEASED,
+    Hello, ItemMsg, LaneEntry, LaneMsg, OwnerEvent, Resume, Resumed, ACCEPT, GATE, HELLO, KEEP,
+    LANE, LETGO, OWNER_EVENT, OWNER_RELEASED, PACKET_MAX, RELEASED, RESUME,
 };
 
 #[test]
@@ -31,8 +32,13 @@ fn the_kinds_are_locked() {
             k::SETTLE,
             k::EXIT,
             k::READY,
+            k::METRICS,
+            k::KEEP,
+            k::LETGO,
+            k::RESUME,
+            k::RESUMED,
         ],
-        [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17]
+        [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
     );
     assert_eq!((wants::LANES, wants::ENDS), (1, 4));
     assert_eq!((owner_event::READY, owner_event::FAILED), (1, 2));
@@ -410,4 +416,142 @@ fn spawner_answer_bytes_are_locked() {
         "only TERM and KILL"
     );
     assert_eq!(Signal::parse(&[SIGNAL, 5, 0, 0, 0, 0]), None);
+}
+
+#[test]
+fn note_bytes_are_locked() {
+    let n = Note {
+        item: 0x0102_0304_0506_0708,
+        taken: 0x1112_1314_1516_1718,
+        owed: &[0xA1, 0xA2, 0xA3],
+        kept: &[0xB1, 0xB2],
+    };
+    let mut b = [0u8; note::MAX];
+    let len = n.encode(&mut b).expect("it fits");
+    assert_eq!(
+        b[..len],
+        [
+            8, 7, 6, 5, 4, 3, 2, 1, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 3, 0xA1, 0xA2,
+            0xA3, 0xB1, 0xB2
+        ]
+    );
+    assert_eq!(Note::parse(&b[..len]), Some(n));
+    assert!(!n.is_drop());
+    assert_eq!((note::HEAD, note::OWED_MAX, note::KEPT_MAX), (17, 32, 32));
+    assert_eq!((note::MAX, note::ROOM), (81, 16384));
+    assert_eq!(ring::NOTE, 0x8000_0000);
+}
+
+#[test]
+fn a_note_holds_its_parts_at_their_bounds_and_no_longer() {
+    let full = [7u8; note::OWED_MAX];
+    let over = [7u8; note::OWED_MAX + 1];
+    let of = |owed, kept| Note {
+        item: 1,
+        taken: 0,
+        owed,
+        kept,
+    };
+    let mut b = [0u8; note::MAX];
+    assert_eq!(of(&full, &full).encode(&mut b), Some(note::MAX));
+    assert_eq!(Note::parse(&b), Some(of(&full, &full)));
+    assert_eq!(of(&over, &[]).encode(&mut b), None);
+    assert_eq!(of(&[], &over).encode(&mut b), None);
+
+    // Nothing owed and nothing kept says the item is no more.
+    let len = of(&[], &[]).encode(&mut b).expect("it fits");
+    assert_eq!(len, note::HEAD);
+    assert!(Note::parse(&b[..len]).expect("a note").is_drop());
+
+    // Short of its head, owing past its end, and either part too long.
+    assert_eq!(Note::parse(&b[..note::HEAD - 1]), None);
+    let mut p = [0u8; note::HEAD + 4];
+    p[note::HEAD - 1] = 5;
+    assert_eq!(Note::parse(&p), None);
+    let mut p = [0u8; note::HEAD + note::OWED_MAX + 1];
+    p[note::HEAD - 1] = note::OWED_MAX as u8 + 1;
+    assert_eq!(Note::parse(&p), None);
+    assert_eq!(Note::parse(&[0u8; note::HEAD + note::KEPT_MAX + 1]), None);
+}
+
+#[test]
+fn keep_and_letgo_bytes_are_locked() {
+    let m = ItemMsg {
+        key: 0x21,
+        item: 0x0102_0304_0506_0708,
+    };
+    for kind in [KEEP, LETGO] {
+        let want = [kind, 0x21, 8, 7, 6, 5, 4, 3, 2, 1];
+        assert_eq!(m.encode(kind), want);
+        assert_eq!(ItemMsg::parse(kind, &want), Some(m));
+        assert_eq!(ItemMsg::parse(kind, &want[..9]), None);
+        let mut long = want.to_vec();
+        long.push(0);
+        assert_eq!(ItemMsg::parse(kind, &long), None);
+    }
+    assert_eq!(ItemMsg::parse(KEEP, &m.encode(LETGO)), None);
+}
+
+#[test]
+fn resume_bytes_are_locked() {
+    let r = Resume {
+        key: 4,
+        items: vec![
+            Resumed {
+                item: 0x0102,
+                held: true,
+                kept: vec![0xC1, 0xC2, 0xC3],
+            },
+            Resumed {
+                item: 0x0304,
+                held: false,
+                kept: vec![0xD1],
+            },
+        ],
+    };
+    let want = vec![
+        RESUME, 4, 2, 0x02, 0x01, 0, 0, 0, 0, 0, 0, 1, 3, 0xC1, 0xC2, 0xC3, 0x04, 0x03, 0, 0, 0, 0,
+        0, 0, 0, 1, 0xD1,
+    ];
+    assert_eq!(r.encode(), Some(want.clone()));
+    assert_eq!(Resume::parse(&want), Some(r));
+    assert_eq!(Resume::parse(&want[..want.len() - 1]), None);
+    let mut long = want.clone();
+    long.push(0);
+    assert_eq!(Resume::parse(&long), None);
+    // A mark that is neither.
+    let mut odd = want.clone();
+    odd[11] = 2;
+    assert_eq!(Resume::parse(&odd), None);
+}
+
+#[test]
+fn a_resume_carries_items_up_to_its_bounds() {
+    let of = |n: usize, held: bool, kept: usize| Resume {
+        key: 0,
+        items: vec![
+            Resumed {
+                item: 1,
+                held,
+                kept: vec![1; kept],
+            };
+            n
+        ],
+    };
+    let most = of(Resume::ITEMS_MAX, false, note::KEPT_MAX);
+    let p = most.encode().expect("the most there may be");
+    assert!(p.len() <= PACKET_MAX);
+    assert_eq!(Resume::parse(&p), Some(most));
+    assert!(of(handles::MAX, true, 1).encode().is_some());
+
+    for r in [
+        of(0, false, 1),
+        of(Resume::ITEMS_MAX + 1, false, 1),
+        of(handles::MAX + 1, true, 1),
+        of(1, false, 0),
+        of(1, false, note::KEPT_MAX + 1),
+    ] {
+        assert_eq!(r.encode(), None);
+    }
+    assert_eq!(Resume::parse(&[RESUME, 0, 0]), None);
 }

@@ -422,9 +422,8 @@ fn domain_window_deadline(sched: &SchedulerState, domain: usize, now: u64) -> Op
         if withheld {
             continue;
         }
-        let latency = crate::kernel::ipc::event::latency_due(idx);
-        if latency != 0 {
-            owe_within(latency, latency);
+        if let Some((opens, due)) = crate::kernel::ipc::event::owed_window(idx) {
+            owe_within(opens, due);
         }
     }
     soonest
@@ -452,9 +451,9 @@ fn due_now(sched: &SchedulerState, cx: &PassCtx, module_idx: usize) -> bool {
     window_due(sched, module_idx, cx.now)
 }
 
-/// Whether one of `module_idx`'s windows is due at `now`, or input below
-/// its threshold has waited its latency. A `sync` module's timed windows
-/// are not due before its background floor.
+/// Whether one of `module_idx`'s windows is due at `now`, or the pass it is
+/// owed (`event::owed_window`: input below its threshold, a retry). A `sync`
+/// module's timed windows are not due before its background floor.
 fn window_due(sched: &SchedulerState, module_idx: usize, now: u64) -> bool {
     let floor = if crate::kernel::power::policy::floored() {
         crate::kernel::power::policy::floor_until(module_idx)
@@ -469,8 +468,7 @@ fn window_due(sched: &SchedulerState, module_idx: usize, now: u64) -> bool {
     if at != 0 && now >= at.max(floor) {
         return true;
     }
-    let owed = crate::kernel::ipc::event::latency_due(module_idx);
-    owed != 0 && now >= owed
+    crate::kernel::ipc::event::owed_window(module_idx).is_some_and(|(opens, _)| now >= opens)
 }
 
 /// Whether `module_idx`, having returned `Continue`, has nothing that could

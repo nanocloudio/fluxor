@@ -6,7 +6,8 @@ workload: a graph, the `.fmod` of every module it loads, and the graph's
 typed params. A consumer references it by name, and runs it with values,
 without wiring or reading its graph. An applet package (`role = "cli"`) is the same artifact for a
 program that takes argv instead of params; it may declare verbs, whose
-options the fluxor CLI turns into its graph's params before composing it.
+options the fluxor CLI turns into its graph's params before composing it,
+and a verb may serve a web page ([Pages](#pages)).
 
 Source: `tools/src/packaging.rs`, `tools/src/params.rs`,
 `tools/src/applet_verbs.rs`, `tools/src/workload_src.rs`,
@@ -205,7 +206,8 @@ graph = "convert_webm.yaml"
 
 - **Verbs** are an applet's alone, `[a-z][a-z0-9-]*` of at most 32 bytes,
   at most 32 of them. In a verb package every process host `[[implementation]]`
-  names its `verb`; one for another target is named, not emitted, and may
+  names its `verb`; a `wasm` one that names a verb is a page
+  ([Pages](#pages)); one for another target is named, not emitted, and may
   omit it. `default_verb` is the verb an argv whose first token names none
   runs. `forward = "all"` on a verb gives every token after it to the
   program as it is, for a module that parses its own argv; such a verb
@@ -373,6 +375,91 @@ builds its assets wherever it is launched, whatever the launching project
 binds. A step whose output the asset cache holds for the same inputs is not
 run (`docs/architecture/stacks.md`, Build-time assets).
 
+## Pages
+
+A verb may serve a web page. An implementation for the `wasm` target that
+names its verb is a **page**: its graph runs in the browser, and a launch
+bundles it with argv's values, serves the bundle from this machine and
+prints its address.
+
+```toml
+[workload]
+name = "player"
+version = "0.1.0"
+role = "cli"
+
+[[verb]]
+name = "serve"
+operand = [{ name = "game", type = "file", required = true, example = "sample.bin", param = "game" }]
+
+[[implementation]]
+target = "wasm"
+verb = "serve"
+graph = "serve.wasm.yaml"
+```
+
+```yaml
+# serve.wasm.yaml, its modules and wiring left out
+target: wasm
+params:
+  game: { type: file, required: true, example: sample.bin }
+scenario:
+  name: player
+  host: { port: 9876 }
+  bindings:
+    - serve: main
+assets:
+  - { path: "${param:game}", name: game.bin }
+```
+
+```console
+$ player serve chess.bin
+http://localhost:9876/ (Ctrl-C to stop)
+```
+
+**The graph.** It says how it is served in its inline `scenario:` block, the
+one `fluxor run <graph>` reads
+([wasm_browser_host.md](../architecture/wasm_browser_host.md#serving)). A
+package carries no file beside the graph, so the block holds `name`,
+`bindings` with one `serve: main` at `/`, and `host` with its `port`;
+anything else is refused when the package is emitted. The page's `assets:`
+are files its params name: one a build step makes is refused.
+
+**What serves it.** The stack the emitting project binds as `@file_server`
+([stacks.md](../architecture/stacks.md#bound-names)), run by this machine's
+process host. The package pins that stack and its modules, so an installed
+applet serves its page whatever the launching project binds, and emitting
+the package checks that the two compose. A page's files lie under `wasm/`,
+its server's modules apart from its own, because one module name may be
+built for both sides:
+
+```text
+wasm/
+  graph.<i>.yaml  resources.<i>.json
+  modules/                    # the page's, built for the browser
+  stack.file_server.yaml
+  host-modules/               # the file server's, built for the process host
+```
+
+In `workload.json` the implementation pins the stack under `buildStacks`,
+bound to `file_server`, and the process host and those modules under
+`pageHost` (`target`, `modules`). A launch considers a page where its
+`pageHost` is this machine's.
+
+**A launch** holds every file to its pin, then composes the bundle and its
+server in the launch's private directory, with the browser host files of the
+project the applet was installed from. It prints the address, the one line on
+stdout, once the server has bound the port, and lasts until it is stopped:
+Ctrl-C ends the server, removes the directory and ends the launch by that
+signal. A port something already listens on is a launch error (69), found
+before anything is composed. The address is `localhost`, which a browser treats
+as secure: WebGPU and `AudioWorklet` are missing from a page opened by the
+machine's plain-HTTP address.
+
+The program runs in the browser, so nothing of the terminal reaches it:
+arguments after `--` are a usage error (2), `--ca` is refused, and the graph
+is given no client identity, no data directory and no `${launch:…}` value.
+
 ## Publish, reference, run
 
 ```sh
@@ -401,6 +488,7 @@ a pinned package, digest-verified, to:
 target/fluxor/packages/<name>/
   workload.json  graph.yaml  resources.json
   modules/<module>.fmod  modules/<module>.toml
+  wasm/                       # its pages, when it has any
   .fluxor-sync-stamp
 ```
 
@@ -507,7 +595,7 @@ with its default, else its example, and takes no values.
 ## The ci gate
 
 `fluxor ci`'s `packaging` phase checks every package where the publish finds
-it: its whole source manifest and its place, and each process-host implementation's graph read as
+it: its whole source manifest and its place, and the graph of each implementation it emits read as
 the publish reads it — includes expanded, rendered with its params' defaults and examples —
 through `fluxor build --check`. A verb package is checked whole: its verbs,
 every `(verb, when)` implementation's graph, and each binding of a param by

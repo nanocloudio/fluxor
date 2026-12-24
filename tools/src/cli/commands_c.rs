@@ -36,6 +36,16 @@ extern "C" fn forward_stop_signal(sig: i32) {
 /// through its death signal: the runtime drains its graph on a stop signal —
 /// a module holding a lease releases it — and this process waits for that.
 pub fn run_tied(cmd: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
+    run_tied_until(cmd, |_| Ok(()))
+}
+
+/// [`run_tied`], with `started` run once the runtime is: it may wait on the
+/// runtime ([`std::process::Child::try_wait`]) for it to be of use. An error
+/// it returns ends the runtime and the run.
+pub fn run_tied_until(
+    cmd: &mut std::process::Command,
+    started: impl FnOnce(&mut std::process::Child) -> std::io::Result<()>,
+) -> std::io::Result<std::process::ExitStatus> {
     use std::sync::atomic::Ordering;
     STOP_PENDING.store(0, Ordering::Release);
     // SAFETY: the handler only reads atomics and calls kill, both
@@ -56,6 +66,11 @@ pub fn run_tied(cmd: &mut std::process::Command) -> std::io::Result<std::process
                 unsafe {
                     libc::kill(child.id() as i32, pending);
                 }
+            }
+            if let Err(e) = started(&mut child) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
             }
             child.wait()
         });
@@ -2714,4 +2729,28 @@ fn cmd_vault(action: VaultAction) -> Result<()> {
         | VaultAction::RecoveryCode => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod run_tied_tests {
+    use super::run_tied_until;
+
+    /// A runtime that never comes to be of use does not outlive the run that
+    /// gave up on it.
+    #[test]
+    fn a_run_that_gives_up_ends_its_runtime() {
+        let mut pid = 0;
+        let e = run_tied_until(
+            std::process::Command::new("sleep").arg("60"),
+            |runtime| {
+                pid = runtime.id() as i32;
+                assert!(runtime.try_wait()?.is_none());
+                Err(std::io::Error::other("it never answered"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e.to_string(), "it never answered");
+        // SAFETY: signal 0 sends nothing; it asks whether the process is there.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+    }
 }

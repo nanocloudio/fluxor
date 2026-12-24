@@ -218,6 +218,10 @@ pub struct TcpConn {
     /// `CLOSED_ID_GRACE_MS`); a `CMD_SEND` restarts it, since a consumer
     /// still writing its half is not one that forgot to close.
     pub closewait_timer: u16,
+    /// The sweep window the timers above were last counted in
+    /// (`sweep_window_at`): by the timer sweep's last visit, or by the
+    /// activation that set them.
+    pub swept: u16,
     /// Consecutive retransmissions, zero-window probes or keepalive probes
     /// the peer has not answered. An acknowledgement that moves `SND.UNA`,
     /// opens the window or answers a probe clears it; `tcp_retries` of them
@@ -364,6 +368,7 @@ impl TcpConn {
             timewait_timer: 0,
             idle_timer: 0,
             closewait_timer: 0,
+            swept: 0,
             retries: 0,
             fin_pending: false,
             queued: false,

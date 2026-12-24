@@ -134,6 +134,32 @@ pub fn build_stack_file(binding: &str) -> String {
     format!("stack.{binding}.yaml")
 }
 
+/// The bound name (`@<name>`) of the stack that serves a document root over
+/// HTTP: what a scenario's host includes, and what a page pins. A project
+/// binds it under `[uses.stacks]`; the interface the stack meets is
+/// `docs/architecture/wasm_browser_host.md` § Serving: params `port`
+/// (integer) and `root` (string, an absolute directory), exports `net_in` /
+/// `net_out` (`NetProto`).
+pub const FILE_SERVER: &str = "file_server";
+
+/// The directory, beside an implementation's `modules/`, a package carries a
+/// page's [`PageHost`] modules in. One name may be a module of both, built
+/// for each side.
+pub const PAGE_HOST_MODULES: &str = "host-modules";
+
+/// What serves a page where it is launched (`pageHost`). A page is an
+/// implementation whose graph runs in a browser: its `modules` are the
+/// browser's, and a launch bundles them, then runs this process host's
+/// runtime on the file server the package pins (`buildStacks`, bound to
+/// [`FILE_SERVER`]), whose own modules, built for this host, are here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PageHost {
+    pub target: Target,
+    #[serde(default)]
+    pub modules: Vec<ModuleRef>,
+}
+
 /// One bridge between an OCI-backed node's proxy port and a container endpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -193,9 +219,22 @@ pub struct Implementation {
     /// declared in the manifest's `params`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<String>,
-    /// The build-step stacks its graph's `assets:` name, one per binding.
+    /// The build-step stacks its graph's `assets:` name, one per binding;
+    /// a page's file server ([`FILE_SERVER`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_stacks: Vec<BuildStackRef>,
+    /// What serves it, when it is a page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_host: Option<PageHost>,
+}
+
+impl Implementation {
+    /// Every module it pins: its graph's, then what serves it.
+    pub fn pinned_modules(&self) -> impl Iterator<Item = &ModuleRef> {
+        self.modules
+            .iter()
+            .chain(self.page_host.iter().flat_map(|h| &h.modules))
+    }
 }
 
 /// A parsed workload package manifest.
@@ -475,6 +514,7 @@ fn validate_verbs(m: &WorkloadManifest, r: &mut ValidationReport) {
                 imp.target.family, imp.target.architecture, imp.target.fluxor_abi
             ),
             process: true,
+            page: imp.page_host.is_some(),
             verb: imp.verb.as_deref(),
             when: &imp.when,
         })
@@ -534,15 +574,17 @@ fn validate_verbs(m: &WorkloadManifest, r: &mut ValidationReport) {
 /// The graph and resource-profile file names implementation `index` of `m`
 /// is carried under in its target's directory: `graph.yaml` and
 /// `resources.json` when it is the only implementation of its target, else
-/// `graph.<index>.yaml` and `resources.<index>.json`.
+/// `graph.<index>.yaml` and `resources.<index>.json`. A page's are always
+/// numbered: the store carries them beside a process host's.
 pub fn implementation_files(m: &WorkloadManifest, index: usize) -> (String, String) {
-    let target = &m.implementations[index].target;
-    if m.implementations
+    let imp = &m.implementations[index];
+    let alone = m
+        .implementations
         .iter()
-        .filter(|i| &i.target == target)
+        .filter(|i| i.target == imp.target)
         .count()
-        == 1
-    {
+        == 1;
+    if alone && imp.page_host.is_none() {
         ("graph.yaml".into(), "resources.json".into())
     } else {
         (
@@ -550,6 +592,48 @@ pub fn implementation_files(m: &WorkloadManifest, index: usize) -> (String, Stri
             format!("resources.{index}.json"),
         )
     }
+}
+
+/// Each of `modules` has a module name and a digest.
+fn validate_modules(at: &str, modules: &[ModuleRef], r: &mut ValidationReport) {
+    for (j, md) in modules.iter().enumerate() {
+        if !is_module_name(&md.name) {
+            r.push(format!(
+                "{at}[{j}]: name {:?} is not a module name (letters, digits, `_`, `-`; at most 64)",
+                md.name
+            ));
+        }
+        if !is_sha256(&md.digest) {
+            r.push(format!("{at}[{j}] ({}): digest not sha256:", md.name));
+        }
+    }
+}
+
+/// A page is a browser's implementation of a verb, served by a process host
+/// with the one stack it pins, its file server.
+fn validate_page(at: &str, imp: &Implementation, host: &PageHost, r: &mut ValidationReport) {
+    if imp.target.family != crate::target::PAGE_FAMILY {
+        r.push(format!(
+            "{at}: a '{}' implementation is no page (only a '{}' one is served to a browser)",
+            imp.target.family,
+            crate::target::PAGE_FAMILY
+        ));
+    }
+    if imp.verb.is_none() {
+        r.push(format!("{at}: a page names the verb it serves"));
+    }
+    if !crate::target::is_process_family(&host.target.family) {
+        r.push(format!(
+            "{at}.target: '{}' is no process host",
+            host.target.family
+        ));
+    }
+    if !matches!(imp.build_stacks.as_slice(), [one] if one.binding == FILE_SERVER) {
+        r.push(format!(
+            "{at}: a page pins one stack in buildStacks, bound to `{FILE_SERVER}`"
+        ));
+    }
+    validate_modules(&format!("{at}.modules"), &host.modules, r);
 }
 
 fn validate_implementation(
@@ -566,19 +650,9 @@ fn validate_implementation(
     if !imp.resources.is_well_formed() {
         r.push(format!("{p}.resources.digest: not a sha256: digest"));
     }
-    for (j, md) in imp.modules.iter().enumerate() {
-        if !is_module_name(&md.name) {
-            r.push(format!(
-                "{p}.modules[{j}]: name {:?} is not a module name (letters, digits, `_`, `-`; at most 64)",
-                md.name
-            ));
-        }
-        if !is_sha256(&md.digest) {
-            r.push(format!(
-                "{p}.modules[{j}] ({}): digest not sha256:",
-                md.name
-            ));
-        }
+    validate_modules(&format!("{p}.modules"), &imp.modules, r);
+    if let Some(host) = &imp.page_host {
+        validate_page(&format!("{p}.pageHost"), imp, host, r);
     }
 
     for (j, bs) in imp.build_stacks.iter().enumerate() {
@@ -704,9 +778,26 @@ pub fn select_for_build_host(m: &WorkloadManifest) -> Result<&Implementation, St
 }
 
 /// The indexes of every implementation of `m` for this machine's process
-/// host, in declaration order: what a verb package's argv chooses among.
-/// The refusal names what was looked for.
+/// host, in declaration order. The refusal names what was looked for.
 pub fn build_host_implementations(m: &WorkloadManifest) -> Result<Vec<usize>, String> {
+    for_build_host(m, |imp| &imp.target)
+}
+
+/// The indexes of every implementation of `m` a launch on this machine can
+/// run, in declaration order: those its process host runs, and the pages
+/// that host serves. What a verb package's argv chooses among.
+pub fn launchable_implementations(m: &WorkloadManifest) -> Result<Vec<usize>, String> {
+    for_build_host(m, |imp| {
+        imp.page_host.as_ref().map_or(&imp.target, |h| &h.target)
+    })
+}
+
+/// The indexes of the implementations whose `target` is this machine's
+/// process host.
+fn for_build_host(
+    m: &WorkloadManifest,
+    target: impl Fn(&Implementation) -> &Target,
+) -> Result<Vec<usize>, String> {
     let host = crate::target::build_host().map_err(|e| e.to_string())?;
     let family = host.str("target", "family").unwrap_or(host.name);
     let abi = host.str("target", "module_abi").unwrap_or_default();
@@ -715,9 +806,8 @@ pub fn build_host_implementations(m: &WorkloadManifest) -> Result<Vec<usize>, St
         .iter()
         .enumerate()
         .filter(|(_, imp)| {
-            imp.target.family == family
-                && imp.target.architecture == abi
-                && imp.target.fluxor_abi == 1
+            let t = target(imp);
+            t.family == family && t.architecture == abi && t.fluxor_abi == 1
         })
         .map(|(i, _)| i)
         .collect();
@@ -947,6 +1037,98 @@ mod tests {
             .errors
             .join("\n")
             .contains("verbs are an applet's"));
+    }
+
+    /// The Quantum package as an applet of two verbs: `serve`, a page this
+    /// machine's process host serves, and `dump`, that host's own graph.
+    fn page_manifest() -> WorkloadManifest {
+        let mut m = parse_manifest(&quantum_manifest_json()).unwrap();
+        m.role = "cli".into();
+        m.contract.imports.clear();
+        m.contract.exports.clear();
+        for imp in &mut m.implementations {
+            imp.bindings.imports.clear();
+            imp.bindings.exports.clear();
+            imp.external_nodes.clear();
+        }
+        let host = m.implementations[1].target.clone();
+        m.verbs = serde_json::from_str(r#"[{"name": "serve"}, {"name": "dump"}]"#).unwrap();
+        m.implementations[1].verb = Some("dump".into());
+        let digest = m.implementations[0].graph.digest.clone();
+        let page = &mut m.implementations[0];
+        page.verb = Some("serve".into());
+        page.target = Target {
+            family: crate::target::PAGE_FAMILY.into(),
+            architecture: "wasm32".into(),
+            fluxor_abi: 1,
+        };
+        page.build_stacks = vec![BuildStackRef {
+            binding: FILE_SERVER.into(),
+            stack: "web_files".into(),
+            digest: digest.clone(),
+        }];
+        page.page_host = Some(PageHost {
+            target: host,
+            modules: vec![ModuleRef {
+                name: "http".into(),
+                digest,
+            }],
+        });
+        m
+    }
+
+    /// A page is what a launch on its host serves: chosen among like that
+    /// host's own graphs, and never one of the graphs a node runs.
+    #[test]
+    fn a_page_is_launched_where_its_host_is() {
+        let m = page_manifest();
+        let report = validate(&m);
+        assert!(report.is_ok(), "{:?}", report.errors);
+        assert_eq!(
+            parse_manifest(&serde_json::to_string(&m).unwrap()).unwrap(),
+            m
+        );
+        if crate::target::build_host().is_ok() {
+            assert_eq!(launchable_implementations(&m).unwrap(), [0, 1]);
+            assert_eq!(build_host_implementations(&m).unwrap(), [1]);
+            let mut pages = m.clone();
+            pages.implementations.truncate(1);
+            assert_eq!(launchable_implementations(&pages).unwrap(), [0]);
+            assert!(build_host_implementations(&pages).is_err());
+        }
+        // Numbered though each is its target's only one: the store keeps
+        // them side by side.
+        assert_eq!(implementation_files(&m, 0).0, "graph.0.yaml");
+        assert_eq!(implementation_files(&m, 1).0, "graph.yaml");
+        let pinned: Vec<&str> = m.implementations[0]
+            .pinned_modules()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(pinned, ["protocol_router", "http"]);
+    }
+
+    #[test]
+    fn a_page_names_its_verb_its_host_and_its_one_server() {
+        let refused = |edit: &dyn Fn(&mut Implementation)| {
+            let mut m = page_manifest();
+            edit(&mut m.implementations[0]);
+            validate(&m).errors.join("\n")
+        };
+        let e = refused(&|i| i.target.family = crate::test_host::family().into());
+        assert!(e.contains("is no page"), "{e}");
+        let e = refused(&|i| i.verb = None);
+        assert!(e.contains("a page names the verb it serves"), "{e}");
+        let e = refused(&|i| i.page_host.as_mut().unwrap().target.family = "rp2350".into());
+        assert!(e.contains("'rp2350' is no process host"), "{e}");
+        let e = refused(&|i| i.build_stacks.clear());
+        assert!(e.contains("one stack in buildStacks"), "{e}");
+        let e = refused(&|i| i.build_stacks[0].binding = "baker".into());
+        assert!(e.contains("bound to `file_server`"), "{e}");
+        let e = refused(&|i| i.page_host.as_mut().unwrap().modules[0].name = "../http".into());
+        assert!(
+            e.contains("pageHost.modules[0]") && e.contains("is not a module name"),
+            "{e}"
+        );
     }
 
     /// A package with one implementation per target keeps its documents'

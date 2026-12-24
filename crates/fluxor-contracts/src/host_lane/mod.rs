@@ -33,10 +33,18 @@
 //!   message, sent by the side that committed a record when the ring's
 //!   consumer had marked itself waiting (the ring's `waiting` word). A side
 //!   that is not waiting polls; a doorbell is a wake, never the data.
+//! - **Open set.** What a dynamic lane's provider has open for the lane's
+//!   consumer, item by item, as the notes on the lane's UP ring tell the
+//!   runtime ([`note`]). It outlives the provider: when one ends unasked the
+//!   runtime tells the consumer what ended with it and hands the rest to the
+//!   next.
 //! - **Handle passing.** `ACCEPT` and `LANE` carry handles beside their
-//!   bytes, in the order and number [`handles`] states; a message with any
-//!   other count is a protocol error. A handle names an object of the host
-//!   (a ring's region); what it is is the binding's.
+//!   bytes, in the order and number [`handles`] states, and `RESUME` one for
+//!   each item it marks; a message with any other count is a protocol error.
+//!   `KEEP` carries one, or none when the runtime's host would not give it
+//!   another: its item then has none. A handle names an object of the host
+//!   (a ring's region, a service's socket); what it is is the binding's, and
+//!   a copy of it is the same object.
 //! - **Sealing.** A property of every ring the runtime hands over: before
 //!   the peer can map it its size is fixed for good, and the receiving side
 //!   verifies that (and the header against the channel it was offered for)
@@ -83,6 +91,10 @@
 //! | `OWNER_EVENT` | `[slot:u16][generation:u32][event:u8][rc:i32]` | provider | the owner a call admitted for it ([`call`]'s `admitted`) is now realised (`READY`) or could not be (`FAILED`, `rc` the reason) ([`owner_event`]); the runtime commits the owner or releases it through the normal path |
 //! | `LANE` | `[op:u8][key:u8][owner slot:u16][owner generation:u32][max_record:u32]` + 2 handles on `ADD` | runtime | a dynamic lane added (its DOWN ring, then its UP ring), removed, or draining ([`lane`]) |
 //! | `LANE_RING` | `[key:u8][dir:u8]` | either | a doorbell on a dynamic lane's ring |
+//! | `KEEP` | `[key:u8][item:u64]` + 1 handle | provider | hold this for that item of the lane's open set; sent before the note that states the item is committed ([`note`]) |
+//! | `LETGO` | `[key:u8][item:u64]` | provider | the item's thing is closed: close the handle held for it. Sent for everything kept, however it came to be closed |
+//! | `RESUME` | `[key:u8][n:u8][(item:u64, held:u8, kept_len:u8, kept) × n]` + a handle for each item with `held` 1 | runtime, after the lane's `LANE` `ADD` | items an earlier provider left open on the lane, for this one to take up under the same numbers |
+//! | `RESUMED` | — | runtime, once, after the last `RESUME`; then provider, once | every item left open has been handed on, on every lane; the provider answers with the same message once it has taken them up. Sent only when something was, and an answer not asked for is a protocol error |
 //! | `GATE` | `[on:u8][index:u8][owner slot:u16][owner generation:u32][flags:u8][grants]` | runtime | what the owner whose commands arrive on a port's records (`on` = [`gate::PORT`], `index` its entry) or on a dynamic lane (`on` = [`gate::LANE`], `index` its key) may claim now |
 //! | `OWNER_RELEASED` | `[slot:u16][generation:u32]` | runtime, then provider | that owner is freed: let go of everything held for it; the provider answers with the same message once it has |
 //! | `END` | `[entry:u8][dir:u8][how:u8]` | either, to or from a provider that takes ends ([`wants::ENDS`]) | no more records on that ring: sent after its last record, so the ring's reader has the end once it has seen `END` and then found the ring empty; `how` ([`end`]) says whether the stream is whole or was cut short (its producer set `SET_ERR`, or failed) |
@@ -110,6 +122,7 @@
 
 pub mod call;
 pub mod link;
+pub mod note;
 mod protocol_digest;
 pub mod spawner;
 
@@ -137,6 +150,10 @@ pub const SETTLE: u8 = 15;
 pub const EXIT: u8 = 16;
 pub const READY: u8 = 17;
 pub const METRICS: u8 = 18;
+pub const KEEP: u8 = 19;
+pub const LETGO: u8 = 20;
+pub const RESUME: u8 = 21;
+pub const RESUMED: u8 = 22;
 
 /// `HELLO`'s magic.
 pub const HELLO_MAGIC: [u8; 4] = *b"FXLN";
@@ -151,7 +168,8 @@ pub const STOP_GRACE_MS: u64 = 500;
 
 /// How many handles each message carries.
 pub mod handles {
-    /// The most one message carries: an `ACCEPT` of a whole table.
+    /// The most one message carries: an `ACCEPT` of a whole table, a
+    /// `RESUME` of as many services.
     pub const MAX: usize = 64;
     /// A `LANE` `ADD`: the DOWN ring, then the UP ring.
     pub const LANE_ADD: usize = 2;
@@ -317,7 +335,10 @@ pub mod refuse {
 /// straddle the end of the data area, a pad marker (`len = PAD`) fills the
 /// rest and the record starts at 0. A record that does not fit whole is
 /// refused whole; the overload policy above the ring decides whether to drop
-/// it or hold it. The ring's maker chooses its capacity by [`capacity_with`]
+/// it or hold it. On a dynamic lane's UP ring a length with [`NOTE`] set is a
+/// note's ([`note`](super::note)), its bytes the length without the mark; on
+/// any other ring it is a length no record has. The ring's maker chooses its
+/// capacity by [`capacity_with`]
 /// and states it in the header; the receiver admits it only when
 /// [`capacity_ok`] holds, so a record always fits once the ring drains.
 /// Commit is the release store of
@@ -331,6 +352,8 @@ pub mod ring {
     pub const HEADER: usize = 64;
     /// The length of a pad marker.
     pub const PAD: u32 = u32::MAX;
+    /// Set in the length of a note.
+    pub const NOTE: u32 = 1 << 31;
 
     /// Where each header field sits.
     pub const OFF_CAP: usize = 4;
@@ -379,6 +402,18 @@ pub mod ring {
         } else {
             least
         }
+    }
+
+    /// The data area of a dynamic lane's UP ring for records of up to
+    /// `max_record` bytes: what its events need, an event's note beside them,
+    /// and the room its notes alone may take ([`note::ROOM`]).
+    ///
+    /// [`note::ROOM`]: super::note::ROOM
+    pub const fn capacity_noted(max_record: u32) -> usize {
+        capacity_with(
+            max_record,
+            capacity_for(max_record) + footprint(super::note::MAX) + super::note::ROOM,
+        )
     }
 
     /// Whether `cap` is a data area a ring for a channel of `max_record`
@@ -482,6 +517,119 @@ impl LaneMsg {
         })
     }
 }
+
+/// A `KEEP` or `LETGO` message: which item of which lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemMsg {
+    pub key: u8,
+    pub item: u64,
+}
+
+impl ItemMsg {
+    /// Bytes of a `KEEP` or `LETGO` message.
+    pub const LEN: usize = 1 + 1 + 8;
+
+    /// The message of `kind`.
+    pub fn encode(&self, kind: u8) -> [u8; Self::LEN] {
+        let mut p = [0u8; Self::LEN];
+        p[0] = kind;
+        p[1] = self.key;
+        p[2..].copy_from_slice(&self.item.to_le_bytes());
+        p
+    }
+
+    /// The message in `p`, of `kind`.
+    pub fn parse(kind: u8, p: &[u8]) -> Option<ItemMsg> {
+        let (&[k, key], item) = p.split_first_chunk::<2>()?;
+        (k == kind).then_some(ItemMsg {
+            key,
+            item: u64::from_le_bytes(item.try_into().ok()?),
+        })
+    }
+}
+
+/// An item a `RESUME` hands on.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resumed {
+    pub item: u64,
+    /// The item's handle travels with the message.
+    pub held: bool,
+    /// What the provider that opened it kept, 1 to [`note::KEPT_MAX`] bytes.
+    pub kept: Vec<u8>,
+}
+
+/// A `RESUME` message: items an earlier provider left open on lane `key`.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resume {
+    pub key: u8,
+    pub items: Vec<Resumed>,
+}
+
+#[cfg(feature = "alloc")]
+impl Resume {
+    /// The most items one message carries, whatever they keep.
+    pub const ITEMS_MAX: usize = 96;
+    /// Bytes of one item before what it keeps.
+    const ITEM_HEAD: usize = 8 + 1 + 1;
+
+    /// The message, or `None` when it carries nothing, or more items, handles
+    /// or kept bytes than it may.
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        let held = self.items.iter().filter(|i| i.held).count();
+        if self.items.is_empty() || self.items.len() > Self::ITEMS_MAX || held > handles::MAX {
+            return None;
+        }
+        let mut p = Vec::with_capacity(PACKET_MAX);
+        p.extend_from_slice(&[RESUME, self.key, self.items.len() as u8]);
+        for i in &self.items {
+            if i.kept.is_empty() || i.kept.len() > note::KEPT_MAX {
+                return None;
+            }
+            p.extend_from_slice(&i.item.to_le_bytes());
+            p.extend_from_slice(&[u8::from(i.held), i.kept.len() as u8]);
+            p.extend_from_slice(&i.kept);
+        }
+        Some(p)
+    }
+
+    /// The message in `p`; the handles it travels with are its items' that
+    /// are [`held`](Resumed::held), in order.
+    pub fn parse(p: &[u8]) -> Option<Resume> {
+        let mut r = Reader(p);
+        if r.u8()? != RESUME {
+            return None;
+        }
+        let key = r.u8()?;
+        let n = usize::from(r.u8()?);
+        if n == 0 || n > Self::ITEMS_MAX {
+            return None;
+        }
+        let mut items = Vec::with_capacity(n);
+        for _ in 0..n {
+            let item = r.u64()?;
+            let held = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            let len = usize::from(r.u8()?);
+            if len == 0 || len > note::KEPT_MAX {
+                return None;
+            }
+            let kept = r.take(len)?.to_vec();
+            items.push(Resumed { item, held, kept });
+        }
+        r.0.is_empty().then_some(Resume { key, items })
+    }
+}
+
+#[cfg(feature = "alloc")]
+const _: () = assert!(
+    3 + Resume::ITEMS_MAX * (Resume::ITEM_HEAD + note::KEPT_MAX) <= PACKET_MAX,
+    "a whole RESUME fits one message"
+);
 
 /// `GATE`: what an owner may claim through the records of one port or one
 /// dynamic lane.
@@ -739,5 +887,8 @@ impl<'a> Reader<'a> {
     fn u32(&mut self) -> Option<u32> {
         let b = self.take(4)?;
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
 }

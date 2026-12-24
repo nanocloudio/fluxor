@@ -64,14 +64,71 @@ fn clock_pace_fills_a_pause_with_silence() {
     let mut p = Pacer::new();
     p.take(&[1u8; 400]);
     assert_eq!(p.next(&a, 0), None, "a short write gathers its lead");
-    // Its lead has waited: it starts, its samples are due a moment later,
-    // and what is due in the second afterwards is silence.
+    // Its lead has waited, and a look for more finds none: it starts, its
+    // samples are due a moment later, and what is due in the second
+    // afterwards is silence.
+    assert_eq!(p.next(&a, 100_000), None, "more is looked for first");
+    assert_eq!(p.start_us(), None);
     assert_eq!(
-        p.next(&a, 100_000),
+        p.next(&a, 100_010),
         None,
         "it starts now; nothing is due yet"
     );
+    assert_eq!(p.start_us(), Some(100_010));
     assert!(matches!(p.next(&a, 110_000), Some(Piece::Samples(_))));
     assert!(matches!(p.next(&a, 1_100_000), Some(Piece::Silence(_))));
     assert!(p.written() > 400);
+}
+
+/// A sink the host held up past a gathering stream's wait looks for more of
+/// it before it plays, and the silence it owes goes ahead of the stream:
+/// the stream follows whole, at its rate, from then.
+#[test]
+fn a_held_up_sink_charges_no_silence_to_the_stream_it_gathers() {
+    let a = args("clock");
+    let mut p = Pacer::new();
+    // A first stream of one frame starts the clock and is over.
+    p.take(&[1u8; 4]);
+    assert_eq!(p.next(&a, 0), None);
+    assert_eq!(p.next(&a, 100_000), None);
+    assert_eq!(p.next(&a, 100_001), None);
+    let mut t = 110_000;
+    while p.next(&a, t).is_some() {}
+    // The second's first write is taken, then the sink is not run for
+    // 300 ms. What it takes next is one record more.
+    p.take(&[2u8; 468]);
+    assert_eq!(p.next(&a, t), None, "it gathers");
+    t += 300_000;
+    p.take(&[2u8; AUDIO_PIECE]);
+    let mut out = Vec::new();
+    let mut offered = 468 + AUDIO_PIECE;
+    let drain = |p: &mut Pacer, t: u64, out: &mut Vec<u8>| match p.next(&a, t) {
+        Some(Piece::Samples(b)) => out.extend(b),
+        Some(Piece::Silence(n)) => out.resize(out.len() + n, 0),
+        None => {}
+    };
+    // From here each call follows a look that finds a record more.
+    while offered < 100_000 {
+        drain(&mut p, t, &mut out);
+        if p.takes(&a) {
+            p.take(&[2u8; AUDIO_PIECE]);
+            offered += AUDIO_PIECE;
+        }
+        t += 100;
+    }
+    while p.pending() > 0 {
+        t += 5_000;
+        drain(&mut p, t, &mut out);
+    }
+    let first = out.iter().position(|&b| b == 2).unwrap();
+    // 192 bytes a millisecond: the 300 it was not run for, and less than
+    // one it looked for more in.
+    assert!(
+        (300 * 192..301 * 192).contains(&first),
+        "{first} bytes of silence go ahead of the stream"
+    );
+    assert!(
+        out[first..first + offered].iter().all(|&b| b == 2),
+        "silence inside the stream"
+    );
 }

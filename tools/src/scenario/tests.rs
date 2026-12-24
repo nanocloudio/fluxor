@@ -594,6 +594,59 @@ bindings:
         assert!(tmp.path().join("assets/a.png").is_file());
     }
 
+    /// A launch's page is written where the launch says, beside the graph
+    /// it rendered: its root links the bundle built there and holds the
+    /// browser host files of the project it launches for, whose own tree it
+    /// leaves alone.
+    #[test]
+    fn a_launched_pages_root_is_the_launchs_own() {
+        let (project, _) = make_temp_tree("page_project", "");
+        let launch = tempfile::tempdir().unwrap();
+        let dir = launch.path().canonicalize().unwrap();
+        let graph = dir.join("graph.yaml");
+        fs::write(
+            &graph,
+            "target: wasm\nscenario:\n  name: page\n  host: { port: 9876 }\n  bindings:\n    \
+             - serve: main\nmodules: []\nwiring: []\n",
+        )
+        .unwrap();
+        let root = write_page_root(&graph, project.path(), &dir).unwrap();
+        assert_eq!(root, dir.join("root"));
+        assert_eq!(
+            fs::read_link(root.join("fluxor.wasm")).unwrap(),
+            dir.join("graph.wasm")
+        );
+        let scenario: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(root.join("scenario.json")).unwrap()).unwrap();
+        assert_eq!(scenario["scenario"], "page");
+        assert_eq!(
+            fs::read(root.join("host_shims.js")).unwrap(),
+            fs::read(
+                project
+                    .path()
+                    .join("target/wasm32-unknown-unknown/release/host_shims.js")
+            )
+            .unwrap()
+        );
+        assert!(!project.path().join("target/scenarios").exists());
+
+        // The graph that serves it runs on the host named, on its port.
+        let host = host_graph(crate::test_host::host(), 9876, &root);
+        assert_eq!(host["target"], crate::test_host::host());
+        assert_eq!(host["include"][0]["stack"], "@file_server");
+        assert_eq!(host["include"][0]["params"]["port"], 9876);
+        assert_eq!(
+            host["include"][0]["params"]["root"],
+            root.display().to_string()
+        );
+
+        fs::write(&graph, "target: wasm\nmodules: []\nwiring: []\n").unwrap();
+        let e = write_page_root(&graph, project.path(), &dir)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("inline `scenario:` block"), "{e}");
+    }
+
     /// The page is served with the host files installed beside the wasm
     /// kernel in the scenario's project, the pinned ones in a consumer, not
     /// a copy the CLI carries; without them the root is refused, naming the

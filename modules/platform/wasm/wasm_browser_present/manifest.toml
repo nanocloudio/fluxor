@@ -27,6 +27,8 @@ name = "frames"
 direction = "input"
 content_type = "VideoScanout"
 required = true
+# Each frame is whole as it comes, and wanted on the screen.
+wake_bytes = 1
 
 [[ports]]
 name = "outcomes"

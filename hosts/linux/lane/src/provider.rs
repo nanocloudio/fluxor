@@ -9,17 +9,18 @@
 //! runtime for.
 
 use std::collections::VecDeque;
-use std::os::fd::{OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::time::Duration;
 
 use fluxor_contracts::channel_table::{self, Entry};
 use fluxor_contracts::host_lane::call::Span;
 
 use crate::control::{
-    self, dir, handles, wants, Control, Gate, Hello, LaneEntry, LaneMsg, OwnerEvent, OwnerFact,
-    Recv,
+    self, dir, handles, wants, Control, Gate, Hello, ItemMsg, LaneEntry, LaneMsg, OwnerEvent,
+    OwnerFact, Recv, Resume,
 };
 use crate::frame::{self, moves_in, moves_out, CallHead, Caller};
+use crate::open_set::{self, Handed, Item};
 use crate::privilege;
 use crate::ring::{Consumer, Producer, Push, View};
 use crate::runtime::table_of;
@@ -191,14 +192,51 @@ impl Outbox<'_> {
 
     /// Commit `rec` to the runtime on dynamic lane `key`.
     pub fn lane_send(&mut self, key: u8, rec: &[u8]) -> Result<(), Push> {
+        self.lane_commit(key, Some(rec), None)
+    }
+
+    /// Commit `event` on dynamic lane `key` and state `item` of its open set
+    /// as it stands with the event told, the runtime having both or neither.
+    /// Either may be absent.
+    pub fn lane_commit(
+        &mut self,
+        key: u8,
+        event: Option<&[u8]>,
+        item: Option<&Item>,
+    ) -> Result<(), Push> {
         let Some(l) = self.lanes.iter_mut().find(|l| l.key == key) else {
             return Err(Push::TooBig);
         };
-        l.up.push(rec)?;
-        if l.up.take_waiting() {
-            let _ = self.ctl.send(&[control::LANE_RING, key, dir::UP], &[]);
-        }
+        let mut note = [0u8; open_set::MAX];
+        let note = item.map(|i| {
+            let len = i.note(l.down.read_to(false), &mut note);
+            &note[..len]
+        });
+        l.up.commit(note, event)?;
+        l.ring_up(self.ctl);
         Ok(())
+    }
+
+    /// Have the runtime hold `socket` for item `item` of dynamic lane `key`,
+    /// so that it outlives this provider: called before the item is stated.
+    /// It holds the same socket, not another: what is done to one is done to
+    /// both, and the socket closes when both do. A runtime that cannot hold
+    /// it leaves the item to end with this provider.
+    pub fn lane_keep(&mut self, key: u8, item: u64, socket: BorrowedFd<'_>) {
+        // A runtime that is gone is seen at the next receive.
+        let _ = self.ctl.send(
+            &ItemMsg { key, item }.encode(control::KEEP),
+            &[socket.as_raw_fd()],
+        );
+    }
+
+    /// The socket kept for item `item` of dynamic lane `key` is closed here:
+    /// the runtime closes its own. Called whenever one is, though its lane
+    /// has gone.
+    pub fn lane_letgo(&mut self, key: u8, item: u64) {
+        let _ = self
+            .ctl
+            .send(&ItemMsg { key, item }.encode(control::LETGO), &[]);
     }
 }
 
@@ -290,8 +328,26 @@ pub trait Handler {
     /// [`Handler::lane_record`] and go back by [`Outbox::lane_send`].
     fn lane(&mut self, _op: u8, _key: u8, _owner_slot: u16, _owner_generation: u32) {}
 
-    /// A record arrived on dynamic lane `key`.
-    fn lane_record(&mut self, _key: u8, _rec: &[u8], _out: &mut Outbox<'_>) {}
+    /// What an earlier provider left open on dynamic lane `key`, just added:
+    /// take each item up under its number, or say what it owes and that it is
+    /// gone, as [`Outbox::lane_commit`] says it. Told before the lane's gate
+    /// and its records, and for every lane before any lane's; a number given
+    /// out from here on is higher than each of these.
+    fn resume(&mut self, _key: u8, _items: Vec<Handed>) {}
+
+    /// Record `rec` is next on dynamic lane `key`: the item it is until it is
+    /// answered, for one whose consumer is owed an answer. The item is stated
+    /// to the runtime before the record is taken, so that the answer is owed
+    /// from then on whatever becomes of this provider. `None` for a record
+    /// whose loss with this provider something else tells. Asked again when
+    /// the record could not be taken.
+    fn account(&self, _key: u8, _rec: &[u8]) -> Option<Item> {
+        None
+    }
+
+    /// A record arrived on dynamic lane `key`, stated as `item` when
+    /// [`Handler::account`] gave it one.
+    fn lane_record(&mut self, _key: u8, _rec: &[u8], _item: Option<&Item>, _out: &mut Outbox<'_>) {}
 
     /// Whether the handler takes another record off port `i` now. One it
     /// does not take stays on its ring, which backs up to the runtime: the
@@ -311,7 +367,8 @@ pub trait Handler {
     fn gate(&mut self, _gate: Gate) {}
 
     /// Owner `(slot, generation)` is freed: let go of everything held for
-    /// it before this returns (the runtime waits for the answer).
+    /// it before this returns (the runtime waits for the answer, and has
+    /// closed what it held for the owner's lanes itself).
     fn owner_released(&mut self, _slot: u16, _generation: u32) {}
 
     /// The runtime asks for this provider's telemetry readings
@@ -346,6 +403,52 @@ struct DynLane {
     key: u8,
     down: Consumer,
     up: Producer,
+    /// The next record waits on its ring for room for the note that takes
+    /// it: the note's length.
+    starved: Option<usize>,
+}
+
+impl DynLane {
+    /// Wake a runtime asleep on this lane's UP ring.
+    fn ring_up(&self, ctl: &Control) {
+        if self.up.take_waiting() {
+            let _ = ctl.send(&[control::LANE_RING, self.key, dir::UP], &[]);
+        }
+    }
+
+    /// Take the next record into `rec`, stating what `account` says it is
+    /// first: its length, and that item. `None` when there is none, or none
+    /// that can be taken yet ([`DynLane::starved`]).
+    fn take(
+        &mut self,
+        rec: &mut [u8],
+        ctl: &Control,
+        account: impl FnOnce(&[u8]) -> Option<Item>,
+    ) -> Result<Option<(usize, Option<Item>)>, ServeError> {
+        const HOSTILE: ServeError = ServeError::Protocol("a hostile lane ring");
+        self.starved = None;
+        let Some(n) = self.down.peek(rec).map_err(|_| HOSTILE)? else {
+            return Ok(None);
+        };
+        let item = account(&rec[..n]);
+        if let Some(i) = &item {
+            let mut note = [0u8; open_set::MAX];
+            let len = i.note(self.down.read_to(true), &mut note);
+            match self.up.commit_note(&note[..len]) {
+                Ok(()) => self.ring_up(ctl),
+                Err(Push::Full) => {
+                    self.starved = Some(len);
+                    return Ok(None);
+                }
+                Err(Push::TooBig | Push::Hostile) => return Err(HOSTILE),
+            }
+        }
+        self.down.release();
+        if self.down.take_room_waiting() {
+            let _ = ctl.send(&[control::LANE_RING, self.key, dir::DOWN], &[]);
+        }
+        Ok(Some((n, item)))
+    }
 }
 
 /// A connected provider.
@@ -800,12 +903,14 @@ impl Provider {
                         }
                         let down = Consumer::attach(&fds[0], m.max_record)
                             .map_err(|_| ServeError::Protocol("a ring this side cannot trust"))?;
-                        let up = Producer::attach(&fds[1], m.max_record)
+                        let mut up = Producer::attach(&fds[1], m.max_record)
                             .map_err(|_| ServeError::Protocol("a ring this side cannot trust"))?;
+                        up.keep_room_for_notes();
                         self.lanes.push(DynLane {
                             key: m.key,
                             down,
                             up,
+                            starved: None,
                         });
                     }
                     control::lane::DEL => {
@@ -822,6 +927,24 @@ impl Provider {
                     _ => return Err(ServeError::Protocol("an unknown LANE op")),
                 }
                 h.lane(m.op, m.key, m.owner_slot, m.owner_generation);
+            }
+            Some(&control::RESUME) if self.wants & wants::LANES != 0 => {
+                let r = Resume::parse(pkt).ok_or(ServeError::Protocol("a malformed RESUME"))?;
+                if fds.len() != r.items.iter().filter(|i| i.held).count()
+                    || !self.lanes.iter().any(|l| l.key == r.key)
+                {
+                    return Err(ServeError::Protocol("a RESUME this side cannot take"));
+                }
+                let mut fds = fds.into_iter();
+                let items = r.items.into_iter().map(|i| Handed {
+                    number: i.item,
+                    kept: i.kept,
+                    handle: if i.held { fds.next() } else { None },
+                });
+                h.resume(r.key, items.collect());
+            }
+            Some(&control::RESUMED) if self.wants & wants::LANES != 0 && pkt.len() == 1 => {
+                let _ = self.ctl.send(&[control::RESUMED], &[]);
             }
             _ => return Err(ServeError::Protocol("an unexpected control packet")),
         }
@@ -953,24 +1076,19 @@ impl Provider {
                     if !h.takes_lane(key) {
                         break;
                     }
-                    let Some(n) = self.lanes[k]
-                        .down
-                        .pop(&mut lane_rec)
-                        .map_err(|_| ServeError::Protocol("a hostile lane ring"))?
-                    else {
+                    let taken =
+                        self.lanes[k].take(&mut lane_rec, &self.ctl, |rec| h.account(key, rec))?;
+                    let Some((n, item)) = taken else {
                         break;
                     };
                     progressed = true;
-                    if self.lanes[k].down.take_room_waiting() {
-                        let _ = self.ctl.send(&[control::LANE_RING, key, dir::DOWN], &[]);
-                    }
                     let mut ob = Outbox {
                         up: &mut self.up,
                         ports: self.ports,
                         lanes: &mut self.lanes,
                         ctl: &self.ctl,
                     };
-                    h.lane_record(key, &lane_rec[..n], &mut ob);
+                    h.lane_record(key, &lane_rec[..n], item.as_ref(), &mut ob);
                 }
             }
             let polled = {
@@ -990,7 +1108,8 @@ impl Provider {
             // ring this side consumes, look once more, then wait.
             // A ring the handler does not take from now is not waited on:
             // its records wait for the handler, which says when to look
-            // again through its beat or its own descriptor.
+            // again through its beat or its own descriptor. Nor is one whose
+            // next record waits for room for its note.
             for (i, c) in self.down.iter().enumerate() {
                 if let Some(c) = c {
                     if i >= self.ports || h.takes(i) {
@@ -999,7 +1118,7 @@ impl Provider {
                 }
             }
             for l in &self.lanes {
-                if h.takes_lane(l.key) {
+                if h.takes_lane(l.key) && l.starved.is_none() {
                     l.down.set_waiting();
                 }
             }
@@ -1015,7 +1134,7 @@ impl Provider {
                 }
             }
             for l in &mut self.lanes {
-                if !h.takes_lane(l.key) {
+                if !h.takes_lane(l.key) || l.starved.is_some() {
                     continue;
                 }
                 ready |= l
@@ -1024,10 +1143,12 @@ impl Provider {
                     .map_err(|_| ServeError::Protocol("a hostile lane ring"))?;
             }
             // What a full ring holds back (an owed answer, a record the
-            // handler holds) waits for the runtime to free room: say so on
-            // every ring this side produces into that the runtime has not
-            // drained, then try once more, then wait for its doorbell.
-            let mut holding = holding || !self.owed.is_empty();
+            // handler holds, a lane's note) waits for the runtime to free
+            // room: say so on every ring this side produces into that the
+            // runtime has not drained, then try once more, then wait for its
+            // doorbell.
+            let starved = self.lanes.iter().any(|l| l.starved.is_some());
+            let mut holding = holding || !self.owed.is_empty() || starved;
             let mut room_rung = false;
             if holding && !ready {
                 for p in self.up.iter().flatten() {
@@ -1043,6 +1164,10 @@ impl Provider {
                     }
                 }
                 ready |= self.flush_owed()?;
+                ready |= self
+                    .lanes
+                    .iter()
+                    .any(|l| l.starved.is_some_and(|note| l.up.takes_note(note)));
                 let polled = {
                     let mut ob = Outbox {
                         up: &mut self.up,
@@ -1053,7 +1178,7 @@ impl Provider {
                     h.poll(&mut ob)
                 };
                 ready |= polled == Poll::Busy;
-                holding = polled == Poll::Holding || !self.owed.is_empty();
+                holding = polled == Poll::Holding || !self.owed.is_empty() || starved;
             }
             if !ready {
                 // Held back with no ring to ring it (the handler holds

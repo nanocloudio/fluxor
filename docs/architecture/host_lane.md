@@ -20,9 +20,12 @@ lifecycle, no ABI of its own.
 |---|---|
 | Lane | One provider process, one control channel and the rings of its channel table, open from the provider's `HELLO` until either side ends it. |
 | Control channel | A duplex channel that keeps message boundaries: each message arrives whole, in order, up to `PACKET_MAX` (4096) bytes, and may carry handles. The provider inherits its end at start; how it finds it is the binding's. The lane is closed when the channel ends or the provider exits, whichever the binding observes first. |
-| Ring | One single-producer single-consumer region of shared memory per channel direction, in the layout `host_lane::ring` states. Records are copied in and out, never shared in place; each side treats the region as hostile. Its capacity is its maker's choice within the contract's rule: at least two of the channel's largest records, and as much as the graph edge behind the port buffers, so a bulk stream crosses an edge's worth per exchange. |
+| Ring | One single-producer single-consumer region of shared memory per channel direction, in the layout `host_lane::ring` states. Records are copied in and out, never shared in place; each side treats the region as hostile. Its capacity is its maker's choice within the contract's rule: at least two of the channel's largest records, and as much as the graph edge behind the port buffers, so a bulk stream crosses an edge's worth per exchange. A dynamic lane's ring toward the runtime has room for its notes besides. |
 | Doorbell | `RING` (port channel) or `LANE_RING` (dynamic lane), sent by the side that committed a record when the consumer marked itself waiting in the ring header, and by the side that released one when the producer, refused for want of room, marked itself waiting for room. A doorbell wakes; it never carries data. |
-| Handle passing | `ACCEPT` carries one handle per ring, `LANE` `ADD` two (its DOWN ring, then its UP ring). Any other count is a protocol error. |
+| Open set | What a dynamic lane's provider has open for the lane's consumer, kept by the runtime item by item ([open sets](#open-sets)). It outlives the provider. |
+| Item | One thing of an open set: a service, a connection, a session, or a command taken and not yet answered. Its provider numbers it, never the same number twice. |
+| Note | A record on a dynamic lane's ring toward the runtime that states one item whole. It is the runtime's alone; the consumer never sees it. |
+| Handle passing | `ACCEPT` carries one handle per ring, `LANE` `ADD` two (its DOWN ring, then its UP ring), `RESUME` one for each item it says has one. Any other count is a protocol error. `KEEP` carries one, or none when the host would not give the runtime another: its item then has none. |
 | Sealing | A property of every ring handed over: its size is fixed for good before the peer can map it, and the receiver verifies that and the header before it maps it. |
 | Spawner | Every provider is started by the host's spawner (below), never by the runtime: the runtime names the provider's record by reference and hands over the provider's end of the control channel. |
 | Execution | The spawner runs exactly the bytes it hashed: the binary whose SHA-256 is the implementation record's pin, with no window in which the file may be replaced between the hash and the run. |
@@ -48,6 +51,9 @@ Every integer is little-endian; the first byte of a message is its kind.
 | `OWNER_RELEASED` | runtime, answered by the provider | the owner is freed and everything held for it goes |
 | `LANE` | runtime | a dynamic lane added, removed or draining |
 | `GATE` | runtime | what the owner commanding a port or a dynamic lane may claim now: open or not, and its grants |
+| `KEEP`, `LETGO` | provider | a handle for the runtime to hold for an item, and the word to close it |
+| `RESUME` | runtime | what an earlier provider left open on a lane, with the handles held for it |
+| `RESUMED` | runtime, answered by the provider | everything left open has been handed on; it is taken up |
 | `END`, `SETTLE`, `EXIT` | as `wants::ENDS` allows | a ring's last record, settle inputs once drained, and the run's exit status (from the run's terminal alone) |
 
 The byte layout of each message, the ring header, the ring capacity rule
@@ -119,11 +125,70 @@ started again from the same record after a backoff, its lane opened anew
 off the runtime's step. What the ended instance held goes with it: the
 owners it was admitted for are released, and every handle it minted names
 nothing (a handle bound to it by name stays and reaches the new instance).
-The new instance is told every gate again and carries every dynamic lane
-again; its link is the spawner's to make. A provider whose lane ends
-without the runtime's `STOP` treats it as the runtime's crash: what it set
-up on the host is left for the next start's collection, as if it had been
-killed with the runtime.
+The new instance is told every gate and carries every dynamic lane, among
+them any attached while no instance ran: such a lane waits, its commands
+kept in order on their channel. What a lane had open goes by its
+[open set](#open-sets). A lane is closed, its events ending in error, only
+when the provider cannot be handed it or is not started again, or when its
+consumer falls too far behind what one provider after another leaves it.
+The new instance's link is the spawner's to make. A provider whose lane
+ends without the runtime's `STOP` treats it as the runtime's crash: what it
+set up on the host is left for the next start's collection, as if it had
+been killed with the runtime.
+
+## Open sets
+
+A consumer learns of a provider's end by what it means for the consumer: a
+connection it had is gone, a dial it asked for failed, and a service it
+opened goes on. It is told each thing once, in the terms of the contract its
+lane carries, and otherwise nothing.
+
+The provider states every item of a lane's open set in two parts, either of
+which may be empty: what is **owed**, the event the consumer is told if the
+provider ends while the item stands, and what is **kept**, by which the next
+provider takes the item up. The runtime reads neither. For an item that can
+outlive the process (a service's socket) the provider also gives the runtime
+the handle to hold.
+
+Two rules keep the set exact at whatever point the provider ends:
+
+- a note is committed with the event it goes with, by one store, so the
+  runtime has both or neither;
+- a command is noted before it is taken off its ring, by a note that says how
+  far the ring is then read, so a command is either still on the ring or in
+  the open set, owing its answer.
+
+When the provider ends, the runtime settles each lane:
+
+1. The consumer gets every event the provider had written.
+2. An item whose handle the runtime holds, and that has something kept,
+   survives. The consumer is told nothing of it.
+3. Of every other item the consumer is told what is owed, in the order of the
+   items' numbers.
+4. Of those, one with something kept stays, owing nothing: an id the consumer
+   may still name, and that nothing else may be given yet.
+5. The commands still on the ring go to the next provider, ahead of any later
+   one.
+
+The next provider is handed every lane, then what is left of each open set,
+under the same item numbers, and only then any lane's gate, so nothing new
+takes an id that is another's. What it is handed and cannot take up it tells
+the consumer of itself.
+
+So a service loses no caller that arrives while no provider runs: callers
+wait at its socket, as many as the host queues there. A connection does not
+outlive its provider, though its socket could be held as well: some of what
+was read from it or was to be written to it was in the process that ended,
+and a stream with a piece missing must not go on. Its consumer is told that
+it is gone, and what the provider had already delivered stands.
+
+What the runtime holds for a provider is bounded. A handle past the bound is
+not held, and its item ends with the provider. A provider that ends time
+after time while it takes up what it was handed may be ending of it: the next
+is started with nothing handed on, and the lanes are told that what they had
+open is gone. A consumer that reads nothing while one provider after another
+leaves it more is waited for up to a bound, then its lane is closed. The
+bounds are the binding's, in its [limit register](limit_register.md).
 
 ## The workload provider
 
@@ -148,10 +213,11 @@ it owns. Every CREATE is checked against it.
   consumer), multiplexed by session number with per-session credit;
   overload is declared per kind (a workload's output drops its oldest, a
   command's and a terminal's block).
-- Its workloads end with it; a provider that starts again sweeps the
-  control groups an earlier start left before it serves. It keeps each
-  running workload's network handle, so a network provider that starts
-  again is told every running owner over the fresh link.
+- Its workloads end with it, and so do the sessions on its lanes: each is
+  told that it ended, or, not yet open, that it is refused. A provider that
+  starts again sweeps the control groups an earlier start left before it
+  serves. It keeps each running workload's network handle, so a network
+  provider that starts again is told every running owner over the fresh link.
 
 ## Versions
 

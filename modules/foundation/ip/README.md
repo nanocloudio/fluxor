@@ -348,7 +348,15 @@ nothing, and a graph may set either only when every consumer is
 `datagram_only` (the composer refuses it otherwise; a stream bind or dial
 is refused `EOPNOTSUPP`).
 
-The timers that bound a connection, all on the sweep's 50 ms ticks:
+The timers that bound a connection, all on the sweep's 50 ms ticks. They
+keep the clock's time whether or not the stack was run. After a stall — two
+ticks or more — the ticks that went by are counted on every timer that was
+running, and nothing fires until the stack has run for another: what arrived
+meanwhile is read, and the consumers are heard, first. A timer started just
+before the stall may be late by it, never early. A stack that is late at
+every tick is not held back, and fires what is due whenever it runs. The hold
+on a freed id (below) counts only the ticks the stack ran: its consumer ran
+in no others.
 
 - **Retransmission.** The RTO is RFC 6298's (one-second floor, sixty-second
   ceiling, doubled per expiry); `tcp_retries` expiries in a row with no new

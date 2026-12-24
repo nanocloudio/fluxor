@@ -189,10 +189,10 @@ self.onmessage = async (e) => {
 function runPump() {
   pump = self.fluxor.makePump({
     step: kernel.exports.kernel_step,
-    budgetMs: 12, // a touch larger than main-thread: the Worker is dedicated
+    budgetMs: 4, // as on the page: the Worker's own animation frames wait for a burst
     stepMax: 256,
     onTrap: (err) => postMessage({ type: 'panic', msg: '[worker] kernel_step trapped: ' + (err && err.message || err) }),
-    onPerf: (p) => postMessage({ type: 'perf', ticksPerSec: p.ticksPerSec, bursts: p.bursts, budgetBound: p.budgetBound, sleeps: p.sleeps, budgetMs: 12, stepMax: 256 }),
+    onPerf: (p) => postMessage({ type: 'perf', ticksPerSec: p.ticksPerSec, bursts: p.bursts, budgetBound: p.budgetBound, sleeps: p.sleeps, budgetMs: 4, stepMax: 256 }),
   });
   pump.start();
 }

@@ -1625,7 +1625,8 @@ pub struct PackageArtifact<'a> {
     /// [`crate::workload::build_stack_file`] names it (a layer of
     /// [`MT_FLUXOR_STACK`]).
     pub documents: &'a [(String, Vec<u8>)],
-    /// `(module name, .fmod bytes)` for every module an implementation pins.
+    /// `(module name, .fmod bytes)` for every module an implementation
+    /// pins. A name two of them pin for different ABIs is here once for each.
     pub modules: &'a [(String, Vec<u8>)],
     /// Canonical tag, `<name>:<version>` unless overridden.
     pub ref_name: &'a str,
@@ -1983,27 +1984,28 @@ impl OciStore {
         let mut module_layers: Vec<Descriptor> = Vec::new();
         let mut problems: Vec<String> = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
+        let given: Vec<(&str, String, &[u8])> = b
+            .modules
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), sha256_hex_prefixed(bytes), &bytes[..]))
+            .collect();
         for imp in &manifest.implementations {
-            for mr in &imp.modules {
+            for mr in imp.pinned_modules() {
                 if !seen.insert(mr.digest.clone()) {
                     continue;
                 }
-                let Some((_, bytes)) = b.modules.iter().find(|(name, _)| name == &mr.name) else {
-                    problems.push(format!(
-                        "module '{}' ({}) has no built .fmod",
-                        mr.name, mr.digest
-                    ));
+                let named: Vec<_> = given.iter().filter(|(n, ..)| *n == mr.name).collect();
+                let Some((_, _, bytes)) = named.iter().find(|(_, d, _)| *d == mr.digest) else {
+                    problems.push(match named.first() {
+                        None => format!("module '{}' ({}) has no built .fmod", mr.name, mr.digest),
+                        Some((_, actual, _)) => format!(
+                            "module '{}': the .fmod is {actual} but workload.json pins {} — \
+                             re-emit the package from the modules it should carry",
+                            mr.name, mr.digest
+                        ),
+                    });
                     continue;
                 };
-                let actual = sha256_hex_prefixed(bytes);
-                if actual != mr.digest {
-                    problems.push(format!(
-                        "module '{}': the .fmod is {actual} but workload.json pins {} — \
-                         re-emit the package from the modules it should carry",
-                        mr.name, mr.digest
-                    ));
-                    continue;
-                }
                 let (digest, size) = stage(&mut staged, bytes, false);
                 module_layers.push(Descriptor {
                     media_type: MT_FLUXOR_MODULE.into(),

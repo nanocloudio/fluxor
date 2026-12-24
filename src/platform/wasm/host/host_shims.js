@@ -27,6 +27,7 @@
 //       onCanvasFrame: (w, h) => {},             // optional
 //       onAccessibility: (m) => mirror.handle(m), // required for the mirror
 //       onNavigate: (m) => worker-side relay,      // optional; on the page it follows
+//       onSoundHeld: (held) => {},               // optional: the browser wants input first
 //       canvasContainer: stage,                   // required for canvas
 //     });
 //     const { instance } = await WebAssembly.instantiate(bytes, imports);
@@ -85,167 +86,133 @@
     RETAINED: -200, /* registry: answer::RETAINED */
   });
 
-  // ── AudioWorklet ring processor source ────────────────────────────────
-  // Runs on the audio render thread. Owns a circular buffer of stereo PCM and
-  // is CLOCK-LOCKED: process() emits exactly 128 frames/quantum at the context
-  // rate. On underflow it emits silence but does NOT advance its read cursor —
-  // so the next real samples play at the LIVE clock, never after a silence
-  // backlog. That is what makes it drift-free: falling behind costs latency
-  // (bounded by the ring depth), never accumulated delay. On overflow it drops
-  // the OLDEST frames so latency stays bounded. PCM is fed in via the port; the
-  // ring fill + under/overflow counters are reported back the same way.
-  const PCM_RING_PROCESSOR_SRC = `
-class PcmRing extends AudioWorkletProcessor {
+  // ── The ring the page's sound plays from ──────────────────────────────
+  // A circular buffer of stereo PCM, CLOCK-LOCKED: `render` gives as many
+  // frames as the hardware asks for, at its rate. Playback is locked to the
+  // hardware clock, never to how fast PCM arrives: wasm_browser_audio stops
+  // arrivals at its lead target, so a speed taken from them would feed itself
+  // into a slowdown, and changing it bends the pitch.
+  //
+  // With nothing left to play it gives silence and does NOT advance its read
+  // cursor, so the next real samples play at the LIVE clock, never after a
+  // silence backlog. That is what makes it drift-free: falling behind costs
+  // latency (bounded by the ring's depth), never accumulated delay. On overflow
+  // it drops the OLDEST frames, so latency stays bounded.
+  //
+  // One class for both of its places: the AudioWorklet's render thread, whose
+  // module is made from this text (so it uses nothing from outside itself), and
+  // the page, where a context without AudioWorklet pulls it
+  // (`ensureScriptProcessor`). `outRate` is the context's rate.
+  class PcmRing {
+    constructor(outRate) {
+      this.outRate = outRate;
+      this.inRate = outRate;   // rate of the PCM fed in
+      this.CAP = 0;            // capacity in frames (sized on first data)
+      this.ring = null;        // Float32Array, interleaved stereo (CAP*2)
+      this.writeFrame = 0;     // total frames written (monotonic)
+      this.readFrame = 0;      // fractional read cursor in source frames
+      this.under = 0;          // cumulative underflow frames (silence given)
+      this.over = 0;           // cumulative overflow frames (dropped oldest)
+      this.dry = true;         // whether the last frame given was that silence
+      this.cut = false;        // whether sound was dropped since
+      this.last = [0, 0];      // the last frame given
+      this.step = [0, 0];      // what `fade` of still eases the sound over a break
+      this.fade = 0;
+    }
+    push(m) {
+      if (!m || !m.pcm) return;
+      if (!this.ring) {
+        this.inRate = m.rate || this.outRate;
+        // ~320ms capacity. LEAD_TARGET holds production near 120ms, leaving ~200ms
+        // headroom for Worker/main-thread feedback jitter without adding latency.
+        this.CAP = Math.max(2048, Math.ceil(this.inRate * 0.32));
+        this.ring = new Float32Array(this.CAP * 2);
+      }
+      const pcm = m.pcm;            // Float32 interleaved stereo
+      const n = pcm.length >> 1;    // frames
+      const CAP = this.CAP, ring = this.ring;
+      // Bound latency: if this write would exceed capacity, drop the oldest.
+      const held = this.writeFrame - Math.floor(this.readFrame);
+      if (held + n > CAP) {
+        const drop = held + n - CAP;
+        this.readFrame += drop;
+        this.over += drop;
+        this.cut = true;
+      }
+      for (let f = 0; f < n; f++) {
+        const at = ((this.writeFrame + f) % CAP) * 2;
+        ring[at] = pcm[f * 2];
+        ring[at + 1] = pcm[f * 2 + 1];
+      }
+      this.writeFrame += n;
+    }
+    // Fill the output channels `L` and `R` (null for a mono output).
+    render(L, R) {
+      const ring = this.ring, CAP = this.CAP, pace = this.inRate / this.outRate;
+      // A break in the sound is a step in it, and a step is a click. The step is
+      // spread over 5 ms on the far side of the break: silence starts from where
+      // the sound was, sound from where the silence was, and what follows sound
+      // that was dropped from where that broke off.
+      const ease = 1 / (this.outRate * 0.005);
+      for (let i = 0; i < L.length; i++) {
+        let l = 0, r = 0;
+        const dry = this.writeFrame - this.readFrame < 1;
+        if (dry) this.under++;
+        else {
+          const i0 = Math.floor(this.readFrame), frac = this.readFrame - i0;
+          const a = (i0 % CAP) * 2;
+          const b = this.writeFrame - i0 > 1 ? ((i0 + 1) % CAP) * 2 : a;
+          l = ring[a] + (ring[b] - ring[a]) * frac;
+          r = ring[a + 1] + (ring[b + 1] - ring[a + 1]) * frac;
+          this.readFrame += pace;
+        }
+        if (dry !== this.dry || this.cut) {
+          this.dry = dry;
+          this.cut = false;
+          this.step = [this.last[0] - l, this.last[1] - r];
+          this.fade = 1;
+        }
+        if (this.fade > 0) {
+          l += this.step[0] * this.fade;
+          r += this.step[1] * this.fade;
+          this.fade -= ease;
+          this.last = [l, r];
+        } else {
+          this.last[0] = l;
+          this.last[1] = r;
+        }
+        L[i] = l;
+        if (R) R[i] = r;
+      }
+    }
+    // Where it is once what it has rendered ends, at `at` on the context's clock.
+    // `consumed` counts CONTENT frames, at `inRate`: the stream clock's units.
+    report(at) {
+      return { at, fill: Math.max(0, this.writeFrame - this.readFrame), inRate: this.inRate,
+               under: this.under, over: this.over, consumed: this.readFrame };
+    }
+  }
+
+  // The ring on the audio render thread: PCM in and reports out by its port.
+  const PCM_RING_PROCESSOR_SRC = PcmRing.toString() + `
+registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.CAP = 0;            // ring capacity in frames (sized on first data)
-    this.ring = null;        // Float32Array, interleaved stereo (CAP*2)
-    this.writeFrame = 0;     // total frames written (monotonic)
-    this.readFrame = 0;      // fractional read cursor in source frames
-    this.inRate = sampleRate;// source rate of fed PCM (== ctx rate in practice)
-    this.under = 0;          // cumulative underflow frames (silence emitted)
-    this.over = 0;           // cumulative overflow frames (dropped oldest)
-    this.quantum = 0;
-    this.REPORT_EVERY = 8;   // ~21ms at 128 frames/quantum/48k (tight pacing feedback)
-    this.port.onmessage = (e) => this._push(e.data);
-  }
-  _ensure(rate) {
-    if (this.ring) return;
-    this.inRate = rate || sampleRate;
-    // ~320ms capacity. LEAD_TARGET holds production near 120ms, leaving ~200ms
-    // headroom for Worker/main-thread feedback jitter without adding latency.
-    this.CAP = Math.max(2048, Math.ceil(this.inRate * 0.32));
-    this.ring = new Float32Array(this.CAP * 2);
-  }
-  _push(m) {
-    if (!m || !m.pcm) return;
-    this._ensure(m.rate);
-    const pcm = m.pcm;            // Float32 interleaved stereo
-    const n = pcm.length >> 1;    // frames
-    if (n <= 0) return;
-    const CAP = this.CAP, ring = this.ring;
-    // Bound latency: if this write would exceed capacity, drop the oldest.
-    const held = this.writeFrame - Math.floor(this.readFrame);
-    if (held + n > CAP) {
-      const drop = held + n - CAP;
-      this.readFrame += drop;
-      this.over += drop;
-    }
-    const w = this.writeFrame;
-    for (let f = 0; f < n; f++) {
-      const idx = (((w + f) % CAP) + CAP) % CAP * 2;
-      ring[idx]     = pcm[f * 2];
-      ring[idx + 1] = pcm[f * 2 + 1];
-    }
-    this.writeFrame = w + n;
+    this.pcm = new PcmRing(sampleRate);
+    this.quanta = 0;
+    this.port.onmessage = (e) => this.pcm.push(e.data);
   }
   process(_inputs, outputs) {
-    const out = outputs[0];
-    const L = out[0], R = out[1] || null;
-    const N = L.length, ring = this.ring, CAP = this.CAP;
-    // Playback is locked to the hardware clock. Arrival rate is not a valid speed
-    // signal because wasm_browser_audio deliberately stops arrivals at LEAD_TARGET;
-    // feeding that throttled rate back into playback creates a self-sustaining
-    // slowdown. If production genuinely falls behind, emit silence on underflow and
-    // leave readFrame frozen so content and the video cursor remain synchronized.
-    // Never use playback rate as an underflow-control mechanism. Doing so changes
-    // pitch and duration, which is especially destructive for music. A producer
-    // that misses real time must cause a measurable silence gap, not corrupted PCM.
-    const step = ring ? (this.inRate / sampleRate) : 1;
-    for (let i = 0; i < N; i++) {
-      // avail < 1 -> underflow: emit silence, FREEZE the read cursor so the
-      // next real sample plays at the current clock position (no backlog).
-      if (!ring || (this.writeFrame - this.readFrame) < 1) {
-        L[i] = 0; if (R) R[i] = 0; this.under++;
-        continue;
-      }
-      const p = this.readFrame, i0 = Math.floor(p), frac = p - i0;
-      const a = ((i0 % CAP) + CAP) % CAP * 2;
-      const hasNext = (this.writeFrame - i0) > 1;
-      const b = hasNext ? ((((i0 + 1) % CAP) + CAP) % CAP * 2) : a;
-      L[i] = ring[a] + (ring[b] - ring[a]) * frac;
-      if (R) R[i] = ring[a + 1] + (ring[b + 1] - ring[a + 1]) * frac;
-      this.readFrame = p + step;
-    }
-    if (++this.quantum >= this.REPORT_EVERY) {
-      this.quantum = 0;
-      const fill = ring ? Math.max(0, this.writeFrame - this.readFrame) : 0;
-      // consumed = readFrame = total CONTENT frames played: the stream clock's
-      // consumed units, at inRate.
-      this.port.postMessage({ fill: fill, inRate: this.inRate, under: this.under,
-        over: this.over, consumed: this.readFrame, playRate: 1 });
+    const L = outputs[0][0], R = outputs[0][1] || null;
+    this.pcm.render(L, R);
+    if (++this.quanta === 8) { // every ~21ms at 128 frames/quantum/48k
+      this.quanta = 0;
+      this.port.postMessage(this.pcm.report(currentTime + L.length / sampleRate));
     }
     return true;
   }
-}
-registerProcessor('pcm-ring', PcmRing);
+});
 `;
-
-  // ── ScriptProcessorNode fallback ring (NON-SECURE contexts) ──────────────
-  // AudioWorklet is only exposed in a SECURE context (https:// or
-  // http://localhost). Served over a plain-http LAN IP (e.g. a kiosk panel at
-  // http://192.168.x.x) `ctx.audioWorklet` is undefined, so playback would be
-  // silent. This is a byte-for-byte port of the PcmRing above (same clock-lock
-  // + underflow-freeze, no resampling drift) that runs in the deprecated-but-
-  // universally-available ScriptProcessorNode.onaudioprocess on the main
-  // thread. `ctxRate` is the AudioContext sample rate (the render rate);
-  // `inRate` is the fed-PCM rate, exactly as `sampleRate` vs `this.inRate` in
-  // the worklet.
-  class PcmRingJS {
-    constructor(ctxRate) {
-      this.ctxRate = ctxRate || 44100;
-      this.CAP = 0; this.ring = null;
-      this.writeFrame = 0; this.readFrame = 0;
-      this.inRate = this.ctxRate;
-      this.under = 0; this.over = 0;
-    }
-    _ensure(rate) {
-      if (this.ring) return;
-      this.inRate = rate || this.ctxRate;
-      this.CAP = Math.max(2048, Math.ceil(this.inRate * 0.32));
-      this.ring = new Float32Array(this.CAP * 2);
-    }
-    _push(m) {
-      if (!m || !m.pcm) return;
-      this._ensure(m.rate);
-      const pcm = m.pcm, n = pcm.length >> 1;
-      if (n <= 0) return;
-      const CAP = this.CAP, ring = this.ring;
-      const held = this.writeFrame - Math.floor(this.readFrame);
-      if (held + n > CAP) { const drop = held + n - CAP; this.readFrame += drop; this.over += drop; }
-      const w = this.writeFrame;
-      for (let f = 0; f < n; f++) {
-        const idx = (((w + f) % CAP) + CAP) % CAP * 2;
-        ring[idx] = pcm[f * 2]; ring[idx + 1] = pcm[f * 2 + 1];
-      }
-      this.writeFrame = w + n;
-    }
-    // Fill output channels for one onaudioprocess block; identical semantics to
-    // the worklet process() (silence + frozen read cursor on underflow).
-    render(L, R, N) {
-      const ring = this.ring, CAP = this.CAP;
-      const step = ring ? (this.inRate / this.ctxRate) : 1;
-      for (let i = 0; i < N; i++) {
-        if (!ring || (this.writeFrame - this.readFrame) < 1) {
-          L[i] = 0; if (R) R[i] = 0; this.under++; continue;
-        }
-        const p = this.readFrame, i0 = Math.floor(p), frac = p - i0;
-        const a = ((i0 % CAP) + CAP) % CAP * 2;
-        const hasNext = (this.writeFrame - i0) > 1;
-        const b = hasNext ? ((((i0 + 1) % CAP) + CAP) % CAP * 2) : a;
-        L[i] = ring[a] + (ring[b] - ring[a]) * frac;
-        if (R) R[i] = ring[a + 1] + (ring[b + 1] - ring[a + 1]) * frac;
-        this.readFrame = p + step;
-      }
-    }
-    // Same shape as the worklet's port report so the scheduler's stats path is
-    // identical for both backends.
-    report() {
-      const fill = this.ring ? Math.max(0, this.writeFrame - this.readFrame) : 0;
-      return { fill, inRate: this.inRate, under: this.under, over: this.over,
-               consumed: this.readFrame, playRate: 1 };
-    }
-  }
 
   // Clock-locked AudioWorklet ring scheduler (the wasm_browser_audio sink).
   // Locking playback to the audio clock keeps the producer in step; a
@@ -380,8 +347,10 @@ registerProcessor('pcm-ring', PcmRing);
   // SILENCE_RELEASE_MS: the kernel runs an audio group in the background
   // only while it is audible. A hidden page whose sound has stopped
   // suspends its context, so the audio thread stops too; sound or the page
-  // being seen again resumes it.
-  function createAudioScheduler(onLog, onReady, onAudible) {
+  // being seen again resumes it. `onHeld(on)` runs when the browser turns out
+  // to be holding the page's sound back, which a click, a tap or a key ends,
+  // and when it no longer is.
+  function createAudioScheduler(onLog, onReady, onAudible, onHeld) {
     onLog = onLog || (() => {});
     // Sample magnitude (of 32768) above which a block is sound, not
     // silence or dither.
@@ -417,6 +386,25 @@ registerProcessor('pcm-ring', PcmRing);
       suspendedForSilence = false;
       if (audioCtx && audioCtx.state !== 'closed') audioCtx.resume().catch(() => {});
     }
+    // A context asked to run takes a moment to; one the browser holds back
+    // stays as it is.
+    const HELD_AFTER_MS = 500;
+    let held = false, heldTimer = 0;
+    const waitsForInput = () => wired && !suspendedForSilence
+      && !!audioCtx && audioCtx.state !== 'running' && audioCtx.state !== 'closed';
+    function noteHeld() {
+      if (waitsForInput()) {
+        if (!held && !heldTimer) heldTimer = setTimeout(() => { heldTimer = 0; setHeld(waitsForInput()); }, HELD_AFTER_MS);
+        return;
+      }
+      if (heldTimer) { clearTimeout(heldTimer); heldTimer = 0; }
+      setHeld(false);
+    }
+    function setHeld(on) {
+      if (on === held) return;
+      held = on;
+      if (onHeld) onHeld(on);
+    }
     const readyNow = () => { if (onReady && audioCtx && audioCtx.state === 'running' && workletNode) onReady(); };
     let audioCtx = null;
     let workletNode = null;       // the 'pcm-ring' AudioWorkletNode
@@ -430,19 +418,13 @@ registerProcessor('pcm-ring', PcmRing);
     const PENDING_PCM_MS = 120;
     let unlockListenersInstalled = false;
     let waitingLogged = false;
-    // Last ring report from the processor (frames + counters). Cached so leadUs()
-    // and the stats line are cheap. Stays 0 until process() runs (ctx running);
-    // host_audio_ready now keeps pre-gesture PCM backpressured upstream.
-    let ringFillFrames = 0, ringInRate = 0;
-    // Wall-clock stamp of the last ring report. leadUs() extrapolates
-    // consumption since this stamp: reports arrive only every
-    // REPORT_EVERY quanta (~21 ms) AND queue behind busy main-thread
-    // work (a kernel step burst), so the raw cached fill chronically
-    // OVERESTIMATES the ring. A sink pacing on the stale estimate
-    // stops refilling while the real ring drains — measured as
-    // deterministic ~20 ms silence gaps in a held note.
-    let ringReportT = -1;
-    let underCount = 0, overCount = 0, consumedFrames = 0, ringPlayRate = 1;
+    // The frames handed to the ring, and what it last reported: the frames it
+    // had played, by `reportAt` on the context's clock (-1 before the first).
+    // A report comes only every ~21 ms and waits behind busy main-thread work
+    // (a kernel step burst), so by itself it is old, and by an unknown amount:
+    // the ring is reckoned on from it by the clock it is stamped with.
+    let givenFrames = 0, consumedFrames = 0, reportAt = -1;
+    let ringInRate = 0, underCount = 0, overCount = 0;
     let realtimeBaseFrames = 0, realtimeBaseT = -1;
     // Phase-0 audio perf: lowest ring fill (ms) seen since the last [audio] tick
     // (the underflow-risk dip) + under/over at the last tick (for per-window deltas).
@@ -467,18 +449,27 @@ registerProcessor('pcm-ring', PcmRing);
             installUnlockListeners();
             audioCtx.resume().catch(() => {});
           }
+          noteHeld();
         };
       }
       return audioCtx;
     }
+    const plays = () => !!audioCtx && audioCtx.state === 'running' && !!workletNode;
+    const contentRate = () => ringInRate || (audioCtx && audioCtx.sampleRate | 0) || 44100;
+    // The content frames played by now: those of the last report, and what the
+    // ring has played on since, to the end of what it was given.
+    function playedFrames() {
+      const since = reportAt < 0 ? 0 : Math.max(0, audioCtx.currentTime - reportAt);
+      return Math.min(consumedFrames + since * contentRate(), givenFrames);
+    }
+    // The content frames given to the ring and not yet played.
+    const leadFrames = () => (plays() ? givenFrames - playedFrames() : 0);
     // Fold one ring report (from the worklet port OR the ScriptProcessor
-    // fallback) into the scheduler's cached stats. Shared so both audio
+    // fallback) into the scheduler's reckoning. Shared so both audio
     // backends drive the identical stats/backpressure/cursor path.
     function applyRingReport(s) {
-      ringFillFrames = s.fill; ringInRate = s.inRate || 0;
-      ringReportT = performance.now();
+      ringInRate = s.inRate; reportAt = s.at;
       underCount = s.under; overCount = s.over; consumedFrames = s.consumed;
-      if (s.playRate) ringPlayRate = s.playRate;
       if (realtimeBaseT < 0) { realtimeBaseT = performance.now(); realtimeBaseFrames = s.consumed; }
       // Phase-0 audio perf: the backend reports far more often than the 1 s
       // [audio] tick, so sample the LOW tail here — a near-0 dip between ticks
@@ -486,8 +477,11 @@ registerProcessor('pcm-ring', PcmRing);
       if (s.inRate) { const lm = s.fill / s.inRate * 1000; if (lm < audioLeadMinMs) audioLeadMinMs = lm; }
     }
     // ScriptProcessorNode fallback for a NON-SECURE context (no AudioWorklet).
-    // Presents the same `{ port: { postMessage } }` + `connect` surface the
-    // rest of the scheduler expects from an AudioWorkletNode, so `schedule`,
+    // AudioWorklet is only exposed in a SECURE context (https:// or
+    // http://localhost). Served over a plain-http LAN IP (e.g. a kiosk panel at
+    // http://192.168.x.x) `ctx.audioWorklet` is undefined, so playback would be
+    // silent. Presents the same `{ port: { postMessage } }` + `connect` surface
+    // the rest of the scheduler expects from an AudioWorkletNode, so `schedule`,
     // `flushPending`, `ready` and the stats line are all backend-agnostic. The
     // ring lives on the main thread and is pulled by onaudioprocess against the
     // context clock — the same drift-free, clock-locked contract as the worklet.
@@ -496,18 +490,16 @@ registerProcessor('pcm-ring', PcmRing);
       let sp;
       try { sp = ctx.createScriptProcessor(BUF, 0, 2); }
       catch (e) { sp = ctx.createScriptProcessor(BUF, 1, 2); } // some UAs reject 0 inputs
-      const ring = new PcmRingJS(ctx.sampleRate | 0);
+      const ring = new PcmRing(ctx.sampleRate | 0);
       sp.onaudioprocess = (e) => {
         const out = e.outputBuffer;
-        const L = out.getChannelData(0);
-        const R = out.numberOfChannels > 1 ? out.getChannelData(1) : null;
-        ring.render(L, R, L.length);
-        applyRingReport(ring.report());
+        ring.render(out.getChannelData(0), out.numberOfChannels > 1 ? out.getChannelData(1) : null);
+        applyRingReport(ring.report(ctx.currentTime));
       };
       sp.connect(ctx.destination);
       // Node-like adapter: the scheduler only ever calls `.port.postMessage(msg)`
       // and `.connect()`; keep a ref to sp/ring so they're not GC'd.
-      workletNode = { port: { postMessage: (msg) => ring._push(msg) },
+      workletNode = { port: { postMessage: (msg) => ring.push(msg) },
                       connect: () => {}, _sp: sp, _ring: ring };
       onLog(2, '[audio] ScriptProcessor fallback ready (no AudioWorklet — non-secure context; ctx=' + ctx.state + ')');
       ctx.resume().catch(() => {});
@@ -563,7 +555,7 @@ registerProcessor('pcm-ring', PcmRing);
     function flushPending() {
       if (!workletNode || !audioCtx || audioCtx.state !== 'running') return;
       for (const msg of pendingPcm) workletNode.port.postMessage(msg, [msg.pcm.buffer]);
-      ringFillFrames += pendingPcmFrames;
+      givenFrames += pendingPcmFrames;
       pendingPcm.length = 0;
       pendingPcmFrames = 0;
     }
@@ -593,6 +585,7 @@ registerProcessor('pcm-ring', PcmRing);
       if (typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext)) {
         try { const ctx = ensureAudio(44100); ensureWorklet(ctx); ctx.resume().catch(() => {}); }
         catch (e) { onLog(3, '[audio] eager init failed: ' + ((e && e.message) || e)); }
+        noteHeld();
       }
     }
     let audioPlayCalls = 0, audioPlayBytesAccepted = 0, audioPlayLastSurfaced = 0, audioPeakAbs = 0;
@@ -602,9 +595,8 @@ registerProcessor('pcm-ring', PcmRing);
       audioPlayLastSurfaced = now;
       const ctxState = audioCtx ? audioCtx.state : 'no-ctx';
       const ctxRate = audioCtx ? (audioCtx.sampleRate | 0) : 0;
-      const rate = ringInRate || ctxRate || 44100;
-      const running = audioCtx && audioCtx.state === 'running';
-      const ringMs = running ? (ringFillFrames / rate * 1000) : 0;
+      const rate = contentRate();
+      const ringMs = leadFrames() / rate * 1000;
       // realtime = real frames consumed / (rate x wall). ~1.0 = producer keeps up.
       let realtime = 0;
       if (realtimeBaseT >= 0) {
@@ -627,8 +619,8 @@ registerProcessor('pcm-ring', PcmRing);
         '[audio] calls=' + audioPlayCalls + ' bytes_played=' + audioPlayBytesAccepted +
         ' ring=' + ringMs.toFixed(0) + 'ms dip=' + leadMin.toFixed(0) + 'ms' +
         ' under=' + underCount + '(+' + dUnder + ') over=' + overCount + '(+' + dOver + ')' +
-        ' realtime=' + realtime.toFixed(2) + ' playrate=' + ringPlayRate.toFixed(2) +
-        ' played=' + consumedFrames +
+        ' realtime=' + realtime.toFixed(2) +
+        ' played=' + Math.floor(consumedFrames) +
         ' peak=' + audioPeakAbs + ' ctx=' + ctxState + ' hw_rate=' + ctxRate);
       audioPeakAbs = 0;
     }
@@ -690,7 +682,7 @@ registerProcessor('pcm-ring', PcmRing);
           // for this write immediately so host_audio_lead_us applies backpressure
           // within the same wasm scheduler burst instead of flooding a second of
           // retained startup PCM before the first report returns.
-          ringFillFrames += frames;
+          givenFrames += frames;
         } else enqueuePending(msg);
         audioPlayBytesAccepted += len;
         surfaceAudioStats();
@@ -709,30 +701,13 @@ registerProcessor('pcm-ring', PcmRing);
       // Audio buffered in the ring (µs) — the kernel sink (wasm_browser_audio)
       // paces production to this so the pipeline locks to the audio clock. 0 until
       // the processor is up + running; ready() disambiguates unavailable from empty.
-      leadUs() {
-        if (!audioCtx || audioCtx.state !== 'running' || !workletNode) return 0n;
-        const rate = ringInRate || (audioCtx.sampleRate | 0) || 44100;
-        // Extrapolate consumption since the last worklet report — the
-        // worklet drains `rate` content frames per wall second while
-        // running. Without this the fill estimate is stale-high and
-        // the sink starves the ring (see ringReportT above).
-        let fill = ringFillFrames;
-        if (ringReportT >= 0) {
-          fill -= (performance.now() - ringReportT) / 1000 * rate;
-        }
-        const us = Math.round(fill / rate * 1_000_000);
-        return BigInt(us > 0 ? us : 0);
-      },
+      leadUs: () => BigInt(Math.round(leadFrames() / contentRate() * 1_000_000)),
       // The master clock for the unified A/V present: `{ frames, rate }`, the
       // content sample frames whose audio has been PLAYED and the rate they play
-      // at. Underflow silence does not advance consumedFrames, so video remains
+      // at. Underflow silence does not advance them, so video remains
       // aligned to audio content even when the producer cannot sustain the
       // hardware rate. null until audio is running.
-      played() {
-        if (!audioCtx || audioCtx.state !== 'running' || !workletNode) return null;
-        const rate = ringInRate || (audioCtx.sampleRate | 0) || 44100;
-        return { frames: consumedFrames, rate };
-      },
+      played: () => (plays() ? { frames: playedFrames(), rate: contentRate() } : null),
     };
   }
 
@@ -4008,7 +3983,7 @@ registerProcessor('pcm-ring', PcmRing);
     //    Worker's, which forwards PCM to the page's scheduler, so pacing never
     //    drifts between paths.
     const audioSched = o.audioOut
-      || createAudioScheduler(onLog, () => hostEventNamed('wasm_browser_audio'), (on) => setAudible(on));
+      || createAudioScheduler(onLog, () => hostEventNamed('wasm_browser_audio'), (on) => setAudible(on), o.onSoundHeld);
     const audioShim = {
       host_audio_play: (ptr, len, sampleRate, channels) => {
         const i16 = new Int16Array(cbuf().slice(ptr, ptr + len));
@@ -4031,6 +4006,31 @@ registerProcessor('pcm-ring', PcmRing);
     // The canvas is the surface's extent in surface pixels. On the page it
     // is an element mounted in `canvasContainer`; in a Worker it is the
     // OffscreenCanvas the page transferred.
+
+    // Show `el`, the canvas of the sink that is presenting, where the page
+    // shows its picture. The surface has one picture: the canvas this shows
+    // takes the place of the one before, so a graph with a canvas sink and a
+    // GPU sink shows whichever presented last. The surface's other children
+    // (the accessibility mirror among them) stay.
+    let mountedCanvas = null;
+    function mountCanvas(el) {
+      if (el === mountedCanvas) return;
+      const parent = canvasContainer || document.body;
+      const held = mountedCanvas
+        || (canvasContainer && canvasContainer.querySelector ? canvasContainer.querySelector('canvas') : null);
+      if (held && held.parentNode === parent) parent.replaceChild(el, held);
+      else if (canvasContainer) parent.insertBefore(el, parent.firstChild || null);
+      else parent.appendChild(el);
+      mountedCanvas = el;
+    }
+    // A canvas of this page, `w` x `h`, for a sink to present on.
+    function pageCanvas(w, h) {
+      const el = document.createElement('canvas');
+      el.width = w; el.height = h;
+      el.style.maxWidth = '100%';
+      el.style.height = 'auto';
+      return el;
+    }
     let canvasEl = null;
     let canvasCtx = null;
     // Regions of the frame in progress, staged until its last one.
@@ -4039,27 +4039,17 @@ registerProcessor('pcm-ring', PcmRing);
     // needs no copy of its own and the buffer is kept from frame to frame.
     let canvasScratch = new Uint8ClampedArray(0);
     function ensureCanvas(w, h) {
-      if (canvasEl && canvasEl.width === w && canvasEl.height === h) return canvasCtx;
-      if (offscreenSurface) {
-        canvasEl = offscreenSurface;
-        canvasEl.width = w; canvasEl.height = h;
-      } else {
-        canvasEl = document.createElement('canvas');
-        canvasEl.width = w; canvasEl.height = h;
-        canvasEl.style.maxWidth = '100%';
-        canvasEl.style.height = 'auto';
-        if (canvasContainer) {
-          // The surface's other children (the accessibility mirror among
-          // them) stay; only a canvas of another extent is replaced.
-          const old = canvasContainer.querySelector ? canvasContainer.querySelector('canvas') : null;
-          if (old && old.parentNode === canvasContainer) canvasContainer.replaceChild(canvasEl, old);
-          else canvasContainer.insertBefore(canvasEl, canvasContainer.firstChild || null);
+      if (!canvasEl || canvasEl.width !== w || canvasEl.height !== h) {
+        if (offscreenSurface) {
+          canvasEl = offscreenSurface;
+          canvasEl.width = w; canvasEl.height = h;
         } else {
-          document.body.appendChild(canvasEl);
+          canvasEl = pageCanvas(w, h);
         }
+        canvasCtx = canvasEl.getContext('2d');
+        if (!canvasCtx) onLog(3, '[canvas] the surface has no 2D context: it already presents another way');
       }
-      canvasCtx = canvasEl.getContext('2d');
-      if (!canvasCtx) onLog(3, '[canvas] the surface has no 2D context: it already presents another way');
+      if (!offscreenSurface) mountCanvas(canvasEl);
       return canvasCtx;
     }
 
@@ -4840,9 +4830,11 @@ registerProcessor('pcm-ring', PcmRing);
       },
 
       // Start acquisition once. Answers the current status; the caller polls.
+      // A failure stands: a page that found no adapter finds none a moment later,
+      // and its settling is what wakes the caller to ask again.
       ensure() {
         if (this.device) return GPU_INIT_READY;
-        if (this.status === GPU_INIT_PENDING) return GPU_INIT_PENDING;
+        if (this.status !== GPU_INIT_NOT_STARTED) return this.status;
         if (!navigator.gpu) {
           console.error('[gpu] WebGPU unavailable — isSecureContext:',
             typeof window !== 'undefined' ? window.isSecureContext : 'n/a');
@@ -6673,10 +6665,13 @@ registerProcessor('pcm-ring', PcmRing);
     // the transfer is `device_copy`, and completion means queued — the
     // browser composites it at its next frame, which this cannot observe.
     //
+    // A frame with a time waits here for its refresh: the browser announces
+    // one to the page alone, and a module's step would come too late for it.
+    //
     // The sink module owns generations; `host_present_epoch` counts what
     // ends the endpoint's configuration (the page device lost or replaced),
     // so the module can advance its generation when it changes.
-    const PRESENT_PRESENTED = 1, PRESENT_DROPPED = 3, PRESENT_REFUSED = 4;
+    const PRESENT_HELD = 0, PRESENT_PRESENTED = 1, PRESENT_DROPPED = 3, PRESENT_REFUSED = 4;
     let presentCanvas = null, presentCtx = null, presentDevice = null, presentFmt = null;
     let presentEpoch = 0, presentHooked = false;
     function presentConfigure(d, w, h, fmt) {
@@ -6684,17 +6679,7 @@ registerProcessor('pcm-ring', PcmRing);
         presentHooked = true;
         gpuService.onLost.push(() => { presentDevice = null; presentEpoch++; });
       }
-      if (!presentCanvas) {
-        if (offscreenSurface) {
-          presentCanvas = offscreenSurface;
-        } else {
-          presentCanvas = document.createElement('canvas');
-          presentCanvas.style.maxWidth = '100%';
-          presentCanvas.style.height = 'auto';
-          if (canvasContainer) canvasContainer.insertBefore(presentCanvas, canvasContainer.firstChild || null);
-          else document.body.appendChild(presentCanvas);
-        }
-      }
+      if (!presentCanvas) presentCanvas = offscreenSurface || pageCanvas(w, h);
       if (presentCanvas.width !== w) presentCanvas.width = w;
       if (presentCanvas.height !== h) presentCanvas.height = h;
       if (!presentCtx) presentCtx = presentCanvas.getContext('webgpu');
@@ -6707,49 +6692,127 @@ registerProcessor('pcm-ring', PcmRing);
         presentDevice = d;
         presentFmt = fmt;
       }
+      if (!offscreenSurface) mountCanvas(presentCanvas);
       return true;
+    }
+    // Copy a frame into the canvas. Answers PRESENTED, DROPPED (no lease, no
+    // device) or REFUSED (a format or source the canvas cannot take by a
+    // device copy).
+    function presentCopy({ lo, hi, stride, format, width, height }) {
+      const d = gpuService.device;
+      const lease = svcLeases.get(lo + ':' + hi);
+      if (!d || !lease) return PRESENT_DROPPED;
+      const f = SVC_FORMATS[format];
+      // A canvas holds rgba8unorm or bgra8unorm, and a texture copy keeps
+      // its format: anything else would need a conversion pass this sink
+      // does not claim.
+      if (!f || (f[0] !== 'rgba8unorm' && f[0] !== 'bgra8unorm')) return PRESENT_REFUSED;
+      try {
+        if (!presentConfigure(d, width, height, f[0])) return PRESENT_DROPPED;
+        const dst = { texture: presentCtx.getCurrentTexture() };
+        const size = { width, height, depthOrArrayLayers: 1 };
+        const enc = d.createCommandEncoder();
+        const tex = svcTextures.get(lease.slot);
+        if (tex) {
+          if (tex.format !== f[0] || tex.width < width || tex.height < height) return PRESENT_REFUSED;
+          enc.copyTextureToTexture({ texture: tex.texture }, dst, size);
+        } else {
+          const buf = svcBuffers.get(lease.slot);
+          // WebGPU copies buffer rows at a 256-byte pitch.
+          if (!buf || stride % 256 !== 0) return PRESENT_REFUSED;
+          enc.copyBufferToTexture(
+            { buffer: buf, offset: lease.offset, bytesPerRow: stride, rowsPerImage: height }, dst, size);
+        }
+        d.queue.submit([enc.finish()]);
+        onCanvasFrame(width, height);
+        return PRESENT_PRESENTED;
+      } catch (e) {
+        console.error('[present]', e && e.message);
+        return PRESENT_DROPPED;
+      }
+    }
+
+    // The frames waiting for their refresh, in the order they came, and what
+    // became of those that no longer are, for the module to fetch.
+    const presentWaiting = [], presentSettled = [];
+    function presentSettle(f, disposition) {
+      presentSettled.push([f.lo, f.hi, disposition]);
+      hostEventNamed('wasm_browser_present');
+    }
+    // Which refresh a frame goes out at. Neither the times of the frames nor
+    // those a browser gives its refreshes are exact, and the two clocks
+    // drift, so frames taken as soon as they are due would come out a refresh
+    // early or late whenever their times fall near one. Each goes instead at
+    // the refresh nearest `presentWait` ms after its time, which is how long
+    // the ones before it waited, followed slowly. Evenly timed frames then
+    // stand equally long, but for the one where the drift has used up a
+    // refresh.
+    let presentWait = null, presentLast = 0, presentAsked = false;
+    const presentGaps = Array(15).fill(1000 / 60); // ms between refreshes, lately
+    function presentAsk() {
+      if (presentAsked) return;
+      presentAsked = true;
+      requestAnimationFrame(presentRefresh);
+    }
+    function presentRefresh(now) {
+      presentAsked = false;
+      if (presentLast) { presentGaps.shift(); presentGaps.push(now - presentLast); }
+      const period = [...presentGaps].sort((a, b) => a - b)[7]; // the middle one
+      const wait = presentWait === null ? period / 2 : presentWait;
+      let next = -1, off = 0;
+      presentWaiting.forEach((f, i) => {
+        const o = now - f.time - wait;
+        if (o >= -period / 2 && (next < 0 || Math.abs(o) < Math.abs(off))) { next = i; off = o; }
+      });
+      if (next >= 0) {
+        for (const f of presentWaiting.splice(0, next)) presentSettle(f, PRESENT_DROPPED);
+        const f = presentWaiting.shift();
+        presentSettle(f, presentCopy(f));
+        if (presentWait === null) presentWait = (now - f.time) % period;
+        // One that came late says nothing about the refreshes.
+        else if (off < period / 2) presentWait += off / 8;
+        if (presentWait < -period / 8) presentWait += period;
+        else if (presentWait > period * 9 / 8) presentWait -= period;
+      }
+      presentLast = presentWaiting.length ? now : 0;
+      if (presentLast) presentAsk();
     }
     const presentShim = {
       // `framePtr` is one video_scanout frame record, already checked by the
       // module against its generation and extent; `width` x `height` is the
-      // sink's extent. Answers PRESENTED, DROPPED (no lease, no device) or
-      // REFUSED (a format or source the canvas cannot take by a device copy).
+      // sink's extent. Answers what `presentCopy` does, or HELD for a frame
+      // with a time, whose answer `host_present_settled` gives.
       host_present_frame: (framePtr, frameLen, width, height) => {
         if (frameLen < 80) return PRESENT_REFUSED;
         const b = cview(framePtr, frameLen);
         const dv = new DataView(b.buffer, b.byteOffset, frameLen);
-        const key = (dv.getUint32(8, true) >>> 0) + ':' + (dv.getUint32(12, true) >>> 0);
-        const stride = dv.getUint32(36, true), format = dv.getUint32(40, true);
-        const d = gpuService.device;
-        const lease = svcLeases.get(key);
-        if (!d || !lease) return PRESENT_DROPPED;
-        const f = SVC_FORMATS[format];
-        // A canvas holds rgba8unorm or bgra8unorm, and a texture copy keeps
-        // its format: anything else would need a conversion pass this sink
-        // does not claim.
-        if (!f || (f[0] !== 'rgba8unorm' && f[0] !== 'bgra8unorm')) return PRESENT_REFUSED;
-        try {
-          if (!presentConfigure(d, width, height, f[0])) return PRESENT_DROPPED;
-          const dst = { texture: presentCtx.getCurrentTexture() };
-          const size = { width, height, depthOrArrayLayers: 1 };
-          const enc = d.createCommandEncoder();
-          const tex = svcTextures.get(lease.slot);
-          if (tex) {
-            if (tex.format !== f[0] || tex.width < width || tex.height < height) return PRESENT_REFUSED;
-            enc.copyTextureToTexture({ texture: tex.texture }, dst, size);
-          } else {
-            const buf = svcBuffers.get(lease.slot);
-            // WebGPU copies buffer rows at a 256-byte pitch.
-            if (!buf || stride % 256 !== 0) return PRESENT_REFUSED;
-            enc.copyBufferToTexture(
-              { buffer: buf, offset: lease.offset, bytesPerRow: stride, rowsPerImage: height }, dst, size);
-          }
-          d.queue.submit([enc.finish()]);
-          return PRESENT_PRESENTED;
-        } catch (e) {
-          console.error('[present]', e && e.message);
-          return PRESENT_DROPPED;
+        const f = {
+          lo: dv.getUint32(8, true), hi: dv.getUint32(12, true),
+          stride: dv.getUint32(36, true), format: dv.getUint32(40, true),
+          time: Number(dv.getBigUint64(72, true)) / 1000, width, height,
+        };
+        if (f.time && typeof requestAnimationFrame === 'function') {
+          presentWaiting.push(f);
+          presentAsk();
+          return PRESENT_HELD;
         }
+        const answer = presentCopy(f);
+        // It is on the screen, and so later than any still waiting.
+        if (answer === PRESENT_PRESENTED) {
+          for (const old of presentWaiting.splice(0)) presentSettle(old, PRESENT_DROPPED);
+        }
+        return answer;
+      },
+      // The next frame that has stopped waiting: its lease at `leasePtr`, and
+      // PRESENTED, DROPPED or REFUSED. 0 when there is none.
+      host_present_settled: (leasePtr) => {
+        const next = presentSettled.shift();
+        if (!next) return 0;
+        const b = cview(leasePtr, 8);
+        const dv = new DataView(b.buffer, b.byteOffset, 8);
+        dv.setUint32(0, next[0], true);
+        dv.setUint32(4, next[1], true);
+        return next[2];
       },
       host_present_epoch: () => presentEpoch >>> 0,
     };

@@ -88,7 +88,7 @@ fn rewrite_one(kernel: &mut [u8], slot: &BlobSlot<'_>) -> Result<()> {
         return Err(Error::Config(format!(
             "wasm bundle: {} blob is {} bytes but kernel placeholder \
              capacity is {} bytes — rebuild kernel with a larger \
-             placeholder (see src/platform/wasm.rs)",
+             placeholder (see src/platform/wasm/mod.rs)",
             slot.name,
             slot.payload.len(),
             capacity,

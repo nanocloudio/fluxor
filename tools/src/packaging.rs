@@ -161,7 +161,8 @@ fn default_role() -> String {
 /// `[[implementation]]` — one per-target graph file, referenced whole and
 /// never merged with anything. In a verb package each process host
 /// implementation names the `verb` it serves and, with `when`, the values
-/// of the verb's selecting options it is chosen for.
+/// of the verb's selecting options it is chosen for. One for the browser
+/// that names a verb is a page ([`page_port`]), which a launch serves.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImplementationTable {
@@ -279,6 +280,7 @@ pub fn parse_source_manifest(text: &str) -> Result<SourceManifest, String> {
             label: format!("[[implementation]] {i} ({})", imp.graph),
             target: imp.target.clone(),
             process: crate::target::is_process_target(&imp.target),
+            page: crate::target::is_page_target(&imp.target),
             verb: imp.verb.as_deref(),
             when: &imp.when,
         })
@@ -337,7 +339,78 @@ pub fn read_package(path: &Path) -> Result<PackageSource, String> {
     })
 }
 
-/// A package's params, from each process host implementation's verb and
+/// Whether an implementation for `target` serving `verb` is emitted, and as
+/// what a launch runs: a process host's own graph, or a page it serves
+/// ([`crate::workload::PageHost`]). Any other is named and left out.
+pub fn is_emitted(target: &str, verb: Option<&str>) -> bool {
+    crate::target::is_process_target(target)
+        || (crate::target::is_page_target(target) && verb.is_some())
+}
+
+/// The port a page's graph `doc` is served on, from its inline `scenario:`
+/// block: the one `fluxor run` reads, so the graph is served the same way
+/// either way it is started. A package carries no file beside its graph and
+/// a page runs no process of its own, so the block is held to the graph
+/// alone: `host: { port: … }` and one `serve: main` at `/`, and its
+/// `assets:` are files a param names, none built by a step.
+pub fn page_port(doc: &serde_json::Value) -> Result<u16, String> {
+    let s = doc
+        .get("scenario")
+        .and_then(serde_json::Value::as_object)
+        .ok_or(
+            "a page's graph says how it is served: add `scenario: { name: …, host: { port: … }, \
+             bindings: [{ serve: main }] }`",
+        )?;
+    if let Some(key) = s
+        .keys()
+        .find(|k| !["name", "host", "bindings"].contains(&k.as_str()))
+    {
+        return Err(format!(
+            "`scenario.{key}`: a page in a package is its graph alone, served as `main`; it \
+             takes `name`, `host` and `bindings`"
+        ));
+    }
+    let main_at_root = |b: &serde_json::Value| {
+        b.as_object().is_some_and(|b| {
+            b.get("serve").and_then(serde_json::Value::as_str) == Some("main")
+                && b.iter().all(|(k, v)| {
+                    k == "serve" || (k == "prefix" && v.as_str().is_some_and(|p| p == "/"))
+                })
+        })
+    };
+    let bindings = s.get("bindings").and_then(serde_json::Value::as_array);
+    if !bindings.is_some_and(|b| b.len() == 1 && main_at_root(&b[0])) {
+        return Err(
+            "`scenario.bindings`: a page in a package is served as one `serve: main` at `/`".into(),
+        );
+    }
+    let host = s.get("host").and_then(serde_json::Value::as_object);
+    if let Some((key, _)) = host
+        .iter()
+        .flat_map(|h| h.iter())
+        .find(|(k, _)| *k != "port")
+    {
+        return Err(format!(
+            "`scenario.host.{key}`: a page in a package is served by the file server the package \
+             pins; it takes `port`"
+        ));
+    }
+    let assets = doc.get("assets").and_then(serde_json::Value::as_array);
+    if assets.is_some_and(|a| a.iter().any(|e| e.get("build").is_some())) {
+        return Err(
+            "`assets:`: a page's assets are files its params name; one a build step makes \
+             (`build:`) is not carried"
+                .into(),
+        );
+    }
+    host.and_then(|h| h.get("port"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p != 0)
+        .ok_or_else(|| "`scenario.host.port`: a page is served on a port, 1 to 65535".into())
+}
+
+/// A package's params, from each emitted implementation's verb and
 /// declared `params:`. Without verbs, every such implementation declares
 /// alike, and an applet's graph declares none: it takes argv. In a verb
 /// package each graph declares what its verb's options bind
@@ -376,11 +449,12 @@ pub fn package_params(
 
 /// A package source manifest checked the way the publish reads it: its
 /// identity, its place (`packaging/<service|applet>/<name>/workload.toml`
-/// of `project_root`, with the role its directory names), and each process
-/// host graph (an implementation whose target has `[kernel] process`) read
-/// with its includes expanded and rendered with its params' defaults and
-/// examples. Returns `(graph path, rendered expanded graph)` per such
-/// implementation, for `fluxor build --check`.
+/// of `project_root`, with the role its directory names), and the graph of
+/// each implementation it emits ([`is_emitted`]) read with its includes
+/// expanded and rendered with its params' defaults and examples, a page's
+/// held to what a package serves ([`page_port`]). Returns `(graph path,
+/// rendered expanded graph)` per such implementation, for
+/// `fluxor build --check`.
 pub fn check_package(path: &Path, project_root: &Path) -> Result<Vec<(PathBuf, String)>, String> {
     let src = read_package(path)?;
     let at = |e: String| format!("{}: {e}", path.display());
@@ -411,21 +485,26 @@ pub fn check_package(path: &Path, project_root: &Path) -> Result<Vec<(PathBuf, S
             kind.role()
         )));
     }
-    let hosted: Vec<(&PathBuf, Option<&str>)> = src
+    let emitted: Vec<(&str, &PathBuf, Option<&str>)> = src
         .implementations
         .iter()
         .zip(&src.implementation_verbs)
-        .filter(|((t, _), _)| crate::target::is_process_target(t))
-        .map(|((_, g), v)| (g, v.as_deref()))
+        .map(|((t, g), v)| (t.as_str(), g, v.as_deref()))
+        .filter(|(t, _, v)| is_emitted(t, *v))
         .collect();
-    if hosted.is_empty() {
-        return Err(at("no process host implementation to check".into()));
+    if emitted.is_empty() {
+        return Err(at(
+            "no implementation to check (a process host's, or a page naming its verb)".into(),
+        ));
     }
     let mut read = Vec::new();
-    for (graph, verb) in &hosted {
+    for (target, graph, verb) in &emitted {
         let at = |e: String| format!("{}: {e}", graph.display());
         let (mut doc, declared) =
             crate::stack::read_expanded(graph, project_root, None).map_err(at)?;
+        if crate::target::is_page_target(target) {
+            page_port(&doc).map_err(at)?;
+        }
         crate::build_step::settle_for_package(&mut doc, crate::stack::graph_dir(graph))
             .map_err(at)?;
         read.push((*graph, *verb, doc, declared));
@@ -908,6 +987,102 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("names the verb it serves"), "{e}");
+    }
+
+    const PAGE: &str = "target: wasm\nparams:\n  game: {type: file, required: true, example: \
+         game.bin}\nscenario:\n  name: page\n  host: {port: 9000}\n  bindings:\n    - serve: main\n\
+         assets:\n  - {path: \"${param:game}\", name: game}\nmodules:\n  - name: screen\n    type: \
+         wasm_browser_canvas\nwiring: []\n";
+
+    /// A browser graph that names its verb is a page: it is checked as the
+    /// publish emits it, held to what a package serves. One that names none
+    /// is nothing a launch runs.
+    #[test]
+    fn a_page_is_an_implementation_when_it_names_its_verb() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = "packaging/applet/tool";
+        let manifest = "[workload]\nname = \"tool\"\nversion = \"1\"\nrole = \"cli\"\n\n[[verb]]\n\
+             name = \"serve\"\noperand = [{ name = \"game\", type = \"file\", required = true, \
+             example = \"game.bin\", param = \"game\" }]\n\n[[implementation]]\ntarget = \
+             \"wasm\"\nverb = \"serve\"\ngraph = \"page.yaml\"\n";
+        write(root, &format!("{dir}/workload.toml"), manifest);
+        write(root, &format!("{dir}/page.yaml"), PAGE);
+        write(root, &format!("{dir}/game.bin"), "a game");
+        let at = root.join(dir).join("workload.toml");
+        let checked = check_package(&at, root).unwrap();
+        assert_eq!(checked.len(), 1);
+        assert!(checked[0].1.contains("game.bin"), "{}", checked[0].1);
+
+        write(
+            root,
+            &format!("{dir}/page.yaml"),
+            &PAGE.replace("- serve: main", "- serve: other"),
+        );
+        let e = check_package(&at, root).unwrap_err();
+        assert!(
+            e.contains("page.yaml") && e.contains("one `serve: main` at `/`"),
+            "{e}"
+        );
+
+        let unnamed = manifest.replace("verb = \"serve\"\ngraph", "graph");
+        let e = parse_source_manifest(&unnamed).unwrap_err();
+        assert!(
+            e.contains("'serve' has no process host or page implementation"),
+            "{e}"
+        );
+        assert!(is_emitted("wasm", Some("serve")) && !is_emitted("wasm", None));
+        assert!(is_emitted(crate::test_host::host(), None));
+        assert!(!is_emitted("rp2350", Some("serve")));
+    }
+
+    /// The port a page is served on, and everything of a `scenario:` a
+    /// package's page has no use for, or nowhere to carry.
+    #[test]
+    fn a_page_is_its_graph_alone_on_one_port() {
+        let port = |edit: &[(&str, &str)]| {
+            let text = edit
+                .iter()
+                .fold(PAGE.to_string(), |t, (from, to)| t.replace(from, to));
+            page_port(&serde_yaml::from_str(&text).unwrap())
+        };
+        assert_eq!(port(&[]), Ok(9000));
+        assert_eq!(
+            port(&[("- serve: main", "- {serve: main, prefix: /}")]),
+            Ok(9000)
+        );
+        let main = "    - serve: main\n";
+        for (edit, says) in [
+            (("scenario:", "scenery:"), "says how it is served"),
+            (
+                ("  name: page\n", "  name: page\n  sequential: true\n"),
+                "`scenario.sequential`",
+            ),
+            ((main, ""), "one `serve: main` at `/`"),
+            (
+                (main, "    - serve: main\n    - {serve: main, prefix: /b}\n"),
+                "one `serve: main` at `/`",
+            ),
+            (
+                ("- serve: main", "- {serve: main, prefix: /app}"),
+                "one `serve: main` at `/`",
+            ),
+            (
+                ("- serve: main", "- {list: games, formats: [.gb]}"),
+                "one `serve: main` at `/`",
+            ),
+            (("path: \"${param:game}\"", "build: \"@baker\""), "`build:`"),
+            (
+                ("port: 9000", "port: 9000, tls: true"),
+                "`scenario.host.tls`",
+            ),
+            (("port: 9000", "port: 0"), "1 to 65535"),
+            (("port: 9000", "port: 70000"), "1 to 65535"),
+            (("port: 9000", "port: \"9000\""), "1 to 65535"),
+        ] {
+            let e = port(&[edit]).unwrap_err();
+            assert!(e.contains(says), "{edit:?}: {e}");
+        }
     }
 
     /// `${applet:data_dir}` is `$XDG_DATA_HOME/<name>` when that is

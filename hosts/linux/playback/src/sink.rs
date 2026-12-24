@@ -187,8 +187,9 @@ pub fn write_wav_header(
 /// How far ahead a paced mode gathers a stream before it plays it: a
 /// stream starts once this much of it is waiting, or once its first sample
 /// has waited this long. It is the lead a device's buffer gives, and what
-/// lets a producer start in a short write and a pause, or be held up by
-/// the host for a moment, without a gap of silence inside its stream.
+/// lets a producer start in a short write and a pause, or the host hold up
+/// either side for less than this, without a gap of silence inside its
+/// stream.
 pub const LEAD_US: u64 = 100_000;
 
 /// Bytes of [`LEAD_US`] of audio, in whole frames.
@@ -227,6 +228,11 @@ impl Piece {
 /// and a stream lands in it whole. Under [`Pace::Input`] every sample taken
 /// is due at once: nothing gathers, nothing fills, and `written` counts the
 /// samples alone.
+///
+/// A sink the host held up owes what fell due meanwhile. None of it is
+/// charged to a stream that was gathering: the wait for its lead ends only
+/// at a call after the one that found it over, the sink having looked for
+/// more samples in between, and the silence owed goes ahead of the stream.
 #[derive(Debug, Default)]
 pub struct Pacer {
     /// When the first stream started playing, on the shared monotonic
@@ -240,6 +246,11 @@ pub struct Pacer {
     playing: bool,
     /// When the stream now gathering took its first sample.
     gathering_since: Option<u64>,
+    /// The last call found that stream's wait over.
+    waited: bool,
+    /// Bytes of silence owed ahead of the stream that plays: what was due
+    /// when it started.
+    ahead: u64,
 }
 
 impl Pacer {
@@ -288,10 +299,15 @@ impl Pacer {
         }
         if !self.playing && !self.pending.is_empty() {
             let since = *self.gathering_since.get_or_insert(now_us);
-            if self.pending.len() >= lead_bytes(args) || now_us.saturating_sub(since) >= LEAD_US {
+            let over = now_us.saturating_sub(since) >= LEAD_US;
+            if self.pending.len() >= lead_bytes(args) || (over && self.waited) {
                 self.playing = true;
                 self.gathering_since = None;
-                self.start_us.get_or_insert(now_us);
+                self.waited = false;
+                let start_us = *self.start_us.get_or_insert(now_us);
+                self.ahead = owed_bytes(args, now_us.saturating_sub(start_us), self.written);
+            } else {
+                self.waited = over;
             }
         }
         let start_us = self.start_us?;
@@ -299,7 +315,11 @@ impl Pacer {
         if due == 0 {
             return None;
         }
-        let piece = if self.playing {
+        let piece = if self.ahead > 0 {
+            let n = self.ahead.min(due as u64);
+            self.ahead -= n;
+            Piece::Silence(n as usize)
+        } else if self.playing {
             let n = due.min(self.pending.len());
             let samples: Vec<u8> = self.pending.drain(..n).collect();
             if self.pending.is_empty() {
@@ -319,6 +339,8 @@ impl Pacer {
     pub fn rest(&mut self) -> Vec<u8> {
         self.playing = false;
         self.gathering_since = None;
+        self.waited = false;
+        self.ahead = 0;
         let rest: Vec<u8> = self.pending.drain(..).collect();
         self.written += rest.len() as u64;
         rest
@@ -326,12 +348,16 @@ impl Pacer {
 }
 
 /// Bytes a file mode owes `elapsed_us` after the stream started, having
-/// written `written`: whole frames, at most [`AUDIO_PIECE`].
-pub fn due_bytes(args: &Args, elapsed_us: u64, written: u64) -> usize {
-    let frame = args.frame_bytes();
+/// written `written`: whole frames.
+fn owed_bytes(args: &Args, elapsed_us: u64, written: u64) -> u64 {
     let target = elapsed_us.saturating_mul(args.byte_rate()) / 1_000_000;
-    let due = target.saturating_sub(written);
-    (due - due % frame).min(AUDIO_PIECE as u64) as usize
+    let owed = target.saturating_sub(written);
+    owed - owed % args.frame_bytes()
+}
+
+/// What it writes of that in one go: at most [`AUDIO_PIECE`].
+pub fn due_bytes(args: &Args, elapsed_us: u64, written: u64) -> usize {
+    owed_bytes(args, elapsed_us, written).min(AUDIO_PIECE as u64) as usize
 }
 
 /// The rates a sink plays at, as the `sample_rate` argument admits them.

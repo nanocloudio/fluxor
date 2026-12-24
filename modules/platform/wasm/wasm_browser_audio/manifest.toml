@@ -28,6 +28,9 @@ name = "audio"
 direction = "input"
 content_type = "AudioSample"
 required = true
+# Passed on as it comes: the page's ring is what keeps sound in reserve, and
+# sound waiting here for more is missing from it.
+wake_bytes = 1
 
 # Module-scope observability — exempt.
 [observability]

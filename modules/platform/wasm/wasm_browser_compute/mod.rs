@@ -67,7 +67,9 @@ const MAX_VIEWS: usize = 128;
 const MAX_PROGRAMS: usize = 16;
 const MAX_PIPELINES: usize = 16;
 const MAX_FENCES: usize = 64;
-const MAX_SURFACES: usize = 2;
+/// Frames on their way to the screen: as many as `wasm_browser_present` keeps
+/// waiting for their refresh.
+const MAX_SURFACES: usize = 4;
 const MAX_LISTS: usize = 8;
 /// References one fence can hold: the submission ceiling this provider
 /// publishes. Above the contract's floor because a browser renderer binds
@@ -432,12 +434,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if st.in_chan < 0 {
             return StepReturn::Done;
         }
-        if st.unavailable {
-            refuse(st);
+        if !st.live && !st.unavailable && !acquire(st) && !st.unavailable {
+            // The page wakes it when a pending acquisition settles.
             return StepReturn::Continue;
         }
-        // The page wakes it when a pending acquisition settles.
-        if !st.live && !acquire(st) {
+        if st.unavailable {
+            // Answered in the step that finds it so: what was asked meanwhile
+            // is already in the channel, and wakes nothing.
+            refuse(st);
             return StepReturn::Continue;
         }
         step(st);
@@ -632,32 +636,40 @@ unsafe fn step(st: &mut GpuComputeState) {
         return;
     }
 
-    while !st.faulted && (st.cmd_len as usize) < CMD_BUF {
-        let room = CMD_BUF - st.cmd_len as usize;
-        let n = (sys().channel_read)(st.in_chan, cmd.as_mut_ptr().add(st.cmd_len as usize), room);
-        if n <= 0 {
-            break;
+    // One frame's requests can be many times `cmd`, and a page busy with a slow
+    // module gives this one a single step a frame: take all that has arrived.
+    let stop = loop {
+        let before = st.cmd_len;
+        while !st.faulted && (st.cmd_len as usize) < CMD_BUF {
+            let at = cmd.as_mut_ptr().add(st.cmd_len as usize);
+            let n = (sys().channel_read)(st.in_chan, at, CMD_BUF - st.cmd_len as usize);
+            if n <= 0 {
+                break;
+            }
+            st.cmd_len += n as u32;
         }
-        st.cmd_len += n as u32;
-    }
-
-    let pack = &mut st.pack;
-    let faulted = &mut st.faulted;
-    gw::pump_admit(
-        &mut dev,
-        OWNER,
-        cmd,
-        &mut st.cmd_len,
-        faulted,
-        |dev, record, work| {
-            let bufs = Buffers {
-                pack_buf: &mut *pack_buf,
-                exec_buf: &mut *exec_buf,
-                list_buf: &mut *list_buf,
-            };
-            translate(dev, awaiting, pack, bufs, record, work)
-        },
-    );
+        let arrived = st.cmd_len > before;
+        let pack = &mut st.pack;
+        let stop = gw::pump_admit(
+            &mut dev,
+            OWNER,
+            cmd,
+            &mut st.cmd_len,
+            &mut st.faulted,
+            |dev, record, work| {
+                let bufs = Buffers {
+                    pack_buf: &mut *pack_buf,
+                    exec_buf: &mut *exec_buf,
+                    list_buf: &mut *list_buf,
+                };
+                translate(dev, awaiting, pack, bufs, record, work)
+            },
+        );
+        if !arrived || stop != gw::PumpStop::Drained {
+            break stop;
+        }
+    };
+    let short = (stop == gw::PumpStop::Backpressure).then(|| dev.ring_free());
 
     take_scanout_outcomes(st, &mut dev);
     flush_scanout(st);
@@ -709,6 +721,11 @@ unsafe fn step(st: &mut GpuComputeState) {
     flush_scanout(st);
     poll_backend(&mut dev, awaiting, rb_buf);
     gw::flush_outcomes(&mut dev, out_buf, &mut st.out, &mut write);
+    if short.is_some_and(|room| dev.ring_free() > room) {
+        // Requests already read stopped for want of room for their answers,
+        // and have it now: nothing else will bring this module back to them.
+        dev_wake_self(sys());
+    }
     // Saved last: draining is what advances the ring's cursor, and a save
     // taken before it would roll that cursor back and re-emit every record.
     st.saved = dev.save();

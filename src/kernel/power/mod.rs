@@ -752,6 +752,51 @@ pub struct Deferred {
     pub wake_at: Option<u64>,
 }
 
+impl Deferred {
+    /// How long the host may wait from `now` for this sleep of `q`, µs, on
+    /// a timer that counts in steps of `step_us`; `u32::MAX` when only an
+    /// event ends it.
+    ///
+    /// The wait runs to the wake time, and never ends before `q`'s window
+    /// opens. The wake time leaves the state's worst exit before the
+    /// window's end, so where the window is narrower than that exit it falls
+    /// before the opening, and a pass there finds nothing due: a host that
+    /// came back for one would only poll. A wait to an opening is a whole
+    /// number of steps, so the timer does not cut it short.
+    pub fn wait_us(&self, q: &QuietStatement, now: u64, step_us: u32) -> u32 {
+        let Some(wake_at) = self.wake_at else {
+            return u32::MAX;
+        };
+        let wait = wake_at.saturating_sub(now);
+        let to_opening = q.deadline.map_or(0, |w| w.earliest.saturating_sub(now));
+        let wait = if wait < to_opening {
+            to_opening.next_multiple_of(u64::from(step_us.max(1)))
+        } else {
+            wait
+        };
+        wait.min(u64::from(u32::MAX - 1)) as u32
+    }
+}
+
+/// How long before a deadline a wait in the shallowest state ends, µs: the
+/// state's exit and its clock's margin over that. No sleep ends nearer to a
+/// deadline than this, so a deadline nearer than it cannot be slept for.
+pub const WAKE_LEAD_US: u64 = wake_lead_us(&crate::kernel::config::facts::LADDER);
+
+const fn wake_lead_us(ladder: &fluxor_contracts::power::Ladder<'_>) -> u64 {
+    if ladder.states.is_empty() {
+        return 0;
+    }
+    let s = &ladder.states[0];
+    let exit = s.exit_us as u64;
+    match s.clock {
+        Some(c) if (c as usize) < ladder.clocks.len() => {
+            exit + fluxor_contracts::power::margin_us(&ladder.clocks[c as usize], exit)
+        }
+        _ => exit,
+    }
+}
+
 /// The sleep `core` is in for its host to wait out; `None` when it is not
 /// asleep (it was rung before it could sleep, or has been resumed).
 pub fn deferred(core: usize) -> Option<Deferred> {

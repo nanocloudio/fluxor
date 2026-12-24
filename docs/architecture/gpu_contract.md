@@ -317,6 +317,11 @@ format, colour space, damage, sequence, presentation time, and the transfer
 modes the provider can serve. It never carries the producer's view or fence
 handles. The lease is of a kind no operation accepts.
 
+An export may be made ahead of the time its frame is meant for. A sink that
+can wait keeps the frame for the refresh of that time, so frames that were
+ready at uneven moments are still shown evenly; one overtaken by a later frame
+is dropped.
+
 The provider's broker keeps the frame's storage retained from forwarding
 until the sink's outcome naming the lease arrives. Then it returns the
 outcome to the producer as `OUT_SURFACE_RETIRED`, under the export's

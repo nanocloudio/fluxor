@@ -64,9 +64,15 @@
 //! ([`Lane::lane_add`]); their records cross like port records, never as
 //! calls. A provider that realises an owner a call admitted reports it
 //! realised or failed (`OWNER_EVENT`, [`Lane::take_owner_events`]).
+//!
+//! What each dynamic lane has open is kept here as the provider notes it
+//! ([`crate::open_set`]), with the sockets it gave to hold. Once a provider
+//! has ended ([`Lane::ended`]) the caller takes what it left on each lane
+//! ([`Lane::lane_leave`]), and hands what is still open to the next
+//! ([`Lane::lane_resume`]).
 
 use std::collections::VecDeque;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 use fluxor_abi::answer;
@@ -75,10 +81,11 @@ use fluxor_contracts::channel_table::Entry;
 use fluxor_contracts::host_lane::call::Span;
 
 use crate::control::{
-    self, dir, metrics, wants, Control, Gate, Hello, LaneEntry, LaneMsg, OwnerEvent, Recv,
+    self, dir, metrics, wants, Control, Gate, Hello, ItemMsg, LaneEntry, LaneMsg, OwnerEvent, Recv,
 };
 use crate::frame::{self, moves_in, moves_out, CallHead, Caller};
-use crate::ring::{Consumer, Producer, Push};
+use crate::open_set::{self, Note, OpenSet};
+use crate::ring::{self, Consumer, Popped, Producer, Push};
 use crate::served::{served, ServedContract};
 use crate::spawn;
 use crate::spawner::{self, refused, RecordRef, SpawnError};
@@ -94,6 +101,17 @@ pub const CALLS_IN_FLIGHT: usize = 16;
 /// How long a call nobody repeats is kept.
 pub const CALL_IDLE: Duration =
     Duration::from_millis(fluxor_abi::contracts::key_vault::sign::JOB_IDLE_MS);
+
+/// Items a provider's dynamic lanes have open at once. One that states more
+/// is not keeping its word, and its lane closes.
+pub const ITEMS_MAX: usize = 1 << 17;
+
+/// Notes one [`Lane::lane_recv`] reads at most on its way to an event.
+pub const NOTES_PER_RECV: usize = 256;
+
+/// How long a control message waits for a provider that does not read the
+/// ones before it: the lane then closes.
+const SEND_WAIT: Duration = Duration::from_secs(1);
 
 /// How long a stopping provider is given to exit before it is killed.
 const STOP_GRACE: Duration = Duration::from_millis(fluxor_contracts::host_lane::STOP_GRACE_MS);
@@ -270,8 +288,37 @@ pub struct Answer {
 /// A dynamic lane, runtime side.
 struct RtLane {
     key: u8,
+    owner: (u16, u32),
     down: Producer,
     up: Consumer,
+    /// What the provider has open for the lane's consumer.
+    open: OpenSet,
+    /// How far the provider has noted the DOWN ring read.
+    taken: u64,
+    /// The owner is freed: nothing is open for it, whatever is still said.
+    forgotten: bool,
+}
+
+/// What a provider that has ended left of a dynamic lane.
+#[derive(Debug, Default)]
+pub struct Left {
+    /// The events it had committed and nobody has read, in order.
+    pub events: VecDeque<Vec<u8>>,
+    /// The commands it had not taken, in order.
+    pub commands: VecDeque<Vec<u8>>,
+    /// What it had open, as of the last of those events.
+    pub open: OpenSet,
+}
+
+/// Where a lane stands with what an earlier provider left open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Handing {
+    /// None was handed on, or all of it is taken up.
+    Done,
+    /// Some has been handed on.
+    Begun,
+    /// All of it has, and the provider has not yet said that it took it up.
+    Asked,
 }
 
 /// A provider the spawner started for a lane: its child id and the host's
@@ -324,6 +371,11 @@ pub struct Lane {
     metrics: Vec<metrics::Reading>,
     /// A call was answered since [`Lane::take_answered`] last looked.
     answered: bool,
+    handing: Handing,
+    /// The spawner has been told to end the provider of this closed lane.
+    ending: bool,
+    /// The provider is gone, and all it said is read.
+    ended: bool,
 }
 
 /// The table a spec states: its ports both ways, then each contract's call
@@ -393,6 +445,7 @@ impl Lane {
     pub fn open_via(client: &'static spawner::Client, spec: Spec) -> Result<Lane, OpenError> {
         let table = table_of(&spec.ports, &spec.contracts)?;
         let (ctl, theirs) = Control::pair().map_err(OpenError::Channel)?;
+        ctl.limit_sends(SEND_WAIT).map_err(OpenError::Channel)?;
         let started = client
             .spawn(
                 spec.record,
@@ -438,6 +491,9 @@ impl Lane {
             metrics_asked: false,
             metrics: Vec::new(),
             answered: false,
+            handing: Handing::Done,
+            ending: false,
+            ended: false,
         };
         let mut at = spec.ports.len();
         for &c in &spec.contracts {
@@ -456,12 +512,12 @@ impl Lane {
     /// as it would be later.
     fn await_ready(&mut self, timeout: Duration) -> Result<(), OpenError> {
         let deadline = Instant::now() + timeout;
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; control::PACKET_MAX];
         loop {
-            match self.ctl.try_recv(&mut buf) {
+            match self.ctl.try_recv_short(&mut buf) {
                 Ok(Recv::Packet(n, _)) if buf[..n] == [control::READY] => return Ok(()),
-                Ok(Recv::Packet(n, _)) => {
-                    if !self.on_packet(&buf[..n]) {
+                Ok(Recv::Packet(n, fds)) => {
+                    if !self.on_packet(&buf[..n], fds) {
                         self.close();
                         return Err(OpenError::Ready("it broke the protocol"));
                     }
@@ -684,9 +740,9 @@ impl Lane {
         }
         let mut buf = [0u8; control::PACKET_MAX];
         for _ in 0..CONTROL_PER_POLL {
-            match self.ctl.try_recv(&mut buf) {
-                Ok(Recv::Packet(n, _)) => {
-                    if !self.on_packet(&buf[..n]) {
+            match self.ctl.try_recv_short(&mut buf) {
+                Ok(Recv::Packet(n, fds)) => {
+                    if !self.on_packet(&buf[..n], fds) {
                         self.close();
                         return;
                     }
@@ -701,12 +757,33 @@ impl Lane {
     }
 
     /// One packet from the provider: doorbells (nothing to do; rings are
-    /// read every step) and, from a provider that takes them, ends, a
-    /// settle and the run's exit. `false` for a packet the protocol does
-    /// not allow.
-    fn on_packet(&mut self, p: &[u8]) -> bool {
+    /// read every step), what it gives to hold and lets go of, and, from a
+    /// provider that takes them, ends, a settle and the run's exit. `false`
+    /// for a packet the protocol does not allow.
+    fn on_packet(&mut self, p: &[u8], fds: Vec<OwnedFd>) -> bool {
         let ends = self.wants & wants::ENDS != 0;
         match p.first() {
+            Some(&control::KEEP) => match ItemMsg::parse(control::KEEP, p) {
+                Some(m) if fds.len() <= 1 => {
+                    self.hold(m, fds.into_iter().next());
+                    true
+                }
+                _ => false,
+            },
+            Some(&control::LETGO) => match ItemMsg::parse(control::LETGO, p) {
+                Some(m) => {
+                    if let Some(l) = self.lanes.iter_mut().find(|l| l.key == m.key) {
+                        l.open.let_go(m.item);
+                    }
+                    true
+                }
+                None => false,
+            },
+            Some(&control::RESUMED) if self.handing == Handing::Asked && p.len() == 1 => {
+                self.handing = Handing::Done;
+                true
+            }
+            Some(&control::RESUMED) => false,
             Some(&control::END) if ends => match (p.get(1), p.get(2), p.get(3), p.len()) {
                 (Some(&i), Some(&dir::UP), Some(&how), control::end::LEN)
                     if usize::from(i) < self.ports
@@ -744,6 +821,74 @@ impl Lane {
             Some(&control::METRICS) => false,
             Some(&(control::END | control::SETTLE | control::EXIT | control::READY)) => false,
             _ => true,
+        }
+    }
+
+    /// Hold what a `KEEP` gave for its item, unless this side cannot: the
+    /// host gave it no descriptor for it, it holds as many as it may, or it
+    /// is no socket. The item then ends with its provider, and nothing else
+    /// is lost.
+    fn hold(&mut self, m: ItemMsg, handle: Option<OwnedFd>) {
+        let Some(l) = self.lanes.iter_mut().find(|l| l.key == m.key) else {
+            return;
+        };
+        if l.forgotten {
+            return;
+        }
+        let why = match handle {
+            None => "no descriptor was left for it",
+            Some(_) if !open_set::room() => "as many are held as may be",
+            Some(h) if control::socket_protocol(&h).is_none() => "it is no socket",
+            Some(h) => {
+                l.open.hold(m.item, h);
+                return;
+            }
+        };
+        crate::warn!(
+            "[lane] item {} of lane {} ends with its provider: {why}",
+            m.item,
+            m.key
+        );
+    }
+
+    /// Whether the provider of this closed lane has ended: nothing writes
+    /// its rings any more, and all it said has been read. One still running
+    /// when its lane closed is ended by force, once. This never waits.
+    pub fn ended(&mut self) -> bool {
+        if !self.closed || self.ended {
+            return self.ended;
+        }
+        // Its exit is looked for before what it said is read: all of that is
+        // there to be read once it has exited.
+        let exited = match self.child {
+            None => true,
+            Some(c) => {
+                if !self.ending {
+                    self.ending = true;
+                    self.client.signal(c.child, spawner::signal::KILL);
+                }
+                self.client.exited(c.child).is_some()
+            }
+        };
+        let mut buf = [0u8; control::PACKET_MAX];
+        loop {
+            match self.ctl.try_recv_short(&mut buf) {
+                // A lane that closed on a packet it could not allow still
+                // takes the good ones after it.
+                Ok(Recv::Packet(n, fds)) => {
+                    self.on_packet(&buf[..n], fds);
+                }
+                Ok(Recv::Empty) => {
+                    self.ended = exited;
+                    return self.ended;
+                }
+                // A process it had started may hold its end open for a
+                // while; one end of file is every end closed.
+                Ok(Recv::Closed) | Err(_) => {
+                    self.ended = true;
+                    return true;
+                }
+            }
         }
     }
 
@@ -1378,8 +1523,15 @@ impl Lane {
 
     /// Tell the provider an owner is freed, and wait up to `wait` for it to
     /// say it has let go of what it held for the owner. `true` when it said
-    /// so in time; a closed lane holds nothing and answers `true`.
+    /// so in time; a closed lane holds nothing and answers `true`. What this
+    /// side holds open on the owner's lanes is closed first.
     pub fn owner_released(&mut self, slot: u16, generation: u32, wait: Duration) -> bool {
+        for l in &mut self.lanes {
+            if l.owner == (slot, generation) {
+                l.open = OpenSet::default();
+                l.forgotten = true;
+            }
+        }
         if self.closed {
             return true;
         }
@@ -1389,16 +1541,16 @@ impl Lane {
             return true;
         }
         let deadline = Instant::now() + wait;
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; control::PACKET_MAX];
         loop {
-            match self.ctl.try_recv(&mut buf) {
-                Ok(Recv::Packet(n, _)) => {
+            match self.ctl.try_recv_short(&mut buf) {
+                Ok(Recv::Packet(n, fds)) => {
                     if control::parse_slot_gen(control::OWNER_RELEASED, &buf[..n])
                         == Some((slot, generation))
                     {
                         return true;
                     }
-                    if !self.on_packet(&buf[..n]) {
+                    if !self.on_packet(&buf[..n], fds) {
                         self.close();
                         return true;
                     }
@@ -1429,8 +1581,9 @@ impl Lane {
     }
 
     /// Attach dynamic lane `key` for owner `(owner_slot, owner_generation)`:
-    /// a ring pair of `max_record` each way, handed to the provider.
-    /// `NO_SPACE` past capacity, `EXISTS` for a key attached, `IO_FAILED` closed.
+    /// a ring pair of `max_record` each way, handed to the provider, nothing
+    /// open on it. `NO_SPACE` past capacity, `EXISTS` for a key attached,
+    /// `IO_FAILED` closed.
     pub fn lane_add(
         &mut self,
         key: u8,
@@ -1448,7 +1601,8 @@ impl Lane {
             return Err(answer::NO_SPACE);
         }
         let (down, dfd) = Producer::create(max_record).map_err(|_| answer::NO_MEMORY)?;
-        let (up, ufd) = Consumer::create(max_record).map_err(|_| answer::NO_MEMORY)?;
+        let (up, ufd) = Consumer::with_capacity(max_record, ring::capacity_noted(max_record))
+            .map_err(|_| answer::NO_MEMORY)?;
         let msg = LaneMsg {
             op: control::lane::ADD,
             key,
@@ -1464,8 +1618,87 @@ impl Lane {
             self.close();
             return Err(answer::IO_FAILED);
         }
-        self.lanes.push(RtLane { key, down, up });
+        self.lanes.push(RtLane {
+            key,
+            owner: (owner_slot, owner_generation),
+            down,
+            up,
+            open: OpenSet::default(),
+            taken: 0,
+            forgotten: false,
+        });
         Ok(())
+    }
+
+    /// Hand `open`, what an earlier provider left open on dynamic lane
+    /// `key`, to this one, which takes it up under the same numbers. The set
+    /// is the lane's from here on: [`Lane::lane_leave`] gives it back should
+    /// this provider end in its turn. `Err` with the set when the lane is
+    /// not attached or the provider is gone.
+    pub fn lane_resume(&mut self, key: u8, open: OpenSet) -> Result<(), OpenSet> {
+        let Some(l) = self.lanes.iter_mut().find(|l| l.key == key) else {
+            return Err(open);
+        };
+        if self.closed {
+            return Err(open);
+        }
+        l.open = open;
+        for (msg, handles) in l.open.resume(key) {
+            self.handing = Handing::Begun;
+            let raw: Vec<RawFd> = handles.iter().map(|h| h.as_raw_fd()).collect();
+            let sent = msg.encode().map(|p| self.ctl.send(&p, &raw));
+            if !matches!(sent, Some(Ok(()))) {
+                self.close();
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every dynamic lane's open set has been handed on: ask the provider,
+    /// when there was any, to say once it has taken them up.
+    pub fn resumed(&mut self) {
+        if self.handing != Handing::Begun || self.closed {
+            return;
+        }
+        self.handing = Handing::Asked;
+        if self.ctl.send(&[control::RESUMED], &[]).is_err() {
+            self.close();
+        }
+    }
+
+    /// Whether the provider was handed open sets and has not said that it
+    /// took them up.
+    pub fn resuming(&self) -> bool {
+        self.handing != Handing::Done
+    }
+
+    /// Take dynamic lane `key` off a lane whose provider has
+    /// [ended](Lane::ended), with everything it left; `None` for no such
+    /// lane. A ring the provider spoiled gives up what it held before the
+    /// fault.
+    pub fn lane_leave(&mut self, key: u8) -> Option<Left> {
+        let i = self.lanes.iter().position(|l| l.key == key)?;
+        let mut l = self.lanes.swap_remove(i);
+        let mut left = Left::default();
+        let mut buf = vec![0u8; l.up.max_record() as usize];
+        loop {
+            match l.next_event(&mut buf, usize::MAX) {
+                Ok(Some(n)) => left.events.push_back(buf[..n].to_vec()),
+                Ok(None) => break,
+                Err(_) => {
+                    crate::warn!("[lane] lane {key}: what its provider left ends in a fault");
+                    break;
+                }
+            }
+        }
+        let (commands, whole) = l.down.unread(l.taken);
+        if !whole {
+            crate::warn!("[lane] lane {key}: commands its provider left are lost to a fault");
+        }
+        left.commands = commands.into();
+        left.open = l.open;
+        Some(left)
     }
 
     fn lane_op(&mut self, op: u8, key: u8) -> Result<(), i32> {
@@ -1529,21 +1762,24 @@ impl Lane {
         Ok(())
     }
 
-    /// Take the provider's next record on dynamic lane `key` into `out` (at
-    /// least the lane's maximum long).
+    /// Take the provider's next event on dynamic lane `key` into `out` (at
+    /// least the lane's maximum long). The notes before it are read into the
+    /// lane's open set, [`NOTES_PER_RECV`] at most: `None` with more on the
+    /// ring says to look again.
     pub fn lane_recv(&mut self, key: u8, out: &mut [u8]) -> Result<Option<usize>, SendError> {
         let Some(l) = self.lanes.iter_mut().find(|l| l.key == key) else {
             return Err(SendError::NoPort);
         };
-        let popped = l.up.pop(out);
-        let room = matches!(popped, Ok(Some(_))) && l.up.take_room_waiting();
-        if room {
+        let from = l.up.read_to(false);
+        let popped = l.next_event(out, NOTES_PER_RECV);
+        if l.up.read_to(false) != from && l.up.take_room_waiting() {
             self.ring_room(control::LANE_RING, key);
         }
+        let open: usize = self.lanes.iter().map(|l| l.open.len()).sum();
         match popped {
-            Ok(r) => Ok(r),
-            Err(crate::ring::Pop::Short) => Err(SendError::TooBig),
-            Err(crate::ring::Pop::Hostile) => {
+            Err(ring::Pop::Short) => Err(SendError::TooBig),
+            Ok(r) if open <= ITEMS_MAX => Ok(r),
+            _ => {
                 self.close();
                 Err(SendError::Closed)
             }
@@ -1610,7 +1846,7 @@ impl Lane {
         loop {
             // What the provider still says is read and dropped, so nothing
             // it sends as it finishes holds it up.
-            let mut buf = [0u8; 64];
+            let mut buf = [0u8; control::PACKET_MAX];
             while let Ok(Recv::Packet(..)) = self.ctl.try_recv(&mut buf) {}
             let now = Instant::now();
             if client
@@ -1744,6 +1980,31 @@ impl Restart {
 impl Drop for Lane {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+impl RtLane {
+    /// The next event off the UP ring into `out`, the notes before it read
+    /// into the open set: `None` too once `notes` of them are.
+    fn next_event(&mut self, out: &mut [u8], mut notes: usize) -> Result<Option<usize>, ring::Pop> {
+        let mut note = [0u8; open_set::MAX];
+        loop {
+            match self.up.pop_noted(out, &mut note)? {
+                None => return Ok(None),
+                Some(Popped::Record(n)) => return Ok(Some(n)),
+                Some(Popped::Note(n)) => {
+                    let n = Note::parse(&note[..n]).ok_or(ring::Pop::Hostile)?;
+                    self.taken = self.taken.max(n.taken);
+                    if !self.forgotten {
+                        self.open.state(&n);
+                    }
+                }
+            }
+            notes -= 1;
+            if notes == 0 {
+                return Ok(None);
+            }
+        }
     }
 }
 

@@ -765,7 +765,8 @@ table. Lookups go through the hash indexes (`modules/foundation/ip/index.rs`); t
 sweep walks a slice proportional to the time elapsed in its 50 ms
 window and never more than `SWEEP_SLICE_MAX` records in one step, so a
 window owed after a stall is repaid over several steps rather than as
-one multi-millisecond walk; a handshake held back by neighbour
+one multi-millisecond walk, and the windows a longer stall let go by are
+counted on each timer by that one pass; a handshake held back by neighbour
 resolution is remembered in a bounded list (`ARP_WAIT_MAX`) that an ARP
 reply retries, with the sweep's per-step retry covering a full list;
 a slot is allocated by popping a free stack that every release pushes,
@@ -804,8 +805,20 @@ channels alone: socket traffic on one is refused at build. Every lane —
 the node graph's, attached first, and each workload's — is one of the
 provider's dynamic lanes, drained in attach order; records cross whole on
 shared rings, and the runtime tells the provider each lane's owner and what
-that owner may claim (see the module's README). A lane the provider cannot
+that owner may claim (see the module's README). A lane attached while the
+provider is being started again waits for it; one that no provider will
 carry is closed, its events ending in error.
+
+What the lanes had open when the provider ends unasked goes by their
+[open sets](host_lane.md#open-sets). A listener and a datagram endpoint keep
+their socket, port and id, and their consumer is told nothing: connections
+and datagrams that arrive meanwhile wait at the socket for the next provider.
+Everything else ends and is answered once: a connection with `MSG_CLOSED`
+`CLOSED_GONE`, its id the consumer's until its `CMD_CLOSE` or the grace
+interval as after any end, and a dial or a bind the provider had taken with
+`MSG_ERROR` or `MSG_DG_ERROR`, answer `IO_FAILED`. A command it had not taken
+is the next provider's. An endpoint's replies leave from the address the host
+prefers until its peers are heard from again, and names are looked up afresh.
 
 A graph that needs the stack itself — the transport-continuity surfaces
 checkpoint connections `ip` owns, which a host socket is not — runs `ip`

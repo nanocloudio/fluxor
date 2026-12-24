@@ -65,7 +65,7 @@ build tool.
 
 ## 3. Kernel and module code
 
-Source: `src/platform/wasm.rs`, `crates/fluxor-rt/src/wasm.rs`.
+Source: `src/platform/wasm/mod.rs`, `crates/fluxor-rt/src/wasm.rs`.
 
 Both the Fluxor kernel and every PIC module compile for
 `wasm32-unknown-unknown` (no_std, no host imports beyond what this doc
@@ -125,7 +125,7 @@ that memory, so heap calls never cross into the kernel.
 ## 5. Bundle format
 
 Source: `tools/src/wasm_bundle.rs`, blob placeholders in
-`src/platform/wasm.rs`.
+`src/platform/wasm/mod.rs`.
 
 `fluxor build config.yaml` for `target: wasm` emits one file, the wasm
 bundle (by default `target/wasm/wasm/<config>.wasm`, under the config's
@@ -155,7 +155,11 @@ occur exactly once), validates the header, and overwrites `used_len`
 plus the payload bytes with the real `modules.bin` (the module table)
 and `config.bin` (the boot config).
 It refuses to write a bundle that overflows a placeholder's capacity
-and reports the required size. Graph-declared assets are appended as a
+and reports the required size. The module table has 4 MiB of room and the
+boot config 32 KiB, each less the 32-byte header
+([limit_register.md](limit_register.md#deliberate-caps)); every kernel
+`.wasm` and every page's memory holds that room, whatever the graph uses of
+it. Graph-declared assets are appended as a
 `fluxor.assets` custom section and served by the host through the
 `asset://` scheme; a module param names one as `${asset:<name>}`, which a
 wasm graph renders as `asset://<name>`. An asset may be built at build time
@@ -173,7 +177,7 @@ accessors `kernel_modules_blob_offset` / `_len` / `_capacity` and
 
 ## 6. Host import surface
 
-Source: `src/platform/wasm.rs`, `src/platform/wasm/hal.rs`.
+Source: `src/platform/wasm/mod.rs`, `src/platform/wasm/hal.rs`.
 
 The kernel imports a small fixed set of functions from the WASM host.
 The set is host-neutral: hosts implement these functions in their own
@@ -309,20 +313,23 @@ kernel_current_module() -> u32       // whom a host call is made for
 and imports `host_wake_scheduler()`, which a wake latched inside the kernel
 calls to end the host's wait.
 
-`kernel_step` runs one pass of the pass engine, the same one RP and
-the process host run ([scheduler.md](scheduler.md#passes)), so step outcomes, fault
-transitions and cadence windows behave identically. It returns how
-long the host may wait before the next call, in µs: 0 while work is
-pending (a module still bursting, a wake latched), else the pass engine's
-merged deadline: a module is stepped only when something it waits on
-changes, so an idle page sleeps until the next window falls due, and
-`u32::MAX` means nothing is due at all: the host sets no timer and waits
-for a wake. Work the host does for a module (a fetch, a socket, a decode, a
-GPU completion, a frame, input) ends with `kernel_host_event` naming the
+`kernel_step` runs one pass of the pass engine, the same one RP and the
+process host run ([scheduler.md](scheduler.md#passes)), so step
+outcomes, fault transitions and cadence windows behave identically. It
+returns how long the host may wait before the next call, in µs: 0 while
+work is pending (a module still bursting, a wake latched), else the pass
+engine's merged deadline: a module is stepped only when something it
+waits on changes, so an idle page sleeps until the next window falls
+due, and `u32::MAX` means nothing is due at all: the host sets no timer
+and waits for a wake. The answer is never 0 for a deadline still to
+come, however near: an exact one is met as closely as the host's timer
+allows, up to a timer step late, and the page does not poll for it. Work
+the host does for a module (a fetch, a socket, a decode, a GPU
+completion, a frame, input) ends with `kernel_host_event` naming the
 module, which latches its wake, and then the host ends its own wait. The
-host learns whom to name from `kernel_current_module` when the module's call
-starts the work. The browser host
-runs it in bounded synchronous bursts on the page or in a Web Worker
+host learns whom to name from `kernel_current_module` when the module's
+call starts the work. The browser host runs it in bounded synchronous
+bursts on the page or in a Web Worker
 ([wasm_browser_host.md](wasm_browser_host.md#worker-mode)).
 
 The kernel does not assume a tick rate. Modules use monotonic time for

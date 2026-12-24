@@ -31,6 +31,16 @@
 // completed, so a sink never waits on, or polls for, a producer dependency
 // of its own.
 //
+// TIME. `time` says when the frame is meant to be on the screen. A producer
+// that sends its frames ahead of that is not at the mercy of when each was
+// ready. The sink keeps the frame for the refresh of that time and answers it
+// then; one that a later frame has overtaken by that refresh is answered
+// `DISPOSITION_DROPPED`. The time is on the clock of the presentation group,
+// or in the kernel's microseconds (`dev_micros`) for a sink that has no clock
+// of its own. A sink keeps only a few frames, and reads no more while it does.
+// A frame with no time (0) is shown as it comes, and so is every frame by a
+// sink that cannot wait for a refresh.
+//
 // FRAME
 //
 //   [0..4]    magic           FRAME_MAGIC

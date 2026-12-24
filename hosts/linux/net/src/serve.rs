@@ -15,12 +15,13 @@ use fluxor_abi::answer;
 use fluxor_abi::contracts::net::policy as pol;
 use fluxor_abi::contracts::net::route as rt;
 use fluxor_host_lane::control::{gate, lane, wants, Gate, OwnerFact};
+use fluxor_host_lane::open_set::{Handed, Item};
 use fluxor_host_lane::provider::{
     Call, Handler, Identity as LaneIdentity, Outbox, Poll, Reply, Wake,
 };
 
 use crate::identity::Identity;
-use crate::sockets::{Config, Owner, Sockets};
+use crate::sockets::{Config, Out, Owner, Sockets};
 
 /// The address-control port pair's table entry.
 pub const ADDR_ENTRY: &str = "NetProto:tlv16:265";
@@ -145,10 +146,14 @@ impl Net {
         if let Some(r) = self.report.as_mut() {
             r.tick(s);
         }
-        s.drain_out(&mut |k, rec| {
-            if let Err(e) = out.lane_send(k, rec) {
-                log::error!("[linux_net] a planned record was refused ({e:?}) on lane {k}");
+        s.drain_out(&mut |k, o| match o {
+            Out::Keep { item, socket } => out.lane_keep(k, item, socket),
+            Out::Tell { event, item } => {
+                if let Err(e) = out.lane_commit(k, event, item) {
+                    log::error!("[linux_net] a planned record was refused ({e:?}) on lane {k}");
+                }
             }
+            Out::Letgo { item } => out.lane_letgo(k, item),
         });
         p
     }
@@ -259,10 +264,22 @@ impl Handler for Net {
         }
     }
 
-    fn lane_record(&mut self, key: u8, rec: &[u8], _out: &mut Outbox<'_>) {
+    fn resume(&mut self, key: u8, items: Vec<Handed>) {
         if let Some(l) = self.lane_of(key) {
             if let Some(s) = self.sockets.as_mut() {
-                s.offer(l, rec);
+                s.resume(l, items);
+            }
+        }
+    }
+
+    fn account(&self, key: u8, rec: &[u8]) -> Option<Item> {
+        self.sockets.as_ref()?.account(self.lane_of(key)?, rec)
+    }
+
+    fn lane_record(&mut self, key: u8, rec: &[u8], item: Option<&Item>, _out: &mut Outbox<'_>) {
+        if let Some(l) = self.lane_of(key) {
+            if let Some(s) = self.sockets.as_mut() {
+                s.offer(l, rec, item);
             }
         }
     }

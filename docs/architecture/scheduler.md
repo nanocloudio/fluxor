@@ -544,8 +544,12 @@ Every edge carries a threshold and a latency bound (`wake_bytes`,
 `latency_us` in the edge record): what the consumer's input port declares,
 else by the edge's rate class — control and transaction edges wake on any
 write with no latency bound; audio, video and bulk edges at half their ring,
-a remainder waiting at most one tick of the consumer's domain. The build
-refuses a declared threshold larger than the edge's ring.
+a remainder waiting at most one tick of the consumer's domain. A latency is
+the longest a remainder may wait, not how long it must: it is served from the
+moment a sleep for its end would be over, and at once where the target cannot
+sleep that briefly (a page's timed wait takes over a millisecond, so there a
+remainder on an audio or video edge does not wait). The build refuses a
+declared threshold larger than the edge's ring.
 
 A module's dynamic window replaces any armed before it and fires once
 (`(0, 0)` cancels it). A provider that accepts work in a call and finishes it

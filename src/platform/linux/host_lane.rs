@@ -42,8 +42,22 @@
 //!   target under the module's own name: each lane attached there (`kernel::workload::lanes`),
 //!   under the owner of the module writing its commands, becomes a dynamic lane of the provider's in attach order, its
 //!   commands carried down and its events up whole, `tlv16`-framed, as port
-//!   records are; detached and drained with its owner. A lane the provider
-//!   cannot carry is closed, its events ending in error.
+//!   records are; detached and drained with its owner. One attached while
+//!   the provider is away waits, its commands on their channel, and the
+//!   next provider carries it. One no provider will carry — the provider
+//!   cannot be handed it, or is not started again — is closed, its events
+//!   ending in error.
+//! - **Open sets.** What each dynamic lane has open is kept here as its
+//!   provider notes it (`fluxor_host_lane::open_set`). When the provider
+//!   ends, the lane gets first every event the provider left for it, then,
+//!   once, word of everything that ended with it. What outlives a provider —
+//!   a service's socket, an id that is still spoken for — goes to the next
+//!   one under the number it had, and so do the commands the ended one had
+//!   not taken, ahead of any later one. A provider that keeps ending while
+//!   it takes up what it was handed ([`TAKE_UP_TRIES`]) is started without
+//!   it, and the lanes are told that is gone too. A lane whose consumer
+//!   falls too far behind ([`UNREAD_MAX`]) over one provider after another
+//!   is closed.
 //! - **Gates.** For each wired input port and each dynamic lane the provider
 //!   is told the owner whose commands arrive there and what that owner may
 //!   claim — its admission, its authority, its grants under the committed
@@ -73,21 +87,29 @@
 //!   run's terminal, not stopped by this runtime, not one that ended its
 //!   work with its inputs — is started again: the same record, by the
 //!   spawner, after a backoff (`fluxor_host_lane::runtime::Restart`), its
-//!   lane opened anew on a thread of its own so no step waits on it. What
-//!   the ended instance held goes with it: the owners it was admitted for
-//!   are released, and every handle it minted names nothing
+//!   lane opened anew on a thread of its own so no step waits on it. That
+//!   begins once the old provider has ended: one still running when its
+//!   lane closed is ended by force. What the ended instance held goes with
+//!   it, but for its lanes' open sets: the owners it was admitted for are
+//!   released, and every handle it minted names nothing
 //!   (`provider::retire_served_routes`; a handle bound to it by name stays
 //!   and reaches the new instance). The new instance is told every wired
-//!   input's gate and carries every dynamic lane again, under the keys it
-//!   had; records staged for the old instance go to the new one. Its link
-//!   to a peer provider is the spawner's to make again, never this
-//!   runtime's.
+//!   input's gate and carries every dynamic lane, each under its key, those
+//!   attached meanwhile among them; records staged for the old instance go
+//!   to the new one. Every lane, with what it has open, is handed over
+//!   before the gate of any, so the new instance opens nothing on one lane
+//!   that would collide with what another still has. Its link to a peer
+//!   provider is the spawner's to make again, never this runtime's.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use fluxor_contracts::channel_table::{self, framing, Entry};
 use fluxor_host_lane::control::{gate, Gate};
-use fluxor_host_lane::runtime::{first_record, CallReq, Lane, OpenError, Restart, SendError, Spec};
+use fluxor_host_lane::open_set::OpenSet;
+use fluxor_host_lane::runtime::{
+    first_record, CallReq, Lane, Left, OpenError, Restart, SendError, Spec,
+};
 
 use crate::kernel::exec::scheduler::{self, ModuleId};
 use crate::kernel::ipc::channel;
@@ -121,6 +143,17 @@ const GRANTS_MAX: usize = 512;
 /// Records a dynamic lane moves per step, each way: a lane's records are a
 /// workload's commands and events, never a bulk stream.
 const LANE_BURST: usize = 32;
+
+/// How often a provider that is being ended is looked at.
+const ENDING_CHECK: Duration = Duration::from_millis(10);
+
+/// Providers in a row that may end while taking up what an earlier one left
+/// open: the next is handed none of it.
+const TAKE_UP_TRIES: u32 = 2;
+
+/// Bytes of events that may wait for a lane's consumer, once it still has
+/// some of an earlier provider's to read: past them the lane is closed.
+const UNREAD_MAX: usize = 1 << 20;
 
 /// How often a provider that reports metrics is asked for them while
 /// something collects telemetry.
@@ -268,10 +301,53 @@ struct DynLane {
     owner_key: u8,
     commands: i32,
     events: i32,
-    staged: Option<Vec<u8>>,
-    held: Option<Vec<u8>>,
+    /// Commands no provider has taken: what the last to end left, then what
+    /// came off the lane's channel. Oldest first.
+    staged: VecDeque<Vec<u8>>,
+    /// Events the lane's channel has not taken, oldest first.
+    held: VecDeque<Vec<u8>>,
+    /// What the lane has open while no provider carries it.
+    open: OpenSet,
     /// The gate flags last told for it.
     told: Option<u8>,
+}
+
+impl DynLane {
+    /// Its provider has ended, leaving `left` of it: its consumer is to read
+    /// every event the provider left, then of all that ended with it. The
+    /// commands left go to the next provider first.
+    fn provider_ended(&mut self, left: Left) {
+        self.held.extend(left.events);
+        self.open = left.open;
+        self.held.extend(self.open.end());
+        let later = std::mem::replace(&mut self.staged, left.commands);
+        self.staged.extend(later);
+    }
+
+    /// Put its events on its channel, as many as it takes now: whether none
+    /// is left.
+    fn deliver(&mut self) -> bool {
+        while let Some(rec) = self.held.front() {
+            // SAFETY: a live buffer of the record's length.
+            let w = unsafe { channel::channel_write(self.events, rec.as_ptr(), rec.len()) };
+            if w != rec.len() as i32 {
+                return false;
+            }
+            self.held.pop_front();
+        }
+        true
+    }
+}
+
+/// Where an instance's provider stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// Its lane is open.
+    Runs,
+    /// Its lane has closed, and it is being ended.
+    Ending,
+    /// It has ended, and that is dealt with.
+    Ended,
 }
 
 /// One instance.
@@ -300,9 +376,9 @@ pub struct HostLane {
     serves: Vec<u16>,
     /// Callers that hold something at the provider: told to it when they go.
     callers: Vec<(u16, u32)>,
-    /// The lane's close has been handled (said, and its admitted owners
-    /// released).
-    closed_said: bool,
+    standing: Standing,
+    /// Providers in a row that have ended while taking up what was open.
+    untaken: u32,
     rx: Vec<u8>,
     /// Per wired input port, its producer's owner and the gate flags last
     /// told for it.
@@ -452,7 +528,8 @@ fn build(slot: usize, name_hash: u32, params: &[u8]) -> Result<Box<HostLane>, i3
         step_bytes,
         serves,
         callers: Vec::new(),
-        closed_said: false,
+        standing: Standing::Runs,
+        untaken: 0,
         rx: vec![0u8; max],
         port_gates: [None; host_provider::MAX_CHANNELS],
         lanes: Vec::new(),
@@ -872,8 +949,12 @@ impl HostLane {
 
     /// Tell the provider what `owner` may claim through port entry `index`
     /// (`on` = [`gate::PORT`]) or dynamic lane `index` ([`gate::LANE`]) now,
-    /// and remember what was told.
+    /// and remember what was told. A provider that is away is told nothing:
+    /// the next is told every gate as it starts ([`Self::reopened`]).
     fn tell_gate(&mut self, on: u8, index: u8, owner: OwnerHandle) {
+        if self.lane.closed() {
+            return;
+        }
         let told = gate_flags(owner);
         let mut grants = [0u8; GRANTS_MAX];
         let mut len = 0usize;
@@ -995,10 +1076,12 @@ impl HostLane {
         }
     }
 
-    /// Carry `(commands, events)`, lane `owner_key` of `owner`, as a dynamic
-    /// lane of the provider's. A lane the provider cannot carry is closed:
-    /// its events end in error and its commands are read by no one, so its
-    /// module sees the refusal rather than a lane that never answers.
+    /// Take `(commands, events)`, lane `owner_key` of `owner`, as a dynamic
+    /// lane of the provider's, its gate told before any of its records, or
+    /// of the next one's while it is away ([`Self::hand_over`]). A lane no
+    /// provider will carry is closed: its events end in error and its
+    /// commands are read by no one, so its module sees the refusal rather
+    /// than a lane that never answers.
     fn attach(&mut self, owner: OwnerHandle, owner_key: u8, commands: i32, events: i32) {
         if commands < 0 || events < 0 || commands == events {
             crate::warn!(
@@ -1018,94 +1101,135 @@ impl HostLane {
             refuse_lane(commands, events);
             return;
         };
-        let rc = self.lane.lane_add(
-            key,
-            owner.slot,
-            owner.generation,
-            self.lane_entry.max_record,
-        );
-        if let Err(rc) = rc {
-            crate::warn!(
-                "[host_lane] module {}: owner slot {} lane {owner_key} not carried (rc={rc})",
-                self.slot,
-                owner.slot
-            );
-            refuse_lane(commands, events);
-            return;
-        }
+        let k = self.lanes.len();
         self.lanes.push(DynLane {
             key,
             owner,
             owner_key,
             commands,
             events,
-            staged: None,
-            held: None,
+            staged: VecDeque::new(),
+            held: VecDeque::new(),
+            open: OpenSet::default(),
             told: None,
         });
-        self.tell_gate(gate::LANE, key, owner);
-        crate::info!(
-            "[host_lane] module {}: owner slot {} lane {owner_key} carried as lane {key}",
+        match self.hand_over(k) {
+            Ok(true) => {
+                self.tell_gate(gate::LANE, key, owner);
+                crate::info!(
+                    "[host_lane] module {}: owner slot {} lane {owner_key} carried as lane {key}",
+                    self.slot,
+                    owner.slot
+                );
+            }
+            Ok(false) => crate::info!(
+                "[host_lane] module {}: owner slot {} lane {owner_key} waits for `{}` to start \
+                 again",
+                self.slot,
+                owner.slot,
+                self.runtime
+            ),
+            Err(rc) => self.refuse(k, rc),
+        }
+    }
+
+    /// Hand lane `k` to the provider with what it has open: `Ok(true)`.
+    /// `Ok(false)` leaves it waiting, its commands on their channel: the
+    /// provider is away, and the next is handed it as it starts. An error
+    /// when no provider will carry it: this one cannot be handed it, or no
+    /// other is started.
+    fn hand_over(&mut self, k: usize) -> Result<bool, i32> {
+        let max = self.lane_entry.max_record;
+        let l = &mut self.lanes[k];
+        l.told = None;
+        match self
+            .lane
+            .lane_add(l.key, l.owner.slot, l.owner.generation, max)
+        {
+            Ok(()) => {
+                let open = std::mem::take(&mut l.open);
+                if let Err(open) = self.lane.lane_resume(l.key, open) {
+                    l.open = open;
+                }
+                Ok(true)
+            }
+            Err(_) if self.lane.closed() && self.starts_again() => Ok(false),
+            Err(rc) => Err(rc),
+        }
+    }
+
+    /// Let go of lane `k`, which no provider will carry (`rc`).
+    fn refuse(&mut self, k: usize, rc: i32) {
+        self.close_lane(k, &format!("no provider will carry it (rc={rc})"));
+    }
+
+    /// Close lane `k` behind the events its channel still takes.
+    fn close_lane(&mut self, k: usize, why: &str) {
+        let mut l = self.lanes.swap_remove(k);
+        l.deliver();
+        crate::warn!(
+            "[host_lane] module {}: owner slot {} lane {} closed: {why}",
             self.slot,
-            owner.slot
+            l.owner.slot,
+            l.owner_key
         );
+        refuse_lane(l.commands, l.events);
     }
 
     /// Dynamic lane `k`'s records, both ways. Its commands wait on their
-    /// channel while the provider's ring is full: the workload's producer
-    /// sees the back-pressure.
-    fn pump_lane(&mut self, k: usize) {
+    /// channel while the provider's ring is full, or there is no provider:
+    /// the workload's producer sees the back-pressure. Whether it stopped at
+    /// its burst rather than for room or for want of records: nothing else
+    /// steps this module for one it has staged or holds itself.
+    fn pump_lane(&mut self, k: usize) -> bool {
         let mut dropped = 0u64;
-        for _ in 0..LANE_BURST {
-            let l = &mut self.lanes[k];
-            if l.staged.is_none() {
-                l.staged = take_framed(l.commands, &self.lane_entry, &mut dropped);
+        let mut more = false;
+        let l = &mut self.lanes[k];
+        for left in (0..LANE_BURST).rev() {
+            if l.staged.is_empty() {
+                l.staged
+                    .extend(take_framed(l.commands, &self.lane_entry, &mut dropped));
             }
-            let Some(mut rec) = l.staged.take() else {
+            let Some(rec) = l.staged.front_mut() else {
                 break;
             };
-            let Some(n) = first_record(&self.lane_entry, &rec) else {
-                dropped += 1;
-                continue;
+            let sent = match first_record(&self.lane_entry, rec) {
+                Some(n) => self.lane.lane_send(l.key, &rec[..n]).map(|()| n),
+                None => Err(SendError::TooBig),
             };
-            match self.lane.lane_send(l.key, &rec[..n]) {
-                Ok(()) => {
-                    if n < rec.len() {
-                        rec.drain(..n);
-                        self.lanes[k].staged = Some(rec);
-                    }
+            match sent {
+                Ok(n) if n < rec.len() => {
+                    rec.drain(..n);
                 }
-                Err(SendError::TooBig | SendError::NoPort) => dropped += 1,
-                Err(SendError::Full | SendError::Closed) => {
-                    self.lanes[k].staged = Some(rec);
-                    break;
+                Ok(_) => {
+                    l.staged.pop_front();
                 }
+                Err(SendError::TooBig | SendError::NoPort) => {
+                    dropped += 1;
+                    l.staged.pop_front();
+                }
+                Err(SendError::Full | SendError::Closed) => break,
             }
+            more |= left == 0;
         }
-        for _ in 0..LANE_BURST {
-            let l = &mut self.lanes[k];
-            if let Some(rec) = l.held.take() {
-                // SAFETY: a live buffer of the record's length.
-                let w = unsafe { channel::channel_write(l.events, rec.as_ptr(), rec.len()) };
-                if w != rec.len() as i32 {
-                    l.held = Some(rec);
-                    break;
-                }
-                continue;
+        for left in (0..LANE_BURST).rev() {
+            if !l.deliver() {
+                break;
             }
-            let key = l.key;
-            match self.lane.lane_recv(key, &mut self.lane_rx) {
-                Ok(Some(n)) => self.lanes[k].held = Some(self.lane_rx[..n].to_vec()),
+            match self.lane.lane_recv(l.key, &mut self.lane_rx) {
+                Ok(Some(n)) => l.held.push_back(self.lane_rx[..n].to_vec()),
                 _ => break,
             }
+            more |= left == 0;
         }
         if dropped > 0 {
             crate::warn!(
                 "[host_lane] module {}: lane {} dropped {dropped} record(s) its framing cannot have",
                 self.slot,
-                self.lanes[k].owner_key
+                l.owner_key
             );
         }
+        more
     }
 
     /// End each wired input that is over: every predecessor of the instance
@@ -1168,12 +1292,100 @@ impl HostLane {
             && (0..self.lane.ports()).all(|i| self.ins[i] < 0 || self.lane.input_ended(i))
     }
 
+    /// Whether a provider that ends is started again: not the run's
+    /// terminal, not one this runtime stopped, not one that ended its work
+    /// with its inputs.
+    fn starts_again(&self) -> bool {
+        !self.terminal && !self.stopped && !self.inputs_over()
+    }
+
+    /// Handle the lane's close, once its provider has ended: the next start
+    /// waits for that, as does everything the provider was to say of what it
+    /// leaves.
+    fn settle_close(&mut self) {
+        if !self.lane.closed() || self.standing == Standing::Ended {
+            return;
+        }
+        if self.standing == Standing::Runs {
+            self.standing = Standing::Ending;
+            crate::warn!("[host_lane] module {}: lane closed", self.slot);
+        }
+        if !self.lane.ended() {
+            return;
+        }
+        self.standing = Standing::Ended;
+        self.settle_owners();
+        // The owners it was admitted for go through the normal release.
+        crate::kernel::workload::admission::provider_gone(self.slot);
+        if self.terminal && self.lane.exit_status().is_none() {
+            // The terminal's provider went without ending the run: the run
+            // cannot be said to have finished well.
+            set_run_exit(1);
+        }
+        self.leave_lanes();
+        // What it left is taken up from here in the next pass.
+        crate::kernel::ipc::event::wake_next_pass(self.slot);
+        if !self.starts_again() {
+            while let Some(k) = self.lanes.len().checked_sub(1) {
+                self.refuse(k, answer::IO_FAILED);
+            }
+            return;
+        }
+        // Every handle it minted named state of the instance that ended.
+        provider::retire_served_routes(self.slot as ModuleId);
+        self.restart.arm(std::time::Instant::now());
+        crate::warn!(
+            "[host_lane] module {}: its provider `{}` ended unasked; it starts again",
+            self.slot,
+            self.runtime
+        );
+    }
+
+    /// Every dynamic lane takes back what the ended provider left of it. One
+    /// that ended while still taking up what it was handed may have ended of
+    /// that: after [`TAKE_UP_TRIES`] in a row nothing is handed on, and each
+    /// lane is told that what it had open is gone. A lane whose consumer
+    /// falls [`UNREAD_MAX`] behind over one provider after another is closed.
+    fn leave_lanes(&mut self) {
+        self.untaken = if self.lane.resuming() {
+            self.untaken + 1
+        } else {
+            0
+        };
+        let give_up = self.untaken >= TAKE_UP_TRIES;
+        for k in (0..self.lanes.len()).rev() {
+            let l = &mut self.lanes[k];
+            let behind = !l.held.is_empty();
+            if let Some(left) = self.lane.lane_leave(l.key) {
+                l.provider_ended(left);
+            }
+            if give_up {
+                l.held.extend(l.open.give_up());
+            }
+            let unread: usize = l.held.iter().map(Vec::len).sum();
+            if behind && unread > UNREAD_MAX {
+                self.close_lane(k, &format!("its consumer left {unread} bytes unread"));
+            }
+        }
+        if give_up {
+            self.untaken = 0;
+            crate::warn!(
+                "[host_lane] module {}: `{}` ended {TAKE_UP_TRIES} times running while taking up \
+                 what was open: the next starts without it",
+                self.slot,
+                self.runtime
+            );
+        }
+    }
+
     /// Carry on over `lane`, the provider started again: callers start
-    /// over, every wired input's gate and every dynamic lane is told to it
-    /// again, and records staged or held for the ended instance move on.
+    /// over, every wired input's gate is told to it and every dynamic lane
+    /// handed to it, and records staged or held for the ended instance move
+    /// on. No lane's gate is told before every lane's open set is handed
+    /// over.
     fn reopened(&mut self, lane: Lane) {
         self.lane = lane;
-        self.closed_said = false;
+        self.standing = Standing::Runs;
         self.callers.clear();
         self.port_gates = [None; host_provider::MAX_CHANNELS];
         for i in 0..self.lane.ports() {
@@ -1184,30 +1396,22 @@ impl HostLane {
         }
         let mut k = 0;
         while k < self.lanes.len() {
-            let (key, owner) = (self.lanes[k].key, self.lanes[k].owner);
-            match self.lane.lane_add(
-                key,
-                owner.slot,
-                owner.generation,
-                self.lane_entry.max_record,
-            ) {
-                Ok(()) => {
-                    self.lanes[k].told = None;
-                    self.tell_gate(gate::LANE, key, owner);
-                    k += 1;
-                }
-                Err(rc) => {
-                    let l = self.lanes.swap_remove(k);
-                    crate::warn!(
-                        "[host_lane] module {}: owner slot {} lane {} not carried again (rc={rc})",
-                        self.slot,
-                        owner.slot,
-                        l.owner_key
-                    );
-                    refuse_lane(l.commands, l.events);
-                }
+            match self.hand_over(k) {
+                Ok(true) => k += 1,
+                // It ended as it started: this lane and the rest wait for
+                // the start after.
+                Ok(false) => break,
+                Err(rc) => self.refuse(k, rc),
             }
         }
+        self.lane.resumed();
+        for k in 0..self.lanes.len() {
+            let (key, owner) = (self.lanes[k].key, self.lanes[k].owner);
+            self.tell_gate(gate::LANE, key, owner);
+        }
+        // What waited for it, staged or on a channel, goes to it in the next
+        // pass: its writers have rung for it already.
+        crate::kernel::ipc::event::wake_next_pass(self.slot);
         crate::info!(
             "[host_lane] module {}: `{}` started again (start {}) child={} pid={} incarnation={:02x?}",
             self.slot,
@@ -1260,8 +1464,8 @@ impl HostLane {
 
     /// End a step that waits: answers that came in wake the callers told to
     /// call again, the provider's next record rings the doorbell (or one
-    /// already there steps this module again), and a restart or a metrics
-    /// ask that falls due is a window.
+    /// already there steps this module again), and a look at a provider being
+    /// ended, a restart or a metrics ask that falls due is a window.
     fn settle_wakes(&mut self) {
         use crate::kernel::exec::scheduler;
         if self.lane.take_answered() {
@@ -1272,7 +1476,11 @@ impl HostLane {
             crate::kernel::ipc::event::wake_next_pass(self.slot);
         }
         let now = std::time::Instant::now();
-        let mut due = self.restart.next_check(now);
+        let mut due = if self.standing == Standing::Ending {
+            Some(ENDING_CHECK)
+        } else {
+            self.restart.next_check(now)
+        };
         if crate::kernel::sys::telemetry_ring::is_enabled() {
             let m = self.metrics_due.saturating_duration_since(now);
             due = Some(due.map_or(m, |d| d.min(m)));
@@ -1340,8 +1548,9 @@ unsafe extern "C" fn host_lane_step(state: *mut u8) -> i32 {
     st.report_metrics();
     st.take_lanes();
     st.refresh_gates();
+    let mut more = false;
     for k in 0..st.lanes.len() {
-        st.pump_lane(k);
+        more |= st.pump_lane(k);
     }
     let mut moved = 0;
     for i in 0..st.lane.ports() {
@@ -1352,7 +1561,7 @@ unsafe extern "C" fn host_lane_step(state: *mut u8) -> i32 {
             moved += st.pump_out(i);
         }
     }
-    if moved > 0 {
+    if moved > 0 || more {
         // Records crossed: more may be waiting on either side, so the lane
         // is stepped again in the next pass.
         crate::kernel::ipc::event::wake_next_pass(st.slot);
@@ -1383,28 +1592,7 @@ unsafe extern "C" fn host_lane_step(state: *mut u8) -> i32 {
             return 1;
         }
     }
-    if st.lane.closed() && !st.closed_said {
-        st.closed_said = true;
-        crate::warn!("[host_lane] module {}: lane closed", st.slot);
-        // What it ran went with it: the owners it was admitted for go
-        // through the normal release.
-        crate::kernel::workload::admission::provider_gone(st.slot);
-        if st.terminal {
-            // The terminal's provider went without ending the run: the run
-            // cannot be said to have finished well.
-            set_run_exit(1);
-        } else if !st.stopped && !st.inputs_over() {
-            // Every handle it minted named state of the instance that
-            // ended.
-            provider::retire_served_routes(st.slot as ModuleId);
-            st.restart.arm(std::time::Instant::now());
-            crate::warn!(
-                "[host_lane] module {}: its provider `{}` ended unasked; it starts again",
-                st.slot,
-                st.runtime
-            );
-        }
-    }
+    st.settle_close();
     if st.restart.pending() {
         match st.restart.poll(std::time::Instant::now()) {
             Some(Ok(lane)) => st.reopened(lane),
@@ -1486,6 +1674,10 @@ unsafe extern "C" fn host_lane_dispatch(
                 generation: u32::from_le_bytes([g[0], g[1], g[2], g[3]]),
             };
             st.lane.owner_gone(owner_key(owner));
+            // Nothing is open for it any more, provider or none.
+            for l in st.lanes.iter_mut().filter(|l| l.owner == owner) {
+                l.open = OpenSet::default();
+            }
             if !st
                 .lane
                 .owner_released(owner.slot, owner.generation, RELEASE_WAIT)

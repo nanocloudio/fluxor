@@ -307,9 +307,13 @@ pub struct Selector<'a> {
     /// What its target is compared by: two implementations of one target
     /// and verb may not overlap.
     pub target: String,
-    /// Whether it is emitted (a process host's): only those take argv and
-    /// must name their verb.
+    /// Whether it is a process host's: every one of those takes argv, and
+    /// must name its verb.
     pub process: bool,
+    /// Whether it is a page's (`crate::target::is_page_target`): one that
+    /// names a verb is served to a browser by the launch, and one that names
+    /// none is not emitted.
+    pub page: bool,
     pub verb: Option<&'a str>,
     pub when: &'a BTreeMap<String, ParamValue>,
 }
@@ -445,17 +449,20 @@ pub fn validate(
     for v in verbs {
         if !imps
             .iter()
-            .any(|i| i.process && i.verb == Some(v.name.as_str()))
+            .any(|i| (i.process || i.page) && i.verb == Some(v.name.as_str()))
         {
             errors.push(format!(
-                "verb '{}' has no process host implementation",
+                "verb '{}' has no process host or page implementation",
                 v.name
             ));
         }
     }
     for (i, a) in imps.iter().enumerate() {
         for b in &imps[..i] {
-            if a.verb.is_none() || a.verb != b.verb || a.target != b.target {
+            // A page is launched on every process host, so it stands beside
+            // each one's implementations.
+            let apart = a.target != b.target && !a.page && !b.page;
+            if a.verb.is_none() || a.verb != b.verb || apart {
                 continue;
             }
             let differ = a
@@ -818,13 +825,15 @@ fn sets_errors(a: &Arg) -> Vec<String> {
 }
 
 /// The graph params every verb package's implementation declares, checked
-/// against its verbs: one declaration per name across the package's graphs;
+/// against its verbs: one declaration per name across the package's graphs,
+/// each graph's description and example its own;
 /// every param a verb's graph declares bound by exactly one option or
 /// operand of that verb, which may be forwarded into it (same type, an
 /// integer's range and a string's `values` inside the param's); every
 /// binding naming a param one of the verb's graphs declares. `graphs` holds
-/// each process host implementation's verb and declared params. Returns the
-/// package's params, one declaration per name.
+/// each emitted implementation's verb and declared params. Returns the
+/// package's params, one declaration per name, as the first graph to declare
+/// it does.
 pub fn bind_params(
     verbs: &[Verb],
     graphs: &[(&str, &BTreeMap<String, ParamSpec>)],
@@ -834,7 +843,7 @@ pub fn bind_params(
     for (_, declared) in graphs {
         for (name, spec) in *declared {
             match all.get(name) {
-                Some(seen) if seen != spec => errors.push(format!(
+                Some(seen) if !seen.takes_the_same(spec) => errors.push(format!(
                     "param '{name}' is declared differently by two of the package's graphs; a \
                      param name has one declaration across a package"
                 )),
@@ -921,13 +930,15 @@ pub fn bind_params(
 // ============================================================================
 
 /// One implementation a launch may choose: its index in `workload.json`,
-/// the verb it serves, its `when`, and the params its graph declares.
+/// the verb it serves, its `when`, the params its graph declares, and whether
+/// it is a page, whose program runs in a browser and is handed no argv.
 #[derive(Clone, Debug)]
 pub struct Candidate<'a> {
     pub index: usize,
     pub verb: &'a str,
     pub when: &'a BTreeMap<String, ParamValue>,
     pub params: &'a [String],
+    pub page: bool,
 }
 
 /// A verb package's command line surface, for one target.
@@ -937,6 +948,25 @@ pub struct Surface<'a> {
     pub default_verb: Option<&'a str>,
     pub verbs: &'a [Verb],
     pub candidates: Vec<Candidate<'a>>,
+}
+
+impl Surface<'_> {
+    /// Whether all `verb` runs here is pages, so that no argument after `--`
+    /// has a program to go to.
+    fn serves_pages(&self, verb: &str) -> bool {
+        let mut own = self.candidates.iter().filter(|c| c.verb == verb).peekable();
+        own.peek().is_some() && own.all(|c| c.page)
+    }
+
+    /// The tail of a usage line: the program's own arguments, when there is a
+    /// program to take them.
+    fn tail(pages: bool) -> &'static str {
+        if pages {
+            ""
+        } else {
+            " [-- <args>...]"
+        }
+    }
 }
 
 /// A refused argv: the verb it was parsed for, when one was, and why.
@@ -1562,8 +1592,9 @@ fn columns(rows: &[(String, String)]) -> String {
 /// `<applet> --help`: the verbs, their summaries and the default verb.
 pub fn applet_help(s: &Surface<'_>) -> String {
     let mut out = format!(
-        "Usage: {} <verb> [options] [-- <args>...]\n\nVerbs:\n",
-        s.applet
+        "Usage: {} <verb> [options]{}\n\nVerbs:\n",
+        s.applet,
+        Surface::tail(s.verbs.iter().all(|v| s.serves_pages(&v.name)))
     );
     let rows: Vec<(String, String)> = s
         .verbs
@@ -1609,8 +1640,10 @@ pub fn verb_help(s: &Surface<'_>, v: &Verb) -> String {
             })
             .collect();
         out.push_str(&format!(
-            "Usage: {} {} [options]{operands} [-- <args>...]\n",
-            s.applet, v.name
+            "Usage: {} {} [options]{operands}{}\n",
+            s.applet,
+            v.name,
+            Surface::tail(s.serves_pages(&v.name))
         ));
     }
     if let Some(summary) = &v.summary {
@@ -1734,7 +1767,9 @@ pub fn verb_help(s: &Surface<'_>, v: &Verb) -> String {
             out.push_str(&format!("  {c}\n"));
         }
     }
-    out.push_str("\nArguments after `--` go to the program.\n");
+    if !s.serves_pages(&v.name) {
+        out.push_str("\nArguments after `--` go to the program.\n");
+    }
     out
 }
 
@@ -1842,6 +1877,7 @@ forward = "all"
                         verb,
                         when,
                         params,
+                        page: false,
                     })
                     .collect(),
             }
@@ -1881,6 +1917,7 @@ forward = "all"
                 label: format!("[[implementation]] {i}"),
                 target: "host".into(),
                 process: true,
+                page: false,
                 verb: Some(*verb),
                 when,
             })
@@ -2164,6 +2201,7 @@ forward = "all"
                 label: "i".into(),
                 target: "host".into(),
                 process: true,
+                page: false,
                 verb: Some("v"),
                 when: &w,
             }],
@@ -2229,6 +2267,7 @@ forward = "all"
                     label: format!("i{i}"),
                     target: "host".into(),
                     process: true,
+                    page: false,
                     verb,
                     when: w,
                 })
@@ -2257,12 +2296,87 @@ forward = "all"
                 label: "i0".into(),
                 target: "host".into(),
                 process: true,
+                page: false,
                 verb: Some("c"),
                 when: &none,
             }],
         )
         .join("\n");
         assert!(e.contains("declares no [[verb]]"), "{e}");
+    }
+
+    /// A page is served by whichever process host launches it: it is an
+    /// implementation of its verb alone, and may not be chosen where a
+    /// process host's own would be.
+    #[test]
+    fn a_page_implements_its_verb_beside_every_host() {
+        fn on<'a>(
+            target: &str,
+            page: bool,
+            verb: Option<&'a str>,
+            when: &'a BTreeMap<String, ParamValue>,
+        ) -> Selector<'a> {
+            Selector {
+                label: format!("{target} {when:?}"),
+                target: target.into(),
+                process: !page,
+                page,
+                verb,
+                when,
+            }
+        }
+        let v = verbs(
+            "[[verb]]\nname = \"serve\"\noption = [{ long = \"t\", type = \"string\", values = \
+             [\"a\", \"b\"], default = \"a\", selects = true }]\n",
+        );
+        let (a, b) = (when(&[("t", "a")]), when(&[("t", "b")]));
+        let check = |imps: &[Selector<'_>]| validate("cli", Some("serve"), &v, imps).join("\n");
+        let page = |when| on("web", true, Some("serve"), when);
+        assert_eq!(check(&[page(&a), page(&b)]), "");
+        assert_eq!(check(&[page(&a), on("host", false, Some("serve"), &b)]), "");
+        for host in ["host", "other"] {
+            let e = check(&[page(&a), on(host, false, Some("serve"), &a)]);
+            assert!(e.contains("overlap"), "{e}");
+        }
+        // A browser graph that names no verb is not launched, so it
+        // implements none.
+        let e = check(&[on("web", true, None, &a)]);
+        assert!(
+            e.contains("verb 'serve' has no process host or page implementation"),
+            "{e}"
+        );
+    }
+
+    /// Two graphs may describe one param, and give an example of it, each in
+    /// its own words; what it takes is declared once.
+    #[test]
+    fn a_params_description_and_example_are_its_graphs_own() {
+        let v = verbs(
+            "[[verb]]\nname = \"serve\"\noperand = [{ name = \"game\", type = \"file\", required = \
+             true, example = \"a.gb\", param = \"game\" }]\n",
+        );
+        let game = |example: &str, required: bool| -> BTreeMap<String, ParamSpec> {
+            let spec = ParamSpec {
+                list: false,
+                ty: ParamType::File,
+                required,
+                default: None,
+                min: None,
+                max: None,
+                values: Vec::new(),
+                description: Some(format!("like {example}")),
+                example: Some(st(example)),
+            };
+            [("game".to_string(), spec)].into()
+        };
+        let (gb, n64) = (game("a.gb", true), game("a.z64", true));
+        let all = bind_params(&v, &[("serve", &gb), ("serve", &n64)]).unwrap();
+        assert_eq!(all["game"].example, Some(st("a.gb")), "the first graph's");
+        let optional = game("a.z64", false);
+        let e = bind_params(&v, &[("serve", &gb), ("serve", &optional)])
+            .unwrap_err()
+            .join("\n");
+        assert!(e.contains("'game' is declared differently"), "{e}");
     }
 
     #[test]
@@ -2362,6 +2476,7 @@ option = [
                 label: "i".into(),
                 target: "host".into(),
                 process: true,
+                page: false,
                 verb: Some("render"),
                 when,
             })
@@ -2450,6 +2565,7 @@ option = [
                 label: "i".into(),
                 target: "host".into(),
                 process: true,
+                page: false,
                 verb: Some("render"),
                 when,
             })
@@ -2546,6 +2662,7 @@ option = [{ long = "font", short = "f", type = "file", multiple = true, param = 
             label: "i".into(),
             target: "host".into(),
             process: true,
+            page: false,
             verb: Some("render"),
             when: &none,
         }];
@@ -2648,6 +2765,31 @@ option = [{ long = "font", short = "f", type = "file", multiple = true, param = 
         assert_eq!(h, verb_help(&s, &f.verbs[0]), "help is a pure function");
     }
 
+    /// A page's program runs in a browser: a verb that serves one offers it no
+    /// arguments, and nor does the applet once every verb does.
+    #[test]
+    fn a_pages_help_offers_no_arguments_to_its_program() {
+        let f = spectra();
+        let mut s = f.surface(None);
+        for c in s.candidates.iter_mut().filter(|c| c.verb == "convert") {
+            c.page = true;
+        }
+        let h = verb_help(&s, &f.verbs[0]);
+        assert!(
+            h.starts_with("Usage: spectra convert [options] <input>\n"),
+            "{h}"
+        );
+        assert!(!h.contains("go to the program"), "{h}");
+        let usage = "Usage: spectra <verb> [options]";
+        let h = applet_help(&s);
+        assert!(h.starts_with(&format!("{usage} [-- <args>...]\n")), "{h}");
+        for c in &mut s.candidates {
+            c.page = true;
+        }
+        let h = applet_help(&s);
+        assert!(h.starts_with(&format!("{usage}\n")), "{h}");
+    }
+
     /// One option's value sets several graph params (`--format apng` sets
     /// the container and the pixel format): each value sets the same
     /// params, the graph declares them, and a launch renders the literals
@@ -2672,6 +2814,7 @@ option = [
             label: "i".into(),
             target: "host".into(),
             process: true,
+            page: false,
             verb: Some("snap"),
             when: &w,
         }];

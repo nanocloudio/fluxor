@@ -147,6 +147,11 @@ exports. `fluxor run --print-synthesised` prints the host graph and writes
 the root without a binding; `--validate-only` and a run expand the
 include, so an unbound name is refused there, naming the line to add.
 
+A workload package may carry a page and the file server it was emitted with.
+A launch of one writes the same root in its own private directory, serves it
+with the host graph above and prints the address
+([workload-packages.md](../guides/workload-packages.md#pages)).
+
 ### Worker mode
 
 With `#worker` in the page URL (or a `worker` query parameter, where the
@@ -211,14 +216,17 @@ host_canvas_present(ptr, len, width: u32, height: u32, format: u32,
 
 // GPU-resident present (wasm_browser_present, §4.4): one video_scanout frame
 // record, copied on the page device from the texture its lease names.
-// Answers a DISPOSITION_*: 1 presented, 3 dropped, 4 refused.
+// Answers a DISPOSITION_*: 1 presented, 3 dropped, 4 refused; or 0 for a frame
+// with a time, which waits for its refresh.
 host_present_frame(frame, frame_len, width: u32, height: u32) -> i32
+host_present_settled(lease) -> i32   // the next frame done waiting: its lease (u64)
+                                     // and DISPOSITION_*; 0 when there is none
 host_present_epoch() -> u32     // advances when the endpoint's configuration ends
 
 // Realtime audio sink (AudioWorklet ring).
 host_audio_play(ptr, len, sample_rate: u32, channels: u32)
 host_audio_ready() -> i32       // renderer can consume PCM now
-host_audio_lead_us() -> u64     // exact ring fill, from the render thread
+host_audio_lead_us() -> u64     // sound the ring still has to play, now
 
 // Audio-clock StreamTime snapshot (24-byte record); 1 once started, else 0.
 host_stream_time(out) -> i32
@@ -382,13 +390,19 @@ Params: `sample_rate` (u32, required), `channels` (u8, default 1),
 The shim registers a `pcm-ring` `AudioWorkletProcessor` that maintains
 a ring of PCM frames and reads one quantum per `process()` call; on
 underrun it emits silence and freezes its read cursor so content and
-any frame cursor stay synchronised. The module forwards signed-16-bit
-PCM blocks via `host_audio_play`, but only until the ring holds about
-`lead_ms` of audio, then holds — leaving PCM in the input channel so
-backpressure propagates upstream and the whole pipeline is paced by
-the audio clock. `host_audio_ready` gates pre-unlock delivery, and
-`host_audio_lead_us` reports the exact ring fill from the render
-thread.
+any frame cursor stay synchronised. Where the sound breaks off, comes
+back, or skips what an overfull ring dropped, the step is eased over
+5 ms: a gap is not also a click.
+
+The module forwards signed-16-bit PCM blocks via `host_audio_play` as
+they come, but only until the ring holds about `lead_ms` of audio, then
+holds — leaving PCM in the input channel so backpressure propagates
+upstream and the whole pipeline is paced by the audio clock.
+`host_audio_ready` gates pre-unlock delivery, and `host_audio_lead_us`
+is the sound the ring still has to play. The ring reports what it has
+played only every ~21 ms, and a busy page reads that late, so the shim
+reckons on from the last report by the `AudioContext`'s own clock: the
+lead and the played-frame clock below are right whenever they are read.
 
 In a non-secure context (plain-HTTP LAN address), where the
 AudioWorklet API is unavailable, the shim falls back to a
@@ -521,6 +535,16 @@ naming pipelines, targets or buffers until the app sends them again.
   reaches CPU-visible memory, and completion means queued. Each frame gets
   one outcome back. The provider then drops the lease and lets the storage
   go. A device loss ends every lease and advances the sink's generation.
+
+  A frame that names a time (in the kernel's microseconds) waits on the page,
+  up to four at once, and is copied in the animation frame callback of its
+  refresh, whatever the module graph is doing then. That is the refresh that
+  comes as long after its time as those of the frames before it did, so frames
+  evenly timed stand equally long although neither clock is exact: a frame
+  stands a refresh longer or shorter only when the drift between the two has
+  added up to one. A frame overtaken by a later one is dropped. A hidden page
+  has no refreshes, so its frames wait until it is seen again. A frame without
+  a time is shown at once.
 
 The browser backend is WebGPU. The compute surface's contract is the
 same one the native (the host's GPU provider) and replay (`gpu_replay`)
@@ -924,6 +948,11 @@ The shim's policy:
 - Any qualifying gesture on the page (`pointerdown`, `pointerup`,
   `click`, `keydown`, `touchstart`, `touchend`) resumes the context;
   queued PCM then flushes.
+- While the browser holds the sound back, the page says so over the
+  display, since a graph that runs on in silence looks like one without
+  sound. The note goes when the context runs, and comes back if the
+  browser stops it again. An embedder's own page learns the same from
+  `onSoundHeld`.
 - The shim listens for context `statechange` and re-issues `resume()`
   whenever the context reports suspended or interrupted after having
   run, so recovery after an interruption (a WebKit behaviour) does

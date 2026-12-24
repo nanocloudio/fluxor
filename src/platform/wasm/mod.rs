@@ -10,6 +10,7 @@
 //! and the per-host docs for what the shim looks like.
 
 use crate::kernel::exec::scheduler;
+use crate::kernel::module::loader::MAX_MODULES_BLOB_SIZE;
 
 /// The chip facts generated from the host TOML.
 pub mod chip;
@@ -254,13 +255,20 @@ pub extern "C" fn kernel_init() -> i32 {
     0
 }
 
+/// The step the host's timer counts a wait in, µs: whole milliseconds, a
+/// part of one dropped.
+const HOST_TIMER_STEP_US: u32 = 1000;
+
 /// Drive one scheduler pass and sleep (`kernel::power`). Returns how long
 /// the host may wait before the next call, µs: 0 while work is pending (a
-/// module still bursting, a wake latched or rung), `u32::MAX` when the
-/// selected state has no clock (`event_wait`: only a host event ends it),
-/// else the time to the state's wake (`timed_wait`). The host ends a wait
-/// early when it hands a module something (`kernel_host_event`) and when
-/// the kernel rings it (`host_wake_scheduler`).
+/// module still bursting, a wake latched or rung, a window open),
+/// `u32::MAX` when the selected state has no clock (`event_wait`: only a
+/// host event ends it), else the time to the state's wake (`timed_wait`),
+/// or to the opening of the window it waits for where that is later. It is
+/// never 0 with nothing due, which the host would answer by polling. The
+/// host ends a wait early when it hands a module something
+/// (`kernel_host_event`) and when the kernel rings it
+/// (`host_wake_scheduler`).
 ///
 /// Uses the one pass engine (`pass::tick_all`), as RP and the process hosts do, so
 /// execution order, every `StepOutcome` (including `Burst`'s cap and
@@ -279,14 +287,8 @@ pub extern "C" fn kernel_step() -> u32 {
     let now = crate::kernel::sys::hal::now_micros();
     let quiet = scheduler::pass::quiet_statement(&pass, now);
     crate::kernel::power::sleep(0, &quiet);
-    match crate::kernel::power::deferred(0) {
-        // Rung before it could sleep: the next pass runs at once.
-        None => 0,
-        Some(d) => match d.wake_at {
-            None => u32::MAX,
-            Some(at) => u32::try_from(at.saturating_sub(now)).unwrap_or(u32::MAX - 1),
-        },
-    }
+    // Rung before it could sleep: the next pass runs at once.
+    crate::kernel::power::deferred(0).map_or(0, |d| d.wait_us(&quiet, now, HOST_TIMER_STEP_US))
 }
 
 /// The state the last `kernel_step` slept in, as an index of the target's
@@ -403,17 +405,21 @@ const MODULES_BLOB_MAGIC: [u8; 16] = *b"FLUXOR_MOD_BLOB\0";
 const CONFIG_BLOB_MAGIC: [u8; 16] = *b"FLUXOR_CFG_BLOB\0";
 
 /// Total placeholder size for `modules.bin`, including the 32-byte
-/// header. A browser app graph runs ~520 KiB, and an app module able to
-/// carry hi-DPI font atlases (truffle_shell ships 32px+48px DejaVu coverage,
-/// ~235 KiB, for device-pixel supersampled text) more; a graph carrying a
-/// JavaScript engine and its compiler is past 1 MiB on its own (phasor's
-/// isolate is ~630 KiB as wasm, its compiler ~300 KiB). 2 MiB holds that;
-/// the cost is the same again in the kernel `.wasm`'s data section, zeros
-/// that compress away in transfer. Reproducible: the bundle tool fails fast
-/// if the real blob exceeds capacity, with a clear "rebuild kernel with
-/// larger placeholder" error.
-const MODULES_BLOB_TOTAL: usize = 2 * 1024 * 1024;
+/// header. What has to fit is a browser application, by its modules' sizes:
+/// a browser chrome with a page in it and the document compiler take
+/// 2.1 MiB; with a loader, HTTP and image decoding 2.2 MiB; with a script
+/// engine and its compiler 3.1 MiB; with accessibility, audio and Markdown
+/// 3.5 MiB. The room costs every bundle the same whatever its graph uses:
+/// bytes of the kernel `.wasm`'s data section, zeros that compress away in
+/// transfer, and memory in every page. The bundle tool refuses a table that
+/// does not fit, naming both sizes.
+const MODULES_BLOB_TOTAL: usize = 4 * 1024 * 1024;
 const MODULES_BLOB_CAPACITY: usize = MODULES_BLOB_TOTAL - 32;
+
+const _: () = assert!(
+    MODULES_BLOB_CAPACITY <= MAX_MODULES_BLOB_SIZE,
+    "the loader takes every table the placeholder holds"
+);
 
 /// Total placeholder size for `config.bin`, including the 32-byte
 /// header. Configs are normally a few KiB; 32 KiB is generous.

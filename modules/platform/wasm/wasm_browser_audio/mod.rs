@@ -278,9 +278,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // Forward only while the ring is shorter than the lead target. The lead
     // is read from the audio clock itself, so a pass on which the codec wrote
     // nothing does not perturb pacing.
-    // SAFETY: host imports of the module's binding; `buf` is
-    // READ_BUF_BYTES writable bytes and the page copies what it is handed.
-    while unsafe { host_audio_lead_us() } < s.lead_target_us {
+    // SAFETY: a host import of the module's binding.
+    let mut lead = unsafe { host_audio_lead_us() };
+    while lead < s.lead_target_us {
         // SAFETY: the input channel's own handle; the consumer's op.
         let rec = unsafe { dev_channel_record_len(sys, s.in_chan) };
         if rec <= 0 {
@@ -320,13 +320,16 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         } else {
             resample(s, n);
         }
+        // SAFETY: a host import of the module's binding.
+        lead = unsafe { host_audio_lead_us() };
     }
     // PCM left waiting on a full ring is due when the ring has played down
     // to the lead target; an empty input waits on the codec's next write.
-    // SAFETY: host imports of the module's binding; the consumer's op on the
-    // input channel's own handle.
+    // Judged by the lead that ended the loop: the ring plays on, so by another
+    // look it may be short again, and with the channel full nothing is left to
+    // wake the sink for what waits.
+    // SAFETY: the consumer's ops on the input channel's own handle.
     unsafe {
-        let lead = host_audio_lead_us();
         if lead >= s.lead_target_us && dev_channel_record_len(sys, s.in_chan) > 0 {
             let us = (lead - s.lead_target_us).min(u64::from(u32::MAX)) as u32;
             dev_wake_in(sys, us.max(1));

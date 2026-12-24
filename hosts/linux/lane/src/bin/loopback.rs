@@ -15,13 +15,15 @@
 //! those of `loopback` and `fs` (comma-separated, in order) rather than the
 //! loopback contract alone, `fs` as files in memory ([`MemFs`]); and
 //! `gate=<path>` takes a shared lock of that file before answering an `fs`
-//! call, so a test holding it exclusively holds the answer. Given a
-//! provider-to-provider link, it takes the owner facts its peer sends on
-//! it.
+//! call, so a test holding it exclusively holds the answer. `opens` gives
+//! each lane an open set ([`Opens`]) in place of its echo, and has nothing
+//! but a doorbell wake the provider; and `dies-handed`, besides, ends the
+//! provider on what an earlier one left open. Given a provider-to-provider
+//! link, it takes the owner facts its peer sends on it.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::time::Duration;
 
 use fluxor_abi::answer;
@@ -29,10 +31,13 @@ use fluxor_abi::contracts::storage::fs;
 use fluxor_abi::contracts::telemetry as tlm;
 use fluxor_abi::registry::fs::ID as FS;
 use fluxor_abi::wire::hex::Hex;
-use fluxor_host_lane::control::{lane, metrics, wants, OwnerFact};
+use fluxor_host_lane::control::{gate, lane, metrics, wants, Gate, OwnerFact};
 use fluxor_host_lane::link;
+use fluxor_host_lane::open_set::{Handed, Item};
 use fluxor_host_lane::privilege::{self, named};
-use fluxor_host_lane::provider::{args, Call, Handler, Identity, Outbox, Poll, Provider, Reply};
+use fluxor_host_lane::provider::{
+    args, Call, Handler, Identity, Outbox, Poll, Provider, Reply, Wake,
+};
 use fluxor_host_lane::served::loopback;
 
 /// An open file of [`MemFs`].
@@ -174,9 +179,124 @@ impl MemFs {
     }
 }
 
+/// What each lane has open, with the word `opens`. A lane's records are then
+/// tlv16 frames whose payload asks for something by name, and is answered in
+/// kind ([`say`]): `open:<name>` opens a socket, which the runtime is given
+/// to hold, and says `opened`; `take:<name>` is taken and never answered;
+/// `close:<name>` closes the socket and says `gone`, the same as is owed for
+/// one open. What is taken owes `failed`. What an earlier provider left open
+/// is said `resumed`, with whether its socket came with it, or `late` when
+/// a lane's gate was told before it was handed over.
+#[derive(Default)]
+struct Opens {
+    /// Item numbers given out.
+    given: u64,
+    open: Vec<Opened>,
+    /// Sockets that closed with their lane, `(key, item)`, to be let go of.
+    closed: Vec<(u8, u64)>,
+    /// End on what an earlier provider left open.
+    dies: bool,
+    /// A lane's gate has been told.
+    gated: bool,
+}
+
+struct Opened {
+    key: u8,
+    item: u64,
+    name: Vec<u8>,
+    /// Held open for as long as this stands.
+    _socket: Option<OwnedFd>,
+}
+
+/// The frame saying `word:name`.
+fn say(word: &str, name: &[u8]) -> Vec<u8> {
+    const SAID: u8 = 0x7E;
+    let mut f = vec![SAID, (word.len() + 1 + name.len()) as u8, 0];
+    f.extend_from_slice(word.as_bytes());
+    f.push(b':');
+    f.extend_from_slice(name);
+    f
+}
+
+/// The word and the name a frame asks with.
+fn asked(rec: &[u8]) -> Option<(&[u8], &[u8])> {
+    let p = rec.get(3..)?;
+    let at = p.iter().position(|&b| b == b':')?;
+    Some((&p[..at], &p[at + 1..]))
+}
+
+impl Opens {
+    fn account(&self, key: u8, rec: &[u8]) -> Option<Item> {
+        match asked(rec)? {
+            (b"open" | b"take", name) => Some(Item::new(self.given + 1, &say("failed", name), &[])),
+            (b"close", name) => {
+                let o = self.open.iter().find(|o| o.key == key && o.name == name)?;
+                Some(Item::new(o.item, &say("gone", name), &[]))
+            }
+            _ => None,
+        }
+    }
+
+    /// Act on `rec`, accounted as `item`: what is said, and the item then.
+    fn act(
+        &mut self,
+        key: u8,
+        rec: &[u8],
+        item: Option<&Item>,
+        out: &mut Outbox<'_>,
+    ) -> Option<(Vec<u8>, Item)> {
+        let (word, name) = asked(rec)?;
+        let item = item?.number;
+        self.given = self.given.max(item);
+        if word == b"open" {
+            let socket = OwnedFd::from(std::net::UdpSocket::bind("127.0.0.1:0").ok()?);
+            out.lane_keep(key, item, socket.as_fd());
+            self.open.push(Opened {
+                key,
+                item,
+                name: name.to_vec(),
+                _socket: Some(socket),
+            });
+            return Some((
+                say("opened", name),
+                Item::new(item, &say("gone", name), name),
+            ));
+        }
+        if word == b"close" {
+            self.open.retain(|o| o.item != item);
+            out.lane_letgo(key, item);
+            return Some((say("gone", name), Item::gone(item)));
+        }
+        None
+    }
+
+    fn resume(&mut self, key: u8, items: Vec<Handed>) -> Vec<(u8, Vec<u8>, Option<Item>)> {
+        if self.dies {
+            std::process::abort();
+        }
+        let word = if self.gated { "late" } else { "resumed" };
+        items
+            .into_iter()
+            .map(|h| {
+                self.given = self.given.max(h.number);
+                let mut name = h.kept.clone();
+                name.extend_from_slice(if h.handle.is_some() { b"+" } else { b"-" });
+                self.open.push(Opened {
+                    key,
+                    item: h.number,
+                    name: h.kept,
+                    _socket: h.handle,
+                });
+                (key, say(word, &name), None)
+            })
+            .collect()
+    }
+}
+
 #[derive(Default)]
 struct Loopback {
     fs: MemFs,
+    opens: Option<Opens>,
     next_handle: i32,
     destroyed: u32,
     released: u32,
@@ -187,7 +307,7 @@ struct Loopback {
     owners_gone: u32,
     /// `(key, draining)`.
     lanes: Vec<(u8, bool)>,
-    lane_held: VecDeque<(u8, Vec<u8>)>,
+    lane_held: VecDeque<(u8, Vec<u8>, Option<Item>)>,
     incarnation: [u8; 16],
     /// Ports whose input has ended, with whether it was cut short: their
     /// output's end is owed once their records are out.
@@ -381,7 +501,13 @@ impl Handler for Loopback {
             lane::ADD => self.lanes.push((key, false)),
             lane::DEL => {
                 self.lanes.retain(|&(k, _)| k != key);
-                self.lane_held.retain(|(k, _)| *k != key);
+                self.lane_held.retain(|(k, ..)| *k != key);
+                if let Some(o) = &mut self.opens {
+                    let (gone, stay) = o.open.drain(..).partition(|o| o.key == key);
+                    let gone: Vec<Opened> = gone;
+                    o.closed.extend(gone.iter().map(|o| (key, o.item)));
+                    o.open = stay;
+                }
             }
             lane::DRAIN => {
                 if let Some(l) = self.lanes.iter_mut().find(|l| l.0 == key) {
@@ -392,12 +518,47 @@ impl Handler for Loopback {
         }
     }
 
-    fn lane_record(&mut self, key: u8, rec: &[u8], out: &mut Outbox<'_>) {
-        let mut back = Vec::with_capacity(rec.len() + 1);
-        back.push(key);
-        back.extend_from_slice(rec);
-        if !self.lane_held.is_empty() || out.lane_send(key, &back).is_err() {
-            self.lane_held.push_back((key, back));
+    fn resume(&mut self, key: u8, items: Vec<Handed>) {
+        if let Some(o) = &mut self.opens {
+            self.lane_held.extend(o.resume(key, items));
+        }
+    }
+
+    fn gate(&mut self, g: Gate) {
+        if let Some(o) = &mut self.opens {
+            o.gated |= g.on == gate::LANE;
+        }
+    }
+
+    fn wake(&self) -> Wake {
+        // A beat would make up for a doorbell that is not rung.
+        let within = if self.opens.is_some() {
+            Duration::from_secs(60)
+        } else {
+            Wake::BEAT.within
+        };
+        Wake { fd: None, within }
+    }
+
+    fn account(&self, key: u8, rec: &[u8]) -> Option<Item> {
+        self.opens.as_ref()?.account(key, rec)
+    }
+
+    fn lane_record(&mut self, key: u8, rec: &[u8], item: Option<&Item>, out: &mut Outbox<'_>) {
+        let (event, item) = if let Some(o) = &mut self.opens {
+            let Some((event, item)) = o.act(key, rec, item, out) else {
+                return;
+            };
+            (event, Some(item))
+        } else {
+            let mut back = Vec::with_capacity(rec.len() + 1);
+            back.push(key);
+            back.extend_from_slice(rec);
+            (back, None)
+        };
+        if !self.lane_held.is_empty() || out.lane_commit(key, Some(&event), item.as_ref()).is_err()
+        {
+            self.lane_held.push_back((key, event, item));
         }
     }
 
@@ -421,8 +582,11 @@ impl Handler for Loopback {
             let _ = if cut { out.cut(i) } else { out.end(i) };
             false
         });
-        while let Some((k, rec)) = self.lane_held.front() {
-            if out.lane_send(*k, rec).is_err() {
+        for (key, item) in self.opens.iter_mut().flat_map(|o| o.closed.drain(..)) {
+            out.lane_letgo(key, item);
+        }
+        while let Some((k, rec, item)) = self.lane_held.front() {
+            if out.lane_commit(*k, Some(rec), item.as_ref()).is_err() {
                 break;
             }
             self.lane_held.pop_front();
@@ -491,6 +655,10 @@ fn main() {
             ..MemFs::default()
         },
         incarnation: p.incarnation(),
+        opens: words.contains(&"opens").then(|| Opens {
+            dies: words.contains(&"dies-handed"),
+            ..Opens::default()
+        }),
         ..Loopback::default()
     };
     if let Err(e) = p.serve(&mut h) {

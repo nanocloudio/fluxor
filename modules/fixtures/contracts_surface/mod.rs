@@ -705,9 +705,10 @@ fn lanes(acc: &mut u32, b: &[u8], out: &mut [u8]) {
     use host_lane::call::{self, CallHead, Caller, Span};
     use host_lane::link::{self, OwnerFact};
     use host_lane::metrics::{self, Reading};
+    use host_lane::note::{self, Note};
     use host_lane::ring;
     use host_lane::spawner::{Exited, Signal, Spawned};
-    use host_lane::{LaneMsg, OwnerEvent};
+    use host_lane::{ItemMsg, LaneMsg, OwnerEvent};
     let span = match byte(b, 0) & 3 {
         0 => Span::None,
         1 => Span::In,
@@ -761,6 +762,25 @@ fn lanes(acc: &mut u32, b: &[u8], out: &mut [u8]) {
     let kind = byte(b, 78);
     let released = host_lane::slot_gen(kind, fact.slot, fact.generation);
     some(acc, host_lane::parse_slot_gen(kind, &released));
+    let item = ItemMsg {
+        key: lane.key,
+        item: word(b, 113),
+    };
+    some(acc, ItemMsg::parse(kind, &ItemMsg::encode(&item, kind)));
+    some(acc, ItemMsg::parse(kind, head(b, ItemMsg::LEN)));
+    let stated = Note {
+        item: item.item,
+        taken: word(b, 121),
+        owed: head(b, usize::from(byte(b, 129) & 63)),
+        kept: head(b, usize::from(byte(b, 130) & 63)),
+    };
+    let mut noted = [0u8; note::MAX];
+    if let Some(n) = Note::encode(&stated, &mut noted) {
+        some(acc, Note::parse(head(&noted, n)));
+    }
+    if let Some(n) = Note::parse(b) {
+        fold(acc, n.item + n.taken + u64::from(Note::is_drop(&n)));
+    }
     let max_record = word(b, 79) as u16 as u32;
     let want = usize::from(word(b, 83) as u16);
     fold(
@@ -770,7 +790,8 @@ fn lanes(acc: &mut u32, b: &[u8], out: &mut [u8]) {
     fold(
         acc,
         ring::capacity_with(max_record, want) as u64
-            + u64::from(ring::capacity_ok(max_record, want)),
+            + u64::from(ring::capacity_ok(max_record, want))
+            + ring::capacity_noted(max_record) as u64,
     );
     let spawned = Spawned {
         request: word(b, 85) as u32,

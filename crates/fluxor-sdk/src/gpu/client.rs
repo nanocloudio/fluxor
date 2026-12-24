@@ -318,6 +318,28 @@ impl GpuClient<'_> {
         self.next_corr
     }
 
+    /// Where the requests made so far end, for [`Self::withdraw`].
+    #[must_use]
+    pub fn mark(&self) -> u64 {
+        self.next_corr
+    }
+
+    /// Forget the uploads, submissions and readbacks made since `mark`,
+    /// whose records the caller dropped instead of sending.
+    ///
+    /// The provider never saw them, so no outcome will settle them: a caller
+    /// that builds a whole frame of records and discards it would otherwise
+    /// lose a pending entry for each, and in the end every one it has.
+    /// Requests that claim a name keep it: a buffer or a program asked for is
+    /// sent or not at all.
+    pub fn withdraw(&mut self, mark: u64) {
+        for p in self.pending.iter_mut() {
+            if matches!(p.kind, PEND_WORK | PEND_READ) && p.corr > mark {
+                *p = Pending::EMPTY;
+            }
+        }
+    }
+
     pub fn arm(&mut self, corr: u64, kind: u8, slot: u16, tag: u32) -> bool {
         let Some(p) = self.pending.iter_mut().find(|p| p.kind == PEND_FREE) else {
             return false;
@@ -579,7 +601,9 @@ impl GpuClient<'_> {
         // merely produces nothing.
         // A program that already has a pipeline is not built twice: the second
         // build allocates another provider slot and overwrites the handle to
-        // the first, which then pins its program against release forever.
+        // the first, which then pins its program against release forever. Nor
+        // is one whose build is asked for and not answered yet, so a consumer
+        // may ask on every step until the pipeline is ready.
         let slot = self.programs.iter().position(|p| {
             p.live
                 && p.name == name
@@ -588,6 +612,13 @@ impl GpuClient<'_> {
                 && !p.failed
                 && !p.retiring
         })?;
+        if self
+            .pending
+            .iter()
+            .any(|q| q.kind == PEND_PIPELINE && q.slot as usize == slot)
+        {
+            return None;
+        }
         let program = self.programs[slot].program;
         let corr = self.corr();
         let n = req_create_pipeline(out, corr, program, kind, state)?;

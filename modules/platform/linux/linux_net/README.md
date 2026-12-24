@@ -92,6 +92,12 @@ close are runtime commands on a lane.
   of room and the credit is not granted. No other sideband is served.
 - A dial has 15 s, its name's lookup and every address tried included; past
   that every attempt is closed and the dial answered `TIMED_OUT`.
+- When the provider's process ends unasked, the next one serves every
+  listener and datagram endpoint on, each under its id: the runtime has held
+  their sockets, so clients that connected meanwhile wait in the
+  `listen_backlog` and datagrams in the receive buffer. A connection ends
+  with the process, told `MSG_CLOSED` `CLOSED_GONE`; a dial or a bind it was
+  acting on is answered `IO_FAILED`.
 - Listener sockets set `SO_REUSEADDR`, so a graph that crashes mid-run
   rebinds on the next start without waiting out `TIME_WAIT`.
 - Sockets are non-blocking and level-triggered in one epoll set, which also

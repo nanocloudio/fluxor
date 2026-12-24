@@ -1,0 +1,8 @@
+version = "1.0.0"
+hardware_targets = ["wasm"]
+
+# The same fixture as `const_table_a`, whose manifest says what it is for,
+# over constants of its own.
+
+[observability]
+exempt = "test fixture; its '[const_table_b]' log line is the observable"

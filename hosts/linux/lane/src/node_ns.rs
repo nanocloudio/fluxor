@@ -309,12 +309,10 @@ fn read_byte(fd: &OwnedFd) -> Option<u8> {
 /// says so), then a mount and a network namespace owned by it; then sleep
 /// until the parent ends. Never returns. Async-signal-safe.
 ///
-/// It is forked, not executed, and lives as long as the parent, so it
-/// first closes every descriptor it inherited but its two pipe ends: a copy
-/// it kept of a lane's provider end would hold that lane open after its
-/// provider had gone.
+/// It first closes every descriptor it inherited but its two pipe ends
+/// ([`close_all_but`]).
 unsafe fn holder(up: RawFd, go: RawFd) -> ! {
-    close_all_but(up.min(go), up.max(go));
+    close_all_but(&[up, go]);
     let say = |b: u8| {
         libc::write(up, [b].as_ptr().cast(), 1);
     };
@@ -349,9 +347,14 @@ unsafe fn holder(up: RawFd, go: RawFd) -> ! {
     }
 }
 
-/// Close every descriptor from 3 up but `low` and `high` (`low < high`).
-/// Async-signal-safe.
-unsafe fn close_all_but(low: RawFd, high: RawFd) {
+/// Close every descriptor from 3 up but those in `keep`: the first step of a
+/// process that is forked, not executed, and lives on. A copy it kept of a
+/// lane's provider end would hold that lane open after its provider had
+/// gone. Async-signal-safe.
+///
+/// # Safety
+/// A forked child, which uses no descriptor closed here.
+pub unsafe fn close_all_but(keep: &[RawFd]) {
     let close = |from: RawFd, to: RawFd| {
         if from > to {
             return;
@@ -377,9 +380,12 @@ unsafe fn close_all_but(low: RawFd, high: RawFd) {
             libc::close(fd);
         }
     };
-    close(3, low - 1);
-    close(low + 1, high - 1);
-    close(high + 1, libc::c_int::MAX);
+    let mut from = 3;
+    while let Some(kept) = keep.iter().copied().filter(|&fd| fd >= from).min() {
+        close(from, kept - 1);
+        from = kept + 1;
+    }
+    close(from, libc::c_int::MAX);
 }
 
 fn fluxor_errno() -> i32 {

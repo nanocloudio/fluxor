@@ -13,7 +13,10 @@
 //!   only a caller of that owner, or one acting with the node's authority,
 //!   acts on it (`DENIED` otherwise).
 //! - **Lanes.** Sessions ([`crate::session`]) on the lanes the runtime
-//!   attaches, one per (owner, consumer).
+//!   attaches, one per (owner, consumer). Each is an item of its lane's open
+//!   set from the `OPEN` that asks for it to the record that ends it, so its
+//!   consumer is told how it ended though this provider ends first: every
+//!   process a session runs, and every workload, ends with the provider.
 //! - **Link.** For a workload with a network of its own, the owner's host
 //!   process and the `NETLINK_ROUTE` socket opened inside its namespaces go
 //!   to the network provider over the link the spawner hands this provider;
@@ -34,11 +37,12 @@ use fluxor_abi::platform::linux::host_process::session as s;
 use fluxor_abi::registry::{host_process, workload};
 use fluxor_host_lane::control::{gate, lane, Gate, OwnerFact};
 use fluxor_host_lane::link::Link;
+use fluxor_host_lane::open_set::Item;
 use fluxor_host_lane::provider::{Call, Handler, Identity, Outbox, Poll, Reply, Wake};
 
 use crate::policy::Policy;
 use crate::sandbox::{self, Built, HpSlot, Spec};
-use crate::session::{frame, unframe, LogRing, Session};
+use crate::session::{self, exited, frame, refused, unframe, LogRing, Session};
 
 /// The contracts the provider serves.
 pub const CONTRACTS: [u16; 2] = [workload::ID, host_process::ID];
@@ -114,6 +118,14 @@ struct LaneState {
     open: bool,
 }
 
+/// A record owed on lane `key`.
+struct Owed {
+    key: u8,
+    rec: Vec<u8>,
+    /// How its session stands once it is told.
+    item: Item,
+}
+
 /// The handler.
 pub struct WorkloadProvider {
     policy: Policy,
@@ -125,8 +137,10 @@ pub struct WorkloadProvider {
     bell: OwnedFd,
     lanes: Vec<LaneState>,
     sessions: Vec<Session>,
-    /// Lane records owed, by lane, oldest first.
-    owed: Vec<(u8, Vec<u8>)>,
+    /// The number the next session's item takes.
+    next_item: u64,
+    /// Lane records owed, oldest first.
+    owed: Vec<Owed>,
     /// Owner events owed to the runtime.
     events: Vec<(u16, u32, i32)>,
     link: Option<Link>,
@@ -175,6 +189,7 @@ impl WorkloadProvider {
             bell,
             lanes: Vec::new(),
             sessions: Vec::new(),
+            next_item: 0,
             owed: Vec::new(),
             events: Vec::new(),
             link,
@@ -382,10 +397,12 @@ impl WorkloadProvider {
                 for fd in sess.fds() {
                     self.unwatch(fd);
                 }
-                let code = sess.close();
-                let mut b = sess.id.to_le_bytes().to_vec();
-                b.extend_from_slice(&code.to_le_bytes());
-                self.owed.push((sess.lane, frame(s::EXITED, &b)));
+                let rec = exited(sess.id, sess.close());
+                self.owed.push(Owed {
+                    key: sess.lane,
+                    rec,
+                    item: Item::gone(sess.item),
+                });
             } else {
                 k += 1;
             }
@@ -653,23 +670,24 @@ impl WorkloadProvider {
         self.lanes.iter().find(|l| l.key == key)
     }
 
-    fn on_record(&mut self, key: u8, rec: &[u8]) {
+    fn on_record(&mut self, key: u8, rec: &[u8], item: Option<&Item>) {
         let Some((kind, body)) = unframe(rec) else {
             log::warn!("[workload] lane {key}: a malformed record dropped");
             return;
         };
-        let Some(id) = body
-            .get(..4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        else {
+        let Some(id) = session_of(body) else {
             return;
         };
-        let refuse = |me: &mut Self, e: i32| {
-            let mut b = id.to_le_bytes().to_vec();
-            b.extend_from_slice(&e.to_le_bytes());
-            me.owed.push((key, frame(s::REFUSED, &b)));
-        };
-        if kind == s::OPEN {
+        // An `OPEN`, which `account` gave its item.
+        if let Some(item) = item.map(|i| i.number) {
+            self.next_item = item + 1;
+            let refuse = |me: &mut Self, e: i32| {
+                me.owed.push(Owed {
+                    key,
+                    rec: refused(id, e),
+                    item: Item::gone(item),
+                });
+            };
             let (Some(lane_owner), true) = (
                 self.lane_open(key).map(|l| (l.owner, l.open)),
                 body.len() >= s::OPEN_HEAD,
@@ -717,13 +735,17 @@ impl WorkloadProvider {
                 cols,
                 cmd,
             };
-            match Session::open(key, id, idx, w.generation, slot, &what) {
+            match Session::open(key, id, item, idx, w.generation, slot, &what) {
                 Ok(sess) => {
                     for fd in sess.fds() {
                         self.watch(fd);
                     }
                     self.sessions.push(sess);
-                    self.owed.push((key, frame(s::OPENED, &id.to_le_bytes())));
+                    self.owed.push(Owed {
+                        key,
+                        rec: frame(s::OPENED, &id.to_le_bytes()),
+                        item: session::open(item, id),
+                    });
                 }
                 Err(e) => refuse(self, e),
             }
@@ -755,10 +777,9 @@ impl WorkloadProvider {
                 sess.credit(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))
             }
             s::CLOSE => {
-                let code = sess.close();
-                let mut b = id.to_le_bytes().to_vec();
-                b.extend_from_slice(&code.to_le_bytes());
-                self.owed.push((key, frame(s::EXITED, &b)));
+                let rec = exited(id, sess.close());
+                let item = Item::gone(sess.item);
+                self.owed.push(Owed { key, rec, item });
                 let fds = sess.fds();
                 for fd in fds {
                     self.unwatch(fd);
@@ -769,28 +790,28 @@ impl WorkloadProvider {
         }
     }
 
-    /// Every owed record, oldest first, while its lane takes it.
+    /// Every owed record, oldest first, while its lane takes it. `true` when
+    /// any went.
     fn flush(&mut self, out: &mut Outbox<'_>) -> bool {
-        let mut any = false;
-        let mut k = 0;
-        while k < self.owed.len() {
-            let (key, rec) = (&self.owed[k].0, &self.owed[k].1);
-            if self.lane_open(*key).is_none() {
-                self.owed.remove(k);
-                continue;
+        let before = self.owed.len();
+        // A lane whose ring takes no more keeps its later records waiting
+        // too: a session's are told in order.
+        let mut full: Vec<u8> = Vec::new();
+        let lanes = &self.lanes;
+        self.owed.retain(|o| {
+            if !lanes.iter().any(|l| l.key == o.key) {
+                return false;
             }
-            if out.lane_send(*key, rec).is_err() {
-                // Held: the lane's ring is full; its later records wait too.
-                k += 1;
-                while k < self.owed.len() && self.owed[k].0 == *key {
-                    k += 1;
-                }
-                continue;
+            if full.contains(&o.key) {
+                return true;
             }
-            self.owed.remove(k);
-            any = true;
-        }
-        any
+            let held = out.lane_commit(o.key, Some(&o.rec), Some(&o.item)).is_err();
+            if held {
+                full.push(o.key);
+            }
+            held
+        });
+        self.owed.len() < before
     }
 
     fn pump_sessions(&mut self, out: &mut Outbox<'_>) -> bool {
@@ -807,10 +828,11 @@ impl WorkloadProvider {
                 }
                 None => (None, None),
             };
-            if self.owed.iter().any(|(k, _)| *k == lane) {
+            if self.owed.iter().any(|o| o.key == lane) {
                 continue;
             }
-            let mut send = |rec: &[u8]| out.lane_send(lane, rec).is_ok();
+            let mut send =
+                |rec: &[u8], item: Option<&Item>| out.lane_commit(lane, Some(rec), item).is_ok();
             any |= self.sessions[k].pump(log, exit, &mut send);
         }
         let mut k = 0;
@@ -826,6 +848,12 @@ impl WorkloadProvider {
         }
         any
     }
+}
+
+/// The session a record's `body` names, `None` for one too short to.
+fn session_of(body: &[u8]) -> Option<u32> {
+    let (id, _) = body.split_first_chunk()?;
+    Some(u32::from_le_bytes(*id))
 }
 
 /// The options directory `dir` into `out`: `[n:u16]` then per namespace
@@ -896,7 +924,7 @@ impl Handler for WorkloadProvider {
             }),
             lane::DEL => {
                 self.lanes.retain(|l| l.key != key);
-                self.owed.retain(|(k, _)| *k != key);
+                self.owed.retain(|o| o.key != key);
                 let mut k = 0;
                 while k < self.sessions.len() {
                     if self.sessions[k].lane == key {
@@ -927,8 +955,14 @@ impl Handler for WorkloadProvider {
         }
     }
 
-    fn lane_record(&mut self, key: u8, rec: &[u8], out: &mut Outbox<'_>) {
-        self.on_record(key, rec);
+    fn account(&self, _key: u8, rec: &[u8]) -> Option<Item> {
+        let (kind, body) = unframe(rec)?;
+        let id = session_of(body)?;
+        (kind == s::OPEN).then(|| session::asked(self.next_item, id))
+    }
+
+    fn lane_record(&mut self, key: u8, rec: &[u8], item: Option<&Item>, out: &mut Outbox<'_>) {
+        self.on_record(key, rec, item);
         self.flush(out);
     }
 

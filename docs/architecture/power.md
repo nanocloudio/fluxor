@@ -253,6 +253,13 @@ The slack is the window's width as seen from the wake: the platform may end
 the wait anywhere from `wake_at − slack_us` to `wake_at`, so it can merge
 wakeups across its own timers.
 
+No sleep ends nearer to a deadline than state 0's exit and its clock's margin
+(`power::WAKE_LEAD_US`). A pass owed within a latency is therefore a window
+that opens that long before the latency ends, so the wake that ends the sleep
+serves it, and a latency no longer than that is due at once. A pass owed
+after a wait (a retry one tick on) opens when the wait is over, never sooner,
+and is owed that long after.
+
 ## 7) What the kernel compiles in
 
 The kernel build reads `[power]` of the target it builds for, and the
@@ -342,9 +349,13 @@ clock armed absolute at the window's latest end; the readiness wait's
 timeout is the earliest end, and the thread's timer slack is the window's
 width (set only when it changes), so the host may coalesce the wake within
 the window. A browser host waits after the kernel returns: the kernel
-returns the selected state's wake time (none for `event_wait`, which only
-a host event ends) and exports the state, and the host realises the wait on
-its own timer; a host event latches its module's wake and rings.
+returns the time to the selected state's wake (none for `event_wait`, which
+only a host event ends) and exports the state, and the host realises the wait
+on its own timer; a host event latches its module's wake and rings. That time
+never ends before the window opens (`Deferred::wait_us`): the state takes up
+to a millisecond to leave, so for a window narrower than that its wake time
+falls before the opening, and a page called back then would find nothing due
+and poll until something was.
 
 `sleep` returns why the core woke:
 

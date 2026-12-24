@@ -8,6 +8,11 @@
 //! read back, so a presented frame reports `TRANSFER_DEVICE_COPY` and the
 //! bytes the copy moved, and completion means queued.
 //!
+//! A frame with a time is presented in the browser's refresh for it, which
+//! only the page is told of: the binding keeps the frame until then, and says
+//! afterwards what became of it. The sink has no clock of its own, so a
+//! frame's time is in the kernel's microseconds.
+//!
 //! The configuration is the canvas extent from `width` and `height` and a
 //! generation that advances whenever the binding reports its endpoint lost or
 //! replaced; the rules for it are every sink's (`fluxor_sdk::video::scanout`).
@@ -16,7 +21,8 @@
 //!
 //! A record that does not decode names no lease to answer, so it is counted
 //! and skipped; every frame that decodes gets exactly one outcome. While an
-//! outcome is still being written, no further frame is read.
+//! outcome is still being written, or as many frames wait as the sink keeps,
+//! no further frame is read.
 
 #![no_std]
 
@@ -33,11 +39,21 @@ use fluxor_sdk::video::scanout::Sink;
 
 extern "C" {
     /// Present one checked frame record on a `width` × `height` canvas.
-    /// Answers a `DISPOSITION_*`: presented, dropped or refused.
+    /// Answers a `DISPOSITION_*`: presented, dropped or refused; or
+    /// [`HELD`] for a frame that waits for its refresh.
     fn host_present_frame(frame: *const u8, frame_len: usize, width: u32, height: u32) -> i32;
+    /// Write at `lease` the lease of the next frame that has stopped waiting.
+    /// Answers its `DISPOSITION_*`, or 0 when there is none. The host wakes
+    /// this module when there is one.
+    fn host_present_settled(lease: *mut u8) -> i32;
     /// How many times the endpoint's configuration has ended.
     fn host_present_epoch() -> u32;
 }
+
+/// `host_present_frame`'s answer for a frame the page keeps for its refresh.
+const HELD: i32 = 0;
+/// How many frames may wait at once.
+const WAITING_MAX: usize = 4;
 
 /// Log level of a warning (`LOG_WRITE`).
 const WARN: u8 = 2;
@@ -61,6 +77,8 @@ struct State {
     outcome_pending: bool,
     /// Records that did not decode.
     malformed: u32,
+    /// The frames the page keeps, and the mode each goes by.
+    waiting: [Option<(Frame, u32)>; WAITING_MAX],
 }
 
 mod params_def {
@@ -125,6 +143,7 @@ pub unsafe extern "C" fn module_new(
                 outcome_sent: 0,
                 outcome_pending: false,
                 malformed: 0,
+                waiting: [None; WAITING_MAX],
             },
         );
         let s = &mut *(state as *mut State);
@@ -159,8 +178,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
     // SAFETY: the syscall table the kernel handed `module_new`.
     let sys = unsafe { &*st.syscalls };
-    loop {
-        if st.outcome_pending && !flush(sys, st) {
+    while !st.outcome_pending || flush(sys, st) {
+        if let Some(outcome) = settled(st) {
+            answer(st, &outcome);
+            continue;
+        }
+        if st.waiting.iter().all(Option::is_some) {
             break;
         }
         let got = st.frame_got as usize;
@@ -180,32 +203,69 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             st.malformed = st.malformed.wrapping_add(1);
             continue;
         };
-        st.outcome = present(st, &frame).encode();
-        st.outcome_sent = 0;
-        st.outcome_pending = true;
+        if let Some(outcome) = present(st, frame) {
+            answer(st, &outcome);
+        }
     }
     StepReturn::Continue
 }
 
-/// What became of one decoded frame.
-fn present(st: &mut State, frame: &Frame) -> Outcome {
+/// Start writing `outcome`.
+fn answer(st: &mut State, outcome: &Outcome) {
+    st.outcome = outcome.encode();
+    st.outcome_sent = 0;
+    st.outcome_pending = true;
+}
+
+/// What became of one decoded frame, or `None` while it waits for its refresh.
+fn present(st: &mut State, frame: Frame) -> Option<Outcome> {
     // SAFETY: a host import with no arguments.
     st.sink.observe_endpoint(unsafe { host_present_epoch() });
-    let mode = match st.sink.admit(frame) {
+    let mode = match st.sink.admit(&frame) {
         Ok(mode) => mode,
-        Err(answer) => return answer,
+        Err(answer) => return Some(answer),
     };
     let rec = frame.encode();
     // SAFETY: a host import reading the `FRAME_LEN` bytes it is given.
-    let answer =
+    let made =
         unsafe { host_present_frame(rec.as_ptr(), rec.len(), st.sink.width, st.sink.height) };
-    match u16::try_from(answer) {
-        Ok(DISPOSITION_PRESENTED) => {
-            let bytes = (frame.stride as u64).saturating_mul(frame.height as u64);
-            st.sink.presented(frame, mode, COMPLETION_QUEUED, bytes)
+    if made == HELD {
+        let free = st.waiting.iter_mut().find(|slot| slot.is_none())?;
+        *free = Some((frame, mode));
+        return None;
+    }
+    Some(outcome_of(&st.sink, &frame, mode, made))
+}
+
+/// What became of the next frame that has stopped waiting.
+fn settled(st: &mut State) -> Option<Outcome> {
+    loop {
+        let mut lease = [0u8; 8];
+        // SAFETY: a host import writing the 8 bytes it is given.
+        let made = unsafe { host_present_settled(lease.as_mut_ptr()) };
+        if made == 0 {
+            return None;
         }
-        Ok(DISPOSITION_REFUSED) => st.sink.answer(frame, DISPOSITION_REFUSED),
-        _ => st.sink.dropped(frame),
+        // SAFETY: a host import with no arguments.
+        st.sink.observe_endpoint(unsafe { host_present_epoch() });
+        let lease = u64::from_le_bytes(lease);
+        let held = |slot: &&mut Option<(Frame, u32)>| slot.is_some_and(|(f, _)| f.lease == lease);
+        // One that is not here was an earlier instance's.
+        if let Some((frame, mode)) = st.waiting.iter_mut().find(held).and_then(Option::take) {
+            return Some(outcome_of(&st.sink, &frame, mode, made));
+        }
+    }
+}
+
+/// The outcome of `frame` for the `DISPOSITION_*` the page gave it.
+fn outcome_of(sink: &Sink, frame: &Frame, mode: u32, made: i32) -> Outcome {
+    match u16::try_from(made) {
+        Ok(DISPOSITION_PRESENTED) => {
+            let bytes = u64::from(frame.stride).saturating_mul(u64::from(frame.height));
+            sink.presented(frame, mode, COMPLETION_QUEUED, bytes)
+        }
+        Ok(DISPOSITION_REFUSED) => sink.answer(frame, DISPOSITION_REFUSED),
+        _ => sink.dropped(frame),
     }
 }
 

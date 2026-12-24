@@ -25,8 +25,20 @@ channels alone: socket traffic on one is refused at build. Every lane —
 the node graph's, attached first, and each workload's — is one of the
 provider's dynamic lanes, drained in attach order; records cross whole on
 shared rings, and the runtime tells the provider each lane's owner and what
-that owner may claim (see the module's README). A lane the provider cannot
+that owner may claim (see the module's README). A lane attached while the
+provider is being started again waits for it; one that no provider will
 carry is closed, its events ending in error.
+
+The runtime holds a second descriptor of every listening socket and datagram
+socket, so they stay bound when the provider's process ends: a client's
+connect completes and waits in the listen backlog, and datagrams wait in the
+socket's receive buffer, until the next provider takes the sockets up (100 ms
+at first, up to 10 s when it keeps ending). It holds none of a connection's,
+which closes with the process. A service that is closed frees its port at
+once, whatever copies remain: a listening socket is shut down as well as
+closed, and a datagram socket shares its port (`SO_REUSEADDR`).
+[network.md](../../architecture/network.md#the-host-net-provider) says what
+the consumers are told.
 
 ## A user node
 

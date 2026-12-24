@@ -1728,11 +1728,12 @@ fn build_one_from(
             // builds it in Fluxor and where `fluxor sync` writes the pinned
             // copy in any other project, so it moves with the lock and the
             // ABI surface the modules were built against.
-            let kernel_wasm_path = PathBuf::from(WASM_KERNEL);
+            let kernel_wasm_path = project_root.join(WASM_KERNEL);
             if !kernel_wasm_path.exists() {
                 return Err(Error::Config(format!(
-                    "Kernel wasm not found at {WASM_KERNEL}. Run `fluxor sync` to install the \
-                     pinned `fluxor.wasm` runtime (in Fluxor itself, `make firmware TARGET=wasm`)."
+                    "Kernel wasm not found at {}. Run `fluxor sync` to install the \
+                     pinned `fluxor.wasm` runtime (in Fluxor itself, `make firmware TARGET=wasm`).",
+                    kernel_wasm_path.display()
                 )));
             }
             if !crate::modules_build::holds_fmod(&modules_dir) {

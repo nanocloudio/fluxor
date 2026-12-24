@@ -18,6 +18,7 @@ use std::ffi::CString;
 
 use fluxor_abi::answer;
 use fluxor_abi::platform::linux::host_process::session as s;
+use fluxor_host_lane::open_set::Item;
 
 use crate::child;
 use crate::sandbox::HpSlot;
@@ -29,6 +30,34 @@ pub fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
     f.extend_from_slice(&(body.len() as u16).to_le_bytes());
     f.extend_from_slice(body);
     f
+}
+
+/// `REFUSED`: session `id` did not open, and why.
+pub fn refused(id: u32, answer: i32) -> Vec<u8> {
+    ended(s::REFUSED, id, answer)
+}
+
+/// `EXITED`: session `id` is over, with `code`.
+pub fn exited(id: u32, code: i32) -> Vec<u8> {
+    ended(s::EXITED, id, code)
+}
+
+fn ended(kind: u8, id: u32, how: i32) -> Vec<u8> {
+    let mut b = id.to_le_bytes().to_vec();
+    b.extend_from_slice(&how.to_le_bytes());
+    frame(kind, &b)
+}
+
+/// Session `id`, not open yet, as item `number` of its lane's open set: the
+/// workload it asks for ends with this provider.
+pub fn asked(number: u64, id: u32) -> Item {
+    Item::new(number, &refused(id, answer::NO_SUBJECT), &[])
+}
+
+/// Session `id`, open, as item `number` of its lane's open set: what it runs
+/// is killed with this provider.
+pub fn open(number: u64, id: u32) -> Item {
+    Item::new(number, &exited(id, 128 + libc::SIGKILL), &[])
 }
 
 /// `(kind, body)` of a lane record, `None` for one whose length does not
@@ -115,6 +144,8 @@ pub struct Open<'a> {
 pub struct Session {
     pub lane: u8,
     pub id: u32,
+    /// The item of its lane's open set it is.
+    pub item: u64,
     /// The workload's slot, and the generation it had when the session
     /// opened.
     pub workload: usize,
@@ -157,11 +188,13 @@ fn set_nonblock(fd: i32) {
 }
 
 impl Session {
-    /// Open a session of `kind` on lane `lane` as `id`, joined to `slot`
-    /// (none for a log session). The refusals `session::REFUSED` states.
+    /// Open the session `what` asks for on lane `lane` as `id`, item `item`
+    /// of the lane's open set, joined to `slot` (a log session is not). The
+    /// refusals `session::REFUSED` states.
     pub fn open(
         lane: u8,
         id: u32,
+        item: u64,
         workload: usize,
         generation: u32,
         slot: &HpSlot,
@@ -176,6 +209,7 @@ impl Session {
         Ok(Session {
             lane,
             id,
+            item,
             workload,
             generation,
             kind,
@@ -245,14 +279,15 @@ impl Session {
     }
 
     /// Write owed input; reap; read output within the credit (a log
-    /// session's from `log`); hand what is read to `send` (a lane record),
+    /// session's from `log`); hand what is read to `send` (a lane record,
+    /// and how the session stands once it is told, where that changes),
     /// which answers `false` when the lane is full. `true` when anything
     /// moved.
     pub fn pump(
         &mut self,
         log: Option<&mut LogRing>,
         workload_exit: Option<i32>,
-        send: &mut dyn FnMut(&[u8]) -> bool,
+        send: &mut dyn FnMut(&[u8], Option<&Item>) -> bool,
     ) -> bool {
         if self.done {
             return false;
@@ -265,7 +300,7 @@ impl Session {
                     if log.dropped > 0 && self.out.is_empty() {
                         let mut b = self.id.to_le_bytes().to_vec();
                         b.extend_from_slice(&log.dropped.to_le_bytes());
-                        if send(&frame(s::DROPPED, &b)) {
+                        if send(&frame(s::DROPPED, &b), None) {
                             log.dropped = 0;
                             moved = true;
                         }
@@ -308,7 +343,7 @@ impl Session {
         if !self.out.is_empty() {
             let mut b = self.id.to_le_bytes().to_vec();
             b.extend_from_slice(&self.out);
-            if send(&frame(s::OUTPUT, &b)) {
+            if send(&frame(s::OUTPUT, &b), None) {
                 self.credit = self.credit.saturating_sub(self.out.len() as u64);
                 self.out.clear();
                 moved = true;
@@ -316,9 +351,7 @@ impl Session {
         }
         if self.out.is_empty() && self.out_ended {
             if let Some(code) = self.exited {
-                let mut b = self.id.to_le_bytes().to_vec();
-                b.extend_from_slice(&code.to_le_bytes());
-                if send(&frame(s::EXITED, &b)) {
+                if send(&exited(self.id, code), Some(&Item::gone(self.item))) {
                     self.done = true;
                     self.close_fds();
                     moved = true;

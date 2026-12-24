@@ -151,7 +151,12 @@ fn enter_node(holder: i32) -> Result<Node, String> {
 
 /// The broker: enter the node namespace, then answer requests until the
 /// provider closes its end. Never returns. Async-signal-safe.
+///
+/// It first closes every descriptor it inherited but these three, its copy of
+/// the provider's end among them: the end of file then comes whenever the
+/// provider ends, even before the death signal is set.
 unsafe fn broker(user: RawFd, net: RawFd, sock: RawFd) -> ! {
+    fluxor_host_lane::node_ns::close_all_but(&[user, net, sock]);
     libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
     let entered =
         libc::setns(user, libc::CLONE_NEWUSER) == 0 && libc::setns(net, libc::CLONE_NEWNET) == 0;

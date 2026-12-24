@@ -13,9 +13,10 @@
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
+use fluxor_contracts::host_lane::note;
 pub use fluxor_contracts::host_lane::ring::{
-    capacity_for, capacity_ok, capacity_with, footprint, CAPACITY_MAX, HEADER, MAGIC, OFF_CAP,
-    OFF_CONS, OFF_MAX, OFF_PROD, OFF_ROOM, OFF_WAIT, PAD,
+    capacity_for, capacity_noted, capacity_ok, capacity_with, footprint, CAPACITY_MAX, HEADER,
+    MAGIC, NOTE, OFF_CAP, OFF_CONS, OFF_MAX, OFF_PROD, OFF_ROOM, OFF_WAIT, PAD,
 };
 
 /// The seals a ring's `memfd` carries before the peer sees it: its size is
@@ -173,6 +174,17 @@ fn attach(fd: &OwnedFd, max_record: u32) -> Result<(Mapping, u64), RingError> {
     Ok((map, cap as u64))
 }
 
+/// What the producer at `head` passes over at the end of a data area of
+/// `cap` bytes before `need` bytes: a record is never split.
+fn pad_before(cap: u64, head: u64, need: u64) -> u64 {
+    let to_end = cap - head % cap;
+    if to_end < need {
+        to_end
+    } else {
+        0
+    }
+}
+
 /// The producing half of a ring.
 pub struct Producer {
     map: Mapping,
@@ -180,6 +192,8 @@ pub struct Producer {
     max: u32,
     head: u64,
     seen_tail: u64,
+    /// Room no event is committed into ([`Producer::keep_room_for_notes`]).
+    kept: u64,
 }
 
 /// Why a record was not committed.
@@ -225,6 +239,7 @@ impl Producer {
             max,
             head: 0,
             seen_tail: 0,
+            kept: 0,
         }
     }
 
@@ -233,9 +248,44 @@ impl Producer {
         self.max
     }
 
+    /// This ring is a dynamic lane's UP ring: what it holds beyond the room
+    /// an event and its note take once it has drained is kept for notes
+    /// alone ([`Producer::commit_note`]), up to [`note::ROOM`].
+    pub fn keep_room_for_notes(&mut self) {
+        let least = capacity_for(self.max) + footprint(note::MAX);
+        self.kept = self.cap.saturating_sub(least as u64).min(note::ROOM as u64);
+    }
+
     /// Commit `rec` whole, or refuse it whole.
     pub fn push(&mut self, rec: &[u8]) -> Result<(), Push> {
-        if rec.len() > self.max as usize {
+        self.commit(None, Some(rec))
+    }
+
+    /// Commit a note and the event it goes with: the note, then the event,
+    /// seen by the consumer together or not at all. Either may be absent.
+    pub fn commit(&mut self, note: Option<&[u8]>, rec: Option<&[u8]>) -> Result<(), Push> {
+        let kept = self.kept;
+        self.place(note, rec, kept)
+    }
+
+    /// Commit a note alone, into the room kept for notes when there is no
+    /// other.
+    pub fn commit_note(&mut self, note: &[u8]) -> Result<(), Push> {
+        self.place(Some(note), None, 0)
+    }
+
+    /// Whether [`Producer::commit_note`] would take a note of `len` bytes
+    /// now.
+    pub fn takes_note(&self, len: usize) -> bool {
+        let mut room = self.view();
+        room.kept = 0;
+        room.fits_both(Some(len), None)
+    }
+
+    fn place(&mut self, note: Option<&[u8]>, rec: Option<&[u8]>, kept: u64) -> Result<(), Push> {
+        if rec.is_some_and(|r| r.len() > self.max as usize)
+            || note.is_some_and(|n| n.len() > note::MAX)
+        {
             return Err(Push::TooBig);
         }
         let tail = self.map.u64_at(OFF_CONS).load(Ordering::Acquire);
@@ -243,32 +293,104 @@ impl Producer {
             return Err(Push::Hostile);
         }
         self.seen_tail = tail;
-        let need = footprint(rec.len()) as u64;
-        let pos = self.head % self.cap;
-        let to_end = self.cap - pos;
-        let pad = if to_end < need { to_end } else { 0 };
-        if self.head - tail + pad + need > self.cap {
+        let mut plan = View {
+            cap: self.cap,
+            max: self.max,
+            head: self.head,
+            tail,
+            kept,
+        };
+        if !plan.fits_both(note.map(<[u8]>::len), rec.map(<[u8]>::len)) {
             return Err(Push::Full);
         }
-        let data = self.map.data();
-        let mut at = pos as usize;
-        if pad > 0 {
-            // SAFETY: `at + 4 <= cap`: positions and the capacity are
-            // multiples of 4 and `to_end > 0`.
-            unsafe { core::ptr::write_volatile(data.add(at).cast::<u32>(), PAD.to_le()) };
-            at = 0;
+        if let Some(n) = note {
+            self.write(NOTE, n);
         }
-        // SAFETY: `at + need <= cap`, checked above; the bytes between the
-        // consumer's index and ours are this side's to write.
-        unsafe {
-            core::ptr::write_volatile(data.add(at).cast::<u32>(), (rec.len() as u32).to_le());
-            core::ptr::copy_nonoverlapping(rec.as_ptr(), data.add(at + 4), rec.len());
+        if let Some(r) = rec {
+            self.write(0, r);
         }
-        self.head += pad + need;
+        debug_assert_eq!(self.head, plan.head, "written where it was planned");
         self.map
             .u64_at(OFF_PROD)
             .store(self.head, Ordering::Release);
         Ok(())
+    }
+
+    /// Write `bytes` after what was last written, `mark` in their length:
+    /// the consumer sees nothing of them until the index is stored. The
+    /// caller has checked that they fit.
+    fn write(&mut self, mark: u32, bytes: &[u8]) {
+        let need = footprint(bytes.len()) as u64;
+        let pad = pad_before(self.cap, self.head, need);
+        let data = self.map.data();
+        let mut at = (self.head % self.cap) as usize;
+        if pad > 0 {
+            // SAFETY: `at + 4 <= cap`: positions and the capacity are
+            // multiples of 4 and `at < cap`.
+            unsafe { core::ptr::write_volatile(data.add(at).cast::<u32>(), PAD.to_le()) };
+            at = 0;
+        }
+        // SAFETY: `at + need <= cap` (`pad_before`), and the bytes between
+        // the consumer's index and ours are this side's to write, which the
+        // caller checked these are among.
+        unsafe {
+            core::ptr::write_volatile(
+                data.add(at).cast::<u32>(),
+                (bytes.len() as u32 | mark).to_le(),
+            );
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), data.add(at + 4), bytes.len());
+        }
+        self.head += pad + need;
+    }
+
+    /// The records committed here and never taken, in order, now that the
+    /// consumer is gone: from where it had read to, or from `from` where
+    /// that is further, and whether every one of them was read back. The
+    /// consumer could write anything on this ring, so the walk stops at the
+    /// first record that cannot be one, and what stands after it is lost.
+    pub fn unread(&self, from: u64) -> (Vec<Vec<u8>>, bool) {
+        let mut out = Vec::new();
+        let read = self.map.u64_at(OFF_CONS).load(Ordering::Acquire);
+        let mut at = read.max(from);
+        if read < self.seen_tail
+            || at > self.head
+            || self.head - at > self.cap
+            || !at.is_multiple_of(4)
+        {
+            return (out, false);
+        }
+        while at < self.head {
+            let pos = at % self.cap;
+            let to_end = self.cap - pos;
+            // SAFETY: `pos + 4 <= cap`: `pos` is a multiple of 4 below the
+            // capacity; read once, as a value.
+            let len = u32::from_le(unsafe {
+                core::ptr::read_volatile(self.map.data().add(pos as usize).cast::<u32>())
+            });
+            let need = if len == PAD {
+                to_end
+            } else {
+                footprint(len as usize) as u64
+            };
+            if (len != PAD && len > self.max) || need > to_end || need > self.head - at {
+                return (out, false);
+            }
+            if len != PAD {
+                let mut rec = vec![0u8; len as usize];
+                // SAFETY: `pos + 4 + len <= cap` (`need <= to_end`), into a
+                // buffer of that length.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.map.data().add(pos as usize + 4),
+                        rec.as_mut_ptr(),
+                        rec.len(),
+                    );
+                }
+                out.push(rec);
+            }
+            at += need;
+        }
+        (out, true)
     }
 
     /// Whether the consumer is asleep on the doorbell, clearing the flag:
@@ -312,6 +434,7 @@ impl Producer {
             max: self.max,
             head: self.head,
             tail,
+            kept: self.kept,
         }
     }
 }
@@ -323,6 +446,7 @@ pub struct View {
     max: u32,
     head: u64,
     tail: u64,
+    kept: u64,
 }
 
 impl View {
@@ -332,22 +456,34 @@ impl View {
         max: 0,
         head: 0,
         tail: 0,
+        kept: 0,
     };
 
     /// Whether a record of `len` bytes fits after what was planned; when it
     /// does it is planned, as [`Producer::push`] would place it.
     pub fn fits(&mut self, len: usize) -> bool {
-        if self.cap == 0 || len > self.max as usize {
+        self.fits_both(None, Some(len))
+    }
+
+    /// Whether a note of `note` bytes and an event of `rec` bytes fit
+    /// together after what was planned, either absent as it may be; when
+    /// they do they are planned, as [`Producer::commit`] would place them.
+    pub fn fits_both(&mut self, note: Option<usize>, rec: Option<usize>) -> bool {
+        if self.cap == 0
+            || rec.is_some_and(|len| len > self.max as usize)
+            || note.is_some_and(|len| len > note::MAX)
+        {
             return false;
         }
-        let need = footprint(len) as u64;
-        let pos = self.head % self.cap;
-        let to_end = self.cap - pos;
-        let pad = if to_end < need { to_end } else { 0 };
-        if self.head - self.tail + pad + need > self.cap {
+        let mut head = self.head;
+        for len in [note, rec].into_iter().flatten() {
+            let need = footprint(len) as u64;
+            head += pad_before(self.cap, head, need) + need;
+        }
+        if head - self.tail + self.kept > self.cap {
             return false;
         }
-        self.head += pad + need;
+        self.head = head;
         true
     }
 
@@ -359,7 +495,7 @@ impl View {
             return 0;
         }
         let free = self.cap - (self.head - self.tail);
-        free.saturating_sub(footprint(frame) as u64) as usize
+        free.saturating_sub(footprint(frame) as u64 + self.kept) as usize
     }
 }
 
@@ -370,6 +506,17 @@ pub struct Consumer {
     max: u32,
     tail: u64,
     seen_head: u64,
+    /// Past the record last peeked at, until it is released.
+    peeked: u64,
+}
+
+/// What a dynamic lane's UP ring held next ([`Consumer::pop_noted`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Popped {
+    /// An event, of this length.
+    Record(usize),
+    /// A note, of this length.
+    Note(usize),
 }
 
 /// Why a record was not taken.
@@ -415,6 +562,7 @@ impl Consumer {
             max,
             tail: 0,
             seen_head: 0,
+            peeked: 0,
         }
     }
 
@@ -440,11 +588,85 @@ impl Consumer {
     /// Take the next record into `out` (at least the channel's maximum
     /// long): its length, or `None` when the ring is empty.
     pub fn pop(&mut self, out: &mut [u8]) -> Result<Option<usize>, Pop> {
+        let next = self.peek(out)?;
+        if next.is_some() {
+            self.release();
+        }
+        Ok(next)
+    }
+
+    /// Copy the next record into `out` as [`Consumer::pop`] does and leave it
+    /// on the ring, whose producer sees it unread until it is released.
+    pub fn peek(&mut self, out: &mut [u8]) -> Result<Option<usize>, Pop> {
         if out.len() < self.max as usize {
             return Err(Pop::Short);
         }
+        match self.next()? {
+            None => Ok(None),
+            Some((len, at)) => {
+                if len > self.max {
+                    return Err(Pop::Hostile);
+                }
+                self.copy(len as usize, at, out)?;
+                Ok(Some(len as usize))
+            }
+        }
+    }
+
+    /// Release the record last peeked at.
+    pub fn release(&mut self) {
+        self.tail = self.peeked;
+        self.map
+            .u64_at(OFF_CONS)
+            .store(self.tail, Ordering::Release);
+    }
+
+    /// How far this ring is read, as its consumer index counts: with
+    /// `peeked`, as it will be once the record last peeked at is released.
+    pub fn read_to(&self, peeked: bool) -> u64 {
+        if peeked {
+            self.peeked
+        } else {
+            self.tail
+        }
+    }
+
+    /// Take the next event into `out`, or the next note into `note`: a
+    /// dynamic lane's UP ring carries both.
+    pub fn pop_noted(
+        &mut self,
+        out: &mut [u8],
+        note: &mut [u8; note::MAX],
+    ) -> Result<Option<Popped>, Pop> {
+        if out.len() < self.max as usize {
+            return Err(Pop::Short);
+        }
+        let Some((len, at)) = self.next()? else {
+            return Ok(None);
+        };
+        let popped = if len & NOTE == 0 {
+            if len > self.max {
+                return Err(Pop::Hostile);
+            }
+            self.copy(len as usize, at, out)?;
+            Popped::Record(len as usize)
+        } else {
+            let len = (len & !NOTE) as usize;
+            if len > note::MAX {
+                return Err(Pop::Hostile);
+            }
+            self.copy(len, at, note)?;
+            Popped::Note(len)
+        };
+        self.release();
+        Ok(Some(popped))
+    }
+
+    /// The length word of the next record, read once, and where in the data
+    /// area it stands; `None` when the ring is empty. What the word says is
+    /// the producer's word alone.
+    fn next(&mut self) -> Result<Option<(u32, u64)>, Pop> {
         let head = self.head()?;
-        let data = self.map.data();
         loop {
             if self.tail == head {
                 return Ok(None);
@@ -458,34 +680,37 @@ impl Consumer {
             // SAFETY: `pos + 4 <= cap` (positions are multiples of 4 below
             // the capacity); read once, as a value.
             let len = u32::from_le(unsafe {
-                core::ptr::read_volatile(data.add(pos as usize).cast::<u32>())
+                core::ptr::read_volatile(self.map.data().add(pos as usize).cast::<u32>())
             });
-            if len == PAD {
-                if to_end > avail {
-                    return Err(Pop::Hostile);
-                }
-                self.tail += to_end;
-                continue;
+            if len != PAD {
+                return Ok(Some((len, pos)));
             }
-            if len > self.max {
+            if to_end > avail {
                 return Err(Pop::Hostile);
             }
-            let need = footprint(len as usize) as u64;
-            if need > to_end || need > avail {
-                return Err(Pop::Hostile);
-            }
-            let n = len as usize;
-            // SAFETY: `pos + 4 + n <= cap` (checked: `need <= to_end`) and
-            // `n <= max <= out.len()`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(data.add(pos as usize + 4), out.as_mut_ptr(), n);
-            }
-            self.tail += need;
-            self.map
-                .u64_at(OFF_CONS)
-                .store(self.tail, Ordering::Release);
-            return Ok(Some(n));
+            self.tail += to_end;
         }
+    }
+
+    /// Copy the `len` bytes of the record at `pos` to `out`, which they fit,
+    /// once they are found to lie whole inside what was committed; the record
+    /// is then the one peeked at.
+    fn copy(&mut self, len: usize, pos: u64, out: &mut [u8]) -> Result<(), Pop> {
+        let need = footprint(len) as u64;
+        if need > self.cap - pos || need > self.seen_head - self.tail {
+            return Err(Pop::Hostile);
+        }
+        let out = &mut out[..len];
+        // SAFETY: `pos + 4 + len <= cap`, checked, into a buffer of `len`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self.map.data().add(pos as usize + 4),
+                out.as_mut_ptr(),
+                len,
+            );
+        }
+        self.peeked = self.tail + need;
+        Ok(())
     }
 
     /// Whether the producer is asleep waiting for room, clearing the flag:

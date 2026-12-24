@@ -461,11 +461,15 @@ pub fn package_dir(project_root: &Path, name: &str) -> PathBuf {
     project_root.join("target/fluxor/packages").join(name)
 }
 
-/// Materialise one pinned package into `dest`, flat:
+/// Materialise one pinned package into `dest`, its process host
+/// implementations flat and its pages under their target's name:
 ///
 /// ```text
 /// <dest>/workload.json  graph.yaml  resources.json
-/// <dest>/modules/<module>.fmod      # every module the manifest pins
+/// <dest>/modules/<module>.fmod      # every module the graphs pin
+/// <dest>/wasm/graph.<i>.yaml  resources.<i>.json  stack.file_server.yaml
+/// <dest>/wasm/modules/              # every module the pages pin
+/// <dest>/wasm/host-modules/         # every module their server pins
 /// <dest>/.fluxor-sync-stamp         # artifact digest + content digest
 /// ```
 ///
@@ -474,9 +478,9 @@ pub fn package_dir(project_root: &Path, name: &str) -> PathBuf {
 /// each instead ([`crate::workload::implementation_files`]).
 ///
 /// Every layer is read through `read_blob`, which hashes it against its
-/// layer digest, and is then held to `workload.json`: each graph and
-/// resource profile must be the bytes its process host implementation pins, and
-/// each module the bytes its module reference pins. A run launches from
+/// layer digest, and is then held to `workload.json`: each graph, resource
+/// profile and stack must be the bytes its implementation pins, and each
+/// module the bytes its module reference pins. A run launches from
 /// exactly these files, so a package is never paired with modules other than
 /// the ones it was published with. Skipped when the stamp names this
 /// artifact and the tree still holds the bytes it was written with.
@@ -525,31 +529,52 @@ pub fn materialize_package(store: &OciStore, e: &Artifact, dest: &Path) -> Resul
             ))
         })?)
         .map_err(|err| Error::Config(format!("workload package '{}': {err}", e.name)))?;
-    // Every implementation of the first process host target it names.
+    // Every implementation of the first process host target it names, flat
+    // here; and every page, under its own target's name, as an emitted
+    // package carries it.
     let target = workload
         .implementations
         .iter()
         .find(|i| crate::target::is_process_family(&i.target.family))
-        .map(|i| i.target.clone())
-        .ok_or_else(|| {
-            Error::Config(format!(
-                "workload package '{}' has no process host implementation to materialise",
-                e.name
-            ))
-        })?;
+        .map(|i| &i.target);
     let imps: Vec<(usize, &crate::workload::Implementation)> = workload
         .implementations
         .iter()
         .enumerate()
-        .filter(|(_, i)| i.target == target)
+        .filter(|(_, i)| i.page_host.is_some() || Some(&i.target) == target)
         .collect();
-    let mut documents: Vec<(String, Vec<u8>)> = Vec::new();
+    if imps.is_empty() {
+        return Err(Error::Config(format!(
+            "workload package '{}' has no process host implementation or page to materialise",
+            e.name
+        )));
+    }
+    let mut documents: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    // Each modules directory, and what goes in it.
+    let mut pinned_modules: Vec<(PathBuf, &crate::workload::ModuleRef)> = Vec::new();
     for (i, imp) in &imps {
+        let dir = match imp.page_host {
+            Some(_) => PathBuf::from(crate::target::PAGE_FAMILY),
+            None => PathBuf::new(),
+        };
         let (graph, resources) = crate::workload::implementation_files(&workload, *i);
-        for (mt, file, pinned) in [
+        let mut files = vec![
             (MT_FLUXOR_GRAPH, graph, &imp.graph.digest),
             (MT_FLUXOR_RESOURCES, resources, &imp.resources.digest),
-        ] {
+        ];
+        // Each stack it pins, by its file's title.
+        files.extend(imp.build_stacks.iter().map(|bs| {
+            (
+                MT_FLUXOR_STACK,
+                crate::workload::build_stack_file(&bs.binding),
+                &bs.digest,
+            )
+        }));
+        for (mt, file, pinned) in files {
+            let at = dir.join(&file);
+            if documents.iter().any(|(n, _)| *n == at) {
+                continue;
+            }
             let bytes = layer(mt, &file)?;
             let actual = sha256_hex_prefixed(&bytes);
             if &actual != pinned {
@@ -559,40 +584,38 @@ pub fn materialize_package(store: &OciStore, e: &Artifact, dest: &Path) -> Resul
                     e.name
                 )));
             }
-            documents.push((file, bytes));
+            documents.push((at, bytes));
         }
-        // Each build-step stack it pins, by its file's title.
-        for bs in &imp.build_stacks {
-            let file = crate::workload::build_stack_file(&bs.binding);
-            if documents.iter().any(|(n, _)| *n == file) {
-                continue;
-            }
-            let bytes = layer(MT_FLUXOR_STACK, &file)?;
-            let actual = sha256_hex_prefixed(&bytes);
-            if actual != bs.digest {
-                return Err(Error::Config(format!(
-                    "workload package '{}': the {file} layer is {actual} but workload.json pins \
-                     {}",
-                    e.name, bs.digest
-                )));
-            }
-            documents.push((file, bytes));
-        }
-    }
-    let mut pinned_modules: Vec<&crate::workload::ModuleRef> = Vec::new();
-    for (_, imp) in &imps {
-        for m in &imp.modules {
-            if !pinned_modules.iter().any(|o| o.name == m.name) {
-                pinned_modules.push(m);
+        let served = imp.page_host.iter().flat_map(|h| {
+            h.modules
+                .iter()
+                .map(|m| (crate::workload::PAGE_HOST_MODULES, m))
+        });
+        for (sub, m) in imp.modules.iter().map(|m| ("modules", m)).chain(served) {
+            path_component(
+                &format!("workload package '{}' module name", e.name),
+                &m.name,
+            )?;
+            let at = dir.join(sub);
+            if !pinned_modules
+                .iter()
+                .any(|(d, o)| *d == at && o.name == m.name)
+            {
+                pinned_modules.push((at, m));
             }
         }
     }
-    let mut modules: Vec<(String, Vec<u8>)> = Vec::new();
-    for m in &pinned_modules {
-        path_component(
-            &format!("workload package '{}' module name", e.name),
-            &m.name,
-        )?;
+    // Each module carries the manifest it was published with: a package's
+    // modules are published artefacts (its publish refuses one that is
+    // not), found by the digest of their bytes, so a launch of the package
+    // resolves them from the package alone.
+    let digests: Vec<&str> = pinned_modules
+        .iter()
+        .map(|(_, m)| m.digest.as_str())
+        .collect();
+    let found = store.module_manifests_by_fmod(&digests)?;
+    let mut modules: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    for (dir, m) in &pinned_modules {
         let l = manifest
             .layers
             .iter()
@@ -603,19 +626,6 @@ pub fn materialize_package(store: &OciStore, e: &Artifact, dest: &Path) -> Resul
                     e.name, m.name, m.digest
                 ))
             })?;
-        modules.push((
-            m.name.clone(),
-            read_manifest_layer_blob(store, &e.name, &e.digest, &l.digest)?,
-        ));
-    }
-    // Each module carries the manifest it was published with: a package's
-    // modules are published artefacts (its publish refuses one that is
-    // not), found by the digest of their bytes, so a launch of the package
-    // resolves them from the package alone.
-    let digests: Vec<&str> = pinned_modules.iter().map(|m| m.digest.as_str()).collect();
-    let found = store.module_manifests_by_fmod(&digests)?;
-    let mut manifests: Vec<(&str, &[u8])> = Vec::new();
-    for m in &pinned_modules {
         let text = found.get(&m.digest).ok_or_else(|| {
             Error::Config(format!(
                 "workload package '{}' pins module '{}' at {}, and no module artefact in the \
@@ -624,32 +634,36 @@ pub fn materialize_package(store: &OciStore, e: &Artifact, dest: &Path) -> Resul
                 e.name, m.name, m.digest
             ))
         })?;
-        manifests.push((m.name.as_str(), text.as_slice()));
+        modules.push((
+            dir.join(format!("{}.fmod", m.name)),
+            read_manifest_layer_blob(store, &e.name, &e.digest, &l.digest)?,
+        ));
+        modules.push((
+            dir.join(format!(
+                "{}.{}",
+                m.name,
+                crate::module_resolver::PACKAGED_MANIFEST_EXT
+            )),
+            text.clone(),
+        ));
     }
     install_tree_atomic(dest, &e.digest, |tmp| {
         fs::write(tmp.join("workload.json"), &workload_json)?;
-        for (file, bytes) in &documents {
-            fs::write(tmp.join(file), bytes)?;
-        }
+        // A package without a module still has the directory it looks in.
         fs::create_dir_all(tmp.join("modules"))?;
-        for (name, bytes) in &modules {
-            fs::write(tmp.join("modules").join(format!("{name}.fmod")), bytes)?;
-        }
-        for (name, text) in &manifests {
-            fs::write(
-                tmp.join("modules").join(format!(
-                    "{name}.{}",
-                    crate::module_resolver::PACKAGED_MANIFEST_EXT
-                )),
-                text,
-            )?;
+        for (file, bytes) in documents.iter().chain(&modules) {
+            let at = tmp.join(file);
+            if let Some(dir) = at.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            fs::write(at, bytes)?;
         }
         Ok(())
     })?;
     Ok(format!(
         "package {} ({} module(s)) → {}",
         e.name,
-        modules.len(),
+        pinned_modules.len(),
         dest.display()
     ))
 }
@@ -1935,6 +1949,169 @@ mod tests {
         for (name, bytes) in &documents {
             assert_eq!(&std::fs::read(dest.join(name)).unwrap(), bytes, "{name}");
         }
+    }
+
+    /// A page's package carries modules for two ABIs, the browser's and its
+    /// server's, and one name may be a module of both: each is published,
+    /// found again by its bytes, and laid out on its own side with its own
+    /// manifest.
+    #[test]
+    fn a_package_round_trips_a_page_with_a_module_of_both_sides() {
+        use crate::oci_store::{
+            publish_module, sha256_hex_prefixed, ModulePublish, PackageArtifact, ANN_TITLE,
+            PROVENANCE_PUBLISHED,
+        };
+        use crate::workload::{build_stack_file, FILE_SERVER, PAGE_HOST_MODULES};
+        let dir = tempfile::tempdir().unwrap();
+        let store = OciStore::open(dir.path().join("store")).unwrap();
+        // `(module ABI, bytes, manifest, where a launch reads it)`.
+        let sides = [
+            (
+                "wasm32",
+                b"pipe for a browser".to_vec(),
+                "[module]\nname = \"pipe\"\n# a browser's\n",
+                "modules",
+            ),
+            (
+                "aarch64",
+                b"pipe for its server".to_vec(),
+                "[module]\nname = \"pipe\"\n# its server's\n",
+                PAGE_HOST_MODULES,
+            ),
+        ];
+        let resources = br#"{"modules":1,"edges":0,"stateBytes":0,"bufferBytes":0}"#.to_vec();
+        let graph = b"modules:\n  - name: pipe\nwiring: []\n".to_vec();
+        let stack = b"stack: web_files\nmodules:\n  - name: pipe\nwiring: []\n".to_vec();
+        let workload = format!(
+            r#"{{ "schemaVersion": 1, "name": "tool", "version": "1.0.0", "role": "cli",
+  "contract": {{
+    "configSchema": {{ "digest": "sha256:{cfg}" }},
+    "health": {{ "readiness": "r", "liveness": "l" }},
+    "update": {{ "drainTimeoutMs": 1000, "statePolicy": "discard" }}
+  }},
+  "implementations": [ {{
+    "target": {{ "family": "{page}", "architecture": "wasm32", "fluxorAbi": 1 }},
+    "graph": {{ "digest": "{g}" }},
+    "modules": [ {{ "name": "pipe", "digest": "{browser}" }} ],
+    "resources": {{ "digest": "{r}" }},
+    "bindings": {{ "health": {{ "r": "m.r", "l": "m.l" }} }},
+    "verb": "serve",
+    "buildStacks": [ {{ "binding": "{FILE_SERVER}", "stack": "web_files", "digest": "{st}" }} ],
+    "pageHost": {{
+      "target": {{ "family": "{family}", "architecture": "aarch64", "fluxorAbi": 1 }},
+      "modules": [ {{ "name": "pipe", "digest": "{server}" }} ]
+    }}
+  }} ],
+  "verbs": [ {{ "name": "serve" }} ]
+}}"#,
+            cfg = "ab".repeat(32),
+            page = crate::target::PAGE_FAMILY,
+            family = crate::test_host::family(),
+            g = sha256_hex_prefixed(&graph),
+            browser = sha256_hex_prefixed(&sides[0].1),
+            server = sha256_hex_prefixed(&sides[1].1),
+            r = sha256_hex_prefixed(&resources),
+            st = sha256_hex_prefixed(&stack),
+        );
+        let report =
+            crate::workload::validate(&crate::workload::parse_manifest(&workload).unwrap());
+        assert!(report.is_ok(), "{:?}", report.errors);
+        let meta = ArtifactMeta {
+            project: "proj",
+            provenance: PROVENANCE_PUBLISHED,
+            source_rev: None,
+            abi_surface_hex: "ee",
+            input_digest_hex: None,
+            ci_digest_hex: None,
+        };
+        let documents: Vec<(String, Vec<u8>)> = vec![
+            ("resources.0.json".into(), resources),
+            ("graph.0.yaml".into(), graph),
+            (build_stack_file(FILE_SERVER), stack),
+        ];
+        let modules: Vec<(String, Vec<u8>)> = sides
+            .iter()
+            .map(|(_, bytes, ..)| ("pipe".to_string(), bytes.clone()))
+            .collect();
+        let prepare = |modules: &[(String, Vec<u8>)]| {
+            store.prepare_package(
+                &PackageArtifact {
+                    workload_json: &workload,
+                    documents: &documents,
+                    modules,
+                    ref_name: "tool:1.0.0",
+                },
+                &meta,
+            )
+        };
+        // The browser's module does not stand in for its server's.
+        let e = prepare(&modules[..1]).err().unwrap().to_string();
+        assert!(
+            e.contains("'pipe'") && e.contains(&sha256_hex_prefixed(&sides[1].1)),
+            "{e}"
+        );
+
+        let txn = store.begin_publish().unwrap();
+        let prepared = prepare(&modules).unwrap();
+        store
+            .commit_publish(&txn, "proj", "0.1.0", vec![prepared], None)
+            .unwrap();
+        drop(txn);
+        let desc = store.resolve("tool:1.0.0").unwrap();
+        let titled = store
+            .read_manifest(&desc)
+            .unwrap()
+            .layers
+            .iter()
+            .filter(|l| {
+                l.annotations
+                    .get(ANN_TITLE)
+                    .is_some_and(|t| t == "pipe.fmod")
+            })
+            .count();
+        assert_eq!(titled, 2);
+        for (abi, bytes, manifest, _) in &sides {
+            publish_module(
+                &store,
+                &ModulePublish {
+                    name: "pipe",
+                    target: abi,
+                    fmod_bytes: bytes,
+                    manifest_toml: Some(manifest),
+                    provenance: PROVENANCE_PUBLISHED,
+                    source_rev: None,
+                    ref_name: &format!("{abi}/pipe:0.1.0"),
+                },
+            )
+            .unwrap();
+        }
+        let pin = Artifact {
+            kind: "package".into(),
+            name: "tool".into(),
+            project: "proj".into(),
+            target: None,
+            digest: desc.digest.clone(),
+            reference: "tool:1.0.0".into(),
+            content: None,
+        };
+        let dest = dir.path().join("tool");
+        materialize_package(&store, &pin, &dest).unwrap();
+        let page = dest.join(crate::target::PAGE_FAMILY);
+        for (name, bytes) in &documents {
+            assert_eq!(&std::fs::read(page.join(name)).unwrap(), bytes, "{name}");
+        }
+        for (abi, bytes, manifest, at) in &sides {
+            let fmod = page.join(at).join("pipe.fmod");
+            assert_eq!(&std::fs::read(&fmod).unwrap(), bytes, "{abi}");
+            let beside = fmod.with_extension(crate::module_resolver::PACKAGED_MANIFEST_EXT);
+            assert_eq!(&std::fs::read_to_string(beside).unwrap(), manifest, "{abi}");
+        }
+        // Nothing of a page is a process host's, and what it wrote it knows
+        // again.
+        assert_eq!(std::fs::read_dir(dest.join("modules")).unwrap().count(), 0);
+        assert!(!dest.join("graph.0.yaml").exists());
+        let again = materialize_package(&store, &pin, &dest).unwrap();
+        assert!(again.contains("up to date"), "{again}");
     }
 
     /// A name or target that is not one path component never reaches a

@@ -181,8 +181,6 @@
         container.style.aspectRatio = String(items.length);
       } else if (kind === 'row' && items.length) {
         container.style.gridTemplateColumns = 'repeat(' + items.length + ', minmax(32px, 1fr))';
-      } else if (kind === 'menu' && items.length && items.length !== 2) {
-        container.style.gridTemplateColumns = 'repeat(' + items.length + ', 1fr)';
       }
 
       const buttons = {};

@@ -49,6 +49,7 @@
       overflow: hidden;
     }
     .surface[data-role="display"] {
+      position: relative;
       min-height: 200px;
       display: flex;
       align-items: center;
@@ -62,6 +63,23 @@
       touch-action: none;
     }
     .surface[data-role="display"] canvas { display: block; max-width: 100%; height: auto; touch-action: none; }
+    /* Over the display while the browser holds the page's sound back. The
+       input that starts the sound may land on it, so it takes none. */
+    .sound-note {
+      position: absolute;
+      inset: auto 16px 16px;
+      width: fit-content;
+      margin: auto;
+      z-index: 5;
+      padding: 8px 16px;
+      border: 1px solid rgba(255, 255, 255, 0.6);
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.75);
+      color: #fff;
+      font: 600 14px/1.3 system-ui, sans-serif;
+      text-align: center;
+      pointer-events: none;
+    }
     .surface[data-role="terminal"] {
       padding: 8px 10px;
       max-height: 30vh;
@@ -273,10 +291,9 @@
       display: grid;
       grid-template-columns: repeat(3, 1fr);
       grid-template-rows: repeat(3, 1fr);
-      /* The dpad cross leaves the four corner cells empty — without
-         touch-action here a double-tap on a corner hits the .dpad box
-         and triggers double-tap-to-zoom instead of doing nothing. */
-      touch-action: manipulation;
+      /* A thumb slides across the pad and stays: a browser that took the
+         slide for a scroll, or a double tap for a zoom, would end it. */
+      touch-action: none;
     }
     body.player-mode .pad-button {
       appearance: none;
@@ -329,8 +346,9 @@
     body.player-mode .face-buttons .pad-button[data-control="a"] { transform: translateY(-26%); }
     body.player-mode .face-buttons .pad-button[data-control="b"] { transform: translateY(26%); }
     body.player-mode .menu-buttons {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
       gap: 14px;
     }
     body.player-mode .menu-buttons .pad-button {
@@ -600,6 +618,21 @@
     function layoutMirror() { if (mirror) mirror.layout(); }
     window.addEventListener('resize', layoutMirror);
 
+    // Say over the display `surfaceEl` that the browser is holding the page's
+    // sound back, for as long as it does: a page that plays on in silence
+    // looks like one without sound.
+    let soundNote = null;
+    function soundHeld(held, surfaceEl) {
+      if (soundNote) soundNote.remove();
+      soundNote = null;
+      if (!held) return;
+      soundNote = document.createElement('div');
+      soundNote.className = 'sound-note';
+      soundNote.setAttribute('role', 'status');
+      soundNote.textContent = 'Click, tap or press a key for sound';
+      surfaceEl.appendChild(soundNote);
+    }
+
     // Player mode: when the scenario declares `presentation.controls`,
     // build the canvas + on-screen control layout that mirrors the
     // WebSocket split page (browser_surface.css). Returns the `.stage`
@@ -639,11 +672,15 @@
       controls.className = 'controls';
       controls.setAttribute('aria-label', 'game controls');
 
+      const press = (btn, code, down) => { btn.classList.toggle('active', down); pushKey(code, down); };
       const bindButton = (btn, code) => {
         if (code == null) return;
-        const press = (ev) => { ev.preventDefault(); btn.classList.add('active'); pushKey(code, true); };
-        const release = () => { btn.classList.remove('active'); pushKey(code, false); };
-        btn.addEventListener('pointerdown', (ev) => { btn.setPointerCapture(ev.pointerId); press(ev); });
+        const release = () => press(btn, code, false);
+        btn.addEventListener('pointerdown', (ev) => {
+          btn.setPointerCapture(ev.pointerId);
+          ev.preventDefault();
+          press(btn, code, true);
+        });
         btn.addEventListener('pointerup', release);
         btn.addEventListener('pointercancel', release);
         btn.addEventListener('pointerleave', (ev) => { if (ev.buttons) release(); });
@@ -661,9 +698,8 @@
           box.style.aspectRatio = String(items.length);
         } else if (g.kind === 'row' && items.length) {
           box.style.gridTemplateColumns = `repeat(${items.length}, minmax(32px, 1fr))`;
-        } else if (g.kind === 'menu' && items.length && items.length !== 2) {
-          box.style.gridTemplateColumns = `repeat(${items.length}, 1fr)`;
         }
+        const arms = {};
         for (const control of items) {
           const btn = document.createElement('button');
           btn.className = 'pad-button';
@@ -672,8 +708,15 @@
           btn.setAttribute('data-control', control);
           btn.setAttribute('aria-label', control);
           btn.textContent = controlLabel(control);
-          bindButton(btn, keymap[control]);
+          if (g.kind === 'dpad') arms[control] = btn;
+          else bindButton(btn, keymap[control]);
           box.appendChild(btn);
+        }
+        if (g.kind === 'dpad') {
+          // The four arms are one pad under one thumb.
+          window.FluxorOverlay.bindDpad(box, (dir, down) => {
+            if (arms[dir] && keymap[dir] != null) press(arms[dir], keymap[dir], down);
+          });
         }
         controls.appendChild(box);
       }
@@ -1108,7 +1151,8 @@
         (on) => {
           if (workerRef) workerRef.postMessage({ type: 'audible', on });
           if (on) startLeadReports(); else if (hidden) stopLeadReports();
-        });
+        },
+        (held) => soundHeld(held, displayEl));
       const worker = new Worker(window.__fluxorBase + 'fluxor-worker.js');
       workerRef = worker;
       worker.onmessage = (e) => {
@@ -1248,6 +1292,7 @@
         onCanvasFrame: (w, h) => { setStatus(`rendered ${w}×${h}`); layoutMirror(); },
         onAccessibility: (m) => accessibilityMessage(m, displayEl),
         onNavigate: (m) => window.fluxor.followNavigation(m, { log: (level, msg) => append(`[wasm] ${msg}`, level >= 3 ? 'err' : '') }),
+        onSoundHeld: (held) => soundHeld(held, displayEl),
         canvasContainer: displayEl,
         fetchUrlOverride: (req) => currentAssetUrl || req,
         assetBank: bundleAssetBank,
@@ -1295,14 +1340,14 @@
       let ticked = 0;
       mainPump = window.fluxor.makePump({
         step: () => { ticked++; return kStep(); },
-        budgetMs: 10,   // max main-thread time per burst before yielding
+        budgetMs: 4,    // max main-thread time per burst before yielding: a frame has 16
         stepMax: 64,    // hard ceiling on steps per burst
         onTrap: (err) => {
           append(`[wasm] kernel_step trapped after ${ticked} ticks: ${err.message || err}`, 'err');
           stepRunning = false;
         },
         // console (visible in devtools while profiling), not just the DOM overlay.
-        onPerf: (p) => console.log(`[perf] ${p.ticksPerSec} ticks/s, ${p.bursts} bursts, ${p.budgetBound} budget-bound, ${p.sleeps} idle sleeps (10ms/64)`),
+        onPerf: (p) => console.log(`[perf] ${p.ticksPerSec} ticks/s, ${p.bursts} bursts, ${p.budgetBound} budget-bound, ${p.sleeps} idle sleeps (4ms/64)`),
       });
       if (!pumpWakeInstalled) {
         pumpWakeInstalled = true;

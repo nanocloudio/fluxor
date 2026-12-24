@@ -758,9 +758,24 @@ pub fn latch_module_wake_new(module_idx: usize) -> bool {
 static LATENCY_DUE: [AtomicU64; MAX_MODULES] = [const { AtomicU64::new(0) }; MAX_MODULES];
 
 /// Owe `module_idx` a pass within `latency_us` from now, keeping a sooner
-/// one owed. A module the operating state withholds is owed nothing now:
-/// its wake is set aside until it runs.
+/// one owed. The latency is the longest it may wait, not how long it must
+/// ([`owed_window`]). A module the operating state withholds is owed nothing
+/// now: its wake is set aside until it runs.
 pub fn owe_pass_within(module_idx: usize, latency_us: u32) {
+    owe_pass_by(module_idx, u64::from(latency_us));
+}
+
+/// Owe `module_idx` a pass once `wait_us` from now has passed and no
+/// sooner, unless a sooner one is owed: a retry, or a deadline it acts on.
+/// The pass is owed by when a core that slept until then is back.
+pub fn owe_pass_after(module_idx: usize, wait_us: u32) {
+    owe_pass_by(
+        module_idx,
+        u64::from(wait_us) + crate::kernel::power::WAKE_LEAD_US,
+    );
+}
+
+fn owe_pass_by(module_idx: usize, within_us: u64) {
     let Some(due) = LATENCY_DUE.get(module_idx) else {
         return;
     };
@@ -769,7 +784,7 @@ pub fn owe_pass_within(module_idx: usize, latency_us: u32) {
         crate::kernel::power::policy::defer(module_idx);
         return;
     }
-    let at = hal::now_micros().wrapping_add(u64::from(latency_us)).max(1);
+    let at = hal::now_micros().wrapping_add(within_us).max(1);
     let mut cur = due.load(Ordering::Relaxed);
     while cur == 0 || cur > at {
         match due.compare_exchange_weak(cur, at, Ordering::AcqRel, Ordering::Relaxed) {
@@ -788,6 +803,16 @@ pub fn latency_due(module_idx: usize) -> u64 {
     LATENCY_DUE
         .get(module_idx)
         .map_or(0, |d| d.load(Ordering::Relaxed))
+}
+
+/// The window (µs, absolute, `(opens, due)`) `module_idx` is owed a pass
+/// in, `None` when it is owed none. It opens where a sleep for its end is
+/// over (`power::WAKE_LEAD_US` before it), so the wake that sleep ends in
+/// serves it; a latency too short to sleep within is open at once.
+#[inline]
+pub fn owed_window(module_idx: usize) -> Option<(u64, u64)> {
+    let due = latency_due(module_idx);
+    (due != 0).then(|| (due.saturating_sub(crate::kernel::power::WAKE_LEAD_US), due))
 }
 
 /// Settle `module_idx`'s latency debt: it is stepping now.

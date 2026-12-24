@@ -243,50 +243,57 @@ pub fn stage_package(
         let unpublished: Vec<String> = e
             .modules
             .iter()
-            .filter(|(name, _)| e.own.contains(name))
-            .map(|(name, bytes)| (name, sha256_hex_prefixed(bytes)))
-            .filter(|(name, digest)| !own.holds(name, &e.abi, digest))
-            .map(|(name, digest)| format!("{name} ({digest})"))
+            .filter(|m| m.own)
+            .map(|m| (m, sha256_hex_prefixed(&m.bytes)))
+            .filter(|(m, digest)| !own.holds(&m.name, &m.abi, digest))
+            .map(|(m, digest)| format!("{} ({digest}) for {}", m.name, m.abi))
             .collect();
         if !unpublished.is_empty() {
             return Err(Error::Config(format!(
-                "package {} ships this project's module(s) {} for {}, which no published \
+                "package {} ships this project's module(s) {}, which no published \
                  artefact carries: publish its modules with it (`fluxor publish --only fmod \
                  --only package`)",
                 package.display(),
-                unpublished.join(", "),
-                e.abi
+                unpublished.join(", ")
             )));
         }
-        (e.root, Some(e.modules))
+        let modules = e.modules.into_iter().map(|m| (m.name, m.bytes)).collect();
+        (e.root, Some(modules))
     } else {
         (package.to_path_buf(), None)
     };
     // An emitted root carries each process host's documents under its
-    // target's name; a flat directory carries one target's itself.
+    // target's name; a flat directory carries one target's itself. Either
+    // carries its pages under their target's.
     let docs = crate::target::process_hosts()
         .map(|h| dir.join(h.name))
         .find(|d| d.join("workload.json").is_file())
         .unwrap_or_else(|| dir.clone());
-    let read = |name: &str| -> Result<Vec<u8>> {
-        fs::read(docs.join(name))
-            .map_err(|e| Error::Config(format!("package {}: {name}: {e}", docs.display())))
+    let pages = dir.join(crate::target::PAGE_FAMILY);
+    let read = |at: &Path, name: &str| -> Result<Vec<u8>> {
+        fs::read(at.join(name))
+            .map_err(|e| Error::Config(format!("package {}: {name}: {e}", at.display())))
     };
-    let workload_json = String::from_utf8(read("workload.json")?)
+    let workload_json = String::from_utf8(read(&docs, "workload.json")?)
         .map_err(|e| Error::Config(format!("workload.json: {e}")))?;
     let manifest = fluxor_tools::workload::parse_manifest(&workload_json).map_err(Error::Config)?;
     // Every implementation whose documents this directory carries: its
     // resource profile, then its graph.
     let mut documents: Vec<(String, Vec<u8>)> = Vec::new();
-    for i in 0..manifest.implementations.len() {
+    for (i, imp) in manifest.implementations.iter().enumerate() {
+        let at = if imp.page_host.is_some() {
+            &pages
+        } else {
+            &docs
+        };
         let (graph, resources) = fluxor_tools::workload::implementation_files(&manifest, i);
-        if docs.join(&graph).is_file() && !documents.iter().any(|(n, _)| *n == graph) {
-            documents.push((resources.clone(), read(&resources)?));
-            documents.push((graph.clone(), read(&graph)?));
-            for bs in &manifest.implementations[i].build_stacks {
+        if at.join(&graph).is_file() && !documents.iter().any(|(n, _)| *n == graph) {
+            documents.push((resources.clone(), read(at, &resources)?));
+            documents.push((graph.clone(), read(at, &graph)?));
+            for bs in &imp.build_stacks {
                 let file = fluxor_tools::workload::build_stack_file(&bs.binding);
                 if !documents.iter().any(|(n, _)| *n == file) {
-                    documents.push((file.clone(), read(&file)?));
+                    documents.push((file.clone(), read(at, &file)?));
                 }
             }
         }
@@ -308,7 +315,7 @@ pub fn stage_package(
     let project_root = crate::project::root_for_config(&docs.join("workload.json"));
     let modules = match emitted {
         Some(m) => m,
-        None => package_dir_modules(&docs, &project_root, &manifest)?,
+        None => package_dir_modules(&docs, &pages, &project_root, &manifest)?,
     };
     let reference = match tag {
         Some(t) => t.to_string(),
@@ -342,11 +349,13 @@ pub fn stage_package(
 }
 
 /// The module bytes of an already-emitted package directory, by the names
-/// its `workload.json` pins: from its `modules/`, else the project's shelf.
+/// its `workload.json` pins: from its `modules/`, else the project's shelf;
+/// a page's from `pages`, its own and its host's.
 /// The pinned digests are checked when the package is prepared, so these
 /// are content-addressed reads.
 fn package_dir_modules(
     docs: &Path,
+    pages: &Path,
     project_root: &Path,
     manifest: &fluxor_tools::workload::WorkloadManifest,
 ) -> Result<Vec<(String, Vec<u8>)>> {
@@ -361,12 +370,28 @@ fn package_dir_modules(
         )?
     };
     let mut modules: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut seen: Vec<(PathBuf, &str)> = Vec::new();
     for imp in &manifest.implementations {
-        for m in &imp.modules {
-            if modules.iter().any(|(n, _)| n == &m.name) {
+        let from: Vec<(PathBuf, &fluxor_tools::workload::ModuleRef)> = match &imp.page_host {
+            None => imp
+                .modules
+                .iter()
+                .map(|m| (modules_dir.clone(), m))
+                .collect(),
+            Some(host) => {
+                let theirs = pages.join(fluxor_tools::workload::PAGE_HOST_MODULES);
+                let own = pages.join("modules");
+                let page = imp.modules.iter().map(|m| (own.clone(), m));
+                page.chain(host.modules.iter().map(|m| (theirs.clone(), m)))
+                    .collect()
+            }
+        };
+        for (dir, m) in from {
+            if seen.iter().any(|(d, n)| *d == dir && *n == m.name) {
                 continue;
             }
-            let path = modules_dir.join(format!("{}.fmod", m.name));
+            let path = dir.join(format!("{}.fmod", m.name));
+            seen.push((dir, &m.name));
             let bytes = fs::read(&path).map_err(|e| {
                 Error::Config(format!(
                     "module '{}' has no built .fmod at {} ({e})",

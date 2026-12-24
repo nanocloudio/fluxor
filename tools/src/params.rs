@@ -227,6 +227,20 @@ pub struct ParamSpec {
     pub example: Option<ParamValue>,
 }
 
+impl ParamSpec {
+    /// Whether `other` takes the same values: the same type, bounds,
+    /// enumeration and default. A description and an example say something
+    /// of one graph, not of what a param takes.
+    pub fn takes_the_same(&self, other: &ParamSpec) -> bool {
+        let plain = |s: &ParamSpec| ParamSpec {
+            description: None,
+            example: None,
+            ..s.clone()
+        };
+        plain(self) == plain(other)
+    }
+}
+
 /// One `params:` entry as written. Values stay TOML until
 /// they are checked against the declared type, so a wrong type is reported
 /// as exactly that rather than as an untagged-enum mismatch.

@@ -42,6 +42,8 @@ name = "commands"
 direction = "input"
 content_type = "GpuCommand"
 required = true
+# A request is whole as it comes: waiting for more would only make it late.
+wake_bytes = 1
 
 [[ports]]
 name = "outcomes"

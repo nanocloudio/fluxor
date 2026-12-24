@@ -2,12 +2,7 @@
 // Host synthesis, the document root and re-validation
 // ============================================================================
 
-/// The bound name the synthesised host includes for its file server. The
-/// project the scenario belongs to binds it under `[uses.stacks]`; the
-/// interface a bound stack must fit is `docs/architecture/wasm_browser_host.md`
-/// § Serving: params `port` (integer) and `root` (string, an absolute
-/// directory), exports `net_in` / `net_out` (`NetProto`).
-pub const FILE_SERVER: &str = "file_server";
+use fluxor_tools::workload::FILE_SERVER;
 
 /// The instance name the host includes [`FILE_SERVER`] as.
 const HOST_INCLUDE_AS: &str = "web";
@@ -31,11 +26,18 @@ pub fn synthesise_host_config(
         return Ok(None);
     };
     let root = write_document_root(scenario, scenario_path)?;
+    let target = synthesised_host_target(scenario_path)?;
+    Ok(Some(host_graph(&target, host.port, &root)))
+}
+
+/// The graph with which the process host `target` serves the document root
+/// `root` on `port`: a scenario's host, and what serves a packaged page
+/// where it is launched.
+pub fn host_graph(target: &str, port: u16, root: &Path) -> serde_json::Value {
     let net_in = format!("{HOST_INCLUDE_AS}.net_in");
     let net_out = format!("{HOST_INCLUDE_AS}.net_out");
-    let target = synthesised_host_target(scenario_path)?;
-    let net = crate::target::net_module_of(&target);
-    let config = serde_json::json!({
+    let net = crate::target::net_module_of(target);
+    serde_json::json!({
         "target": target,
         // The node's network: the host's net module, which its platform
         // stack provides.
@@ -48,7 +50,7 @@ pub fn synthesise_host_config(
             "stack": format!("@{FILE_SERVER}"),
             "as": HOST_INCLUDE_AS,
             "params": {
-                "port": host.port,
+                "port": port,
                 "root": root.display().to_string(),
             },
         }],
@@ -56,8 +58,7 @@ pub fn synthesise_host_config(
             { "from": format!("{net}.net_out"), "to": net_in },
             { "from": net_out, "to": format!("{net}.net_in") },
         ],
-    });
-    Ok(Some(config))
+    })
 }
 
 /// The process host the synthesised host graph is for: the project default
@@ -91,10 +92,9 @@ struct HostFiles {
 }
 
 impl HostFiles {
-    fn of(scenario_path: &Path) -> Self {
+    fn of(project_root: &Path) -> Self {
         Self {
-            dir: crate::project::root_for_config(scenario_path)
-                .join("target/wasm32-unknown-unknown/release"),
+            dir: project_root.join("target/wasm32-unknown-unknown/release"),
         }
     }
 
@@ -121,7 +121,60 @@ impl HostFiles {
     }
 }
 
-/// Write the scenario's document root, `<work dir>/root`, afresh, and
+/// Where a document root goes, where the bundles it serves are built, and
+/// whose browser host files it holds.
+struct Places {
+    /// The root is `<work>/root`.
+    work: PathBuf,
+    /// Each component's bundle is `<bundles>/<graph stem>.wasm`.
+    bundles: PathBuf,
+    host: HostFiles,
+}
+
+impl Places {
+    /// `fluxor run`'s: under the `target/` of the scenario's project.
+    fn of_run(scenario: &Scenario, scenario_path: &Path) -> Self {
+        let project = crate::project::root_for_config(scenario_path);
+        Self {
+            work: scenario_work_dir(scenario, scenario_path),
+            bundles: project.join(RUN_BUNDLES),
+            host: HostFiles::of(&project),
+        }
+    }
+
+    /// A launch's: its own directory `dir`, and the browser host files of
+    /// `project_root`, the project it composes for.
+    fn of_launch(project_root: &Path, dir: &Path) -> Self {
+        Self {
+            work: dir.to_path_buf(),
+            bundles: dir.to_path_buf(),
+            host: HostFiles::of(project_root),
+        }
+    }
+}
+
+/// Write the document root of the page whose rendered graph is `graph` in
+/// `dir`, a launch's own directory, and return it. The page is the graph's
+/// inline `scenario:`; its bundle is the one the launch builds beside the
+/// graph, `<graph stem>.wasm`, and its page files are `project_root`'s.
+pub fn write_page_root(graph: &Path, project_root: &Path, dir: &Path) -> Result<PathBuf> {
+    let scenario = synthesize_from_graph(graph)?.ok_or_else(|| {
+        Error::Config(format!(
+            "{}: a page's graph carries an inline `scenario:` block",
+            graph.display()
+        ))
+    })?;
+    validate(&scenario, graph)?;
+    write_root(&scenario, graph, &Places::of_launch(project_root, dir))
+}
+
+/// Write the document root a run of the scenario serves ([`write_root`]),
+/// under its project's `target/scenarios/<name>/`.
+pub fn write_document_root(scenario: &Scenario, scenario_path: &Path) -> Result<PathBuf> {
+    write_root(scenario, scenario_path, &Places::of_run(scenario, scenario_path))
+}
+
+/// Write the scenario's document root, `<work>/root`, afresh, and
 /// return its absolute path. Under each `serve:` binding's `prefix` (the
 /// root itself for `/`) it holds:
 ///
@@ -142,16 +195,15 @@ impl HostFiles {
 /// prefix, a list path or a file landing where another already is, or
 /// inside a linked directory, is refused rather than written into the
 /// linked tree.
-pub fn write_document_root(scenario: &Scenario, scenario_path: &Path) -> Result<PathBuf> {
+fn write_root(scenario: &Scenario, scenario_path: &Path, places: &Places) -> Result<PathBuf> {
     let base = scenario_path
         .parent()
         .ok_or_else(|| Error::Config("scenario path has no parent dir".into()))?;
     let at = |what: String, e: std::io::Error| {
         Error::Config(format!("scenario {}: {what}: {e}", scenario_path.display()))
     };
-    let host = HostFiles::of(scenario_path);
-    let work_dir = scenario_work_dir(scenario, scenario_path);
-    let root = work_dir.join("root");
+    let host = &places.host;
+    let root = places.work.join("root");
     // A link inside is removed as a link: its target is never touched.
     if root.symlink_metadata().is_ok() {
         fs::remove_dir_all(&root).map_err(|e| at(format!("cannot clear {}", root.display()), e))?;
@@ -237,7 +289,7 @@ pub fn write_document_root(scenario: &Scenario, scenario_path: &Path) -> Result<
                     .map_err(|e| at(format!("cannot link {}", page.display()), e))?,
                 None => files.push(("index.html", host.runtime_html(scenario_path)?)),
             }
-            let bundle = wasm_bundle_target_path(scenario_path, &serve.serve, comp)?;
+            let bundle = places.bundles.join(bundle_file(&serve.serve, comp)?);
             link(&bundle, &dir.join("fluxor.wasm"))
                 .map_err(|e| at(format!("cannot link {}", bundle.display()), e))?;
             let gzipped = PathBuf::from(format!("{}.gz", bundle.display()));
@@ -758,6 +810,9 @@ pub fn synthesised_host_port(scenario: &Scenario) -> Option<u16> {
     scenario.host.as_ref().map(|h| h.port)
 }
 
+/// Where a run builds its wasm bundles, under the scenario's project root.
+const RUN_BUNDLES: &str = "target/wasm";
+
 /// Where the wasm bundle for a component lands: `target/wasm/<stem>.wasm`
 /// under the scenario's project root. The run builds it there and the
 /// document root links `fluxor.wasm` to it.
@@ -766,6 +821,13 @@ pub fn wasm_bundle_target_path(
     comp_name: &str,
     comp: &ComponentSpec,
 ) -> Result<PathBuf> {
+    Ok(crate::project::root_for_config(scenario_path)
+        .join(RUN_BUNDLES)
+        .join(bundle_file(comp_name, comp)?))
+}
+
+/// The file name of a component's bundle: its graph's stem, `.wasm`.
+fn bundle_file(comp_name: &str, comp: &ComponentSpec) -> Result<String> {
     let graph = comp
         .graph
         .as_ref()
@@ -775,9 +837,7 @@ pub fn wasm_bundle_target_path(
             "component `{comp_name}` graph has no filename stem"
         ))
     })?;
-    Ok(crate::project::root_for_config(scenario_path)
-        .join("target/wasm")
-        .join(format!("{stem}.wasm")))
+    Ok(format!("{stem}.wasm"))
 }
 
 /// Effective target for a component: the `runtime_override:` (if set)

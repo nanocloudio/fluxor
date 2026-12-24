@@ -1445,7 +1445,7 @@ pub fn arm_retry(module_idx: usize) {
     }
     // SAFETY: a plain read of the module's domain, set at instantiation.
     let domain = unsafe { SCHED.domain_id[module_idx] } as usize;
-    crate::kernel::ipc::event::owe_pass_within(module_idx, domain_tick_us(domain));
+    crate::kernel::ipc::event::owe_pass_after(module_idx, domain_tick_us(domain));
 }
 
 /// Arm `module_idx`'s dynamic window: due `earliest_us` from now, owed by

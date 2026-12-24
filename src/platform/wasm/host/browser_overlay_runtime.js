@@ -447,60 +447,20 @@
       return { node, spec, release: () => children.forEach((c) => c.release && c.release()) };
     }
 
-    // Digital d-pad with diagonals + track-through. Active
-    // directions are computed from the pointer offset within the pad.
+    // Digital d-pad: `bindDpad` says which directions the finger holds.
     function buildDpad(spec) {
       const node = el('div');
       node.className = 'fx-ctl fx-dpad';
       node.dataset.id = spec.id;
       const ctrls = (spec.source && spec.source.controls) || {};
       const padId = spec.player || 0;
-      const diagonals = !(spec.behavior && spec.behavior.diagonals === false);
-      let active = { up: false, down: false, left: false, right: false };
-
-      const set = (next) => {
-        for (const dir of ['up', 'down', 'left', 'right']) {
-          if (next[dir] === active[dir]) continue;
-          const ctl = ctrls[dir];
-          if (ctl) {
-            const c = parseControl(ctl);
-            if (c && c.ns === 'gamepad') sinks.gamepadButton(padId, c.name, next[dir]);
-            else if (c && c.ns === 'key') sinks.key(c.name, next[dir]);
-          }
-          node.classList.toggle('fx-dir-' + dir, next[dir]);
-        }
-        active = next;
-      };
-      const clear = () => set({ up: false, down: false, left: false, right: false });
-
-      const fromPoint = (ev) => {
-        const r = node.getBoundingClientRect ? node.getBoundingClientRect()
-          : { left: 0, top: 0, width: 1, height: 1 };
-        const nx = ((ev.clientX || 0) - r.left) / (r.width || 1) - 0.5;
-        const ny = ((ev.clientY || 0) - r.top) / (r.height || 1) - 0.5;
-        const dead = 0.18;
-        const next = { up: false, down: false, left: false, right: false };
-        if (ny < -dead) next.up = true;
-        if (ny > dead) next.down = true;
-        if (nx < -dead) next.left = true;
-        if (nx > dead) next.right = true;
-        if (!diagonals) {
-          // collapse to the dominant axis
-          if (Math.abs(nx) > Math.abs(ny)) { next.up = next.down = false; }
-          else { next.left = next.right = false; }
-        }
-        return next;
-      };
-      let tracking = false;
-      node.addEventListener('pointerdown', (ev) => {
-        if (ev.preventDefault) ev.preventDefault();
-        tracking = true; set(fromPoint(ev));
-      });
-      node.addEventListener('pointermove', (ev) => { if (tracking) set(fromPoint(ev)); });
-      node.addEventListener('pointerup', () => { tracking = false; clear(); });
-      node.addEventListener('pointercancel', () => { tracking = false; clear(); });
-      node.addEventListener('pointerleave', () => { if (tracking) { tracking = false; clear(); } });
-      return { node, spec, release: clear };
+      const release = bindDpad(node, (dir, down) => {
+        const c = ctrls[dir] && parseControl(ctrls[dir]);
+        if (c && c.ns === 'gamepad') sinks.gamepadButton(padId, c.name, down);
+        else if (c && c.ns === 'key') sinks.key(c.name, down);
+        node.classList.toggle('fx-dir-' + dir, down);
+      }, !(spec.behavior && spec.behavior.diagonals === false));
+      return { node, spec, release };
     }
 
     function buildStick(spec) {
@@ -1287,7 +1247,57 @@
     };
   }
 
-  const api = { mount, makeSinks, makeHostSinks, installSurfaceTraits, surfaceLocalCoords, sizeClassFor, GAMEPAD_BIT, parseControl, fnv1a32, _css: OVERLAY_CSS };
+  // Make `node` a direction pad: `onDir(dir, down)` as each of 'up', 'down',
+  // 'left' and 'right' is pressed and let go. Where the finger is on the pad
+  // says which are held, so a corner holds two and a slide turns without
+  // lifting; the middle holds none. The pad keeps the finger that pressed it
+  // until that finger lets go, also past the edge, and a second finger changes
+  // nothing. With `diagonals` false only the greater direction is held.
+  // Returns the pad's release, for a page that loses its input.
+  function bindDpad(node, onDir, diagonals) {
+    const DIRS = ['up', 'down', 'left', 'right'];
+    const MIDDLE = 1 / 6; // of the pad's width, from its centre
+    // How far the finger must be along the lesser axis, as a share of the
+    // greater, to hold that direction too. Half leaves the four straight
+    // directions the wider part, so a thumb that wanders still runs straight.
+    const share = diagonals === false ? 1 : 0.5;
+    let finger = null;
+    let held = {};
+
+    const hold = (next) => {
+      const was = held;
+      held = next;
+      // Releases first: no game sees a direction and its opposite at once.
+      for (const dir of DIRS) if (was[dir] && !next[dir]) onDir(dir, false);
+      for (const dir of DIRS) if (!was[dir] && next[dir]) onDir(dir, true);
+    };
+    const at = (ev) => {
+      const r = node.getBoundingClientRect();
+      const x = (ev.clientX - r.left) / r.width - 0.5;
+      const y = (ev.clientY - r.top) / r.height - 0.5;
+      if (Math.hypot(x, y) < MIDDLE) return {};
+      const across = Math.abs(x) > Math.abs(y) * share;
+      const along = Math.abs(y) >= Math.abs(x) * share;
+      return { up: along && y < 0, down: along && y > 0, left: across && x < 0, right: across && x > 0 };
+    };
+    const release = () => { finger = null; hold({}); };
+    const end = (ev) => { if (ev.pointerId === finger) release(); };
+
+    node.addEventListener('pointerdown', (ev) => {
+      ev.preventDefault();
+      if (finger !== null) return;
+      finger = ev.pointerId;
+      try { node.setPointerCapture(finger); } catch (_) { /* the pointer has gone, or none is real */ }
+      hold(at(ev));
+    });
+    node.addEventListener('pointermove', (ev) => { if (ev.pointerId === finger) hold(at(ev)); });
+    node.addEventListener('pointerup', end);
+    node.addEventListener('pointercancel', end);
+    node.addEventListener('pointerleave', end); // never while the pad has the finger
+    return release;
+  }
+
+  const api = { mount, makeSinks, makeHostSinks, bindDpad, installSurfaceTraits, surfaceLocalCoords, sizeClassFor, GAMEPAD_BIT, parseControl, fnv1a32, _css: OVERLAY_CSS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.FluxorOverlay = api;
 })(typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : this));

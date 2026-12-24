@@ -621,6 +621,24 @@ const TCP_SWEEP_WINDOW_MS: u32 = 50;
 /// it. The sweep lags a stall by at most `MAX_TCP_CONNS / SWEEP_SLICE_MAX`
 /// steps instead.
 const SWEEP_SLICE_MAX: usize = 1024;
+
+/// How the timer sweep keeps up with its windows. After a stall nothing may
+/// fire at once: what arrived meanwhile is still on the rings, and the
+/// consumers were not run either.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SweepPace {
+    /// Each pass comes in its window, and fires what is due. A stall, two
+    /// windows gone by before a slice, holds the fire.
+    OnTime = 0,
+    /// A stall ended less than a window before the pass began: it counts
+    /// and fires nothing.
+    Held = 1,
+    /// No pass has been on time since the hold: each fires, however late,
+    /// so a stack that is always late keeps its timers.
+    Late = 2,
+}
+
 /// Handshakes held back by neighbour resolution, remembered so an ARP
 /// reply retries exactly those rather than walking the table. The timer
 /// sweep retries an unsent handshake every tick regardless, so a full
@@ -1834,6 +1852,12 @@ struct IpState {
     sweep_cursor: u32,
     /// When the current sweep window began.
     sweep_window_ms: u32,
+    /// The number of that window, one on from the last (`sweep_window_at`).
+    sweep_window_no: u16,
+    sweep_pace: SweepPace,
+    _sweep_pad: u8,
+    /// When the last stall was found over (`SweepPace::Held`).
+    sweep_held_ms: u32,
     /// When ARP maintenance last ran (`dev_millis`, low 32 bits).
     arp_maint_ms: u32,
     /// Challenge-ACK refill epoch: a connection whose epoch lags is
@@ -5365,6 +5389,9 @@ pub unsafe extern "C" fn module_new(
         }
         s.sweep_cursor = 0;
         s.sweep_window_ms = dev_millis(&*s.syscalls) as u32;
+        s.sweep_window_no = 0;
+        s.sweep_pace = SweepPace::OnTime;
+        s.sweep_held_ms = 0;
         s.chal_epoch = 0;
 
         s.ip_id = 1;
@@ -14009,17 +14036,55 @@ unsafe fn step_resolver(s: &mut IpState) {
 /// a dropped SYN-ACK a whole backoff step sooner than a flat schedule would,
 /// which is what a lossy link or a connection burst is held back by. The
 /// connect timeout is 15 s (`>= 300`).
-#[inline]
-fn is_syn_retransmit_tick(timer: u16) -> bool {
-    matches!(timer, 10 | 30 | 70 | 150)
+///
+/// The tick of the next of these events past `timer`.
+fn next_syn_event(timer: u16) -> u16 {
+    match timer {
+        0..=9 => 10,
+        10..=29 => 30,
+        30..=69 => 70,
+        70..=149 => 150,
+        _ => 300,
+    }
 }
 
-/// Advance every connection's TCP timers once per `TCP_SWEEP_WINDOW_MS`
+/// Count `gone` windows on a handshake's timer: whether that brings it to
+/// its next event. It goes no further, so a stall across several of them
+/// spends one, and stops a tick short of it while the sweep holds its fire.
+fn syn_event(c: &mut tcp::TcpConn, gone: u16, fires: bool) -> bool {
+    let event = next_syn_event(c.retransmit_timer);
+    c.retransmit_timer = counted(c.retransmit_timer, gone).min(event - u16::from(!fires));
+    c.retransmit_timer == event
+}
+
+/// Timer `t` of a connection last visited `gone` windows ago. One at zero
+/// was started since, and when is not kept: it counts the window it is found
+/// in and none before, late by them rather than early.
+fn counted(t: u16, gone: u16) -> u16 {
+    if t == 0 {
+        gone.min(1)
+    } else {
+        t.saturating_add(gone)
+    }
+}
+
+/// The number of the sweep window `now` is in, which a visit stamps on the
+/// record (`TcpConn::swept`). The numbers wrap, so a stall counts for half
+/// their range (27 minutes) at the most.
+fn sweep_window_at(s: &IpState, now: u32) -> u16 {
+    let on = now.wrapping_sub(s.sweep_window_ms) / TCP_SWEEP_WINDOW_MS;
+    s.sweep_window_no.wrapping_add(on.min(0x8000) as u16)
+}
+
+/// Visit every connection's TCP timers once per `TCP_SWEEP_WINDOW_MS`
 /// window, in slices spread across the window in proportion to elapsed
 /// time — so a full table costs one pass per window whatever the tick,
 /// and no single step walks more of it than its share of the window.
-/// After a stall the pass catches up in one step, which is the bounded
-/// worst case: one pass.
+///
+/// The timers keep the clock's time whether or not the stack was run: a
+/// visit counts the windows since the one before (`counted`). A stall thus
+/// costs the rest of one pass, not a pass for each window it let go by, and
+/// what it made due fires once the stack has run for a window (`SweepPace`).
 unsafe fn step_tcp_timers(s: &mut IpState) {
     let now = dev_millis(&*s.syscalls) as u32;
     let elapsed = now.wrapping_sub(s.sweep_window_ms);
@@ -14036,7 +14101,17 @@ unsafe fn step_tcp_timers(s: &mut IpState) {
         return;
     }
     let target = target.min(start + SWEEP_SLICE_MAX);
+    let late = elapsed >= 2 * TCP_SWEEP_WINDOW_MS;
+    if late && s.sweep_pace == SweepPace::OnTime {
+        s.sweep_pace = SweepPace::Held;
+        s.sweep_held_ms = now;
+    }
     if start == 0 {
+        if s.sweep_pace == SweepPace::Held
+            && now.wrapping_sub(s.sweep_held_ms) >= TCP_SWEEP_WINDOW_MS
+        {
+            s.sweep_pace = SweepPace::Late;
+        }
         // Once per window: the challenge-ACK refill clock. Refilling to a
         // fixed ceiling rather than accumulating tokens keeps the burst
         // bound and the long-run rate the same number, which is what
@@ -14049,33 +14124,38 @@ unsafe fn step_tcp_timers(s: &mut IpState) {
             s.chal_epoch = s.chal_epoch.wrapping_add(1);
         }
     }
-    sweep_range(s, start, target);
+    let window = sweep_window_at(s, now);
+    sweep_range(s, start, target, window);
     if target >= n {
         s.sweep_cursor = 0;
         s.tcp_timed = s.sweep_timed;
         s.sweep_timed = 0;
-        // The next window starts where this one should have ended; after
-        // a stall longer than a window it starts now, so a pass is never
-        // owed twice for one stretch of missed time.
-        let next = s.sweep_window_ms.wrapping_add(TCP_SWEEP_WINDOW_MS);
-        s.sweep_window_ms = if now.wrapping_sub(next) < TCP_SWEEP_WINDOW_MS {
-            next
-        } else {
-            now
-        };
+        if s.sweep_pace == SweepPace::Late && !late {
+            s.sweep_pace = SweepPace::OnTime;
+        }
+        // The next pass is for the window the clock is in.
+        s.sweep_window_no = window;
+        s.sweep_window_ms = now.wrapping_sub(elapsed % TCP_SWEEP_WINDOW_MS);
     } else {
         s.sweep_cursor = target as u32;
     }
 }
 
-/// One slice of the timer sweep: connections `start..end`, each record
-/// visited once for its window, its notification latch and its timers.
-unsafe fn sweep_range(s: &mut IpState, start: usize, end: usize) {
+/// One slice of the timer sweep, in window `window`: connections
+/// `start..end`, each record visited once for its receive window, its
+/// notification latch and its timers.
+unsafe fn sweep_range(s: &mut IpState, start: usize, end: usize, window: u16) {
     let mut i = start;
     while i < end {
+        let c = &mut *s.tcp_conns.ptr_mut(i);
+        let mut gone = 0;
+        if conn_timed(c) {
+            gone = window.wrapping_sub(c.swept);
+            c.swept = window;
+        }
         sweep_window(s, i);
-        sweep_notify(s, i);
-        sweep_timers(s, i);
+        sweep_notify(s, i, gone);
+        sweep_timers(s, i, gone);
         if conn_timed(&*s.tcp_conns.ptr(i)) {
             s.sweep_timed = 1;
         }
@@ -14117,8 +14197,9 @@ unsafe fn sweep_window(s: &mut IpState, ci: usize) {
 /// slots (`CloseWait`, `LastAck`) carried peer-FIN news to the
 /// consumer but the local side may still send data, so the latch
 /// is dropped without disturbing TCP state — the slot frees
-/// naturally when the local side closes.
-unsafe fn sweep_notify(s: &mut IpState, i: usize) {
+/// naturally when the local side closes. `gone`: windows since the last
+/// visit.
+unsafe fn sweep_notify(s: &mut IpState, i: usize, gone: u16) {
     let conn = &mut *s.tcp_conns.ptr_mut(i);
     let kind = conn.pending_close_notify;
     let tag = conn.connect_tag;
@@ -14141,8 +14222,9 @@ unsafe fn sweep_notify(s: &mut IpState, i: usize) {
         // Held for the consumer's CMD_CLOSE (`release_told_gone`);
         // after the grace interval, once the lane has read past
         // every command that could name it, the slot frees without
-        // it.
-        conn.retransmit_timer = conn.retransmit_timer.saturating_add(1);
+        // it. Windows of a stall are not counted: the consumer was not
+        // run in them either.
+        conn.retransmit_timer = conn.retransmit_timer.saturating_add(gone.min(1));
         if reservation_may_end(s, i) {
             end_id_reservation(s, i);
         }
@@ -14184,8 +14266,10 @@ unsafe fn sweep_notify(s: &mut IpState, i: usize) {
 }
 
 /// The connection's state timers: SYN and FIN retransmission, idle and
-/// keepalive, TIME_WAIT, persist probes and the retransmission timeout.
-unsafe fn sweep_timers(s: &mut IpState, i: usize) {
+/// keepalive, TIME_WAIT, persist probes and the retransmission timeout, the
+/// last visit `gone` windows ago. While the sweep holds its fire they count,
+/// and none of them ends.
+unsafe fn sweep_timers(s: &mut IpState, i: usize, gone: u16) {
     let conn = &mut *s.tcp_conns.ptr_mut(i);
     // Challenge-ACK refill lands on a connection when the sweep
     // reaches it, once per refill epoch.
@@ -14194,9 +14278,10 @@ unsafe fn sweep_timers(s: &mut IpState, i: usize) {
         conn.chal_budget = tcp::CHALLENGE_ACK_PEER_BUDGET;
         conn.ack_budget = tcp::OLD_SEGMENT_ACK_BUDGET;
     }
+    let fires = s.sweep_pace != SweepPace::Held;
     match conn.state {
         tcp::TcpState::SynSent => {
-            conn.retransmit_timer += 1;
+            let event = syn_event(conn, gone, fires);
             // A SYN that never reached the wire (`snd_nxt` still at
             // `iss`) is not a loss to back off from — it was blocked on
             // neighbour resolution or NIC backpressure. Retry it every
@@ -14205,7 +14290,7 @@ unsafe fn sweep_timers(s: &mut IpState, i: usize) {
             let unsent = conn.snd_nxt == conn.iss;
             // Retransmit SYN on the exponential-backoff schedule
             // (0.5/1.5/3.5/7.5 s) so a dropped SYN recovers fast.
-            if unsent || is_syn_retransmit_tick(conn.retransmit_timer) {
+            if unsent || (event && conn.retransmit_timer < 300) {
                 send_tcp_control(s, i, tcp::SYN, true);
             }
             // Connect timeout after ~15 s: emit exactly one TAGGED terminal
@@ -14226,7 +14311,7 @@ unsafe fn sweep_timers(s: &mut IpState, i: usize) {
             }
         }
         tcp::TcpState::SynReceived => {
-            conn.retransmit_timer += 1;
+            let event = syn_event(conn, gone, fires);
             // As for SYN-SENT: an unsent SYN-ACK is waiting on neighbour
             // resolution, not on the peer.
             let unsent = conn.snd_nxt == conn.iss;
@@ -14234,7 +14319,7 @@ unsafe fn sweep_timers(s: &mut IpState, i: usize) {
             // (0.5/1.5/3.5/7.5 s): a dropped SYN-ACK otherwise stalls
             // establishment for a whole flat retry interval, and the
             // early attempts cost little.
-            if unsent || is_syn_retransmit_tick(conn.retransmit_timer) {
+            if unsent || (event && conn.retransmit_timer < 300) {
                 send_tcp_control(s, i, tcp::SYN | tcp::ACK, true);
             }
             // Timeout after ~15 seconds — free the slot.
@@ -14247,8 +14332,8 @@ unsafe fn sweep_timers(s: &mut IpState, i: usize) {
             // again on the RTO schedule; `tcp_retries` unanswered end
             // the wait. LastAck joins Closing here — it is the same
             // wait, reached from CloseWait.
-            conn.retransmit_timer = conn.retransmit_timer.saturating_add(1);
-            if tcp::rto_elapsed(conn) {
+            conn.retransmit_timer = counted(conn.retransmit_timer, gone);
+            if fires && tcp::rto_elapsed(conn) {
                 if conn.retries >= s.tcp_retries {
                     give_up(s, i, false);
                     return;
@@ -14264,19 +14349,19 @@ unsafe fn sweep_timers(s: &mut IpState, i: usize) {
             // that never sends it would hold the slot for good:
             // `tcp_fin_wait_s` bounds the wait, and the connection is
             // reset at its end.
-            conn.idle_timer = conn.idle_timer.saturating_add(1);
-            if conn.idle_timer >= s.tcp_fin_wait_ticks {
+            conn.idle_timer = counted(conn.idle_timer, gone);
+            if fires && conn.idle_timer >= s.tcp_fin_wait_ticks {
                 s.tcp_fin_wait_expired = s.tcp_fin_wait_expired.wrapping_add(1);
                 give_up(s, i, false);
             }
         }
         tcp::TcpState::TimeWait => {
-            conn.timewait_timer += 1;
+            conn.timewait_timer = counted(conn.timewait_timer, gone);
             // Exit after ~2 s (40 × 50 ms). Long enough to cover
             // stray retransmits, short enough to avoid slot
             // exhaustion from a single peer at >8 hps. Held until
             // MSG_CLOSED can be delivered so consumers don't strand.
-            if conn.timewait_timer > 40 {
+            if fires && conn.timewait_timer > 40 {
                 let remote_ip = conn.remote_ip;
                 if continuity::end_reported(s, i, continuity::END_CLOSED)
                     && net_send_closed(s, i as u16, CLOSED_GONE)
@@ -14294,8 +14379,9 @@ unsafe fn sweep_timers(s: &mut IpState, i: usize) {
             // commit, CMD_SEND); pure ACKs and window updates do not
             // count as activity. The idle close and the keepalive both
             // read it.
-            conn.idle_timer = conn.idle_timer.saturating_add(1);
-            if st == tcp::TcpState::Established
+            conn.idle_timer = counted(conn.idle_timer, gone);
+            if fires
+                && st == tcp::TcpState::Established
                 && s.tcp_idle_ticks != 0
                 && conn.idle_timer >= s.tcp_idle_ticks
                 && tcp::staged(conn) == 0
@@ -14329,9 +14415,10 @@ unsafe fn sweep_timers(s: &mut IpState, i: usize) {
                 // LastAck. Without the bound a CloseWait slot lives until
                 // the consumer closes — forever, for a consumer that
                 // never does.
-                conn.closewait_timer = conn.closewait_timer.saturating_add(1);
+                conn.closewait_timer = counted(conn.closewait_timer, gone);
                 let seq = conn.snd_nxt;
-                if conn.closewait_timer >= CLOSE_WAIT_TICKS
+                if fires
+                    && conn.closewait_timer >= CLOSE_WAIT_TICKS
                     && tcp::staged(conn) == 0
                     && !conn.fin_pending
                     && continuity::fin_gate(s, i)
@@ -14370,8 +14457,8 @@ unsafe fn sweep_timers(s: &mut IpState, i: usize) {
                 // and arm backoff. Karn: don't use the retransmit sample
                 // for RTT. `tcp_retries` of them unanswered give the
                 // connection up.
-                conn.retransmit_timer = conn.retransmit_timer.saturating_add(1);
-                if tcp::rto_elapsed(conn) {
+                conn.retransmit_timer = counted(conn.retransmit_timer, gone);
+                if fires && tcp::rto_elapsed(conn) {
                     if conn.retries >= s.tcp_retries {
                         give_up(s, i, st != tcp::TcpState::FinWait1);
                         return;
@@ -14400,8 +14487,8 @@ unsafe fn sweep_timers(s: &mut IpState, i: usize) {
                 // probes ends the connection: a peer that will not
                 // read is holding a block and, past the block, its
                 // lane.
-                conn.retransmit_timer = conn.retransmit_timer.saturating_add(1);
-                if tcp::rto_elapsed(conn) {
+                conn.retransmit_timer = counted(conn.retransmit_timer, gone);
+                if fires && tcp::rto_elapsed(conn) {
                     if conn.retries >= s.tcp_retries {
                         give_up(s, i, true);
                         return;
@@ -14421,8 +14508,8 @@ unsafe fn sweep_timers(s: &mut IpState, i: usize) {
                 // no congestion to back off from); `tcp_retries` of them
                 // unanswered end the connection. An acknowledgement
                 // clears the count.
-                conn.retransmit_timer = conn.retransmit_timer.saturating_add(1);
-                if tcp::rto_elapsed(conn) {
+                conn.retransmit_timer = counted(conn.retransmit_timer, gone);
+                if fires && tcp::rto_elapsed(conn) {
                     if conn.retries >= s.tcp_retries {
                         give_up(s, i, true);
                         return;

@@ -36,14 +36,20 @@
 //! its index in `workload.json`, beside one `modules/` holding every module
 //! they pin ([`fluxor_tools::workload::implementation_files`]).
 //!
+//! A page — an applet's implementation for the browser, which a launch
+//! serves ([`fluxor_tools::workload::PageHost`]) — lies under `wasm/`: its
+//! numbered documents, the browser's `modules/`, its file server's
+//! `stack.file_server.yaml`, and that stack's modules, built for the host
+//! that serves it, in `host-modules/`.
+//!
 //! `workload.json` is duplicated into each target dir so that dir is
 //! directly consumable by `fluxor agent commit --package`, which expects the
 //! flat triple in one directory. The package pins each artifact by sha256 in
 //! `workload.json`, and every consumer re-hashes the files it reads and
 //! refuses a mismatch.
 //!
-//! Only implementations for a process host (`[kernel] process`) are
-//! emitted; other implementations are skipped with a notice.
+//! Only implementations for a process host (`[kernel] process`) and pages
+//! are emitted; other implementations are skipped with a notice.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -52,8 +58,8 @@ use crate::error::{Error, Result};
 use fluxor_tools::packaging::SourceManifest;
 use fluxor_tools::params::{self, ParamSpec, ParamValue};
 use fluxor_tools::workload::{
-    validate, Bindings, Contract, DigestRef, Export, Health, Implementation, ModuleRef,
-    ResourceProfileDoc, Target, UpdatePolicy, WorkloadManifest,
+    validate, Bindings, Contract, DigestRef, Export, Health, Implementation, ModuleRef, PageHost,
+    ResourceProfileDoc, Target, UpdatePolicy, WorkloadManifest, FILE_SERVER, PAGE_HOST_MODULES,
 };
 
 /// The package source manifest, read by the one reader `fluxor ci` and the
@@ -120,6 +126,7 @@ fn graph_facts(template: &str) -> Result<GraphFacts> {
 }
 
 /// What a package pins of its graph's modules.
+#[derive(Default)]
 struct PackageModules {
     /// Each artefact's name and bytes, in declaration order.
     artefacts: Vec<(String, Vec<u8>)>,
@@ -133,6 +140,55 @@ struct PackageModules {
     own: Vec<String>,
     /// The artefacts holding the `host_process.exec` grant.
     exec_grant: Vec<String>,
+    /// The module ABI they are built for.
+    abi: String,
+}
+
+impl PackageModules {
+    /// Add the artefacts of `more`, built for the same ABI, that this does
+    /// not hold, with their manifests. The state sum and the grants stay
+    /// those of the graph's own.
+    fn merge(&mut self, more: PackageModules) {
+        if self.abi.is_empty() {
+            self.abi = more.abi;
+        }
+        for (artefact, manifest) in more.artefacts.into_iter().zip(more.manifests) {
+            if !self.artefacts.iter().any(|(n, _)| *n == artefact.0) {
+                self.artefacts.push(artefact);
+                self.manifests.push(manifest);
+            }
+        }
+        for name in more.own {
+            if !self.own.contains(&name) {
+                self.own.push(name);
+            }
+        }
+    }
+
+    /// The references an implementation pins them by.
+    fn refs(&self) -> Vec<ModuleRef> {
+        self.artefacts
+            .iter()
+            .map(|(name, bytes)| ModuleRef {
+                name: name.clone(),
+                digest: sha256_ref(bytes),
+            })
+            .collect()
+    }
+
+    /// Add them to what a package's publish carries, one artefact once.
+    fn pack(self, into: &mut Vec<EmittedModule>) {
+        for (name, bytes) in self.artefacts {
+            if !into.iter().any(|m| m.name == name && m.abi == self.abi) {
+                into.push(EmittedModule {
+                    own: self.own.contains(&name),
+                    name,
+                    bytes,
+                    abi: self.abi.clone(),
+                });
+            }
+        }
+    }
 }
 
 /// The module artefacts a package pins for `facts`, each resolved as the
@@ -190,17 +246,22 @@ fn package_modules(
         unknown,
         own,
         exec_grant,
+        abi: match r.abi() {
+            crate::module_resolver::Abi::Module(abi) => abi.clone(),
+            crate::module_resolver::Abi::Unplaced => String::new(),
+        },
     })
 }
 
-/// The build-step stacks a package graph's `assets:` name (`build:
-/// "@<binding>"`), each resolved as `project_root` binds it and pinned by
+/// The stacks a package graph composes with by bound name, `bindings` (its
+/// build steps', `assets:` `build: "@<binding>"`, or a page's file server),
+/// each resolved as `project_root` binds it and pinned by
 /// the digest of its document, with the document; and the modules those
-/// stacks compose, resolved by `r` as the graph's own are. A stack whose own
+/// stacks compose, resolved by `r`. A stack whose own
 /// params take build steps is carried with their bytes written out, as the
 /// graph is.
-fn build_step_stacks(
-    template: &str,
+fn bound_stacks(
+    bindings: &[String],
     graph_path: &Path,
     project_root: &Path,
     r: &crate::module_resolver::ModuleResolver,
@@ -210,8 +271,6 @@ fn build_step_stacks(
     PackageModules,
 )> {
     let at = |e: String| Error::Config(format!("{}: {e}", graph_path.display()));
-    let doc = serde_json::to_value(params::parse_graph(template).map_err(Error::Config)?.doc)
-        .map_err(|e| at(e.to_string()))?;
     let ctx = fluxor_tools::stack::IncludeContext {
         graph_dir: fluxor_tools::stack::graph_dir(graph_path),
         project_root,
@@ -220,16 +279,12 @@ fn build_step_stacks(
     };
     let mut pins = Vec::new();
     let mut entries: Vec<serde_json::Value> = Vec::new();
-    for binding in crate::graph_assets::build_bindings(&doc) {
+    for binding in bindings.iter().cloned() {
         let (stack, text) = fluxor_tools::stack::bound_document(&binding, &ctx)
-            .map_err(|e| at(format!("build step `@{binding}`: {e}")))?;
+            .map_err(|e| at(format!("`@{binding}`: {e}")))?;
         let text = match stack.with_inline_steps() {
-            Some(modules) => bake_stack(modules, &text, graph_path, r, verbose).map_err(|e| {
-                at(format!(
-                    "build step `@{binding}`, stack '{}': {e}",
-                    stack.name
-                ))
-            })?,
+            Some(modules) => bake_stack(modules, &text, graph_path, r, verbose)
+                .map_err(|e| at(format!("`@{binding}`, stack '{}': {e}", stack.name)))?,
             None => text,
         };
         entries.extend(stack.module_identities());
@@ -274,9 +329,48 @@ fn bake_stack(
     serde_yaml::to_string(&doc).map_err(|e| e.to_string())
 }
 
-/// The modules one target directory carries: each artefact's bytes, and
-/// the manifest text it resolved with.
-type CarriedModules = (Vec<(String, Vec<u8>)>, Vec<(String, String)>);
+/// The process host a page is served by where it is launched, which is the
+/// build host, and the resolver of its modules.
+fn page_server(
+    project_root: &Path,
+) -> Result<(
+    crate::target::TargetDescriptor,
+    crate::module_resolver::ModuleResolver,
+)> {
+    let host = crate::target::load_target(crate::target::build_host()?.name, project_root)?;
+    let shelf = project_root.join(crate::modules_build::modules_dir_for(&host));
+    let r = crate::module_resolver::ModuleResolver::for_project(
+        project_root,
+        crate::module_resolver::Abi::Module(host.module_abi().to_string()),
+        Some(shelf),
+    )?;
+    Ok((host, r))
+}
+
+/// How `workload.json` names the target `desc`.
+fn implementation_target(desc: &crate::target::TargetDescriptor) -> Target {
+    Target {
+        family: desc.family.clone(),
+        architecture: desc.module_abi().to_string(),
+        fluxor_abi: 1,
+    }
+}
+
+/// Check that this machine's process host composes what serves a page: the
+/// graph a launch writes for it, around the `@file_server` `project_root`
+/// binds. `dir`, under the project, is where the check writes.
+fn check_page_server(project_root: &Path, dir: &Path, verbose: bool) -> Result<()> {
+    let host = crate::target::build_host()?.name;
+    let graph = dir.join("page_host.yaml");
+    let doc = crate::scenario::host_graph(host, 1, &project_root.join("target"));
+    std::fs::write(
+        &graph,
+        serde_yaml::to_string(&doc).map_err(|e| Error::Config(e.to_string()))?,
+    )?;
+    crate::build_one_from(&graph, Some(&dir.join("page_host.img")), None, verbose)
+        .map(|_| ())
+        .map_err(|e| Error::Config(format!("what serves its page does not build: {e}")))
+}
 
 /// Does a module of `manifest` hold the `host_process.exec` grant, which
 /// every host-command op needs.
@@ -461,16 +555,23 @@ pub enum Emit {
     Publish,
 }
 
-/// An emitted package: its root (`target/fluxor/<name>/`) and the bytes of
-/// every module artefact its `workload.json` pins.
+/// An emitted package: its root (`target/fluxor/<name>/`) and every module
+/// artefact its `workload.json` pins, once each.
 pub struct EmittedPackage {
     pub root: PathBuf,
-    pub modules: Vec<(String, Vec<u8>)>,
-    /// The module artefacts that are the producing project's own, which
-    /// its publish must publish beside the package.
-    pub own: Vec<String>,
-    /// The module ABI the package's modules are built for.
+    pub modules: Vec<EmittedModule>,
+}
+
+/// One module artefact an emitted package pins.
+pub struct EmittedModule {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    /// The module ABI it is built for: a page's browser and the host that
+    /// serves it load different ones.
     pub abi: String,
+    /// Whether it is the producing project's own, which its publish must
+    /// publish beside the package.
+    pub own: bool,
 }
 
 /// Emit the committed package (+ per-target blobs) from a thin source
@@ -501,9 +602,7 @@ pub fn emit_package(
     let mut implementations = Vec::new();
     let mut first_module_for_health: Option<String> = None;
     let mut emitted_targets: Vec<(String, PathBuf)> = Vec::new();
-    let mut package_bytes: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut package_own: Vec<String> = Vec::new();
-    let mut abi: Option<String> = None;
+    let mut page_host_checked = false;
 
     // graph.yaml: the graph file as written, its includes expanded and the
     // bytes of its params' build steps written out — its
@@ -511,14 +610,17 @@ pub fn emit_package(
     // params it is the template; a run renders it. Everything below reads
     // the expanded graph, so the module references, the state sum and the
     // build all see the modules the includes contribute. Only a process
-    // host's implementations are emitted; the others are named, not
-    // silently dropped.
+    // host's implementations and the pages one serves are emitted; the
+    // others are named, not silently dropped.
     let mut graphs = Vec::new();
     for imp in &src.implementations {
         let host = crate::target::load_target(&imp.target, &project_root)?;
-        if !host.is_process() {
+        let emitted = host.is_process()
+            || fluxor_tools::packaging::is_emitted(&imp.target, imp.verb.as_deref());
+        if !emitted {
             println!(
-                "  skipping [[implementation]] target '{}' (emits a process host's only)",
+                "  skipping [[implementation]] target '{}' (emits a process host's, or a page \
+                 naming its verb)",
                 imp.target
             );
             continue;
@@ -554,10 +656,14 @@ pub fn emit_package(
     // documents under its index, and its `modules/` holds what they all pin.
     let per_target = |t: &str| graphs.iter().filter(|(i, ..)| i.target == t).count();
     let counts: Vec<usize> = graphs.iter().map(|(i, ..)| per_target(&i.target)).collect();
-    let mut target_modules: BTreeMap<PathBuf, CarriedModules> = BTreeMap::new();
+    // Each modules directory a target directory carries, and what is in it.
+    let mut carried: BTreeMap<PathBuf, PackageModules> = BTreeMap::new();
+    let mut cleared: Vec<PathBuf> = Vec::new();
 
     for (index, (imp, host, graph_path, template, graph_params)) in graphs.into_iter().enumerate() {
-        let single = counts[index] == 1;
+        // Emitted, and no process host's: a page.
+        let page = !host.is_process();
+        let single = counts[index] == 1 && !page;
         let (graph_file, resources_file) = if single {
             ("graph.yaml".to_string(), "resources.json".to_string())
         } else {
@@ -574,15 +680,21 @@ pub fn emit_package(
         }
 
         let target_dir = package_root.join(&imp.target);
-        if !target_modules.contains_key(&target_dir) {
+        if !cleared.contains(&target_dir) {
             remove_documents(&target_dir);
+            cleared.push(target_dir.clone());
         }
         std::fs::create_dir_all(&target_dir)?;
 
         std::fs::write(target_dir.join(&graph_file), &graph_bytes)?;
+        let doc = serde_json::to_value(params::parse_graph(&template).map_err(Error::Config)?.doc)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        if page {
+            fluxor_tools::packaging::page_port(&doc)
+                .map_err(|e| Error::Config(format!("{}: {e}", graph_path.display())))?;
+        }
         let r = crate::module_resolver::ModuleResolver::for_graph(
-            &serde_json::to_value(params::parse_graph(&template).map_err(Error::Config)?.doc)
-                .map_err(|e| Error::Config(e.to_string()))?,
+            &doc,
             &graph_path,
             Some(&host),
             module_root,
@@ -596,55 +708,67 @@ pub fn emit_package(
         // a workload that reserves headroom for a module that grows under
         // load. Modules that publish no figure contribute 0 and are counted,
         // so a partial sum is visible as such.
-        let PackageModules {
-            artefacts: modules,
-            manifests,
-            state: derived_state,
-            unknown: unknown_state_modules,
-            own,
-            exec_grant,
-        } = package_modules(&facts, &r)?;
-        check_host_process(&src.workload.name, &src.host_process.allow, &exec_grant)
-            .map_err(|e| Error::Config(format!("{}: {e}", manifest_path.display())))?;
-        // The build-step stacks its graph's assets name, pinned with their
-        // modules, so a launch composes its steps from the package alone.
-        let (build_stacks, step) =
-            build_step_stacks(&template, &graph_path, &project_root, &r, verbose)?;
-        let (mut modules, mut manifests, mut own) = (modules, manifests, own);
-        for ((name, bytes), text) in step.artefacts.into_iter().zip(step.manifests) {
-            if !modules.iter().any(|(n, _)| *n == name) {
-                modules.push((name, bytes));
-                manifests.push(text);
-            }
-        }
-        for name in step.own {
-            if !own.contains(&name) {
-                own.push(name);
-            }
-        }
+        let mut modules = package_modules(&facts, &r)?;
+        let (derived_state, unknown_state_modules) = (modules.state, modules.unknown);
+        check_host_process(
+            &src.workload.name,
+            &src.host_process.allow,
+            &modules.exec_grant,
+        )
+        .map_err(|e| Error::Config(format!("{}: {e}", manifest_path.display())))?;
+        // The stacks a launch composes with by bound name, pinned with their
+        // modules, so it composes from the package alone: those its graph's
+        // assets build through, or what serves a page. The latter runs on
+        // the host that serves the page, so its modules are that host's and
+        // lie apart from the browser's.
+        let server = page.then(|| page_server(&project_root)).transpose()?;
+        let bindings = match &server {
+            Some(_) => vec![FILE_SERVER.to_string()],
+            None => crate::graph_assets::build_bindings(&doc),
+        };
+        let (build_stacks, theirs) = bound_stacks(
+            &bindings,
+            &graph_path,
+            &project_root,
+            server.as_ref().map_or(&r, |(_, r)| r),
+            verbose,
+        )?;
         for (pin, text) in &build_stacks {
             std::fs::write(
                 target_dir.join(fluxor_tools::workload::build_stack_file(&pin.binding)),
                 text,
             )?;
         }
-        let carried = target_modules.entry(target_dir.clone()).or_default();
-        for (m, text) in modules.iter().zip(&manifests) {
-            if !carried.0.iter().any(|(n, _)| *n == m.0) {
-                carried.0.push(m.clone());
-                carried.1.push(text.clone());
+        let page_host = match server {
+            Some((server, _)) => {
+                let target = implementation_target(&server);
+                let refs = theirs.refs();
+                carried
+                    .entry(target_dir.join(PAGE_HOST_MODULES))
+                    .or_default()
+                    .merge(theirs);
+                Some(PageHost {
+                    target,
+                    modules: refs,
+                })
             }
-        }
-        for name in own {
-            if !package_own.contains(&name) {
-                package_own.push(name);
+            None => {
+                modules.merge(theirs);
+                None
             }
-        }
-        if unknown_state_modules > 0 {
+        };
+        let module_refs = modules.refs();
+        let module_count = modules.artefacts.len();
+        carried
+            .entry(target_dir.join("modules"))
+            .or_default()
+            .merge(modules);
+        // A node admits a graph on its state; a page runs in a browser, which
+        // admits nothing.
+        if unknown_state_modules > 0 && page_host.is_none() {
             eprintln!(
-                "  note: {unknown_state_modules} of {} module(s) do not publish a state size; \
-                 the derived state_bytes ({derived_state}) is a partial sum",
-                modules.len()
+                "  note: {unknown_state_modules} of {module_count} module(s) do not publish a \
+                 state size; the derived state_bytes ({derived_state}) is a partial sum"
             );
         }
 
@@ -680,9 +804,10 @@ pub fn emit_package(
         // a check, which binds no host runtime.
         let is_applet = src.workload.role == fluxor_tools::packaging::Kind::Applet.role();
         // An applet's graph is composed as one: the rules that hold only for
-        // an applet's graph key on it.
+        // an applet's graph key on it. A page's runs in a browser, which
+        // has nothing of the person's to give it.
         let as_applet = |build: &dyn Fn() -> Result<()>| {
-            if is_applet {
+            if is_applet && !page {
                 fluxor_tools::packaging::with_applet(&src.workload.name, build)
             } else {
                 build()
@@ -731,7 +856,13 @@ pub fn emit_package(
                             verbose,
                         )
                         .map(|_| ())
-                    })
+                    })?;
+                    // One server serves every page of a package.
+                    if page && !page_host_checked {
+                        page_host_checked = true;
+                        check_page_server(&project_root, &check_dir, verbose)?;
+                    }
+                    Ok(())
                 })
             });
             if built.is_ok() && !verbose {
@@ -750,31 +881,13 @@ pub fn emit_package(
             })?;
         }
 
-        // Module refs pin the artefacts the graph's build resolved.
-        let module_refs: Vec<ModuleRef> = modules
-            .iter()
-            .map(|(name, bytes)| ModuleRef {
-                name: name.clone(),
-                digest: sha256_ref(bytes),
-            })
-            .collect();
-        for m in modules {
-            if !package_bytes.iter().any(|(n, _)| *n == m.0) {
-                package_bytes.push(m);
-            }
-        }
-
         let mut export_bindings = BTreeMap::new();
         for e in &src.exports {
             export_bindings.insert(e.name.clone(), e.binding.clone());
         }
 
         implementations.push(Implementation {
-            target: Target {
-                family: host.family.clone(),
-                architecture: host.module_abi().to_string(),
-                fluxor_abi: 1,
-            },
+            target: implementation_target(&host),
             graph: DigestRef {
                 digest: sha256_ref(&graph_bytes),
             },
@@ -796,18 +909,20 @@ pub fn emit_package(
                 graph_params.keys().cloned().collect()
             },
             build_stacks: build_stacks.into_iter().map(|(pin, _)| pin).collect(),
+            page_host,
         });
-        abi.get_or_insert_with(|| host.module_abi().to_string());
         emitted_targets.push((imp.target.clone(), target_dir));
     }
 
     if implementations.is_empty() {
         return Err(Error::Config(
-            "no implementation emitted (only a process host's targets are supported)".into(),
+            "no implementation emitted (a process host's is, and a page naming its verb)".into(),
         ));
     }
-    for (dir, (modules, manifests)) in &target_modules {
-        write_package_modules(&dir.join("modules"), modules, manifests)?;
+    let mut package_carries: Vec<EmittedModule> = Vec::new();
+    for (dir, modules) in carried {
+        write_package_modules(&dir, &modules.artefacts, &modules.manifests)?;
+        modules.pack(&mut package_carries);
     }
     // Health: contract signal names are workload-scoped; bindings default to
     // the first graph module's ready/progress signals.
@@ -895,9 +1010,7 @@ pub fn emit_package(
     );
     Ok(EmittedPackage {
         root: package_root,
-        modules: package_bytes,
-        own: package_own,
-        abi: abi.unwrap_or_default(),
+        modules: package_carries,
     })
 }
 
@@ -1120,15 +1233,17 @@ pub fn package_by_name(name: &str) -> Result<PathBuf> {
     )))
 }
 
-/// Read a source manifest's parameter schema — its process host graphs' `params:`
-/// — without building anything, so a run's values are refused before the
+/// Read a source manifest's parameter schema — the `params:` of the graphs
+/// it emits — without building anything, so a run's values are refused before the
 /// emit that precedes it. Returns its name, role and params.
 fn source_params(path: &Path) -> Result<(String, String, BTreeMap<String, ParamSpec>)> {
     let src = fluxor_tools::packaging::read_package(path).map_err(Error::Config)?;
     let mut declared = Vec::new();
     for ((target, graph), verb) in src.implementations.iter().zip(&src.implementation_verbs) {
         let project_root = crate::project::root_for_config(path);
-        if !crate::target::load_target(target, &project_root).is_ok_and(|t| t.is_process()) {
+        if !crate::target::load_target(target, &project_root).is_ok_and(|t| t.is_process())
+            && !fluxor_tools::packaging::is_emitted(target, verb.as_deref())
+        {
             continue;
         }
         let text = std::fs::read_to_string(graph)
@@ -1453,6 +1568,10 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 /// runs. Nothing is resolved from the current directory's project or its
 /// `fluxor.lock`. A `node.img` the package's producer built is never what a
 /// launch runs.
+///
+/// A page is composed the same way, into the bundle a browser loads, and
+/// what the launch runs is its server ([`compose_page`]): the launch says
+/// where the page is once it answers, and lasts until it is stopped.
 fn launch_package(
     path: &Path,
     app_args: &[String],
@@ -1494,7 +1613,7 @@ fn launch_package(
         .map_err(|e| Error::Config(format!("{}: workload.json: {e}", dir.display())))?;
     let manifest = load_manifest(&manifest_text)?;
     let is_applet = manifest.role == fluxor_tools::packaging::Kind::Applet.role();
-    let candidates = fluxor_tools::workload::build_host_implementations(&manifest)
+    let candidates = fluxor_tools::workload::launchable_implementations(&manifest)
         .map_err(|e| Error::Config(format!("{e} to run")))?;
     // A verb package's argv chooses its implementation and gives its graph's
     // values; any other package runs its first implementation for this
@@ -1517,6 +1636,17 @@ fn launch_package(
         }
     };
     let imp = &manifest.implementations[index];
+    if imp.page_host.is_some() {
+        refuse_program_arguments(applet.unwrap_or(&manifest.name), imp, &app_args)?;
+        if ca.is_some() {
+            return Err(Error::Config(
+                "--ca widens a program's TLS clients, and this verb serves a page, which runs \
+                 in a browser and trusts what the browser does"
+                    .into(),
+            )
+            .into());
+        }
+    }
     let (graph_file, resources_file) =
         fluxor_tools::workload::implementation_files(&manifest, index);
 
@@ -1593,51 +1723,17 @@ fn launch_package(
     // path.
     let scratch = LaunchScratch::create(&manifest.name)?;
     let module_root = target_dir.join("modules");
-    for m in &imp.modules {
-        let toml = module_root.join(format!(
-            "{}.{}",
-            m.name,
-            crate::module_resolver::PACKAGED_MANIFEST_EXT
-        ));
-        if !toml.is_file() {
-            return Err(Error::Config(format!(
-                "package module '{}': the package carries no manifest for it ({}) — re-emit \
-                 the package (`fluxor build <workload.toml>`) or re-sync it",
-                m.name,
-                toml.display()
-            ))
-            .into());
-        }
-        let fmod = module_root.join(format!("{}.fmod", m.name));
-        let bytes = std::fs::read(&fmod).map_err(|e| {
-            Error::Config(format!(
-                "package module '{}': {} ({e})",
-                m.name,
-                fmod.display()
-            ))
-        })?;
-        let actual = sha256_ref(&bytes);
-        if actual != m.digest {
-            return Err(Error::Config(format!(
-                "package module '{}': {} is {actual} but the package pins {} — \
-                 re-emit the package or re-sync it",
-                m.name,
-                fmod.display(),
-                m.digest
-            ))
-            .into());
-        }
-    }
-    // The build-step stacks the implementation pins, each held to its pin
-    // and given to the composition as the only stacks its build steps
-    // resolve: never the installing project's `[uses.stacks]`.
+    verify_package_modules(&module_root, &imp.modules)?;
+    // The stacks the implementation pins, each held to its pin
+    // and given to the composition as the only stacks a bound name
+    // resolves to: never the installing project's `[uses.stacks]`.
     let stacks_dir = scratch.dir.join("stacks");
     std::fs::create_dir_all(&stacks_dir)?;
     for pin in &imp.build_stacks {
         let file = fluxor_tools::workload::build_stack_file(&pin.binding);
         let bytes = std::fs::read(target_dir.join(&file)).map_err(|e| {
             Error::Config(format!(
-                "package build-step stack `@{}`: {} ({e}) — re-emit the package or re-sync it",
+                "package stack `@{}`: {} ({e}) — re-emit the package or re-sync it",
                 pin.binding,
                 target_dir.join(&file).display()
             ))
@@ -1659,9 +1755,13 @@ fn launch_package(
     // otherwise pull in an unverified artefact.
     let facts = graph_facts(&rendered)?;
     let graph = scratch.dir.join("graph.yaml");
+    let runs_on = match &imp.page_host {
+        Some(_) => imp.target.family.as_str(),
+        None => crate::target::build_host()?.name,
+    };
     let r = crate::module_resolver::ModuleResolver::for_package(
         &project_root,
-        &crate::target::load_target(crate::target::build_host()?.name, &project_root)?,
+        &crate::target::load_target(runs_on, &project_root)?,
         &module_root,
     )?;
     let mut exec_grant = Vec::new();
@@ -1690,22 +1790,26 @@ fn launch_package(
     check_host_process(&manifest.name, &manifest.host_process.allow, &exec_grant)
         .map_err(Error::Config)?;
     std::fs::write(&graph, rendered)?;
+    let report = compose_report(is_applet, verbose, std::env::var_os("FLUXOR_LOG"));
     let mut image = scratch.dir.join("node.img");
-    compose_for_launch(
-        &LaunchComposition {
-            graph: &graph,
-            output: &image,
-            package_modules: &module_root,
-            package_stacks: &stacks_dir,
-            runtime: &runtime_bin,
-            applet: is_applet.then_some(manifest.name.as_str()),
-            project_root: &project_root,
-            assets: &scratch.dir.join("assets"),
-            log: &scratch.dir.join("compose.log"),
-        },
-        compose_report(is_applet, verbose, std::env::var_os("FLUXOR_LOG")),
-        verbose,
-    )?;
+    let composition = LaunchComposition {
+        graph: &graph,
+        output: &image,
+        package_modules: &module_root,
+        package_stacks: &stacks_dir,
+        runtime: &runtime_bin,
+        applet: is_applet.then_some(manifest.name.as_str()),
+        project_root: &project_root,
+        assets: &scratch.dir.join("assets"),
+        log: &scratch.dir.join("compose.log"),
+    };
+    if let Some(host) = &imp.page_host {
+        let server_modules = target_dir.join(PAGE_HOST_MODULES);
+        verify_package_modules(&server_modules, &host.modules)?;
+        let page = compose_page(&composition, &server_modules, &scratch.dir, report, verbose)?;
+        return serve_page(page, &runtime_bin, applet, scratch, verbose);
+    }
+    compose_for_launch(&composition, report, verbose)?;
     // A changed config is re-signed with this workspace's key, as the build
     // signed it.
     let seed = crate::signing::seed(None, &project_root)?;
@@ -1755,15 +1859,7 @@ fn launch_package(
         cmd.arg("--proc-allow")
             .arg(manifest.host_process.allow.join(","));
     }
-    if let Some(name) = applet {
-        // Exec mode, as the runtime sees it: its log records go to the
-        // applet's log directory, and fd 2 stays the program's. `-v` mirrors
-        // every record to stderr as well.
-        cmd.arg("--exec").arg(name);
-        if verbose {
-            cmd.arg("--exec-log-stderr");
-        }
-    }
+    log_as_applet(&mut cmd, applet, verbose);
     if !app_args.is_empty() {
         cmd.arg("--").args(app_args);
     }
@@ -1771,14 +1867,216 @@ fn launch_package(
     // must not orphan a runtime that never exits on its own. A stop signal
     // is passed on so the runtime drains first (see `run_tied`).
     let status = crate::run_tied(&mut cmd);
+    end_launch(status, scratch)
+}
+
+/// Hold each of `modules` in `dir` to the digest its package pins it at,
+/// with the manifest it was packed with beside it.
+fn verify_package_modules(dir: &Path, modules: &[ModuleRef]) -> Result<()> {
+    for m in modules {
+        let toml = dir.join(format!(
+            "{}.{}",
+            m.name,
+            crate::module_resolver::PACKAGED_MANIFEST_EXT
+        ));
+        if !toml.is_file() {
+            return Err(Error::Config(format!(
+                "package module '{}': the package carries no manifest for it ({}) — re-emit \
+                 the package (`fluxor build <workload.toml>`) or re-sync it",
+                m.name,
+                toml.display()
+            )));
+        }
+        let fmod = dir.join(format!("{}.fmod", m.name));
+        let bytes = std::fs::read(&fmod).map_err(|e| {
+            Error::Config(format!(
+                "package module '{}': {} ({e})",
+                m.name,
+                fmod.display()
+            ))
+        })?;
+        let actual = sha256_ref(&bytes);
+        if actual != m.digest {
+            return Err(Error::Config(format!(
+                "package module '{}': {} is {actual} but the package pins {} — \
+                 re-emit the package or re-sync it",
+                m.name,
+                fmod.display(),
+                m.digest
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A page ready to serve: the image of its server, the facts directory that
+/// server is to report in, and the port it listens on.
+struct Page {
+    image: PathBuf,
+    facts: PathBuf,
+    port: u16,
+}
+
+/// Compose the page `c` describes in `dir`, the launch's own directory, and
+/// what serves it. The bundle is built from the package's modules as any
+/// launch's image is; the document root holds it with the browser host files
+/// of the project the launch composes for; and the server is the graph
+/// [`crate::scenario::host_graph`] writes around the package's
+/// `@file_server`, composed from `server_modules` against the runtime that
+/// runs it. Nothing is written outside `dir`.
+fn compose_page(
+    c: &LaunchComposition<'_>,
+    server_modules: &Path,
+    dir: &Path,
+    report: ComposeReport,
+    verbose: bool,
+) -> Result<Page> {
+    let doc: serde_json::Value = serde_yaml::from_str(&std::fs::read_to_string(c.graph)?)
+        .map_err(|e| Error::Config(format!("{}: {e}", c.graph.display())))?;
+    let port = fluxor_tools::packaging::page_port(&doc).map_err(Error::Config)?;
+    refuse_taken_port(port)?;
+    let bundle = c.graph.with_extension("wasm");
+    let bundle = LaunchComposition {
+        output: &bundle,
+        applet: None,
+        ..*c
+    };
+    let root = crate::scenario::write_page_root(c.graph, c.project_root, dir)?;
+    let server_graph = dir.join("server.yaml");
+    let server = crate::scenario::host_graph(crate::target::build_host()?.name, port, &root);
+    std::fs::write(
+        &server_graph,
+        serde_yaml::to_string(&server).map_err(|e| Error::Config(e.to_string()))?,
+    )?;
+    let image = dir.join("server.img");
+    let server = LaunchComposition {
+        graph: &server_graph,
+        output: &image,
+        package_modules: server_modules,
+        applet: None,
+        log: &dir.join("server.log"),
+        ..*c
+    };
+    // Two compositions that share nothing: a cartridge takes seconds to
+    // compress, and the server is composed meanwhile.
+    let (page, served) = std::thread::scope(|s| {
+        let served = s.spawn(|| compose_for_launch(&server, report, verbose));
+        let page = compose_for_launch(&bundle, report, verbose);
+        (page, served.join())
+    });
+    page?;
+    served.map_err(|_| Error::Config("composing the page's server panicked".into()))??;
+    Ok(Page {
+        image,
+        facts: dir.join("facts"),
+        port,
+    })
+}
+
+/// Refuse a port something on this machine already listens on, before
+/// anything is composed for it.
+fn refuse_taken_port(port: u16) -> Result<()> {
+    match std::net::TcpListener::bind(("0.0.0.0", port)) {
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => Err(Error::Config(format!(
+            "port {port} is in use: something is already served at http://localhost:{port}/ — \
+             stop it first"
+        ))),
+        // Anything else is the server's to report.
+        _ => Ok(()),
+    }
+}
+
+/// How long a page's server has to answer before its launch gives up.
+const PAGE_SERVER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Run the server of `page` until it is stopped, saying on stdout where the
+/// page is once the server has bound its port. That line is the launch's:
+/// the program runs in the browser and has no stream here.
+fn serve_page(
+    page: Page,
+    runtime: &Path,
+    applet: Option<&str>,
+    scratch: LaunchScratch,
+    verbose: bool,
+) -> std::result::Result<(), LaunchError> {
+    std::fs::create_dir_all(&page.facts)?;
+    let mut cmd = std::process::Command::new(runtime);
+    // The runtime names its node facts directory beside its `--plan`; no
+    // plan file is there, so none is staged.
+    cmd.arg("--image")
+        .arg(&page.image)
+        .arg("--plan")
+        .arg(page.facts.join("plan"));
+    log_as_applet(&mut cmd, applet, verbose);
+    let status = crate::run_tied_until(&mut cmd, |server| {
+        let started = std::time::Instant::now();
+        loop {
+            // A server that has ended says why itself, by its status and its
+            // log.
+            if server.try_wait()?.is_some() {
+                return Ok(());
+            }
+            if fluxor_tools::node_agent::read_bound_endpoints_at(&page.facts)
+                .is_some_and(|bound| bound.iter().any(|b| b.port == page.port))
+            {
+                println!("http://localhost:{}/ (Ctrl-C to stop)", page.port);
+                return Ok(());
+            }
+            if started.elapsed() >= PAGE_SERVER_WAIT {
+                return Err(std::io::Error::other(format!(
+                    "the page's server did not bind port {} within {} s",
+                    page.port,
+                    PAGE_SERVER_WAIT.as_secs()
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+    end_launch(status, scratch)
+}
+
+/// Exec mode, as the runtime sees it: its log records go to the applet's
+/// log directory, and fd 2 stays the program's. `verbose` mirrors every
+/// record to stderr as well.
+fn log_as_applet(cmd: &mut std::process::Command, applet: Option<&str>, verbose: bool) {
+    if let Some(name) = applet {
+        cmd.arg("--exec").arg(name);
+        if verbose {
+            cmd.arg("--exec-log-stderr");
+        }
+    }
+}
+
+/// End a launch as its runtime ended: by the same signal, or with its exit
+/// code. A CLI package's exit code IS the deliverable: it is propagated
+/// verbatim rather than wrapped in a tool error, so a shell sees what the
+/// program returned. Returns only when the runtime could not be run.
+fn end_launch(
+    status: std::io::Result<std::process::ExitStatus>,
+    scratch: LaunchScratch,
+) -> std::result::Result<(), LaunchError> {
     // `exit` below skips destructors.
     drop(scratch);
     let status = status?;
     crate::exit_if_signalled(&status);
-    // A CLI package's exit code IS the deliverable: propagate it verbatim
-    // rather than wrapping a non-zero status in a tool error, so a shell
-    // sees what the program returned.
     std::process::exit(status.code().unwrap_or(1));
+}
+
+/// A page's program runs in a browser, which hands it no argv: tokens after
+/// `--` are refused rather than dropped.
+fn refuse_program_arguments(
+    applet: &str,
+    imp: &Implementation,
+    tail: &[String],
+) -> std::result::Result<(), LaunchError> {
+    if tail.is_empty() {
+        return Ok(());
+    }
+    Err(LaunchError::Usage(format!(
+        "{applet} {}: it serves a page, which takes no arguments after `--` (got '{}')",
+        imp.verb.as_deref().unwrap_or_default(),
+        tail.join(" ")
+    )))
 }
 
 /// Refuse `--param`/`--params` for an applet: its values are its argv.
@@ -1819,6 +2117,7 @@ fn choose(
                     verb: imp.verb.as_deref()?,
                     when: &imp.when,
                     params: &imp.params,
+                    page: imp.page_host.is_some(),
                 })
             })
             .collect(),
@@ -1846,11 +2145,12 @@ fn choose(
 /// graph it is, the project whose signing key and target definition it
 /// takes, where its build steps write, and where the composer's report is
 /// kept.
+#[derive(Clone, Copy)]
 struct LaunchComposition<'a> {
     graph: &'a Path,
     output: &'a Path,
     package_modules: &'a Path,
-    /// The build-step stacks the package pins, verified
+    /// The stacks the package pins, verified
     /// ([`fluxor_tools::stack::with_package_stacks`]).
     package_stacks: &'a Path,
     runtime: &'a Path,

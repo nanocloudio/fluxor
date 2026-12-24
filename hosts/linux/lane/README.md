@@ -6,8 +6,9 @@ its terms; another host provides the same terms with its own mechanisms.
 
 | Contract term | Linux binding |
 |---|---|
-| Control channel | `socketpair(AF_UNIX, SOCK_SEQPACKET)`; the provider's end is descriptor 3, named by `FLUXOR_LANE_FD=3`; end of file is the lane closing (`control.rs`) |
+| Control channel | `socketpair(AF_UNIX, SOCK_SEQPACKET)`; the provider's end is descriptor 3, named by `FLUXOR_LANE_FD=3`; end of file is the lane closing (`control.rs`). A provider that leaves the runtime no room to send for a second has its lane closed |
 | Handle passing | `SCM_RIGHTS` descriptors on the message they belong to, received close-on-exec |
+| Open set | the runtime's own descriptor of each socket an item is kept by, from the provider's `KEEP` (`open_set.rs`): `HELD_MAX` (1024) at most over all its lanes, and no more than half its `RLIMIT_NOFILE`; copies go to the next provider with `RESUME`. It closes one without lingering, whatever `SO_LINGER` its provider set |
 | Ring | a `memfd` of `HEADER + capacity` bytes, mapped `MAP_SHARED` by both processes (`ring.rs`) |
 | Sealing | `F_SEAL_SHRINK \| F_SEAL_GROW \| F_SEAL_SEAL` before the descriptor is sent; the receiver reads the seals and the size with `fcntl`/`fstat` before it maps it |
 | Doorbell | the `RING`/`LANE_RING` packet on the control socket, which each side polls (`ppoll`) beside its own work (a handler's `Wake` descriptor) |

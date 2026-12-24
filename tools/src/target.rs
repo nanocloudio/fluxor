@@ -872,6 +872,14 @@ pub fn is_process_family(family: &str) -> bool {
     process_hosts().any(|h| h.str("target", "family") == Some(family))
 }
 
+/// The `[target] family` whose build is a bundle a web page loads.
+pub const PAGE_FAMILY: &str = "wasm";
+
+/// Whether the catalog target `name` builds a bundle a web page loads.
+pub fn is_page_target(name: &str) -> bool {
+    catalog_target(name).is_some_and(|t| t.str("target", "family") == Some(PAGE_FAMILY))
+}
+
 /// The process hosts of the catalog (host TOMLs, not the boards standing on
 /// them).
 pub fn process_hosts() -> impl Iterator<Item = &'static CatalogTarget> {

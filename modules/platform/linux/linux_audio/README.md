@@ -35,7 +35,8 @@ default) a stream plays once 100 ms of it is waiting (or its first sample
 has waited 100 ms), as a device's buffer would let it, and then takes what
 is due since the first stream started; between streams a file mode writes
 silence for what is due, so `STREAM_TIME` counts frames at the format's
-rate in every mode and a stream lands in the file whole. Under `input`
+rate in every mode and a stream lands in the file whole, unless its
+producer or the sink is held up for longer than that lead. Under `input`
 every sample record is written whole as it arrives, with no lead, no
 silence fill and no gap between streams: the file is a pure function of the
 stream (a slow producer gives the same bytes on every run), the WAV header

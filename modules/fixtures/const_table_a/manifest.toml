@@ -1,0 +1,13 @@
+version = "1.0.0"
+hardware_targets = ["wasm"]
+
+# Fixture for a bundle with a large module table: 960 KiB of constants, close
+# to the most one module may hold. On its first step it reads them all back,
+# logs
+#   [const_table_a] 983040 bytes of constants read back
+# or the first word that differs, and is done. An image carries one build of
+# a module type, so `const_table_a`, `const_table_b` and `const_table_c` are
+# three types of one source (`table.rs`) over constants of their own.
+
+[observability]
+exempt = "test fixture; its '[const_table_a]' log line is the observable"

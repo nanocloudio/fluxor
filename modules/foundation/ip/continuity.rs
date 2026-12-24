@@ -1001,7 +1001,11 @@ fn retx_timer_runs(s: &IpState, c: &tcp::TcpConn) -> bool {
         || (s.tcp_keepalive_ticks != 0 && c.idle_timer >= s.tcp_keepalive_ticks)
 }
 
-fn timer_rems(s: &IpState, c: &tcp::TcpConn) -> TimerRems {
+/// What remains of `c`'s timers now. One running counts the windows since
+/// the sweep last came by; one started since is whole.
+unsafe fn timer_rems(s: &IpState, c: &tcp::TcpConn) -> TimerRems {
+    let gone = super::sweep_window_at(s, dev_millis(&*s.syscalls) as u32).wrapping_sub(c.swept);
+    let at = |t: u16| if t == 0 { 0 } else { super::counted(t, gone) };
     let est = c.state == tcp::TcpState::Established;
     let synced = matches!(
         c.state,
@@ -1011,31 +1015,33 @@ fn timer_rems(s: &IpState, c: &tcp::TcpConn) -> TimerRems {
     TimerRems {
         retx_ms: if synced && retx_timer_runs(s, c) {
             u32::from(c.rto)
-                .saturating_sub(u32::from(c.retransmit_timer) * tcp::RTO_GRANULARITY_MS)
+                .saturating_sub(u32::from(at(c.retransmit_timer)) * tcp::RTO_GRANULARITY_MS)
                 .clamp(1, u32::from(u16::MAX)) as u16
         } else {
             0
         },
         timewait: if c.state == tcp::TcpState::TimeWait {
-            TIMEWAIT_TICKS.saturating_sub(c.timewait_timer).max(1)
+            TIMEWAIT_TICKS.saturating_sub(at(c.timewait_timer)).max(1)
         } else {
             0
         },
         idle: if est && s.tcp_idle_ticks != 0 {
-            s.tcp_idle_ticks.saturating_sub(c.idle_timer).max(1)
+            s.tcp_idle_ticks.saturating_sub(at(c.idle_timer)).max(1)
         } else {
             0
         },
         closewait: if c.state == tcp::TcpState::CloseWait {
-            CLOSE_WAIT_TICKS.saturating_sub(c.closewait_timer).max(1)
+            CLOSE_WAIT_TICKS
+                .saturating_sub(at(c.closewait_timer))
+                .max(1)
         } else {
             0
         },
         closing: match c.state {
             tcp::TcpState::Closing | tcp::TcpState::LastAck => {
-                rto_ticks.saturating_sub(c.retransmit_timer).max(1)
+                rto_ticks.saturating_sub(at(c.retransmit_timer)).max(1)
             }
-            tcp::TcpState::FinWait2 => s.tcp_fin_wait_ticks.saturating_sub(c.idle_timer).max(1),
+            tcp::TcpState::FinWait2 => s.tcp_fin_wait_ticks.saturating_sub(at(c.idle_timer)).max(1),
             _ => 0,
         },
         idle_period: s.tcp_idle_ticks,
@@ -3300,6 +3306,7 @@ unsafe fn cmd_activate(s: &mut IpState, flow: &[u8; 16], epoch_new: u32, p: &[u8
     // SAFETY: a bitwise copy of a plain record with no drop glue.
     let mut conn: tcp::TcpConn = core::ptr::read(&s.cont.shadows[si].conn);
     let _ = convert_timers(s, &mut conn, age_ticks);
+    conn.swept = super::sweep_window_at(s, now);
     // What goes live is a connection this side would run, on the flow the
     // shadow was prepared for, whose tuple nothing here holds live.
     let live = find_conn_indexed(

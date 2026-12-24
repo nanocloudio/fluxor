@@ -24,8 +24,9 @@
 //!   (`sink::LEAD_US`), as a device's buffer lets it, and from the first
 //!   stream's start the sink takes what is due; between streams a file
 //!   mode writes silence for what is due. So a file is real time long from
-//!   its first sample, a stream lands in it whole, and the stream clock
-//!   means the same as in `playback`: frames consumed at the format's rate.
+//!   its first sample, a stream lands in it whole unless its producer or
+//!   the sink is held up for its lead, and the stream clock means the same
+//!   as in `playback`: frames consumed at the format's rate.
 //! - `input`: every sample record is written whole as it arrives, with no
 //!   lead, no silence fill and no gap between streams, so a file is a pure
 //!   function of the stream (two runs of one stream give one file, byte for

@@ -166,10 +166,12 @@ footer {
   font-size: clamp(16px, 4vmin, 26px);
 }
 
-/* Menu cluster: small pill buttons (SELECT / START and friends). */
+/* Menu cluster: small pill buttons (SELECT / START and friends), on as many
+   lines as they need. */
 .menu-buttons {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 8px;
 }
 .menu-buttons .pad-button {

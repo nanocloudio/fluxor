@@ -3,8 +3,9 @@
 //! SOCK_SEQPACKET)`, the provider's end at descriptor 3 (`spawn::LANE_FD`,
 //! named by `FLUXOR_LANE_FD`). A message is one packet; handles travel as
 //! `SCM_RIGHTS` descriptors attached to it; end of file on the socket is the
-//! lane closing, whichever side it reaches. The messages, their encodings
-//! and the handle counts are the contract's, re-exported here.
+//! lane closing, whichever side it reaches, and comes after every message
+//! the side that went had sent. The messages, their encodings and the handle
+//! counts are the contract's, re-exported here.
 //!
 //! A provider-to-provider link (`fluxor_contracts::host_lane::link`) is the
 //! same kind of socket ([`crate::link`]).
@@ -15,9 +16,9 @@ use std::time::Duration;
 pub use fluxor_contracts::host_lane::link::OwnerFact;
 pub use fluxor_contracts::host_lane::{
     dir, end, gate, handles, lane, metrics, owner_event, parse_slot_gen, refuse, slot_gen, wants,
-    Accept, Gate, Hello, LaneEntry, LaneMsg, OwnerEvent, ACCEPT, END, EXIT, GATE, HELLO,
-    HELLO_MAGIC, LANE, LANE_RING, METRICS, OWNER_EVENT, OWNER_RELEASED, PACKET_MAX, READY, REFUSE,
-    RELEASED, RING, SETTLE, STOP, UNABLE,
+    Accept, Gate, Hello, ItemMsg, LaneEntry, LaneMsg, OwnerEvent, Resume, ACCEPT, END, EXIT, GATE,
+    HELLO, HELLO_MAGIC, KEEP, LANE, LANE_RING, LETGO, METRICS, OWNER_EVENT, OWNER_RELEASED,
+    PACKET_MAX, READY, REFUSE, RELEASED, RESUME, RESUMED, RING, SETTLE, STOP, UNABLE,
 };
 
 /// Most descriptors one message carries.
@@ -154,9 +155,43 @@ impl Control {
         Ok(())
     }
 
-    /// Receive one packet into `buf` without waiting.
+    /// Give a send to a peer that does not read its end up to `limit`: it
+    /// then fails with `WouldBlock`, the packet unsent.
+    pub fn limit_sends(&self, limit: Duration) -> std::io::Result<()> {
+        let tv = libc::timeval {
+            tv_sec: limit.as_secs() as libc::time_t,
+            tv_usec: libc::suseconds_t::from(limit.subsec_micros() as i32),
+        };
+        // SAFETY: `tv` is live for the call, its size given.
+        let rc = unsafe {
+            libc::setsockopt(
+                self.raw(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDTIMEO,
+                (&raw const tv).cast(),
+                core::mem::size_of_val(&tv) as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Receive one packet into `buf` without waiting. One this process had
+    /// no room for all the descriptors of is an error.
     pub fn try_recv(&self, buf: &mut [u8]) -> std::io::Result<Recv> {
-        self.recv_flags(buf, libc::MSG_DONTWAIT)
+        match self.recv_whole(buf)? {
+            (_, true) => Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
+            (r, false) => Ok(r),
+        }
+    }
+
+    /// As [`Control::try_recv`], a packet this process had no room for all
+    /// the descriptors of being taken with those it had room for: for a
+    /// caller to whom each is a thing it can do without.
+    pub fn try_recv_short(&self, buf: &mut [u8]) -> std::io::Result<Recv> {
+        self.recv_whole(buf).map(|(r, _)| r)
     }
 
     /// Wait up to `timeout` for the socket to be readable (or hung up).
@@ -165,7 +200,19 @@ impl Control {
         wait_readable(self.raw(), timeout)
     }
 
-    fn recv_flags(&self, buf: &mut [u8], flags: libc::c_int) -> std::io::Result<Recv> {
+    /// One packet, whole, with whether descriptors of it were left out.
+    ///
+    /// A peer that goes with packets of ours unread fails one receive here
+    /// (`ECONNRESET`), ahead of the packets it had sent; they and then the
+    /// end of file are read after it.
+    fn recv_whole(&self, buf: &mut [u8]) -> std::io::Result<(Recv, bool)> {
+        match self.recv_once(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => self.recv_once(buf),
+            r => r,
+        }
+    }
+
+    fn recv_once(&self, buf: &mut [u8]) -> std::io::Result<(Recv, bool)> {
         let mut iov = libc::iovec {
             iov_base: buf.as_mut_ptr().cast(),
             iov_len: buf.len(),
@@ -180,13 +227,13 @@ impl Control {
         msg.msg_iovlen = 1;
         msg.msg_control = cbuf.as_mut_ptr().cast();
         msg.msg_controllen = space as _;
+        let flags = libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC;
         // SAFETY: `msg` names live buffers for the call.
-        let n = unsafe { libc::recvmsg(self.raw(), &mut msg, flags | libc::MSG_CMSG_CLOEXEC) };
+        let n = unsafe { libc::recvmsg(self.raw(), &mut msg, flags) };
         if n < 0 {
             let e = std::io::Error::last_os_error();
             return match e.kind() {
-                std::io::ErrorKind::WouldBlock => Ok(Recv::Empty),
-                std::io::ErrorKind::ConnectionReset => Ok(Recv::Closed),
+                std::io::ErrorKind::WouldBlock => Ok((Recv::Empty, false)),
                 _ => Err(e),
             };
         }
@@ -210,12 +257,13 @@ impl Control {
             }
         }
         if n == 0 {
-            return Ok(Recv::Closed);
+            return Ok((Recv::Closed, false));
         }
-        if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
+        if msg.msg_flags & libc::MSG_TRUNC != 0 {
             return Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE));
         }
-        Ok(Recv::Packet(n as usize, fds))
+        let short = msg.msg_flags & libc::MSG_CTRUNC != 0;
+        Ok((Recv::Packet(n as usize, fds), short))
     }
 }
 

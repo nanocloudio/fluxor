@@ -1194,7 +1194,7 @@ pub(crate) fn proc_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: User
                     crate::kernel::ipc::event::undertake_wake(caller);
                     if let Some(dl) = deadline {
                         let left = dl.saturating_duration_since(now).as_micros();
-                        crate::kernel::ipc::event::owe_pass_within(
+                        crate::kernel::ipc::event::owe_pass_after(
                             caller,
                             u32::try_from(left).unwrap_or(u32::MAX).max(1),
                         );
