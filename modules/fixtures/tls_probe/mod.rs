@@ -22,7 +22,7 @@ use fluxor_rt::*;
 
 use abi::contracts::net::net_proto;
 use net_proto::{
-    write_connect_to, Target, AF_INET, AF_INET6, CMD_CLOSE as NET_CMD_CLOSE,
+    write_connect_to, Claim, Dial, ErrorOf, Target, AF_INET, AF_INET6, CMD_CLOSE as NET_CMD_CLOSE,
     CMD_CONNECT_TO as NET_CMD_CONNECT_TO, CMD_SEND as NET_CMD_SEND, CONNECT_TO_MAX,
     MSG_CLOSED as NET_MSG_CLOSED, MSG_CONNECTED as NET_MSG_CONNECTED, MSG_DATA as NET_MSG_DATA,
     MSG_ERROR as NET_MSG_ERROR,
@@ -58,7 +58,8 @@ pub struct ProbeState {
     net_in: i32,
     net_out: i32,
     phase: u8,
-    my_tag: net_proto::RequesterTag,
+    /// The last dial made: what the present attempt's answer carries.
+    dial: Dial,
     conn: u16,
     /// The peer's port: the authority's, or `DEFAULT_PORT`.
     port: u16,
@@ -182,7 +183,7 @@ unsafe fn send_connect(s: &mut ProbeState) {
             flags: 0,
             port: s.port,
             target: dial_target(s),
-            requester_tag: s.my_tag,
+            dial: s.dial,
         },
     );
     let mut scratch = [0u8; 3 + CONNECT_TO_MAX];
@@ -214,9 +215,9 @@ unsafe fn send_ping(s: &mut ProbeState) {
     );
 }
 
-unsafe fn send_close(s: &mut ProbeState, conn: u16) {
+unsafe fn send_close(s: &mut ProbeState, conn: u16, abort: bool) {
     let sys = &*s.syscalls;
-    let p = net_proto::close(conn, false);
+    let p = net_proto::close(conn, abort);
     let mut scratch = [0u8; 8];
     net_write_frame(
         sys,
@@ -276,7 +277,7 @@ unsafe fn report_done(s: &mut ProbeState) {
 /// following a failure — or finish.
 unsafe fn end_attempt(s: &mut ProbeState, now: u32, ok: bool) {
     if s.conn != NO_CONN {
-        send_close(s, s.conn);
+        send_close(s, s.conn, false);
         s.conn = NO_CONN;
     }
     if s.ok >= s.count {
@@ -299,18 +300,35 @@ unsafe fn service_net(s: &mut ProbeState, now: u32) {
         let p = s.buf.as_ptr().add(3);
         let payload = core::slice::from_raw_parts(p, plen);
         let id = net_proto::conn_id_of(payload).unwrap_or(NO_CONN);
-        // A dial's failure names its requester by tag alone.
+        // Whether it is this attempt that failed: its dial while one is in
+        // flight, its connection once that is open.
         let my_failure = msg == NET_MSG_ERROR
-            && matches!(net_proto::error_parts(payload), Some((_, _, tag)) if tag == s.my_tag);
+            && match net_proto::error_parts(payload) {
+                Some((ErrorOf::Dial(d), _)) => s.phase == PH_DIALING && d == s.dial,
+                Some((ErrorOf::Conn(c), _)) => s.phase == PH_WAIT_PONG && c == s.conn,
+                _ => false,
+            };
         match msg {
-            NET_MSG_CONNECTED
-                if s.phase == PH_DIALING
-                    && matches!(net_proto::connected_parts(payload),
-                        Some(c) if c.requester_tag == s.my_tag) =>
-            {
-                s.conn = id;
-                s.phase = PH_WAIT_PONG;
-                send_ping(s);
+            NET_MSG_CONNECTED => {
+                let mine = if s.phase == PH_DIALING {
+                    s.dial
+                } else {
+                    Dial::none(s.dial.tag)
+                };
+                match net_proto::claim_connected(payload, mine) {
+                    Claim::Mine(c) => {
+                        s.conn = c.conn_id;
+                        s.phase = PH_WAIT_PONG;
+                        send_ping(s);
+                    }
+                    // An attempt given up opened it after all, or it began
+                    // on another host.
+                    Claim::Stale(conn)
+                    | Claim::Moved(net_proto::Connected { conn_id: conn, .. }) => {
+                        send_close(s, conn, true)
+                    }
+                    Claim::NotMine => {}
+                }
             }
             NET_MSG_DATA if plen > 2 && id == s.conn && s.phase == PH_WAIT_PONG => {
                 let data = core::slice::from_raw_parts(p.add(2), plen - 2);
@@ -322,11 +340,17 @@ unsafe fn service_net(s: &mut ProbeState, now: u32) {
                 }
                 end_attempt(s, now, ok);
             }
-            NET_MSG_ERROR if s.phase == PH_DIALING && my_failure => {
-                report_fail(s, REASON_ERROR);
+            NET_MSG_ERROR if my_failure => {
+                let reason = if s.phase == PH_DIALING {
+                    REASON_ERROR
+                } else {
+                    REASON_CLOSED
+                };
+                s.conn = NO_CONN;
+                report_fail(s, reason);
                 end_attempt(s, now, false);
             }
-            NET_MSG_CLOSED | NET_MSG_ERROR if id == s.conn && s.phase == PH_WAIT_PONG => {
+            NET_MSG_CLOSED if id == s.conn && s.phase == PH_WAIT_PONG => {
                 s.conn = NO_CONN;
                 report_fail(s, REASON_CLOSED);
                 end_attempt(s, now, false);
@@ -373,7 +397,7 @@ pub unsafe extern "C" fn module_new(
     s.net_in = in_chan;
     s.net_out = out_chan;
     s.phase = PH_IDLE;
-    s.my_tag = dev_requester_tag(sys);
+    s.dial = Dial::none(dev_requester_tag(sys));
     s.conn = NO_CONN;
     s.port = DEFAULT_PORT;
     s.count = 1;
@@ -427,6 +451,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             s.steps = 0;
             s.at_ms = now.wrapping_add(ATTEMPT_MS);
             s.phase = PH_DIALING;
+            s.dial = s.dial.next();
             send_connect(s);
         }
         PH_DIALING | PH_WAIT_PONG if due => {

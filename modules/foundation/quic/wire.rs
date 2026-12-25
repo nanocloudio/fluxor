@@ -471,6 +471,39 @@ pub struct ParsedLongPacket {
     pub total_consumed: usize,
 }
 
+/// The length of the version 1 long-header packet `pkt` begins with, from
+/// its cleartext header, or `None` for one that does not say (Retry) or
+/// whose header does not fit. What follows it is the next packet of the
+/// datagram (RFC 9000 §12.2), readable whether or not this one is.
+pub fn long_packet_len(pkt: &[u8]) -> Option<usize> {
+    let kind = (pkt.first()? >> 4) & 0x03;
+    if kind == PKT_RETRY {
+        return None;
+    }
+    // First byte, version, then each connection ID after its length.
+    let mut at = 5usize;
+    for _ in 0..2 {
+        let n = usize::from(*pkt.get(at)?);
+        if n > MAX_CID_LEN {
+            return None;
+        }
+        at += 1 + n;
+    }
+    // An Initial's token, then Length, which covers the packet number and
+    // the payload.
+    let fields = if kind == PKT_INITIAL { 2 } else { 1 };
+    for _ in 0..fields {
+        let rest = pkt.get(at..)?;
+        // SAFETY: the pointer and length are one live slice's.
+        let (v, n) = unsafe { varint_decode(rest.as_ptr(), rest.len()) }?;
+        at = at.checked_add(n)?.checked_add(usize::try_from(v).ok()?)?;
+        if at > pkt.len() {
+            return None;
+        }
+    }
+    Some(at)
+}
+
 /// # Safety
 /// No obligation beyond the signature: the raw reads and copies are
 /// bounded by the header lengths validated against `pkt` first.

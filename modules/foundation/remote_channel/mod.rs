@@ -131,7 +131,7 @@ use core::ffi::c_void;
 use abi::config::tls::MAX_SESSIONS as TLS_SESSIONS;
 use abi::contracts::exchange as xc;
 use abi::contracts::mesh::remote_session;
-use abi::contracts::net::{mux, net_proto, peer_identity};
+use abi::contracts::net::{mux, net_proto, peer_identity, stream_credit};
 use abi::{answer, SyscallTable};
 use fluxor_abi as abi;
 
@@ -188,11 +188,6 @@ pub const PEER_TAG_LEN: usize = peer_identity::MAX_FINGERPRINT;
 /// channel's fragment holds the shared stream before the next channel's
 /// turn.
 pub const FRAGMENT_MAX: usize = 4096;
-
-/// Record bytes in one frame on the `mux` carrier: a whole frame fits one
-/// `CMD_MUX_STREAM_SEND`.
-pub const MUX_FRAGMENT_MAX: usize = 1192;
-const _: () = assert!(MUX_FRAGMENT_MAX == mux::MUX_QUIC_STREAM_SEND_MAX - FRAME_HDR - BEGIN_PREFIX);
 
 /// Credit each record costs beyond its bytes: the length the receiver
 /// files it under in its ring. Charging it is what bounds the ring at
@@ -509,6 +504,10 @@ struct Link {
     /// `mux`: streams opened, and an open awaiting its answer.
     opening: u8,
     open_pending: bool,
+    /// `mux`: bytes sent on the session's streams, and how far the
+    /// transport last said they may go.
+    mux_sent: u32,
+    mux_limit: u32,
     /// When an attaching session is given up on; see `SETUP_TIMEOUT_MS`.
     setup_deadline_ms: u32,
     last_rx_ms: u32,
@@ -527,6 +526,9 @@ struct Slot {
     used: bool,
     channel: u8,
     ack_owed: u32,
+    /// Bytes sent on it, and how far the transport last said they may go.
+    sent: u32,
+    limit: u32,
     parser: Parser,
 }
 
@@ -673,7 +675,8 @@ pub struct State {
     peer_port: u16,
     redial_ms: u32,
     retry_at_ms: u32,
-    my_tag: net_proto::RequesterTag,
+    /// The last dial made; the one waited for while `PH_DIALING`.
+    dial: net_proto::Dial,
     peer_af: u8,
     peer_host_len: u8,
     authority_len: u8,
@@ -1199,6 +1202,36 @@ unsafe fn flush_tx(s: &mut State) -> bool {
     }
 }
 
+/// `mux`: the stream slot carrying channel `i`.
+fn slot_of(s: &State, i: usize) -> Option<usize> {
+    (0..MAX_CHANNELS).find(|&k| s.slots[k].used && s.slots[k].channel as usize == i)
+}
+
+/// Bytes the carrier takes for channel `i` of transport session `l` in one
+/// write without holding it. On `mux` that is what is left of the stream's
+/// limit and of the session's: a write past either would wait at the head
+/// of the transport's commands, and this instance's acknowledgements, which
+/// are what let the peer send, would wait behind it.
+fn carrier_room(s: &State, l: usize, i: usize) -> usize {
+    if s.transport == TRANSPORT_NET {
+        return FRAME_HDR + RBEGIN_PREFIX + FRAGMENT_MAX;
+    }
+    let left = |sent: u32, limit: u32| {
+        if stream_credit::fits(sent, 0, limit) {
+            limit.wrapping_sub(sent) as usize
+        } else {
+            0
+        }
+    };
+    let lk = &s.links[l];
+    match slot_of(s, i) {
+        Some(k) => left(s.slots[k].sent, s.slots[k].limit)
+            .min(left(lk.mux_sent, lk.mux_limit))
+            .min(mux::MUX_QUIC_STREAM_SEND_MAX),
+        None => 0,
+    }
+}
+
 /// Stage a carrier command whose payload is already at `tx[TX_PREFIX..]`
 /// (`body_len` bytes), addressed to transport session `l` and `chan`
 /// (`mux`: its stream), and try to write it. The command is committed once
@@ -1216,6 +1249,10 @@ unsafe fn send_staged(s: &mut State, l: usize, chan: Option<usize>, body_len: us
             Some(c) if p < SESSIONS_MAX => s.peers[p].chans[c].stream,
             _ => return,
         };
+        if let Some(k) = chan.and_then(|c| slot_of(s, c)) {
+            s.slots[k].sent = s.slots[k].sent.wrapping_add(body_len as u32);
+        }
+        s.links[l].mux_sent = s.links[l].mux_sent.wrapping_add(body_len as u32);
         let start = TX_PREFIX - 3 - mux::STREAM_DATA_PREFIX;
         let session = s.links[l].session;
         mux::put_session_id(&mut s.tx[start + 3..], session);
@@ -1354,6 +1391,8 @@ unsafe fn start_attach(s: &mut State, l: usize) {
     lk.hello_rx = false;
     lk.opening = 0;
     lk.open_pending = false;
+    lk.mux_sent = 0;
+    lk.mux_limit = 0;
     lk.peer = NO_PEER;
     lk.fp_len = 0;
     lk.listed = true;
@@ -1364,6 +1403,8 @@ unsafe fn start_attach(s: &mut State, l: usize) {
             let sl = &mut s.slots[i];
             sl.used = false;
             sl.ack_owed = 0;
+            sl.sent = 0;
+            sl.limit = 0;
             sl.channel = 0xFF;
             sl.parser.reset();
         }
@@ -2805,7 +2846,7 @@ unsafe fn net_input(s: &mut State) {
         }
         match msg {
             net_proto::MSG_BOUND if s.phase == PH_WAIT_BOUND => {
-                if net_proto::bound_parts(p).is_some_and(|(_, port, _)| port == s.port) {
+                if net_proto::bound_parts(p).is_some_and(|b| b.requester_tag == s.dial.tag) {
                     s.phase = PH_LISTENING;
                 }
             }
@@ -2827,22 +2868,29 @@ unsafe fn net_input(s: &mut State) {
                 }
             }
             net_proto::MSG_CONNECTED => {
-                let Some(c) = net_proto::connected_parts(p) else {
-                    continue;
+                let mine = if s.phase == PH_DIALING {
+                    s.dial
+                } else {
+                    net_proto::Dial::none(s.dial.tag)
                 };
-                if c.requester_tag != s.my_tag {
-                    // Another consumer's dial.
-                } else if s.phase == PH_DIALING {
-                    let generation = c.opening.generation;
-                    s.links[0].conn = id;
-                    s.links[0].generation = generation;
-                    s.phase = PH_LINKED;
-                    forget_close(s, id as u32);
-                    start_attach(s, 0);
-                } else if link_of_conn(s, id).is_none() {
-                    // An answer to a dial this instance has given up on, or
-                    // a second answer: nothing will use the connection.
-                    close_unused(s, id as u32);
+                match net_proto::claim_connected(p, mine) {
+                    net_proto::Claim::Mine(c) => {
+                        let generation = c.opening.generation;
+                        s.links[0].conn = id;
+                        s.links[0].generation = generation;
+                        s.phase = PH_LINKED;
+                        forget_close(s, id as u32);
+                        start_attach(s, 0);
+                    }
+                    // The answer to a dial this instance has given up on, or
+                    // a connection its peer on another host opened, whose
+                    // sessions attach over a dial of this one's: nothing will
+                    // use the connection.
+                    net_proto::Claim::Stale(conn)
+                    | net_proto::Claim::Moved(net_proto::Connected { conn_id: conn, .. }) => {
+                        close_unused(s, conn as u32)
+                    }
+                    net_proto::Claim::NotMine => {}
                 }
             }
             net_proto::MSG_DATA => {
@@ -2865,17 +2913,22 @@ unsafe fn net_input(s: &mut State) {
                 }
             }
             net_proto::MSG_ERROR => {
-                let Some((_, _, tag)) = net_proto::error_parts(p) else {
+                let Some((of, _)) = net_proto::error_parts(p) else {
                     continue;
                 };
-                if tag != net_proto::REQUESTER_TAG_NONE {
-                    // A dial's failure: ours only by our tag.
-                    if s.phase == PH_DIALING && tag == s.my_tag {
-                        s.phase = PH_IDLE;
-                        s.retry_at_ms = later(dev_millis(sys) as u32, s.redial_ms);
+                let refused = match of {
+                    net_proto::ErrorOf::Dial(d) => s.phase == PH_DIALING && d == s.dial,
+                    net_proto::ErrorOf::Bind(tag) => s.phase == PH_WAIT_BOUND && tag == s.dial.tag,
+                    net_proto::ErrorOf::Conn(conn) => {
+                        if let Some(l) = link_of_conn(s, conn) {
+                            end_link(s, l, true, b"[remote_channel] session failed");
+                        }
+                        false
                     }
-                } else if let Some(l) = link_of_conn(s, id) {
-                    end_link(s, l, true, b"[remote_channel] session failed");
+                };
+                if refused {
+                    s.phase = PH_IDLE;
+                    s.retry_at_ms = later(dev_millis(sys) as u32, s.redial_ms);
                 }
             }
             _ => {}
@@ -3041,6 +3094,20 @@ unsafe fn mux_input(s: &mut State) {
                 copy[..data.len()].copy_from_slice(data);
                 feed(s, 0, Some(i), &copy[..data.len()]);
             }
+            mux::MSG_MUX_SESSION_CREDIT => {
+                if let Some((_, limit)) = mux::session_credit_parts(p) {
+                    s.links[0].mux_limit = limit;
+                }
+            }
+            mux::MSG_MUX_STREAM_CREDIT => {
+                if let Some((_, stream, limit)) = mux::stream_credit_parts(p) {
+                    if let Some(i) =
+                        (0..MAX_CHANNELS).find(|&i| s.slots[i].used && s.slots[i].stream == stream)
+                    {
+                        s.slots[i].limit = limit;
+                    }
+                }
+            }
             mux::MSG_MUX_STREAM_CLOSED | mux::MSG_MUX_STREAM_RESET | mux::MSG_MUX_STREAM_ERROR => {
                 end_link(s, 0, true, b"[remote_channel] a channel stream ended");
             }
@@ -3064,7 +3131,9 @@ unsafe fn mux_input(s: &mut State) {
 
 // ── Sending ─────────────────────────────────────────────────────────────────
 
-/// Control owed before any record byte: transport acks, tables, credit.
+/// Control owed before any record byte: transport acks, tables, credit. A
+/// channel the carrier has no room for keeps what it owes, and holds back
+/// no other.
 unsafe fn send_control(s: &mut State) -> bool {
     let nch = n_channels(s);
     if s.transport == TRANSPORT_MUX && s.links[0].phase >= PH_ATTACHING {
@@ -3121,7 +3190,7 @@ unsafe fn send_control(s: &mut State) -> bool {
         }
         for i in 0..nch {
             let pc = &s.peers[p].chans[i];
-            if pc.hello_owed && pc.has_stream {
+            if pc.hello_owed && pc.has_stream && carrier_room(s, l, i) >= FRAME_HDR + hn {
                 if !frame(s, l, Some(i), wire::KIND_HELLO, i as u8, &hello[..hn]) {
                     return false;
                 }
@@ -3134,7 +3203,7 @@ unsafe fn send_control(s: &mut State) -> bool {
         }
         for i in 0..nch {
             let owed = s.peers[p].chans[i].credit_owed;
-            if owed > 0 {
+            if owed > 0 && carrier_room(s, l, i) >= FRAME_HDR + 4 {
                 if !frame(
                     s,
                     l,
@@ -3147,7 +3216,7 @@ unsafe fn send_control(s: &mut State) -> bool {
                 }
                 s.peers[p].chans[i].credit_owed = 0;
             }
-            if s.peers[p].chans[i].ack_owed {
+            if s.peers[p].chans[i].ack_owed && carrier_room(s, l, i) >= FRAME_HDR + 8 {
                 let through = s.peers[p].chans[i].rx_next - 1;
                 if !frame(
                     s,
@@ -3166,13 +3235,16 @@ unsafe fn send_control(s: &mut State) -> bool {
     true
 }
 
-/// The largest record-byte count one frame carries on this carrier.
-fn frag_max(s: &State) -> usize {
-    if s.transport == TRANSPORT_NET {
-        FRAGMENT_MAX
-    } else {
-        MUX_FRAGMENT_MAX
+/// The most record bytes channel `i`'s next frame to transport session `l`
+/// carries behind a prefix of `prefix` bytes: the carrier's largest frame,
+/// or less where it has less room. `None` when it has no room for the frame
+/// at all.
+fn frag_max(s: &State, l: usize, i: usize, prefix: usize) -> Option<usize> {
+    let n = carrier_room(s, l, i).checked_sub(FRAME_HDR + prefix)?;
+    if n == 0 {
+        return None;
     }
+    Some(n.min(FRAGMENT_MAX))
 }
 
 /// Skip the rest of channel `i`'s record on its input. True once it is
@@ -3402,7 +3474,6 @@ fn begin_staged(s: &mut State, i: usize, len: u64, mask: u8) {
 /// True when a frame was written.
 unsafe fn send_staged_fragment(s: &mut State, p: usize, i: usize) -> bool {
     let l = s.peers[p].link as usize;
-    let fmax = frag_max(s);
     let c = &s.chans[i];
     let pc = &s.peers[p].chans[i];
     let len = c.tx_len as u32;
@@ -3413,12 +3484,15 @@ unsafe fn send_staged_fragment(s: &mut State, p: usize, i: usize) -> bool {
         return false;
     }
     let room = pc.tx_credit - charge;
-    let want = (len - sent).min(room).min(fmax as u32) as usize;
     let (kind, prefix) = if begin {
         (wire::KIND_BEGIN, BEGIN_PREFIX)
     } else {
         (wire::KIND_MORE, 0)
     };
+    let Some(fmax) = frag_max(s, l, i, prefix) else {
+        return false;
+    };
+    let want = (len - sent).min(room).min(fmax as u32) as usize;
     let body_at = TX_PREFIX + FRAME_HDR + prefix;
     let src = c.tx_stage as usize + sent as usize;
     s.tx[body_at..body_at + want].copy_from_slice(&s.pool[src..src + want]);
@@ -3448,7 +3522,9 @@ unsafe fn send_own(s: &mut State, p: usize) -> bool {
     let l = s.peers[p].link as usize;
     let r = x_resp(s);
     let n = s.peers[p].own_len as u32;
-    if s.peers[p].chans[r].tx_credit < RECORD_CHARGE + n {
+    if s.peers[p].chans[r].tx_credit < RECORD_CHARGE + n
+        || carrier_room(s, l, r) < FRAME_HDR + BEGIN_PREFIX + n as usize
+    {
         return false;
     }
     let body_at = TX_PREFIX + FRAME_HDR + BEGIN_PREFIX;
@@ -3473,7 +3549,6 @@ unsafe fn send_own(s: &mut State, p: usize) -> bool {
 unsafe fn send_streamed(s: &mut State, i: usize) -> bool {
     let sys = &*s.syscalls;
     let l = s.peers[0].link as usize;
-    let fmax = frag_max(s);
     if s.chans[i].input < 0 {
         return false;
     }
@@ -3488,6 +3563,9 @@ unsafe fn send_streamed(s: &mut State, i: usize) -> bool {
             if credit <= RECORD_CHARGE {
                 return false;
             }
+            let Some(fmax) = frag_max(s, l, i, BEGIN_PREFIX) else {
+                return false;
+            };
             let c = &s.chans[i];
             let room = ((credit - RECORD_CHARGE) as usize)
                 .min(c.entry.max_record as usize)
@@ -3540,8 +3618,16 @@ unsafe fn send_streamed(s: &mut State, i: usize) -> bool {
         return false;
     }
     let room = (pc.tx_credit - charge) as u64;
+    let (kind, prefix) = if begin {
+        (wire::KIND_BEGIN, BEGIN_PREFIX)
+    } else {
+        (wire::KIND_MORE, 0)
+    };
+    let Some(fmax) = frag_max(s, l, i, prefix) else {
+        return false;
+    };
     let want = (c.tx_len - sent).min(room).min(fmax as u64) as usize;
-    let body_at = TX_PREFIX + FRAME_HDR + if begin { BEGIN_PREFIX } else { 0 };
+    let body_at = TX_PREFIX + FRAME_HDR + prefix;
     let hl = c.entry.header_len() as u64;
     let mut got = 0usize;
     while got < want && sent + (got as u64) < hl {
@@ -3558,11 +3644,6 @@ unsafe fn send_streamed(s: &mut State, i: usize) -> bool {
     if got == 0 && !begin {
         return false;
     }
-    let (kind, prefix) = if begin {
-        (wire::KIND_BEGIN, BEGIN_PREFIX)
-    } else {
-        (wire::KIND_MORE, 0)
-    };
     let c = &mut s.chans[i];
     if begin {
         let rl = (c.tx_len as u32).to_le_bytes();
@@ -3896,13 +3977,8 @@ unsafe fn send_retained(s: &mut State, p: usize, i: usize) -> bool {
     } else {
         (0, wire::KIND_MORE)
     };
-    // On `mux` the whole frame is one `CMD_MUX_STREAM_SEND`, so the record
-    // bytes are what is left of it beside the header and this frame's prefix
-    // (`RBEGIN`'s is longer than `BEGIN`'s).
-    let fmax = if s.transport == TRANSPORT_NET {
-        FRAGMENT_MAX
-    } else {
-        MUX_FRAGMENT_MAX + BEGIN_PREFIX - prefix
+    let Some(fmax) = frag_max(s, l, i, prefix) else {
+        return false;
     };
     let want = (len - pc.cur_sent).min(room).min(fmax as u32) as usize;
     let body_at = TX_PREFIX + FRAME_HDR + prefix;
@@ -4519,7 +4595,7 @@ pub unsafe extern "C" fn module_new(
     s.n_peers = 1;
     s.next_local = 1;
     s.tx_link = NO_LINK;
-    s.my_tag = dev_requester_tag(sys);
+    s.dial = net_proto::Dial::none(dev_requester_tag(sys));
     for lk in s.links.iter_mut() {
         lk.conn = NO_CONN;
         lk.peer = NO_PEER;
@@ -4705,11 +4781,16 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         let due = now.wrapping_sub(s.retry_at_ms) < 0x8000_0000;
         if s.phase == PH_IDLE && due && s.tx_len == 0 {
             if s.role == ROLE_LISTEN {
-                let p = net_proto::bind(s.port, 0);
+                let p = net_proto::bind(&net_proto::Bind {
+                    port: s.port,
+                    flags: 0,
+                    requester_tag: s.dial.tag,
+                });
                 if command(s, NO_LINK, net_proto::CMD_BIND, &p) {
                     s.phase = PH_WAIT_BOUND;
                 }
             } else {
+                let dial = s.dial.next();
                 let mut p = [0u8; net_proto::CONNECT_TO_MAX];
                 let n = net_proto::write_connect_to(
                     &mut p,
@@ -4718,12 +4799,13 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                         flags: 0,
                         port: s.peer_port,
                         target: dial_target(s),
-                        requester_tag: s.my_tag,
+                        dial,
                     },
                 );
                 if command(s, NO_LINK, net_proto::CMD_CONNECT_TO, &p[..n]) {
                     s.phase = PH_DIALING;
-                    s.retry_at_ms = later(now, s.redial_ms.saturating_mul(5));
+                    s.dial = dial;
+                    s.retry_at_ms = later(now, s.redial_ms.max(DIAL_WAIT_MS));
                 }
             }
         } else if s.phase == PH_DIALING && due {
@@ -4774,7 +4856,11 @@ unsafe fn arm(s: &State, now: u32) {
         }
         if s.keepalive_ms != 0 && lk.phase == PH_OPEN {
             let k = s.keepalive_ms.min(i32::MAX as u32 / 4);
-            until(lk.last_tx_ms.wrapping_add(k));
+            // Without room the frame waits on a write draining or on
+            // credit, and each of those wakes the step itself.
+            if s.tx_len == 0 && carrier_room(s, l, 0) >= KEEPALIVE_FRAME {
+                until(lk.last_tx_ms.wrapping_add(k));
+            }
             until(lk.last_rx_ms.wrapping_add(3 * k));
         }
     }
@@ -4792,8 +4878,17 @@ unsafe fn arm(s: &State, now: u32) {
     }
 }
 
+/// How long a dial's answer is waited for (ms). A transport answers every
+/// dial within `CONNECT_GIVE_UP_MS`, and a `tls` above it once its handshake
+/// is over or out of time: past both, the answer is lost with whatever owed
+/// it, and the next dial need not wait for it.
+const DIAL_WAIT_MS: u32 = 3 * net_proto::CONNECT_GIVE_UP_MS;
+
 /// Longest wait armed at once (ms); a later deadline is re-armed on waking.
 const WAIT_MAX_MS: u32 = 60_000;
+
+/// The larger of the two frames that prove a link: an acknowledgement.
+const KEEPALIVE_FRAME: usize = FRAME_HDR + 8;
 
 /// Keep an idle session's link proven, and give up on one that has gone
 /// silent.
@@ -4812,7 +4907,10 @@ unsafe fn keepalive(s: &mut State, l: usize, now: u32) {
         );
         return;
     }
-    if now.wrapping_sub(lk.last_tx_ms) >= k && now.wrapping_sub(lk.last_tx_ms) < 0x8000_0000 {
+    if now.wrapping_sub(lk.last_tx_ms) >= k
+        && now.wrapping_sub(lk.last_tx_ms) < 0x8000_0000
+        && carrier_room(s, l, 0) >= KEEPALIVE_FRAME
+    {
         if resumes(s, 0) {
             // An acknowledgement of what has arrived — true whenever it is
             // sent, so it is also the cheapest frame that proves the link.

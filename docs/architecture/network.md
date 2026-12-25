@@ -135,22 +135,26 @@ than reading a field out of an adjacent byte.
 
 | Type | Name | Payload |
 |------|------|---------|
-| `0x10` | `CMD_BIND` | `[port: u16 LE][flags: u8]` — open a listener; `flags` asks for sidebands on every connection it accepts |
+| `0x10` | `CMD_BIND` | `[port: u16 LE][flags: u8][requester_tag: u16 LE]` — open a listener; `flags` asks for sidebands on every connection it accepts |
 | `0x11` | `CMD_SEND` | `[conn_id: u16 LE][data…]` — send bytes on a connection (at least one) |
 | `0x12` | `CMD_CLOSE` | `[conn_id: u16 LE][how: u8]` — `how` 0 closes in order (FIN after everything queued), 1 (`CLOSE_ABORT`) resets |
-| `0x13` | `CMD_CONNECT_TO` | `[sock_type: u8][flags: u8][af: u8][port: u16 LE][addr…][requester_tag: u16 LE]` |
+| `0x13` | `CMD_CONNECT_TO` | `[sock_type: u8][flags: u8][af: u8][port: u16 LE][addr…][requester_tag: u16 LE][dial_id: u16 LE]` |
 
 `CMD_CONNECT_TO` carries one of three address families: `AF_INET` (4,
 `addr` is 4 bytes in network order), `AF_INET6` (6, 16 bytes), or
 `AF_NAME` (1, `[len: u8][name: len bytes]` — a DNS name of 1..=253 ASCII
 bytes, resolved by the provider). It accepts only `SOCK_TYPE_STREAM`
 (1); any other `sock_type`, a flag bit outside the requestable ones, a
-malformed name, or a family the provider does not serve fails with INVALID
-on the requester tag, and a name that does not resolve fails with NOT_FOUND.
-The `requester_tag` is always present (0 for a consumer that does not
-filter) and is echoed back in `MSG_CONNECTED`; see §Fan-out and
-filtering. See §Connecting by name for the parameter that feeds this
-record.
+malformed name, or a family the provider does not serve fails with INVALID,
+and a name that does not resolve fails with NOT_FOUND. See §Connecting by
+name for the parameter that feeds this record.
+
+A dial is named by its `requester_tag`, which says whose it is, and its
+`dial_id`, which says which of that consumer's it is. The id is the
+consumer's to choose, never 0 (`DIAL_NONE`, which names no dial): a dialler
+counts, so the id of a dial it gave up on is not the id of the one it waits
+for. The provider echoes both in the dial's one answer; see §Fan-out and
+filtering.
 
 ### Downstream messages (provider → consumer)
 
@@ -159,15 +163,21 @@ record.
 | `0x01` | `MSG_ACCEPTED` | `[conn_id: u16 LE][local_port: u16 LE][flags_granted: u8][generation: u16 LE][alpn_len: u8][alpn…]` — inbound connection established |
 | `0x02` | `MSG_DATA` | `[conn_id: u16 LE][data…]` — received bytes |
 | `0x03` | `MSG_CLOSED` | `[conn_id: u16 LE][kind: u8]` — `kind` 1 (`CLOSED_PEER_FIN`): the peer finished sending, the connection is still writable and its id held; 2 (`CLOSED_GONE`): the connection is gone (reset, aborted, timed out or released); 3 (`CLOSED_TRUNCATED`): gone, and the secured stream above it ended without its peer's close_notify, so the delivered bytes may be incomplete |
-| `0x04` | `MSG_BOUND` | `[conn_id: u16 LE][local_port: u16 LE][flags_granted: u8]` — listener ready |
-| `0x05` | `MSG_CONNECTED` | `[conn_id: u16 LE][requester_tag: u16 LE][flags_granted: u8][generation: u16 LE][alpn_len: u8][alpn…]` — outbound connection established |
-| `0x06` | `MSG_ERROR` | `[conn_id: u16 LE][answer: i8][requester_tag: u16 LE]` — tag 0 for an established connection's or a bind's error |
+| `0x04` | `MSG_BOUND` | `[conn_id: u16 LE][local_port: u16 LE][flags_granted: u8][requester_tag: u16 LE]` — listener ready |
+| `0x05` | `MSG_CONNECTED` | `[conn_id: u16 LE][requester_tag: u16 LE][dial_id: u16 LE][flags_granted: u8][generation: u16 LE][alpn_len: u8][alpn…]` — outbound connection established |
+| `0x06` | `MSG_ERROR` | `[conn_id: u16 LE][answer: i8][requester_tag: u16 LE][dial_id: u16 LE]` — one of three, below |
 | `0x07` | `MSG_PEER` | `[conn_id: u16 LE][family: u8][addr: 16][port: u16 LE]` — who is at the other end, sent once before the stream's first `MSG_DATA` |
+
+A `MSG_ERROR` names exactly one thing, and `error_parts` reads which: a
+connection by its `conn_id`, tag and id 0; a dial that failed by its tag and
+id; a bind that was refused by its tag, `dial_id` 0. In the last two there is
+no connection, `conn_id` is 0, and it says nothing of the connection whose id
+is 0.
 
 An error's `answer` is the Fluxor answer itself, negative (`DENIED` is
 `-13`), never its magnitude, on this surface and on the datagram one.
-The datagram surface attributes a bind's outcome the way this one
-attributes a dial's: `CMD_DG_BIND` carries a `requester_tag`, echoed in
+The datagram surface attributes a bind's outcome the way this one does:
+`CMD_DG_BIND` carries a `requester_tag`, echoed in
 `MSG_DG_BOUND` `[ep_id][local_port][requester_tag]` and in a refusal's
 `MSG_DG_ERROR` `[ep_id][answer: i8][requester_tag]`, built with
 `datagram::error` and read with `datagram::error_parts`. A refused bind
@@ -188,11 +198,11 @@ order (server) with `alpn` — a name or a list, `h2,http/1.1` when unset
 (`http/1.1` under `alpn_h1_only`).
 
 `tls` holds a dial's `MSG_CONNECTED` until the handshake completes, so a
-dial that never completes one is answered as a failed connect — a tagged
+dial that never completes one is answered as a failed connect — the dial's
 `MSG_ERROR` `REFUSED` — never a `MSG_CLOSED` under an id the
 requester was not told. A client whose `identity_label` is not certified
 yet (and so, under `trust_issuer`, has no anchor) does not dial: its
-`CMD_CONNECT_TO` is answered `RETRY` on the requester's tag, and the
+`CMD_CONNECT_TO` is answered `RETRY`, and the
 requester's backoff dials again. `MSG_PEER`'s
 `family` is `AF_INET` (the address in the first four bytes, the rest zero)
 or `AF_INET6`; for a dial to a service address it names that address, not
@@ -391,15 +401,48 @@ and a lane whose events nobody reads. Consumers sharing a lane filter:
 
 - **Inbound connections** carry `local_port` in `MSG_ACCEPTED`; each
   consumer claims only connections accepted on the port it bound.
-- **Outbound connections** are claimed by `requester_tag`: a consumer
-  tags its `CMD_CONNECT_TO` with its module index plus one (the
-  `dev_requester_tag` encoding — the sentinel `REQUESTER_TAG_NONE` (0)
-  therefore never collides with module index 0) and claims the
-  `MSG_CONNECTED` or connect-phase `MSG_ERROR` echoing that tag. On a
-  connect-phase failure `conn_id` is meaningless, so the failure must be
-  matched on `requester_tag` alone.
+- **A bind** is told apart by its `requester_tag`: the consumer tags its
+  `CMD_BIND` with its module index plus one (the `dev_requester_tag`
+  encoding — the sentinel `REQUESTER_TAG_NONE` (0) therefore never collides
+  with module index 0) and claims the `MSG_BOUND`, or the `MSG_ERROR` that
+  names a bind, echoing that tag.
+- **Outbound connections** are claimed by the dial: the consumer tags its
+  `CMD_CONNECT_TO` the same way, gives each a fresh `dial_id`, and claims
+  only the `MSG_CONNECTED`, or the `MSG_ERROR` that names a dial, echoing
+  both.
 
-A sole consumer may ignore both fields.
+A sole consumer reads them as any other does: it may have given up on one
+dial and asked for the next, and the first may still be answered.
+
+**Every dial is answered exactly once**, within `CONNECT_GIVE_UP_MS`
+(15 s) of its command, the name's lookup included: `MSG_CONNECTED`, or the
+`MSG_ERROR` that names it. The provider keeps an answer until its channel
+takes it, and no frame of a connection goes ahead of its `MSG_CONNECTED`.
+So a consumer that gives up on a dial sooner still hears of it. A
+`MSG_CONNECTED` that echoes the consumer's own tag with an id it no longer
+waits for is a connection nobody else will claim: the consumer closes it at
+once, with `CLOSE_ABORT`. A session moved to a host whose consumer did not
+dial it is announced on that consumer's tag by a `MSG_CONNECTED` whose
+`dial_id` is 0 (§Transport continuity); a consumer that cannot carry it on
+closes it too. `claim_connected` tells the four cases apart (mine, my stale
+one, one moved here, another's).
+
+### When an id may be given again
+
+A connection's id is the consumer's until it can no longer name the old one
+by it. After a `MSG_CLOSED` that says the connection is gone, a provider
+gives the id to no other connection until it has taken the consumer's
+`CMD_CLOSE` of it or, from a consumer that sends none, until
+
+1. the consumer has read the `MSG_CLOSED`;
+2. `CLOSED_ID_GRACE_MS` (5 s) has passed since that read; and
+3. the provider has read every command the consumer had written by then.
+
+So however far behind a consumer reads, it never takes the end of one
+connection for the next one's, and nothing it still had to say to the first
+reaches the second. The wait for the read is bounded, by a time the
+provider's limit register states (60 s): a consumer that reads nothing for
+so long loses the id, so that none is held for good.
 
 ### Connecting by name
 
@@ -425,8 +468,8 @@ with a dot that is not a dotted quad — a host name on an address field —
 is an error, never a hash.
 
 The wire record is `CMD_CONNECT_TO` (0x13) in the table above:
-`[sock_type][flags][af][port][addr…][tag]`, with `AF_INET`, `AF_INET6` and
-`AF_NAME`. The SDK's `Target::parse` turns an authority into the target
+`[sock_type][flags][af][port][addr…][tag][dial_id]`, with `AF_INET`,
+`AF_INET6` and `AF_NAME`. The SDK's `Target::parse` turns an authority into the target
 and its port, recognising literals as literals, and `write_connect_to`
 composes the record.
 
@@ -444,10 +487,11 @@ own — a workload's own, or for the node its first armed one no workload
 owns (`UNREACHABLE` with none, or on a build without IPv6). An IPv4 literal is
 the only target every provider dials.
 
-Errors are synchronous or tagged, never a timeout: a name over 253 bytes,
+A dial is never left unanswered: a name over 253 bytes,
 a malformed record, or a family the provider does not serve is INVALID at
-the connect; a name that does not resolve is NOT_FOUND on the requester
-tag. The `ip` stub resolver
+the connect; a name that does not resolve is NOT_FOUND; and a target that
+does not answer within `CONNECT_GIVE_UP_MS`, its name's lookup included, is
+TIMED_OUT, each naming the dial. The `ip` stub resolver
 holds names whole up to the contract's 253 bytes. A misconfigured graph
 fails its first dial with a reason.
 
@@ -704,12 +748,12 @@ Our close ends only our sending: data the peer sends after our FIN is
 delivered as in ESTABLISHED, and its FIN behind that closes in order. A
 connection given up is
 reset, its consumer told `TIMED_OUT` (unless it has closed) and `CLOSED`,
-and its slot released under the id-reservation rule: held until the
-consumer's `CMD_CLOSE` or the grace interval, and then until its lane has
-read every command written before the release (the lane's channel has run
-empty, or it has read a ring's worth), so a `CMD_SEND` written for the old
-connection can never reach the next one in the slot. Freed slots are
-reused oldest first.
+and its slot released under the rule of
+[When an id may be given again](#when-an-id-may-be-given-again). The module
+knows the `MSG_CLOSED` read once it has seen the lane's events channel empty
+since writing it, and the commands read once the lane's command channel has
+run empty or it has read a ring's worth of it. Freed slots are reused oldest
+first.
 
 ### Receive windows
 
@@ -814,8 +858,8 @@ What the lanes had open when the provider ends unasked goes by their
 their socket, port and id, and their consumer is told nothing: connections
 and datagrams that arrive meanwhile wait at the socket for the next provider.
 Everything else ends and is answered once: a connection with `MSG_CLOSED`
-`CLOSED_GONE`, its id the consumer's until its `CMD_CLOSE` or the grace
-interval as after any end, and a dial or a bind the provider had taken with
+`CLOSED_GONE`, its id the consumer's as after
+[any end](#when-an-id-may-be-given-again), and a dial or a bind the provider had taken with
 `MSG_ERROR` or `MSG_DG_ERROR`, answer `IO_FAILED`. A command it had not taken
 is the next provider's. An endpoint's replies leave from the address the host
 prefers until its peers are heard from again, and names are looked up afresh.
@@ -1037,10 +1081,12 @@ the lane itself: a frame cannot overtake the frame in front of it.
 A consumer that asks for `CREDIT` is free of that too. `tls` grants it over a
 transport that grants `RETX` or `CREDIT`, and asks its transport for `CREDIT`
 on the consumer's behalf. On such a stream what cannot be sealed and written
-yet is kept as plaintext, up to one record, in place of a sealed record; the
-limit counts clear bytes and is always that one record past what has been
-written on, so a command within it is taken whole whatever its size, and a
-peer that reads nothing holds only its own stream. (Limits counted from what
+yet is kept as plaintext, up to `STAGE_RECORDS` records (four on aarch64, two
+elsewhere), in place of a sealed record; the limit counts clear bytes and is
+always that much past what has been written on, so a command within it is
+taken whole whatever its size, and a peer that reads nothing holds only its
+own stream. A limit that has moved is told ahead of the data that follows it,
+so a consumer that must write before it can read on finds it first. (Limits counted from what
 the window or the transport can still hold would not do: each record costs 22
 bytes of its own, so enough small commands fill either well inside such a
 limit.) Application records leave room in the window and in the transport's
@@ -1981,12 +2027,14 @@ What a moved session's worker is told: what a session this host opened
 would have told it. CT_TLS carries, after the peer-auth profile, the peer
 block — the transport peer as `ip`'s MSG_PEER reported it
 (`[family][addr:16][port:2]`, all zero when none was), a client session's
-requester tag (`[tag:2]`, zero for an accepted one) and the peer identity
+requester tag (`[tag:2]`, zero for an accepted one; not the dial's id, which
+is the consumer's that dialled) and the peer identity
 its `peer_identity` record carries (`[result][credential][flags:4]
 [not_before:8][not_after:8][fp_len][fp:32][principal_len][principal:128]`,
 zero-padded, held at import to the shapes a handshake produces). An
 activated session emits the `peer_identity` record, then its held
-MSG_ACCEPTED or MSG_CONNECTED (a client's on the carried requester tag),
+MSG_ACCEPTED or MSG_CONNECTED (a client's on the carried requester tag,
+`dial_id` 0),
 then MSG_PEER, before any data. A standby whose peer-auth profile is not the
 record's refuses it at commit (`STATUS_UNSUPPORTED`).
 
@@ -2066,8 +2114,7 @@ A client session — one this host opened — is the record with
 `TS_FLAG_CLIENT` set, composed with `client_*` this host's end and
 `service_*` the server's, and decomposed back into `ip`'s
 local end and `tls`'s client role, which activates telling its consumer
-MSG_CONNECTED (with no requester tag: the standby's consumer did not dial
-it).
+MSG_CONNECTED (naming no dial: the standby's consumer did not dial it).
 
 IPv6 sessions move: `ip` exports an IPv6 connection as an FXTC record of
 its IPv6 layout (the IPv4 record with both IPv4 address fields zero and the

@@ -400,7 +400,11 @@ unsafe fn net_send_bind(s: &mut AnchorState) -> bool {
     if out_chan < 0 {
         return false;
     }
-    let payload = np::bind(s.listen_port, 0);
+    let payload = np::bind(&np::Bind {
+        port: s.listen_port,
+        flags: 0,
+        requester_tag: dev_requester_tag(&*sys_ptr),
+    });
     let scratch = s.net_buf.as_mut_ptr();
     let wrote = net_write_frame(
         &*sys_ptr,
@@ -635,14 +639,14 @@ unsafe fn poll_net_in(s: &mut AnchorState) {
 
     match msg_type {
         NET_MSG_BOUND => {
-            // net_proto MSG_BOUND: `[conn_id:2 LE][local_port:2 LE]`, the
-            // port echoing our CMD_BIND. On a fanned `net_out` we claim ONLY
-            // the bound for our own `listen_port`, so a neighbour anchor's
-            // listen completing first can't flip us to Listening. A frame
-            // without its port is malformed and ignored.
-            if let Some((conn_id, port, _)) = np::bound_parts(payload) {
-                if s.phase == AnchorPhase::WaitBoundNet && port == s.listen_port {
-                    s.server_conn_id = conn_id;
+            // Ours is the one under our CMD_BIND's tag: on a fanned `net_out`
+            // a neighbour anchor's listen completing first can't flip us to
+            // Listening.
+            if let Some(b) = np::bound_parts(payload) {
+                if s.phase == AnchorPhase::WaitBoundNet
+                    && b.requester_tag == dev_requester_tag(&*sys_ptr)
+                {
+                    s.server_conn_id = b.conn_id;
                     s.phase = AnchorPhase::Listening;
                     dev_log(&*sys_ptr, 3, b"[echo_anc] bound".as_ptr(), 16);
                 }
@@ -756,16 +760,20 @@ unsafe fn poll_net_in(s: &mut AnchorState) {
             }
         }
         NET_MSG_ERROR => {
-            // A bind refusal (tag 0 while binding) or an error on our own
-            // client; another consumer's errors on a fanned channel are not
-            // ours.
-            if let Some((id, _, np::REQUESTER_TAG_NONE)) = np::error_parts(payload) {
-                if s.phase == AnchorPhase::WaitBoundNet
-                    || (s.client_conn_id != NO_CONN && id == s.client_conn_id)
-                {
-                    dev_log(&*sys_ptr, 1, b"[echo_anc] net error".as_ptr(), 20);
-                    s.phase = AnchorPhase::Error;
+            // Our bind refused, or an error on our own client; another
+            // consumer's errors on a fanned channel are not ours.
+            let ours = match np::error_parts(payload) {
+                Some((np::ErrorOf::Bind(tag), _)) => {
+                    s.phase == AnchorPhase::WaitBoundNet && tag == dev_requester_tag(&*sys_ptr)
                 }
+                Some((np::ErrorOf::Conn(id), _)) => {
+                    s.client_conn_id != NO_CONN && id == s.client_conn_id
+                }
+                _ => false,
+            };
+            if ours {
+                dev_log(&*sys_ptr, 1, b"[echo_anc] net error".as_ptr(), 20);
+                s.phase = AnchorPhase::Error;
             }
         }
         _ => { /* ignore unknown upstream opcodes */ }

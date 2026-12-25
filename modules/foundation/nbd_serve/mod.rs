@@ -397,7 +397,7 @@ unsafe fn log(s: &NbdState, msg: &[u8]) {
 }
 
 unsafe fn net_cmd(s: &mut NbdState, cmd: u8, payload: &[u8]) -> bool {
-    let mut scratch = [0u8; 8];
+    let mut scratch = [0u8; 3 + np::BIND_LEN];
     net_write_frame(
         s.sys(),
         s.net_out,
@@ -1522,14 +1522,12 @@ unsafe fn service_net(s: &mut NbdState) {
         let ours = s.phase != PH_IDLE && id == s.conn_id;
         let gone = match msg {
             NET_MSG_CLOSED => np::closed_parts(p).is_some(),
-            NET_MSG_ERROR => {
-                matches!(np::error_parts(p), Some((_, _, tag)) if tag == np::REQUESTER_TAG_NONE)
-            }
+            NET_MSG_ERROR => matches!(np::error_parts(p), Some((np::ErrorOf::Conn(_), _))),
             _ => false,
         };
         match msg {
             NET_MSG_BOUND => {
-                if np::bound_parts(p).is_some_and(|(_, port, _)| port == s.port) {
+                if np::bound_parts(p).is_some_and(|b| b.requester_tag == dev_requester_tag(sys)) {
                     s.bound = 1;
                     log(s, b"[nbd] listening");
                 }
@@ -1641,7 +1639,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let now = dev_millis(s.sys()) as u32;
         if s.bound == 0 {
             let due = s.bind_armed == 0 || now.wrapping_sub(s.bind_next_ms) < 0x8000_0000;
-            if due && net_cmd(s, NET_CMD_BIND, &np::bind(s.port, 0)) {
+            let bind = np::Bind {
+                port: s.port,
+                flags: 0,
+                requester_tag: dev_requester_tag(s.sys()),
+            };
+            if due && net_cmd(s, NET_CMD_BIND, &np::bind(&bind)) {
                 s.bind_armed = 1;
                 s.bind_next_ms = now.wrapping_add(BIND_RETRY_MS);
             }

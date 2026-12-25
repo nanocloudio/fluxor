@@ -21,11 +21,12 @@ pub unsafe fn dev_self_index(sys: &SyscallTable) -> i32 {
     )
 }
 
-/// Stream-surface requester tag for this module: `module index + 1`, so the
-/// "untagged" sentinel `REQUESTER_TAG_NONE` (0) never collides with a valid
-/// zero-based module index. Used to tag `CMD_CONNECT_TO` and to recognise the
-/// matching `MSG_CONNECTED` when `ip.net_out` is fanned to several stream
-/// consumers. Returns 0 only if the index is unavailable.
+/// This module's requester tag on the stream and datagram surfaces: `module
+/// index + 1`, so `REQUESTER_TAG_NONE` (0), which names no one, never
+/// collides with a valid zero-based module index. Every bind and dial carries
+/// it (a dial as the tag of its `net_proto::Dial`), and the answer echoes it,
+/// which is how a consumer of a fanned `net_out` knows its own. Returns 0 only
+/// if the index is unavailable.
 pub unsafe fn dev_requester_tag(
     sys: &SyscallTable,
 ) -> abi::contracts::net::net_proto::RequesterTag {

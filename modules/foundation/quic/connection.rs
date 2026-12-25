@@ -31,6 +31,10 @@ pub const AEAD_INTEGRITY_LIMIT: u64 = 1 << 52;
 /// A receive half whose final size the peer has not yet declared (by a
 /// FIN or a RESET_STREAM).
 pub const FINAL_SIZE_UNKNOWN: u64 = u64::MAX;
+/// What one held application write that found room takes off its session's
+/// stall: a peer that keeps the sender waiting, but makes room for a write
+/// a second or better, is slow and not stalled.
+pub const HELD_WRITE_PACE_MS: u64 = 1_000;
 /// How many probe timeouts a closed connection's state is kept for
 /// (RFC 9000 §10.2): long enough to answer the peer's late packets with
 /// the close again, or to let its own close drain.
@@ -322,6 +326,10 @@ impl FinishedStreams {
 /// bytes that already landed.
 #[derive(Clone, Copy)]
 pub struct AppStreamView {
+    /// The send limit the application was last told on this stream
+    /// (`MSG_MUX_STREAM_CREDIT`), once `credit_sent`.
+    pub credit_told: u32,
+    pub credit_sent: bool,
     /// Opaque local handle the application addresses this stream by.
     /// Allocated from the connection's monotonic counter, never derived
     /// from the QUIC stream id and never recycled while the application
@@ -341,6 +349,8 @@ pub struct AppStreamView {
 impl AppStreamView {
     pub const fn empty() -> Self {
         Self {
+            credit_told: 0,
+            credit_sent: false,
             handle: 0,
             open_sent: false,
             close_sent: false,
@@ -850,6 +860,11 @@ const _: () = assert!(CTRL_UNI_BLOCKED + MAX_UNI_STREAMS as u32 <= 128);
 pub const RETIRE_QUEUE: usize = 4;
 
 /// QUIC transport error codes this endpoint closes with (RFC 9000 §20.1).
+///
+/// `ERR_NONE` ends a connection whose peer stalled its sender;
+/// `ERR_APPLICATION` stands in for the application's own code before 1-RTT.
+pub const ERR_NONE: u64 = 0x00;
+pub const ERR_APPLICATION: u64 = 0x0c;
 pub const ERR_FLOW_CONTROL: u64 = 0x03;
 pub const ERR_STREAM_LIMIT: u64 = 0x04;
 pub const ERR_FINAL_SIZE: u64 = 0x06;
@@ -1513,13 +1528,38 @@ pub struct QuicConnection {
     pub close_resend_ms: u64,
     /// The code the CONNECTION_CLOSE carried, for sending it again.
     pub close_code: u64,
+    /// The close is the application's (`CMD_MUX_SESSION_CLOSE`): `close_error`
+    /// and `close_code` are its code, not a transport error's.
+    pub close_app: bool,
+    /// The CONNECTION_CLOSE owed found `net_out` full and is offered again
+    /// once that drains.
+    pub close_blocked: bool,
+    /// An orderly session close is waiting for the peer to acknowledge what
+    /// was sent before it, until this time at the latest; 0 = none.
+    pub close_flush_by_ms: u64,
+    /// Which of this slot's sessions the connection is, modulo 256: the part
+    /// of its session id that tells it from the slot's previous one. Kept by
+    /// [`QuicConnection::reset`], which moves it on once the id was used.
+    pub session_gen: u8,
+    /// Application bytes of `CMD_MUX_STREAM_SEND` the session has sent,
+    /// refused ones included, modulo 2^32: the origin of the session's send
+    /// limit (`MSG_MUX_SESSION_CREDIT`).
+    pub app_sent: u32,
+    /// The session send limit the application was last told, once
+    /// `credit_sent`.
+    pub credit_told: u32,
+    pub credit_sent: bool,
     pub app_held: bool,
     pub app_held_type: u8,
     pub app_held_len: u16,
-    /// When the hold began: a peer that widens no window and acknowledges
-    /// nothing for the idle timeout in force has stalled the sender, and
-    /// the connection ends rather than hold the write for good.
+    /// When the hold began, less what earlier holds of the same stall left
+    /// over (`app_stall_ms`): a peer that keeps the sender waiting for the
+    /// idle timeout in force ends the connection, rather than hold the
+    /// application's writes for good.
     pub app_held_since_ms: u64,
+    /// What a run of held writes has cost so far, less [`HELD_WRITE_PACE_MS`]
+    /// for each one applied; 0 once a write finds room at once.
+    pub app_stall_ms: u64,
     pub app_held_payload: [u8; APP_HELD_MAX],
     pub dgram_rx_pending: bool,
 
@@ -1720,8 +1760,13 @@ pub struct QuicConnection {
     pub data_blocked_pending: bool,
     /// Highest aggregate offset we allow the peer to write.
     pub recv_max_data: u64,
-    /// Aggregate bytes the application has acknowledged consuming.
+    /// Aggregate bytes the connection window has been given back for:
+    /// those the application acknowledged consuming, and those a reset
+    /// abandoned.
     pub recv_data_consumed: u64,
+    /// Aggregate bytes delivered to the application, or abandoned by a
+    /// reset: the most `recv_data_consumed` may reach.
+    pub recv_delivered: u64,
     /// A MAX_DATA frame is owed to the peer.
     pub max_data_tx_pending: bool,
 
@@ -2264,6 +2309,17 @@ impl QuicConnection {
     /// End the connection with transport error `code` (RFC 9000 §20.1).
     pub fn fail(&mut self, code: u64) {
         self.close_error = code;
+        self.close_app = false;
+        self.phase = ConnPhase::Errored;
+    }
+
+    /// End the connection as its application asked, with the application's
+    /// own `code` (RFC 9000 §10.2).
+    pub fn close_for_app(&mut self, code: u64) {
+        self.close_error = code;
+        self.close_app = true;
+        self.close_flush_by_ms = 0;
+        self.app_held = false;
         self.phase = ConnPhase::Errored;
     }
 
@@ -2440,10 +2496,18 @@ impl QuicConnection {
             close_at_ms: 0,
             close_resend_ms: 0,
             close_code: 0,
+            close_app: false,
+            close_blocked: false,
+            close_flush_by_ms: 0,
+            session_gen: 0,
+            app_sent: 0,
+            credit_told: 0,
+            credit_sent: false,
             app_held: false,
             app_held_type: 0,
             app_held_len: 0,
             app_held_since_ms: 0,
+            app_stall_ms: 0,
             app_held_payload: [0; APP_HELD_MAX],
             dgram_rx_pending: false,
             path_validating: false,
@@ -2522,6 +2586,7 @@ impl QuicConnection {
             data_blocked_pending: false,
             recv_max_data: LOCAL_CONN_WINDOW,
             recv_data_consumed: 0,
+            recv_delivered: 0,
             max_data_tx_pending: false,
             framed_app_surface: false,
             session_opened_sent: false,
@@ -2560,9 +2625,70 @@ impl QuicConnection {
         }
     }
 
+    /// Empty the slot. The next connection in it is another session: one
+    /// whose id the application was told is never named again by that id
+    /// until 255 others have used the slot.
     pub fn reset(&mut self) {
         self.cv_job.zeroise();
+        let session_gen = self
+            .session_gen
+            .wrapping_add(u8::from(self.session_opened_sent));
         *self = Self::new();
+        self.session_gen = session_gen;
+    }
+
+    /// Whether every byte, FIN and RESET_STREAM the application sent on this
+    /// session has been acknowledged, a held write included.
+    pub fn app_flushed(&self) -> bool {
+        fn settled<const N: usize>(send: &SendHalf<N>, abort: &StreamAbort) -> bool {
+            if abort.reset_pending || abort.reset_emitted {
+                abort.reset_acked && !abort.reset_pending
+            } else {
+                !send.has_pending() && !send.unacked()
+            }
+        }
+        let bidi = self
+            .bidi_streams
+            .iter()
+            .all(|st| !st.allocated || settled(&st.send, &st.abort));
+        let uni = self
+            .uni_streams
+            .iter()
+            .all(|st| !st.allocated || !st.locally_initiated || settled(&st.send, &st.abort));
+        !self.app_held && bidi && uni
+    }
+
+    /// Bytes the application may still send before the peer's connection
+    /// window stops it.
+    pub fn send_window_left(&self) -> u64 {
+        self.send_max_data.saturating_sub(self.send_data_used)
+    }
+
+    /// Give the connection window back `n` bytes of what was delivered to
+    /// the application, or given up undelivered, and not yet credited. The
+    /// count is of the whole connection, so an acknowledgement that comes
+    /// after its stream has ended is credited like any other, and one for
+    /// more than was delivered is not.
+    pub fn credit_received(&mut self, n: u64) {
+        let owed = self.recv_delivered.saturating_sub(self.recv_data_consumed);
+        self.recv_data_consumed = self.recv_data_consumed.saturating_add(n.min(owed));
+        // Advance by a whole window once half of one is consumed — one
+        // frame per window rather than one per read.
+        if self.recv_data_consumed + LOCAL_CONN_WINDOW / FLOW_UPDATE_DIVISOR >= self.recv_max_data {
+            let limit = self.recv_data_consumed.saturating_add(LOCAL_CONN_WINDOW);
+            if limit > self.recv_max_data {
+                self.recv_max_data = limit;
+                self.max_data_tx_pending = true;
+            }
+        }
+    }
+
+    /// The peer reset a stream with `n` of its bytes never delivered: they
+    /// are the provider's to give back, since the application never had
+    /// them to acknowledge.
+    pub fn abandon_received(&mut self, n: u64) {
+        self.recv_delivered = self.recv_delivered.saturating_add(n);
+        self.credit_received(n);
     }
 
     /// NewReno (RFC 9002 §B.5) — apply on every fresh ACK that covers

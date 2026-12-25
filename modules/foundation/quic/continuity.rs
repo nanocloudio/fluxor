@@ -98,7 +98,8 @@
 //     ack_range_count u8, then count × (low u64, high u64)
 //   Initial/Handshake counters: init_next_send u64, hs_next_send u64
 //   connection flow control:
-//     send_data_used u64, recv_max_data u64, recv_data_consumed u64
+//     send_data_used u64, recv_max_data u64, recv_data_consumed u64,
+//     recv_delivered u64
 //   congestion (exported; the importer starts afresh):
 //     congestion_window u64, ssthresh u64, bytes_in_flight u64
 //   key_phase u8, secret_len u8
@@ -720,6 +721,7 @@ unsafe fn serialize_checkpoint(
     w.u64(c.send_data_used);
     w.u64(c.recv_max_data);
     w.u64(c.recv_data_consumed);
+    w.u64(c.recv_delivered);
     // Congestion state.
     w.u64(c.congestion_window);
     w.u64(c.ssthresh);
@@ -1078,6 +1080,7 @@ unsafe fn import_checkpoint(
     rd_u64!(conn.send_data_used);
     rd_u64!(conn.recv_max_data);
     rd_u64!(conn.recv_data_consumed);
+    rd_u64!(conn.recv_delivered);
     // Congestion restarts conservatively — cap cwnd, clear recovery.
     let _exported_cwnd = match r.u64() {
         Some(v) => v,
@@ -1427,8 +1430,12 @@ unsafe fn activate_shadow(
             return abi::answer::FAILED;
         }
     };
+    // The session is announced here under an id of this host's: the slot's
+    // next one, whatever the shadow was numbered.
+    let session_gen = s.conns[idx].session_gen;
     core::ptr::copy_nonoverlapping(from, core::ptr::addr_of_mut!(s.conns[idx]), 1);
     let c = &mut s.conns[idx];
+    c.session_gen = session_gen;
     c.phase = ConnPhase::Established;
     c.cont_epoch = new_epoch;
     // A retained read phase is retained from now: the window the primary

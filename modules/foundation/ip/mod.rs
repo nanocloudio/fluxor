@@ -77,12 +77,14 @@
 //! server; a reply is demuxed by that port ahead of the datagram endpoints.
 //! Answers are cached by TTL, per lane — each keeps its own `dns_cache`
 //! entries and `dns_pending` queries, so no lane joins or reads another's —
-//! and a repeated dial pays no round trip. Names
-//! are held whole up to the protocol's 253 bytes. A query unanswered after 3 s is sent once more with a fresh id,
-//! then the dial fails `NOT_FOUND` on its requester tag, as does a negative
-//! answer or a dial with no resolver known. `CMD_DG_SEND_TO` takes the same
-//! `AF_NAME`: a cached name sends at once; a name not in hand starts the
-//! lookup and drops that datagram, which a datagram sender retransmits.
+//! and a repeated dial pays no round trip. Names are held whole up to the
+//! protocol's 253 bytes. A query unanswered after 3 s is sent once more with
+//! a fresh id, then the dial fails `NOT_FOUND`, as does a negative answer or
+//! a dial with no resolver known. A dial is answered once, on its own id,
+//! within `CONNECT_GIVE_UP_MS` of its command, the lookup included.
+//! `CMD_DG_SEND_TO` takes the same `AF_NAME`: a cached name sends at once; a
+//! name not in hand starts the lookup and drops that datagram, which a
+//! datagram sender retransmits.
 //!
 //! # Who keeps what is sent
 //!
@@ -227,9 +229,9 @@ const PUSH_QUEUE: usize = if tcp::MAX_TCP_CONNS < 256 {
 
 /// Bytes a lane's command channel can hold at most: the node's `net_in`
 /// ring, the largest a lane is given. A released id is handed out again
-/// only once its lane has read this much since the release, or the channel
-/// has run empty — either way every command written before the release has
-/// been read (`release_told_gone`).
+/// only once its lane has read this much since the consumer read of the
+/// release, or the channel has run empty — either way every command written
+/// before then has been read (`release_told_gone`).
 #[cfg(target_arch = "aarch64")]
 const LANE_RING_BYTES_MAX: u32 = 16384;
 #[cfg(not(target_arch = "aarch64"))]
@@ -239,10 +241,11 @@ const LANE_RING_BYTES_MAX: u32 = 2048;
 
 // Net protocol: the stream surface (`net_proto`) and its sidebands.
 use abi::contracts::net::net_proto::{
-    flag as net_flag, CLOSED_GONE, CLOSED_PEER_FIN, CMD_BIND as NET_CMD_BIND,
-    CMD_CLOSE as NET_CMD_CLOSE, CMD_CONNECT_TO as NET_CMD_CONNECT_TO, CMD_SEND as NET_CMD_SEND,
-    MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND, MSG_CLOSED as NET_MSG_CLOSED,
-    MSG_CONNECTED as NET_MSG_CONNECTED, MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
+    flag as net_flag, Bind, Bound, Dial, ErrorOf, RequesterTag, CLOSED_GONE, CLOSED_PEER_FIN,
+    CMD_BIND as NET_CMD_BIND, CMD_CLOSE as NET_CMD_CLOSE, CMD_CONNECT_TO as NET_CMD_CONNECT_TO,
+    CMD_SEND as NET_CMD_SEND, MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND,
+    MSG_CLOSED as NET_MSG_CLOSED, MSG_CONNECTED as NET_MSG_CONNECTED, MSG_DATA as NET_MSG_DATA,
+    MSG_ERROR as NET_MSG_ERROR, REQUESTER_TAG_NONE,
 };
 /// The retransmission hand-off with a consumer that keeps its own copy
 /// (`stream_retx`, granted as `flag::RETX`): the peer's acknowledgement
@@ -325,6 +328,11 @@ const DNS_PEND_CACHE_ONLY: u8 = 0x04;
 /// negative answer: a name service on this node is delivered locally, and
 /// a send from inside `udp_demux` would re-enter it.
 const DNS_PEND_REASK: u8 = 0x08;
+/// The lookup is over (`DnsPending::ended`) and the dial has yet to be given
+/// its outcome, its lane's event queue having no room for the answer. The
+/// entry asks and shares nothing more; each step tries it again
+/// (`resolver_answer`).
+const DNS_PEND_SETTLED: u8 = 0x10;
 
 /// One resolved name.
 #[repr(C)]
@@ -407,7 +415,7 @@ const LANE_HEAP_BYTES: usize = core::mem::size_of::<LaneState>()
     + DNS_CACHE_DEFAULT as usize * core::mem::size_of::<DnsCacheEntry>()
     + DNS_PENDING_DEFAULT as usize * core::mem::size_of::<DnsPending>();
 #[cfg(not(target_arch = "aarch64"))]
-const _: () = assert!(LANE_HEAP_BYTES == 1948);
+const _: () = assert!(LANE_HEAP_BYTES == 1972);
 
 /// Heap bytes one decision-seam hold takes: the held frame and its owed-record
 /// reference. The manifest's `heap_per_param` term for `packet_holds` charges
@@ -516,6 +524,11 @@ struct LaneState {
     /// what a released id's reservation measures the lane's reading
     /// against (`TcpConn::lane_mark`).
     bytes_read: u32,
+    /// Times the lane's event channel has been found read dry while watched
+    /// (`watch_lane_reads`), wrapping, and whether it is watched now: how a
+    /// released id knows its consumer has read the `MSG_CLOSED` that ended it.
+    evt_emptied: u32,
+    evt_watched: bool,
     /// Bytes of the `CMD_SEND` at the channel's head its connection has
     /// already taken: a command larger than the block's room goes in parts,
     /// and stays on the channel until the last part has.
@@ -547,8 +560,9 @@ struct DnsPending {
     name: [u8; DNS_NAME_CAP],
     name_len: u8,
     flags: u8,
-    /// Requester tag the dial's `MSG_CONNECTED` / `MSG_ERROR` carries.
-    tag: RequesterTag,
+    /// The dial, which its `MSG_CONNECTED` / `MSG_ERROR` names; none for a
+    /// cache warm.
+    dial: Dial,
     /// Retransmissions the leader has made.
     retries: u8,
     /// Destination port of the dial.
@@ -571,6 +585,11 @@ struct DnsPending {
     src_slot: u16,
     /// The sidebands granted to the dial (`IpState::dial_flags`).
     dial_flags: u8,
+    /// With `DNS_PEND_SETTLED`, how the lookup ended: 0, the name's address in
+    /// `srv_ip`, or the answer the dial fails with.
+    ended: i8,
+    /// Wall clock at which the dial is given up (`IpState::dial_by_ms`).
+    dial_by_ms: u32,
 }
 
 /// `DnsPending::search`: the name as dialled, not expanded.
@@ -657,9 +676,9 @@ const ADDR_FLAG_ARMED: u8 = 0x02;
 /// A held address (`net.route` HOLD, `held.rs`): installed and fenced by
 /// this module from the table, its token kept here.
 const ADDR_FLAG_HELD: u8 = 0x04;
-/// The consumer has been told another station claims the address (one
-/// notification per install; the defence itself continues).
-const ADDR_FLAG_CONFLICT_TOLD: u8 = 0x10;
+/// That another station claims the address has been logged (once per
+/// install; the defence itself continues, and every claim is counted).
+const ADDR_FLAG_CONFLICT_LOGGED: u8 = 0x10;
 
 /// How often an armed address another station claims by ARP is defended
 /// with a gratuitous reply (RFC 5227 §2.4's DEFEND_INTERVAL): one per
@@ -862,10 +881,13 @@ const NOTIFY_RESET: u8 = 7;
 /// nobody is told.
 const NOTIFY_RESET_QUIET: u8 = 8;
 /// A released slot whose consumer was told `CLOSED_GONE` before it sent
-/// `CMD_CLOSE`: held — `Closed`, unindexed, refused by the allocator — for
-/// that close or `CLOSE_WAIT_TICKS`, whichever comes first
-/// (`release_told_gone`). `9` is `continuity::NOTIFY_SHADOW_RESERVED`.
+/// `CMD_CLOSE`, and has read the notice: held — `Closed`, unindexed, refused
+/// by the allocator — for that close or `CLOSE_WAIT_TICKS`, whichever comes
+/// first (`release_told_gone`). `9` is `continuity::NOTIFY_SHADOW_RESERVED`.
 const NOTIFY_ID_RESERVED: u8 = 10;
+/// As `NOTIFY_ID_RESERVED`, with the notice not yet known to be read: the
+/// grace starts when it is, or after `CLOSED_UNREAD_TICKS`.
+const NOTIFY_ID_UNREAD: u8 = 11;
 /// TCP timer ticks per second (`step_tcp_timers` advances every 50 ms).
 const TCP_TIMER_HZ: u16 = 20;
 /// CloseWait bound: the peer has closed and the consumer has not answered
@@ -876,6 +898,10 @@ const TCP_TIMER_HZ: u16 = 20;
 /// end: 254 client-closed connections fill the 256-slot table and every SYN
 /// after them is dropped `no_slot`.
 const CLOSE_WAIT_TICKS: u16 = (abi::contracts::net::net_proto::CLOSED_ID_GRACE_MS / 50) as u16;
+/// The longest a released id waits for its consumer to read the `MSG_CLOSED`
+/// that ended it, in 50 ms ticks: 60 s. A consumer that has stopped reading
+/// for good must not keep the slot with it.
+const CLOSED_UNREAD_TICKS: u16 = 1200;
 
 /// A TCP-conn slot is free for re-allocation only when it's `Closed`
 /// AND no close-notification latch is still pending — reusing a
@@ -1045,7 +1071,11 @@ unsafe fn conn_reset(s: &mut IpState, idx: usize) {
             let pc = &mut *s.tcp_conns.ptr_mut(p);
             if pc.state != tcp::TcpState::Closed {
                 pc.state = tcp::TcpState::Closed;
-                pc.pending_close_notify = NOTIFY_CLOSED;
+                pc.pending_close_notify = if pc.pending_close_notify == NOTIFY_CONNECTED {
+                    NOTIFY_ERROR_UNREACH
+                } else {
+                    NOTIFY_CLOSED
+                };
             }
         }
     }
@@ -1132,28 +1162,95 @@ const fn tcp_slot_lo() -> usize {
 /// connection, or it timed out, under the consumer — will answer the notice
 /// with `CMD_CLOSE`, and were the slot handed to the next SYN that close
 /// would end the newcomer. So the slot is released (unindexed, its tuple
-/// reusable at once) but held from the allocator until the close arrives or
-/// `CLOSE_WAIT_TICKS` pass — and past them, until the lane has read every
-/// command that was on its channel at the release (`reservation_may_end`),
-/// since a `CMD_SEND` written for the old connection and still unread would
-/// otherwise reach the next connection in the slot.
+/// reusable at once) but held from the allocator until the close arrives.
+///
+/// A consumer that never closes is waited for in two parts. First until it
+/// has read the notice (`NOTIFY_ID_UNREAD`): a consumer behind on its events
+/// still takes the connection for open, and what it sends is for the old one.
+/// Then for `CLOSE_WAIT_TICKS` and, past them, until the lane has read every
+/// command written by the time the notice was read (`NOTIFY_ID_RESERVED`,
+/// `reservation_may_end`): a `CMD_SEND` for the old connection still on the
+/// channel would otherwise reach the next connection in the slot.
 unsafe fn release_told_gone(s: &mut IpState, idx: usize) {
     let consumer_closed = (*s.tcp_conns.ptr(idx)).consumer_closed;
     let lane = (*s.tcp_conns.ptr(idx)).lane;
     conn_reset(s, idx);
     if !consumer_closed {
-        let mark = lane_state(s, lane).map_or(0, |st| st.bytes_read);
+        let mark = watch_lane(s, lane);
         let c = &mut *s.tcp_conns.ptr_mut(idx);
-        c.pending_close_notify = NOTIFY_ID_RESERVED;
+        c.pending_close_notify = NOTIFY_ID_UNREAD;
         c.retransmit_timer = 0;
         c.lane = lane;
         c.lane_mark = mark;
     }
 }
 
+/// Have the steps to come look for `lane`'s event channel read dry
+/// (`watch_lane_reads`): the count of times it has been, which moves once
+/// everything written or queued for the lane by now has been read.
+unsafe fn watch_lane(s: &mut IpState, lane: u8) -> u32 {
+    let Some(st) = lane_state(s, lane) else {
+        return 0;
+    };
+    if !st.evt_watched {
+        st.evt_watched = true;
+        s.evt_watches = s.evt_watches.saturating_add(1);
+    }
+    st.evt_emptied
+}
+
+/// Count each watched lane whose consumer has read its event channel dry,
+/// and watch it no more. Looked at as a step begins, before it writes
+/// anything: on a lane kept busy that is when the consumer has had its turn.
+/// A lane that has gone has nobody left to read it.
+unsafe fn watch_lane_reads(s: &mut IpState) {
+    if s.evt_watches == 0 {
+        return;
+    }
+    let mut lane = 1u8;
+    while lane <= s.lane_cap {
+        let ch = lane_evt(s, lane);
+        if let Some(st) = lane_state(s, lane).filter(|st| st.evt_watched) {
+            let read = ch < 0 || {
+                let p = ((*s.syscalls).channel_poll)(ch, POLL_IN);
+                st.ev_count == 0 && p >= 0 && (p as u32 & POLL_IN) == 0
+            };
+            if read {
+                st.evt_watched = false;
+                st.evt_emptied = st.evt_emptied.wrapping_add(1);
+                s.evt_watches = s.evt_watches.saturating_sub(1);
+            }
+        }
+        if lane == u8::MAX {
+            break;
+        }
+        lane += 1;
+    }
+}
+
+/// Whether the consumer of released id `idx` has read the `MSG_CLOSED` that
+/// ended it, or has had `CLOSED_UNREAD_TICKS` to.
+unsafe fn end_was_read(s: &IpState, idx: usize) -> bool {
+    let c = &*s.tcp_conns.ptr(idx);
+    c.retransmit_timer >= CLOSED_UNREAD_TICKS
+        || lane_state(s, c.lane).is_none_or(|st| st.evt_emptied != c.lane_mark)
+}
+
+/// The consumer has read that connection `idx` is gone: its grace to close
+/// it starts.
+unsafe fn start_id_grace(s: &mut IpState, idx: usize) {
+    let lane = (*s.tcp_conns.ptr(idx)).lane;
+    let mark = lane_state(s, lane).map_or(0, |st| st.bytes_read);
+    let c = &mut *s.tcp_conns.ptr_mut(idx);
+    c.pending_close_notify = NOTIFY_ID_RESERVED;
+    c.retransmit_timer = 0;
+    c.lane_mark = mark;
+}
+
 /// Whether a reserved id's grace has run and its lane has read past every
 /// command that could name it: the channel is empty, or the lane has read a
-/// ring's worth since the release. A lane that is gone has nothing unread.
+/// ring's worth since the grace began. A lane that is gone has nothing
+/// unread.
 unsafe fn reservation_may_end(s: &IpState, idx: usize) -> bool {
     let c = &*s.tcp_conns.ptr(idx);
     if c.retransmit_timer < CLOSE_WAIT_TICKS {
@@ -2032,7 +2129,10 @@ struct IpState {
     /// `lane_events` / `lane_pairs` (params).
     lane_events: u8,
     lane_pairs: u8,
-    _ev_pad: [u8; 2],
+    /// Lanes whose event channel is watched (`LaneState::evt_watched`), so a
+    /// step with none costs one compare.
+    evt_watches: u8,
+    _ev_pad: u8,
     /// The lanes (see `NetLane`), the lane whose commands are being served
     /// (1-based; 0 between lanes), and the provider claim: 0 not asked, 1
     /// held, 2 refused (another provider, or no kernel support).
@@ -2358,6 +2458,10 @@ struct IpState {
     /// The sidebands granted to the dial being made (`CMD_CONNECT_TO`'s
     /// flags, as `grant_flags` answers them), stamped on its connection.
     dial_flags: u8,
+    /// When the dial being made is given up unanswered
+    /// (`net_proto::CONNECT_GIVE_UP_MS` after its command was read, a lookup
+    /// of its name included), stamped on its lookup and its connection.
+    dial_by_ms: u32,
     /// `tcp_send_buf`: bytes per send buffer, and the pool they come from.
     tcp_send_buf: u32,
     /// `tcp_send_pool`: bytes of the whole pool.
@@ -2664,6 +2768,8 @@ unsafe fn conns_drop_peer(s: &mut IpState, standin: u32) {
                     c.state = tcp::TcpState::Closed;
                     c.pending_close_notify = NOTIFY_ERROR_UNREACH;
                 }
+                // A dial that failed already and still owes its answer.
+                tcp::TcpState::Closed => {}
                 _ => conn_reset(s, k),
             }
         }
@@ -2956,7 +3062,7 @@ unsafe fn size_declared_tables(s: &mut IpState) -> bool {
             name: [0; DNS_NAME_CAP],
             name_len: 0,
             flags: 0,
-            tag: REQUESTER_TAG_NONE,
+            dial: Dial::none(REQUESTER_TAG_NONE),
             retries: 0,
             port: 0,
             id: 0,
@@ -2967,6 +3073,8 @@ unsafe fn size_declared_tables(s: &mut IpState) -> bool {
             srv_ip: 0,
             src_slot: 0,
             dial_flags: 0,
+            ended: 0,
+            dial_by_ms: 0,
         },
     );
     if owners > 0 && s.dns_pending_per > 0 && s.dns_pending.is_null() {
@@ -3008,6 +3116,8 @@ unsafe fn heap_lane_states(s: &IpState, n: usize) -> *mut LaneState {
         e.pairs = 0;
         e.flows = 0;
         e.bytes_read = 0;
+        e.evt_emptied = 0;
+        e.evt_watched = false;
         e.head_done = 0;
         e.ev_base = 0;
         e.ev_head = 0;
@@ -3755,7 +3865,8 @@ unsafe fn out_lane_frame(s: &IpState, frame: &[u8]) -> u8 {
 /// permanently losing payload.
 ///
 /// Data never overtakes a control frame: while the lane still has events
-/// queued (an `MSG_ACCEPTED` and its peer report among them) the write is
+/// queued (an `MSG_ACCEPTED` and its peer report among them), or the
+/// stream's `MSG_CONNECTED` is still owed (`dial_answered`), the write is
 /// refused, exactly as a full channel refuses it, and the caller retries.
 #[inline(always)]
 unsafe fn net_send_data(s: &mut IpState, conn_id: u16, data: *const u8, data_len: usize) -> bool {
@@ -3763,6 +3874,9 @@ unsafe fn net_send_data(s: &mut IpState, conn_id: u16, data: *const u8, data_len
     let ch = lane_evt(s, lane);
     if ch < 0 || data_len == 0 {
         return true;
+    }
+    if !dial_answered(s, conn_id as usize) {
+        return false;
     }
     if ev_queued(s, lane) != 0 {
         ev_drain_lane(s, lane);
@@ -4136,13 +4250,15 @@ unsafe fn emit_conn_span(s: &mut IpState, idx: usize) {
     dev_telemetry_span(sys, -1, me as u16, &span, &ctx);
 }
 
-/// MSG_BOUND payload: `[conn_id][local_port][flags_granted]`. Consumers
-/// that share `net_out` with other bound peers match on `local_port` so they
-/// only claim a conn_id for their own CMD_BIND.
+/// `MSG_BOUND`: listener `conn_id` serves `bind`, whose tag it carries.
 #[inline(always)]
-unsafe fn net_send_bound(s: &mut IpState, conn_id: u16, local_port: u16) {
-    let p =
-        abi::contracts::net::net_proto::bound(conn_id, local_port, conn_flags(s, conn_id as usize));
+unsafe fn net_send_bound(s: &mut IpState, conn_id: u16, bind: &Bind) {
+    let p = abi::contracts::net::net_proto::bound(&Bound {
+        conn_id,
+        local_port: bind.port,
+        flags_granted: conn_flags(s, conn_id as usize),
+        requester_tag: bind.requester_tag,
+    });
     let mut frame = [0u8; NET_OUT_FRAME_MAX];
     let len = ctl_frame(&mut frame, NET_MSG_BOUND, &p);
     net_send_or_queue(s, &frame[..len]);
@@ -4234,21 +4350,20 @@ unsafe fn net_send_connected(s: &mut IpState, conn_id: u16) -> bool {
 #[inline(always)]
 #[must_use]
 unsafe fn net_send_connected_only(s: &mut IpState, conn_id: u16) -> bool {
-    // `[conn_id][requester_tag][flags_granted][generation = 0][alpn_len =
-    // 0]` — the tag echoes the connecting module's dial tag so a fanned
-    // net_out routes the event back to it.
+    // The dial it names is what routes it on a fanned `net_out`, and tells
+    // the requester which of its dials this answers.
     use abi::contracts::net::net_proto::{put_connected, Connected, Opening, CONNECTED_FIXED};
-    let tag = if (conn_id as usize) < s.tcp_conns.len() {
-        s.tcp_conns[conn_id as usize].connect_tag
+    let dial = if (conn_id as usize) < s.tcp_conns.len() {
+        s.tcp_conns[conn_id as usize].dial
     } else {
-        REQUESTER_TAG_NONE
+        Dial::none(REQUESTER_TAG_NONE)
     };
     let mut p = [0u8; CONNECTED_FIXED];
     let n = put_connected(
         &mut p,
         &Connected {
             conn_id,
-            requester_tag: tag,
+            dial,
             opening: Opening {
                 flags_granted: conn_flags(s, conn_id as usize),
                 ..Opening::PLAIN
@@ -4261,51 +4376,82 @@ unsafe fn net_send_connected_only(s: &mut IpState, conn_id: u16) -> bool {
     net_send_or_queue(s, &frame[..len])
 }
 
-/// Send a MSG_ERROR frame. Returns whether the frame was delivered
-/// or queued; callers latching `pending_close_notify` on connect /
-/// accept failure use the bool to know whether the latch is needed.
+/// Whether stream `idx`'s requester has been told it connected, sending a
+/// `MSG_CONNECTED` still owed (`NOTIFY_CONNECTED`) if its lane has room for
+/// it now. Nothing else of the stream goes up before it. `true` for a stream
+/// that owes none.
 #[inline(always)]
-unsafe fn net_send_error(s: &mut IpState, conn_id: u16, answer: i8, tag: RequesterTag) -> bool {
-    let lane = out_lane_conn(s, conn_id as usize);
-    net_send_error_to(s, lane, conn_id, answer, tag)
-}
-
-/// An error answering the command being served, naming no endpoint
-/// (`conn_id` 0): a refused bind or dial. It goes to the lane that sent the
-/// command.
-unsafe fn net_send_reply_error(s: &mut IpState, answer: i8, tag: RequesterTag) -> bool {
-    let lane = s.cur_lane;
-    net_send_error_to(s, lane, 0, answer, tag)
-}
-
-/// An error about the node itself, naming no endpoint: the node's own
-/// consumer hears it, no workload lane does.
-/// Tell the lanes of the owner holding address slot `slot` — the node's
-/// lanes for one of the node's own addresses — that another station claims
-/// it (`FAILED`, no connection, no tag).
-unsafe fn net_tell_addr_conflict(s: &mut IpState, slot: u16) {
-    let owner = owner_tag_for_slot(s, slot);
-    let mut lane = 1u8;
-    while lane <= s.lane_cap {
-        if lane_at(s, lane).is_some_and(|l| l.active != 0 && l.owner_slot == owner) {
-            net_send_error_to(s, lane, 0, answer::FAILED as i8, REQUESTER_TAG_NONE);
-        }
-        lane += 1;
+unsafe fn dial_answered(s: &mut IpState, idx: usize) -> bool {
+    if idx >= s.tcp_conns.len() || (*s.tcp_conns.ptr(idx)).pending_close_notify != NOTIFY_CONNECTED
+    {
+        return true;
     }
+    if !net_send_connected(s, idx as u16) {
+        return false;
+    }
+    let c = &mut *s.tcp_conns.ptr_mut(idx);
+    // The peer's FIN, taken while the answer waited, is told next.
+    c.pending_close_notify = if c.state == tcp::TcpState::CloseWait {
+        NOTIFY_PEER_FIN
+    } else {
+        NOTIFY_NONE
+    };
+    true
 }
 
-unsafe fn net_send_error_to(
-    s: &mut IpState,
-    lane: u8,
-    conn_id: u16,
-    answer: i8,
-    tag: RequesterTag,
-) -> bool {
-    // `[conn_id][answer][requester_tag]`. The tag echoes the failing dial's
-    // tag so a consumer sharing a fanned net_out attributes a connect
-    // failure to the right requester (it has no conn_id yet). Errors not
-    // tied to an outbound connect carry tag 0.
-    let p = abi::contracts::net::net_proto::error(conn_id, answer, tag);
+/// Connection `idx` is gone. Whether its dial was still unanswered: the
+/// requester never had the connection, so the answer it is owed is that the
+/// dial failed (`kind`, a `NOTIFY_ERROR_*`), and the slot is latched until
+/// that has been sent.
+unsafe fn unanswered_dial_fails(s: &mut IpState, idx: usize, kind: u8) -> bool {
+    let c = &mut *s.tcp_conns.ptr_mut(idx);
+    if c.pending_close_notify != NOTIFY_CONNECTED {
+        return false;
+    }
+    let remote_ip = c.remote_ip;
+    c.state = tcp::TcpState::Closed;
+    c.pending_close_notify = kind;
+    if remote_ip != 0 {
+        neighbour_unpin(s, remote_ip);
+    }
+    true
+}
+
+/// `MSG_ERROR` on stream `conn_id`, which its consumer holds: the
+/// connection's end follows as `MSG_CLOSED`. Returns whether the frame was
+/// delivered or queued.
+#[inline(always)]
+unsafe fn net_send_error(s: &mut IpState, conn_id: u16, answer: i8) -> bool {
+    let lane = out_lane_conn(s, conn_id as usize);
+    net_send_error_to(s, lane, ErrorOf::Conn(conn_id), answer)
+}
+
+/// The dial that slot `idx` was opened for failed with `answer`. Returns
+/// whether the frame was delivered or queued: a caller that gets `false`
+/// latches the slot (`NOTIFY_ERROR_*`) until it is.
+unsafe fn net_send_dial_failed(s: &mut IpState, idx: usize, answer: i8) -> bool {
+    let dial = (*s.tcp_conns.ptr(idx)).dial;
+    let lane = out_lane_conn(s, idx);
+    net_send_error_to(s, lane, ErrorOf::Dial(dial), answer)
+}
+
+/// Refuse the dial being made: it opened nothing. Its answer always finds
+/// room: a command is read, and a finished lookup given its outcome, only
+/// with `LANE_EVENT_HEADROOM` slots free in the lane's queue.
+unsafe fn refuse_dial(s: &mut IpState, answer: i8, dial: Dial) {
+    let lane = s.cur_lane;
+    net_send_error_to(s, lane, ErrorOf::Dial(dial), answer);
+}
+
+/// Refuse the `CMD_BIND` being served, on its tag. Its answer always finds
+/// room, as a dial's does (`refuse_dial`).
+unsafe fn refuse_bind(s: &mut IpState, answer: i8, tag: RequesterTag) {
+    let lane = s.cur_lane;
+    net_send_error_to(s, lane, ErrorOf::Bind(tag), answer);
+}
+
+unsafe fn net_send_error_to(s: &mut IpState, lane: u8, of: ErrorOf, answer: i8) -> bool {
+    let p = abi::contracts::net::net_proto::error(of, answer);
     let mut frame = [0u8; NET_OUT_FRAME_MAX];
     let len = ctl_frame(&mut frame, NET_MSG_ERROR, &p);
     net_send_or_queue_lane(s, lane, &frame[..len])
@@ -5619,8 +5765,10 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     }
 
     // 0b. Flush any control frames left queued by a congested lane before
-    // producing new events; FIFO order matters.
+    // producing new events; FIFO order matters. Then see which consumers
+    // have read all they were sent.
     drain_pending_net_out(s);
+    watch_lane_reads(s);
 
     // 0c. Settle the director's dispositions before taking new frames, so
     // the slots they release are available to this step's intake; then
@@ -5842,6 +5990,13 @@ unsafe fn ip_arm(s: &mut IpState, rx_more: bool) {
                     more = true;
                 }
                 until(e.deadline_ms);
+            }
+            // A settled dial waits for its lane's channel to drain, which
+            // wakes this module.
+            if e.flags & (DNS_PEND_ACTIVE | DNS_PEND_CACHE_ONLY | DNS_PEND_SETTLED)
+                == DNS_PEND_ACTIVE
+            {
+                until(e.dial_by_ms);
             }
             i += 1;
         }
@@ -6328,22 +6483,22 @@ unsafe fn process_arp(s: &mut IpState, data: *const u8, len: usize) {
 
     // Another station claiming one of our armed addresses: defended with a
     // gratuitous reply asserting our MAC, once per address per
-    // `ARP_DEFEND_MS` (RFC 5227 §2.4) however fast the claims come, and the
-    // consumer told once per install. Counted, not logged: a claim per
-    // frame must cost no more than a counter.
+    // `ARP_DEFEND_MS` (RFC 5227 §2.4) however fast the claims come. Every
+    // claim is counted and the first per install logged: a claim per frame
+    // must cost no more than a counter.
     if sender_mac != s.mac_addr && is_armed_addr(s, sender_ip) {
         s.drops.arp_conflict = s.drops.arp_conflict.wrapping_add(1);
         if let Some(slot) = local_slot_for_dst(s, sender_ip) {
             let a = &mut s.local_addrs[slot as usize];
             if a.defended_ms == 0 || now.wrapping_sub(a.defended_ms) >= ARP_DEFEND_MS {
                 a.defended_ms = now.max(1);
-                let tell = a.flags & ADDR_FLAG_CONFLICT_TOLD == 0;
-                a.flags |= ADDR_FLAG_CONFLICT_TOLD;
+                let first = a.flags & ADDR_FLAG_CONFLICT_LOGGED == 0;
+                a.flags |= ADDR_FLAG_CONFLICT_LOGGED;
                 if s.mac_valid {
                     send_gratuitous_arp(s, sender_ip);
                 }
-                if tell {
-                    net_tell_addr_conflict(s, slot);
+                if first {
+                    log_error(s, b"[ip] another station claims an address of ours");
                 }
             }
         }
@@ -8763,8 +8918,7 @@ unsafe fn process_tcp_segment(
             neighbour_pin(s, remote_ip);
         }
         ACTION_COMPLETE_REFUSED => {
-            let tag = (*s.tcp_conns.ptr(conn_idx)).connect_tag;
-            let delivered = net_send_error(s, conn_idx as u16, -111i8, tag);
+            let delivered = net_send_dial_failed(s, conn_idx, answer::REFUSED as i8);
             let conn = &mut *s.tcp_conns.ptr_mut(conn_idx);
             if delivered {
                 conn_reset(s, conn_idx);
@@ -8781,9 +8935,11 @@ unsafe fn process_tcp_segment(
             let remote_ip = (*s.tcp_conns.ptr(conn_idx)).remote_ip;
             // A mirrored connection's provider hears the end first; until it
             // can, the slot stays latched and the sweep asks again.
-            let delivered = continuity::end_reported(s, conn_idx, ended)
-                && net_send_closed(s, conn_idx as u16, CLOSED_GONE);
-            if delivered {
+            if unanswered_dial_fails(s, conn_idx, NOTIFY_ERROR_REFUSED) {
+                // Answered as refused; no connection was announced to close.
+            } else if continuity::end_reported(s, conn_idx, ended)
+                && net_send_closed(s, conn_idx as u16, CLOSED_GONE)
+            {
                 if remote_ip != 0 {
                     neighbour_unpin(s, remote_ip);
                 }
@@ -8798,9 +8954,10 @@ unsafe fn process_tcp_segment(
         }
         ACTION_SET_CLOSING => {
             send_tcp_control(s, conn_idx, tcp::ACK, false);
-            if !net_send_closed(s, conn_idx as u16, CLOSED_PEER_FIN) {
+            if dial_answered(s, conn_idx) {
+                let told = net_send_closed(s, conn_idx as u16, CLOSED_PEER_FIN);
                 let conn = &mut *s.tcp_conns.ptr_mut(conn_idx);
-                conn.pending_close_notify = NOTIFY_PEER_FIN;
+                conn.pending_close_notify = if told { NOTIFY_NONE } else { NOTIFY_PEER_FIN };
             }
         }
         ACTION_RX_DATA | ACTION_RX_DATA_FIN => {
@@ -10933,17 +11090,17 @@ unsafe fn dg_to_workload(s: &IpState, dst_slot: u16, port: u16) -> bool {
 /// The halves keep `remote_ip == 0`: that is what identifies a pair to
 /// every path that must treat one specially (indexing, ARP pinning, close,
 /// continuity). Each half's peer is derived from the other.
-unsafe fn connect_loopback(s: &mut IpState, dst_slot: u16, port: u16, requester_tag: RequesterTag) {
+unsafe fn connect_loopback(s: &mut IpState, dst_slot: u16, port: u16, dial: Dial) {
     // A listener must exist BEFORE the pair is allocated.
     let Some(li) = find_listener_indexed(s, port, dst_slot) else {
-        let _ = net_send_reply_error(s, answer::REFUSED as i8, requester_tag);
+        refuse_dial(s, answer::REFUSED as i8, dial);
         return;
     };
     let src_slot = match lane_source(s, s.cur_lane, false) {
         Ok(LOCAL_SLOT_ANY) => 0,
         Ok(slot) => slot,
         Err(e) => {
-            let _ = net_send_reply_error(s, e, requester_tag);
+            refuse_dial(s, e, dial);
             return;
         }
     };
@@ -10962,13 +11119,13 @@ unsafe fn connect_loopback(s: &mut IpState, dst_slot: u16, port: u16, requester_
         dialler_lane,
         listener_lane,
     ) {
-        let _ = net_send_reply_error(s, answer::DENIED as i8, requester_tag); // as a dropped connect
+        refuse_dial(s, answer::DENIED as i8, dial); // as a dropped connect
         return;
     }
     let cap = s.lane_pairs as u16;
     let full = |lane: u8| lane_state(s, lane).is_none_or(|st| st.pairs >= cap);
     if full(dialler_lane) || full(listener_lane) {
-        let _ = net_send_reply_error(s, answer::NO_BUFFERS as i8, requester_tag);
+        refuse_dial(s, answer::NO_BUFFERS as i8, dial);
         return;
     }
 
@@ -10982,14 +11139,14 @@ unsafe fn connect_loopback(s: &mut IpState, dst_slot: u16, port: u16, requester_
         }
     }
     if ci < 0 || si < 0 {
-        let _ = net_send_reply_error(s, answer::NO_MEMORY as i8, requester_tag);
+        refuse_dial(s, answer::NO_MEMORY as i8, dial);
         return;
     }
     let (ci, si) = (ci as usize, si as usize);
     let local_port = match next_port(s) {
         Some(p) => p,
         None => {
-            let _ = net_send_reply_error(s, answer::ADDRESS_UNAVAILABLE as i8, requester_tag);
+            refuse_dial(s, answer::ADDRESS_UNAVAILABLE as i8, dial);
             return;
         }
     };
@@ -11008,7 +11165,7 @@ unsafe fn connect_loopback(s: &mut IpState, dst_slot: u16, port: u16, requester_
         c.remote_port = port;
         c.local_port = local_port;
         c.local_slot = src_slot;
-        c.connect_tag = requester_tag;
+        c.dial = dial;
         // A pair has no wire and so no acknowledgements: no send limit to
         // report, and its consumers send as they do without the grant.
         c.flags = s.dial_flags & !net_flag::CREDIT;
@@ -11027,7 +11184,7 @@ unsafe fn connect_loopback(s: &mut IpState, dst_slot: u16, port: u16, requester_
         v.local_slot = dst_slot;
         v.owner_tag = listener_owner;
         v.flags = listener_flags & !net_flag::CREDIT;
-        v.connect_tag = REQUESTER_TAG_NONE;
+        v.dial = Dial::none(REQUESTER_TAG_NONE);
         v.retransmit_timer = 0;
         v.lane = listener_lane;
     }
@@ -11048,15 +11205,18 @@ unsafe fn connect_loopback(s: &mut IpState, dst_slot: u16, port: u16, requester_
     }
 
     // Listener first (it filters MSG_ACCEPTED by `local_port`), then
-    // the connector, each with its peer report. If either lane cannot take
-    // its announcement, tear the pair down — half a notification would
-    // strand one side forever.
-    if !net_announce(s, si as u16, true, port) || !net_send_connected(s, ci as u16) {
+    // the connector, each with its peer report. A listener whose lane has no
+    // room for the accept refuses the dial, as a full accept backlog does; a
+    // connector whose lane has none is told when it does.
+    if !net_announce(s, si as u16, true, port) {
         loopback_unpair(s, ci);
         conn_reset(s, ci);
         conn_reset(s, si);
-        let _ = net_send_reply_error(s, answer::NO_MEMORY as i8, requester_tag);
+        refuse_dial(s, answer::NO_MEMORY as i8, dial);
         return;
+    }
+    if !net_send_connected(s, ci as u16) {
+        (*s.tcp_conns.ptr_mut(ci)).pending_close_notify = NOTIFY_CONNECTED;
     }
     log_info(s, b"[ip] loopback pair");
 }
@@ -11078,20 +11238,17 @@ unsafe fn loopback_unpair(s: &mut IpState, idx: usize) {
     }
 }
 
-/// Tear down a loopback pair from either end: both consumers get
-/// MSG_CLOSED, both slots free. Mirrors a FIN'd TCP close as seen
-/// from the net-proto surface.
+/// Tear down a loopback pair for the consumer of half `conn_id`, which has
+/// closed it: both consumers get MSG_CLOSED, and both slots are released —
+/// the other half's under the id-reservation rule, its consumer not having
+/// closed. Mirrors a FIN'd TCP close as seen from the net-proto surface.
 unsafe fn close_loopback(s: &mut IpState, conn_id: usize) {
     let peer = *s.loopback_peer.as_ptr().add(conn_id);
     loopback_unpair(s, conn_id);
-    // MSG_CLOSED goes to each half's lane before the slot is released (a
-    // released slot has no lane to route by).
-    let _ = net_send_closed(s, conn_id as u16, CLOSED_GONE);
-    conn_reset(s, conn_id);
+    (*s.tcp_conns.ptr_mut(conn_id)).consumer_closed = true;
+    close_released(s, conn_id, NOTIFY_CLOSED);
     if peer >= 0 && (peer as usize) < s.tcp_conns.len() {
-        let pi = peer as usize;
-        let _ = net_send_closed(s, peer as u16, CLOSED_GONE);
-        conn_reset(s, pi);
+        close_released(s, peer as usize, NOTIFY_CLOSED);
     }
 }
 
@@ -11102,13 +11259,35 @@ unsafe fn process_cmd_close(s: &mut IpState, conn_id: usize, abort: bool) -> boo
     if conn_id >= s.tcp_conns.len() {
         return true;
     }
+    {
+        // A dial not yet answered: the consumer has not been given this
+        // connection, so the close is for an earlier one in the slot, and
+        // the dial is still answered.
+        let c = &*s.tcp_conns.ptr(conn_id);
+        if c.state == tcp::TcpState::SynSent
+            || matches!(
+                c.pending_close_notify,
+                NOTIFY_CONNECTED
+                    | NOTIFY_ERROR_REFUSED
+                    | NOTIFY_ERROR_TIMEOUT
+                    | NOTIFY_ERROR_UNREACH
+            )
+        {
+            return true;
+        }
+    }
     if s.loopback_peer[conn_id] >= 0 {
         close_loopback(s, conn_id);
         return true;
     }
     {
         let c = &mut *s.tcp_conns.ptr_mut(conn_id);
-        if c.state == tcp::TcpState::Closed && c.pending_close_notify == NOTIFY_ID_RESERVED {
+        if c.state == tcp::TcpState::Closed
+            && matches!(
+                c.pending_close_notify,
+                NOTIFY_ID_RESERVED | NOTIFY_ID_UNREAD
+            )
+        {
             // The close the reservation was holding the id for.
             end_id_reservation(s, conn_id);
             return true;
@@ -12007,9 +12186,11 @@ unsafe fn release_slot_bindings(s: &mut IpState, slot: u16) {
 /// when the notice is delivered, else it is latched `Closed` — inert from
 /// here — until the timer sweep delivers it.
 unsafe fn close_released(s: &mut IpState, idx: usize, kind: u8) {
-    let tag = (*s.tcp_conns.ptr(idx)).connect_tag;
+    if unanswered_dial_fails(s, idx, NOTIFY_ERROR_UNREACH) {
+        return;
+    }
     let delivered = if kind == NOTIFY_ERROR_UNREACH {
-        net_send_error(s, idx as u16, answer::UNREACHABLE as i8, tag)
+        net_send_dial_failed(s, idx, answer::UNREACHABLE as i8)
     } else {
         net_send_closed(s, idx as u16, CLOSED_GONE)
     };
@@ -12731,20 +12912,22 @@ unsafe fn service_net_channel(s: &mut IpState) {
 
         match msg_type {
             NET_CMD_BIND => {
-                // `[port: u16 LE][flags: u8]`. The bind is made as the owner
-                // the kernel attests for the channel being served
-                // (`cmd_owner`), never one the record names.
-                let bind = abi::contracts::net::net_proto::bind_parts(&buf[..plen]);
-                if let Some((port, req_flags)) = bind {
+                // `[port: u16 LE][flags: u8][requester_tag: u16 LE]`,
+                // answered on the tag. The bind is made as the owner the
+                // kernel attests for the channel being served (`cmd_owner`),
+                // never one the record names.
+                use abi::contracts::net::net_proto::{bind_parts, malformed_bind_tag};
+                if let Some(bind) = bind_parts(&buf[..plen]) {
+                    let (port, req_flags, tag) = (bind.port, bind.flags, bind.requester_tag);
                     if req_flags & !net_flag::REQUESTABLE != 0 {
-                        net_send_reply_error(s, answer::INVALID as i8, 0); // an undefined flag
+                        refuse_bind(s, answer::INVALID as i8, tag); // an undefined flag
                         count += 1;
                         continue;
                     }
                     let granted = grant_flags(s, req_flags);
                     if s.send_pool.grant() == 0 {
                         // No block to hold what a stream sends.
-                        net_send_reply_error(s, answer::WRONG_MODE as i8, 0);
+                        refuse_bind(s, answer::WRONG_MODE as i8, tag);
                         count += 1;
                         continue;
                     }
@@ -12758,7 +12941,7 @@ unsafe fn service_net_channel(s: &mut IpState) {
                         Ok(t) => t,
                         Err(answer) => {
                             log_info(s, b"[ip] net bind: lane bind refused");
-                            net_send_reply_error(s, answer, 0);
+                            refuse_bind(s, answer, tag);
                             count += 1;
                             continue;
                         }
@@ -12810,11 +12993,11 @@ unsafe fn service_net_channel(s: &mut IpState) {
                     }
                     if taken {
                         log_info(s, b"[ip] net bind: port held by another lane");
-                        net_send_reply_error(s, answer::ADDRESS_IN_USE as i8, 0);
+                        refuse_bind(s, answer::ADDRESS_IN_USE as i8, tag);
                     } else if let Some(idx) = existing {
                         log_info(s, b"[ip] net bind: existing listener");
                         (*s.tcp_conns.ptr_mut(idx)).flags = granted;
-                        net_send_bound(s, idx as u16, port);
+                        net_send_bound(s, idx as u16, &bind);
                     } else {
                         let found = alloc_free_slot(s);
                         if let Some(ci) = found {
@@ -12833,76 +13016,76 @@ unsafe fn service_net_channel(s: &mut IpState) {
                             conn.flags = granted;
                             conn_index_insert(s, ci);
                             log_info(s, b"[ip] net bind");
-                            net_send_bound(s, ci as u16, port);
+                            net_send_bound(s, ci as u16, &bind);
                         } else {
                             log_info(s, b"[ip] net bind: no free conn");
-                            net_send_reply_error(s, answer::NO_MEMORY as i8, 0);
-                            // bind — untagged
+                            refuse_bind(s, answer::NO_MEMORY as i8, tag);
                         }
                     }
+                } else {
+                    // Not a bind: refused on the tag its last bytes spell.
+                    let tag = malformed_bind_tag(&buf[..plen]);
+                    refuse_bind(s, answer::INVALID as i8, tag);
                 }
             }
             NET_CMD_CONNECT_TO => {
                 // Stream surface: open a TCP outbound connection to a
-                // target: `[sock_type][flags][af][port: u16 LE][addr…][tag]`.
+                // target: `[sock_type][flags][af][port: u16 LE][addr…][dial]`.
                 // Only TCP is accepted here; UDP uses the `datagram`
                 // surface (`CMD_DG_BIND` + `CMD_DG_SEND_TO`).
-                use abi::contracts::net::net_proto::{read_connect_to, ConnectTo, Target};
+                use abi::contracts::net::net_proto::{
+                    malformed_connect_to_dial, read_connect_to, ConnectTo, Target,
+                    CONNECT_GIVE_UP_MS,
+                };
+                s.dial_by_ms = (dev_millis(sys) as u32).wrapping_add(CONNECT_GIVE_UP_MS);
                 match read_connect_to(&buf[..plen]) {
                     Some(ConnectTo {
                         sock_type,
                         flags,
                         port,
                         target,
-                        requester_tag,
+                        dial,
                     }) => {
                         let granted = grant_flags(s, flags);
                         if sock_type != SOCK_TYPE_STREAM || flags & !net_flag::REQUESTABLE != 0 {
-                            net_send_reply_error(s, answer::INVALID as i8, requester_tag);
+                            refuse_dial(s, answer::INVALID as i8, dial);
                         } else if s.send_pool.grant() == 0 {
                             // No block to hold what this stream sends.
-                            net_send_reply_error(s, answer::WRONG_MODE as i8, requester_tag);
+                            refuse_dial(s, answer::WRONG_MODE as i8, dial);
                         } else {
                             s.dial_flags = granted;
                             match target {
                                 Target::V4(a) => {
-                                    connect_v4(s, u32::from_be_bytes(a), port, requester_tag);
+                                    connect_v4(s, u32::from_be_bytes(a), port, dial);
                                 }
                                 // IPv6 (`v6t.rs`): dialled from an IPv6
                                 // address of the dialler's own, through the
                                 // peer's stand-in.
                                 Target::V6(a) => match lane_source(s, s.cur_lane, true) {
                                     Err(e) => {
-                                        let _ = net_send_reply_error(s, e, requester_tag);
+                                        refuse_dial(s, e, dial);
                                     }
                                     Ok(_) => match v6t::dial(s, &a) {
-                                        Some(standin) => {
-                                            connect_v4_to(s, standin, port, requester_tag)
-                                        }
+                                        Some(standin) => connect_v4_to(s, standin, port, dial),
                                         // Not a unicast address, or no peer room.
                                         None => {
-                                            let _ = net_send_reply_error(
-                                                s,
-                                                answer::UNREACHABLE as i8,
-                                                requester_tag,
-                                            );
+                                            refuse_dial(s, answer::UNREACHABLE as i8, dial);
                                         }
                                     },
                                 },
                                 Target::Name(name) => {
-                                    connect_by_name(s, name, port, requester_tag);
+                                    connect_by_name(s, name, port, dial);
                                 }
                             }
                         }
                     }
                     None => {
                         // Malformed: a truncated address, an unknown family,
-                        // a name past the ceiling. INVALID goes to the tag
-                        // the record's last two bytes spell, as
+                        // a name past the ceiling, no dial id. INVALID goes
+                        // to the dial the record's last bytes spell, as
                         // `read_connect_to` states.
-                        let tag =
-                            abi::contracts::net::net_proto::malformed_connect_to_tag(&buf[..plen]);
-                        net_send_reply_error(s, answer::INVALID as i8, tag);
+                        let dial = malformed_connect_to_dial(&buf[..plen]);
+                        refuse_dial(s, answer::INVALID as i8, dial);
                     }
                 }
                 s.dial_flags = 0;
@@ -13248,33 +13431,28 @@ unsafe fn service_net_channel(s: &mut IpState) {
 // Outbound connect and the stub resolver
 // ============================================================================
 
-/// No routing tag on a connect (`net_proto::REQUESTER_TAG_NONE`).
-const REQUESTER_TAG_NONE: RequesterTag = abi::contracts::net::net_proto::REQUESTER_TAG_NONE;
-/// A dial's routing tag (`net_proto::RequesterTag`).
-type RequesterTag = abi::contracts::net::net_proto::RequesterTag;
-
 /// Open a TCP connection to a literal address (host order, as `remote_ip`
 /// holds it). A connect to this host's own address is served in-module by
 /// the local-delivery fastpath; anything else takes a slot, an ephemeral
-/// port and a SYN. Failure is reported as `MSG_ERROR` on `requester_tag`.
-unsafe fn connect_v4(s: &mut IpState, ip: u32, port: u16, requester_tag: RequesterTag) {
+/// port and a SYN. A failure is `dial`'s `MSG_ERROR`.
+unsafe fn connect_v4(s: &mut IpState, ip: u32, port: u16, dial: Dial) {
     // A dial to a service address goes to one of its backends, chosen once
     // for the stream's lifetime, before the same-node check: a backend on
     // this node is reached directly. The stream reports the service address
     // as its peer.
     if let Some(v) = service::lookup(s, POLICY_PROTO_TCP, ip, port) {
         let Some((addr, bport)) = service::pick(s, v, service::salt(s), port) else {
-            net_send_reply_error(s, answer::REFUSED as i8, requester_tag); // no backends
+            refuse_dial(s, answer::REFUSED as i8, dial); // no backends
             return;
         };
         s.dial_vip = ip;
         s.dial_vport = port;
-        connect_v4_to(s, addr, bport, requester_tag);
+        connect_v4_to(s, addr, bport, dial);
         s.dial_vip = 0;
         s.dial_vport = 0;
         return;
     }
-    connect_v4_to(s, ip, port, requester_tag);
+    connect_v4_to(s, ip, port, dial);
 }
 
 /// Stamp the connection a dial made with the service address it was
@@ -13288,17 +13466,17 @@ unsafe fn stamp_dial(s: &mut IpState, idx: usize) {
 }
 
 /// [`connect_v4`] after translation.
-unsafe fn connect_v4_to(s: &mut IpState, ip: u32, port: u16, requester_tag: RequesterTag) {
+unsafe fn connect_v4_to(s: &mut IpState, ip: u32, port: u16, dial: Dial) {
     // LOCAL-DELIVERY FASTPATH: a connect to this host's own address (or
     // 127.0.0.1) is served entirely in-module — see `loopback_peer`.
     if let Some(dst_slot) = local_delivery_slot(s, ip) {
-        connect_loopback(s, dst_slot, port, requester_tag);
+        connect_loopback(s, dst_slot, port, dial);
         return;
     }
     // Only `v6t::dial` names a stand-in; a literal in that space, or any
     // other address no connection can be made to, is refused.
     if !v6t::is_peer(ip) && !wire_destination(ip, false) {
-        net_send_reply_error(s, answer::INVALID as i8, requester_tag);
+        refuse_dial(s, answer::INVALID as i8, dial);
         return;
     }
 
@@ -13309,23 +13487,23 @@ unsafe fn connect_v4_to(s: &mut IpState, ip: u32, port: u16, requester_tag: Requ
     let src_slot = match source_for(s, s.cur_lane, ip) {
         Ok(slot) => slot,
         Err(e) => {
-            net_send_reply_error(s, e, requester_tag);
+            refuse_dial(s, e, dial);
             return;
         }
     };
     let Some(ci) = alloc_free_slot(s) else {
-        net_send_reply_error(s, answer::NO_MEMORY as i8, requester_tag);
+        refuse_dial(s, answer::NO_MEMORY as i8, dial);
         return;
     };
     if !ensure_isn_secret(s) {
         // RETRY — entropy may arrive later; the caller may retry, but the
         // stack will not substitute a predictable sequence in the meantime.
-        net_send_reply_error(s, answer::RETRY as i8, requester_tag);
+        refuse_dial(s, answer::RETRY as i8, dial);
         return;
     }
     let Some(local_port) = next_port(s) else {
         // ADDRESS_UNAVAILABLE — no ephemeral port available.
-        net_send_reply_error(s, answer::ADDRESS_UNAVAILABLE as i8, requester_tag);
+        refuse_dial(s, answer::ADDRESS_UNAVAILABLE as i8, dial);
         return;
     };
     // The source slot is set concretely so the peer's replies match on the
@@ -13340,7 +13518,7 @@ unsafe fn connect_v4_to(s: &mut IpState, ip: u32, port: u16, requester_tag: Requ
         };
         if !policy_allows(s, src, ip, POLICY_PROTO_TCP, port) {
             conn_reset(s, ci);
-            net_send_reply_error(s, answer::DENIED as i8, requester_tag);
+            refuse_dial(s, answer::DENIED as i8, dial);
             return;
         }
     }
@@ -13352,7 +13530,8 @@ unsafe fn connect_v4_to(s: &mut IpState, ip: u32, port: u16, requester_tag: Requ
     conn.remote_port = port;
     conn.local_port = local_port;
     conn.local_slot = src_slot;
-    conn.connect_tag = requester_tag;
+    conn.dial = dial;
+    conn.dial_by_ms = s.dial_by_ms;
     conn.flags = s.dial_flags;
     // The lane whose command this is: the connection's events go to it.
     conn.lane = s.cur_lane;
@@ -13598,24 +13777,24 @@ unsafe fn dns_cache_put(
 }
 
 /// Dial a name: from the cache when it is in hand, otherwise parked on a
-/// lookup until the answer lands. Refusals and failures are reported as
-/// `MSG_ERROR` on `requester_tag`.
-unsafe fn connect_by_name(s: &mut IpState, name: &[u8], port: u16, requester_tag: RequesterTag) {
+/// lookup until the answer lands. A refusal or failure is `dial`'s
+/// `MSG_ERROR`.
+unsafe fn connect_by_name(s: &mut IpState, name: &[u8], port: u16, dial: Dial) {
     s.dial_absolute = name.last() == Some(&b'.');
     let mut held = [0u8; DNS_NAME_CAP];
     let len = resolver_normalise(name, &mut held);
     let Some(name) = held.get(..len).filter(|_| len != 0) else {
-        net_send_reply_error(s, answer::INVALID as i8, requester_tag);
+        refuse_dial(s, answer::INVALID as i8, dial);
         return;
     };
     let now_ms = dev_millis(&*s.syscalls) as u32;
     if let Some(ip) = dns_cache_get(s, s.cur_lane, name, now_ms) {
-        connect_v4(s, ip, port, requester_tag);
+        connect_v4(s, ip, port, dial);
         return;
     }
-    if let Err(answer) = resolver_start(s, name, port, requester_tag, false, now_ms) {
+    if let Err(answer) = resolver_start(s, name, port, dial, false, now_ms) {
         s.drops.dns_unresolved = s.drops.dns_unresolved.wrapping_add(1);
-        net_send_reply_error(s, answer, requester_tag);
+        refuse_dial(s, answer, dial);
     }
 }
 
@@ -13631,7 +13810,7 @@ unsafe fn resolve_for_datagram(s: &mut IpState, name: &[u8]) -> Option<u32> {
     if let Some(ip) = dns_cache_get(s, s.cur_lane, name, now_ms) {
         return Some(ip);
     }
-    if resolver_start(s, name, 0, REQUESTER_TAG_NONE, true, now_ms).is_err() {
+    if resolver_start(s, name, 0, Dial::none(REQUESTER_TAG_NONE), true, now_ms).is_err() {
         s.drops.dns_unresolved = s.drops.dns_unresolved.wrapping_add(1);
     }
     None
@@ -13705,7 +13884,7 @@ unsafe fn resolver_start(
     s: &mut IpState,
     name: &[u8],
     port: u16,
-    tag: RequesterTag,
+    dial: Dial,
     cache_only: bool,
     now_ms: u32,
 ) -> Result<(), i8> {
@@ -13796,7 +13975,8 @@ unsafe fn resolver_start(
         let e = dns_pending_at(s, slot);
         e.name_len = entry_name_set(&mut e.name, name);
         e.flags = 0;
-        e.tag = tag;
+        e.dial = dial;
+        e.dial_by_ms = s.dial_by_ms;
         e.lane = lane;
         e.retries = 0;
         e.port = port;
@@ -13828,54 +14008,106 @@ unsafe fn resolver_clear(s: &mut IpState, slot: usize) {
     e.flags = 0;
 }
 
-/// Complete every dial waiting on query `id` with `addr`, running the
-/// literal connect path for each so it reports exactly as a literal dial
-/// would.
-unsafe fn resolver_complete_group(s: &mut IpState, id: u16, addr: u32) {
+/// The lookup under query `id` is over, for every entry waiting on it: `end`
+/// is the name's address, or the answer its dials fail with.
+unsafe fn resolver_end_group(s: &mut IpState, id: u16, end: Result<u32, i8>) {
     let total = dns_pending_total(s);
     let mut i = 0;
     while i < total {
-        let (flags, port, tag, lane, eid, dial_flags) = {
+        let (flags, eid) = {
             let e = dns_pending_at(s, i);
-            (e.flags, e.port, e.tag, e.lane, e.id, e.dial_flags)
+            (e.flags, e.id)
         };
-        if flags & DNS_PEND_ACTIVE != 0 && eid == id {
-            resolver_clear(s, i);
-            if flags & DNS_PEND_CACHE_ONLY == 0 {
-                // The dial's lane, not whichever is being served now.
-                let was = s.cur_lane;
-                s.cur_lane = lane;
-                s.dial_flags = dial_flags;
-                connect_v4(s, addr, port, tag);
-                s.dial_flags = 0;
-                s.cur_lane = was;
-            }
+        if flags & (DNS_PEND_ACTIVE | DNS_PEND_SETTLED) == DNS_PEND_ACTIVE && eid == id {
+            resolver_end(s, i, end);
         }
         i += 1;
     }
 }
 
-/// Fail every dial waiting on query `id` with `answer` on its tag.
-unsafe fn resolver_fail_group(s: &mut IpState, id: u16, answer: i8) {
-    let total = dns_pending_total(s);
-    let mut i = 0;
-    while i < total {
-        let (flags, tag, lane, eid) = {
-            let e = dns_pending_at(s, i);
-            (e.flags, e.tag, e.lane, e.id)
-        };
-        if flags & DNS_PEND_ACTIVE != 0 && eid == id {
-            resolver_clear(s, i);
-            s.drops.dns_unresolved = s.drops.dns_unresolved.wrapping_add(1);
-            if flags & DNS_PEND_CACHE_ONLY == 0 {
-                let was = s.cur_lane;
-                s.cur_lane = lane;
-                net_send_reply_error(s, answer, tag);
-                s.cur_lane = was;
-            }
-        }
-        i += 1;
+/// The lookup is over for entry `slot`: a cache warm is done, and a dial is
+/// given its outcome as soon as its lane has room for the answer.
+unsafe fn resolver_end(s: &mut IpState, slot: usize, end: Result<u32, i8>) {
+    if end.is_err() {
+        s.drops.dns_unresolved = s.drops.dns_unresolved.wrapping_add(1);
     }
+    let e = dns_pending_at(s, slot);
+    if e.flags & DNS_PEND_CACHE_ONLY != 0 {
+        resolver_clear(s, slot);
+        return;
+    }
+    e.flags = DNS_PEND_ACTIVE | DNS_PEND_SETTLED;
+    match end {
+        Ok(addr) => {
+            e.srv_ip = addr;
+            e.ended = 0;
+        }
+        Err(answer) => e.ended = answer,
+    }
+    resolver_answer(s, slot);
+}
+
+/// Give settled entry `slot`'s dial its outcome: the refusal, or the literal
+/// connect, which reports exactly as a literal dial would. Either answers
+/// the dial, so it waits for room in the lane's queue (`refuse_dial`); until
+/// there is some the entry stays, and the drain of the lane's channel wakes
+/// the step that tries again.
+unsafe fn resolver_answer(s: &mut IpState, slot: usize) {
+    let (dial, dial_by_ms, dial_flags, port, addr, ended, lane) = {
+        let e = dns_pending_at(s, slot);
+        (
+            e.dial,
+            e.dial_by_ms,
+            e.dial_flags,
+            e.port,
+            e.srv_ip,
+            e.ended,
+            e.lane,
+        )
+    };
+    // The dial's lane, not whichever is being served now.
+    let was = s.cur_lane;
+    s.cur_lane = lane;
+    ev_drain_lane(s, lane);
+    if !lane_intake_paused(s) {
+        resolver_clear(s, slot);
+        if ended != 0 {
+            refuse_dial(s, ended, dial);
+        } else {
+            s.dial_flags = dial_flags;
+            s.dial_by_ms = dial_by_ms;
+            connect_v4(s, addr, port, dial);
+            s.dial_flags = 0;
+        }
+    }
+    s.cur_lane = was;
+}
+
+/// Give up the dial of entry `slot`, its name still unresolved at the dial's
+/// deadline. The lookup goes on for those that joined it later, one of them
+/// leading it from here.
+unsafe fn resolver_give_up(s: &mut IpState, slot: usize) {
+    let (flags, id, retries) = {
+        let e = dns_pending_at(s, slot);
+        (e.flags, e.id, e.retries)
+    };
+    if flags & DNS_PEND_LEADER != 0 {
+        let total = dns_pending_total(s);
+        let mut i = 0;
+        while i < total {
+            let e = dns_pending_at(s, i);
+            if i != slot
+                && e.flags & (DNS_PEND_ACTIVE | DNS_PEND_SETTLED) == DNS_PEND_ACTIVE
+                && e.id == id
+            {
+                e.flags |= flags & (DNS_PEND_LEADER | DNS_PEND_REASK);
+                e.retries = retries;
+                break;
+            }
+            i += 1;
+        }
+    }
+    resolver_end(s, slot, Err(answer::TIMED_OUT as i8));
 }
 
 /// An answer on the resolver's port. It is claimed only by the query in
@@ -13924,7 +14156,7 @@ unsafe fn resolver_rx(s: &mut IpState, a: &DgAddr, data: *const u8, len: usize) 
         // steer a dial to another peer's.
         dns_wire::AnswerA::Address(a, _) if !wire_destination(u32::from_be_bytes(a), false) => {
             s.drops.dns_unusable = s.drops.dns_unusable.wrapping_add(1);
-            resolver_fail_group(s, id, answer::NOT_FOUND as i8);
+            resolver_end_group(s, id, Err(answer::NOT_FOUND as i8));
         }
         dns_wire::AnswerA::Address(a, ttl) => {
             let addr = u32::from_be_bytes(a);
@@ -13936,12 +14168,12 @@ unsafe fn resolver_rx(s: &mut IpState, a: &DgAddr, data: *const u8, len: usize) 
             if ttl != 0 || e.flags & DNS_PEND_CACHE_ONLY != 0 {
                 dns_cache_put(s, e.lane, typed, addr, ttl, now_ms);
             }
-            resolver_complete_group(s, id, addr);
+            resolver_end_group(s, id, Ok(addr));
         }
         dns_wire::AnswerA::Negative => match next_search(s, e.lane, e.search) {
             // The next name of the search list, under a fresh id.
             Some(next) => resolver_reask(s, leader, id, next),
-            None => resolver_fail_group(s, id, answer::NOT_FOUND as i8),
+            None => resolver_end_group(s, id, Err(answer::NOT_FOUND as i8)),
         },
         dns_wire::AnswerA::Unrelated => {}
     }
@@ -13968,7 +14200,7 @@ unsafe fn resolver_reask(s: &mut IpState, leader: usize, id: u16, next: u8) {
 /// says so, else the same question.
 unsafe fn resolver_retry(s: &mut IpState, leader: usize, id: u16, search: Option<u8>) {
     let Some(new_id) = resolver_draw_id(s) else {
-        resolver_fail_group(s, id, answer::RETRY as i8);
+        resolver_end_group(s, id, Err(answer::RETRY as i8));
         return;
     };
     let now_ms = dev_millis(&*s.syscalls) as u32;
@@ -13987,12 +14219,13 @@ unsafe fn resolver_retry(s: &mut IpState, leader: usize, id: u16, search: Option
         j += 1;
     }
     if resolver_send(s, leader) < 0 {
-        resolver_fail_group(s, new_id, answer::NOT_FOUND as i8);
+        resolver_end_group(s, new_id, Err(answer::NOT_FOUND as i8));
     }
 }
 
-/// Retransmit or give up on queries whose deadline has passed. A retry
-/// carries a fresh id, which every entry waiting on the name takes up.
+/// Retransmit or give up on queries whose deadline has passed, and on dials
+/// whose own has; answer the dials whose lookup is over. A retry carries a
+/// fresh id, which every entry waiting on the name takes up.
 unsafe fn step_resolver(s: &mut IpState) {
     if s.dns_pending_live == 0 {
         return;
@@ -14001,13 +14234,18 @@ unsafe fn step_resolver(s: &mut IpState) {
     let total = dns_pending_total(s);
     let mut i = 0;
     while i < total {
-        let (flags, retries, id, deadline_ms) = {
+        let (flags, retries, id, deadline_ms, dial_by_ms) = {
             let e = dns_pending_at(s, i);
-            (e.flags, e.retries, e.id, e.deadline_ms)
+            (e.flags, e.retries, e.id, e.deadline_ms, e.dial_by_ms)
         };
+        let dials = flags & (DNS_PEND_ACTIVE | DNS_PEND_CACHE_ONLY) == DNS_PEND_ACTIVE;
         let leads =
             flags & (DNS_PEND_ACTIVE | DNS_PEND_LEADER) == (DNS_PEND_ACTIVE | DNS_PEND_LEADER);
-        if leads && flags & DNS_PEND_REASK != 0 {
+        if dials && flags & DNS_PEND_SETTLED != 0 {
+            resolver_answer(s, i);
+        } else if dials && deadline_passed(now_ms, dial_by_ms) {
+            resolver_give_up(s, i);
+        } else if leads && flags & DNS_PEND_REASK != 0 {
             dns_pending_at(s, i).flags &= !DNS_PEND_REASK;
             resolver_retry(s, i, id, None);
         } else if leads && deadline_passed(now_ms, deadline_ms) {
@@ -14015,7 +14253,7 @@ unsafe fn step_resolver(s: &mut IpState) {
                 dns_pending_at(s, i).retries = retries + 1;
                 resolver_retry(s, i, id, None);
             } else {
-                resolver_fail_group(s, id, answer::NOT_FOUND as i8);
+                resolver_end_group(s, id, Err(answer::NOT_FOUND as i8));
             }
         }
         i += 1;
@@ -14035,7 +14273,9 @@ unsafe fn step_resolver(s: &mut IpState) {
 /// fast connections come up. A first retransmit at 0.5 s therefore recovers
 /// a dropped SYN-ACK a whole backoff step sooner than a flat schedule would,
 /// which is what a lossy link or a connection burst is held back by. The
-/// connect timeout is 15 s (`>= 300`).
+/// handshake is given up after 15 s (`>= 300`).
+/// A dial of ours ends sooner when its name took time to resolve
+/// (`TcpConn::dial_by_ms`).
 ///
 /// The tick of the next of these events past `timer`.
 fn next_syn_event(timer: u16) -> u16 {
@@ -14202,7 +14442,6 @@ unsafe fn sweep_window(s: &mut IpState, ci: usize) {
 unsafe fn sweep_notify(s: &mut IpState, i: usize, gone: u16) {
     let conn = &mut *s.tcp_conns.ptr_mut(i);
     let kind = conn.pending_close_notify;
-    let tag = conn.connect_tag;
     if kind == NOTIFY_RESET || kind == NOTIFY_RESET_QUIET {
         // Our RST, once the standby holds it (or at once, unmirrored).
         if continuity::rst_gate(s, i) {
@@ -14215,6 +14454,19 @@ unsafe fn sweep_notify(s: &mut IpState, i: usize, gone: u16) {
                 let _ = net_send_closed(s, i as u16, CLOSED_GONE);
             }
             conn_reset(s, i);
+        }
+        return;
+    }
+    if kind == NOTIFY_CONNECTED {
+        let _ = dial_answered(s, i);
+        return;
+    }
+    if kind == NOTIFY_ID_UNREAD {
+        // Held until the consumer has read of the end; its grace starts
+        // then. As below, a stall counts for one window.
+        conn.retransmit_timer = conn.retransmit_timer.saturating_add(gone.min(1));
+        if end_was_read(s, i) {
+            start_id_grace(s, i);
         }
         return;
     }
@@ -14237,10 +14489,9 @@ unsafe fn sweep_notify(s: &mut IpState, i: usize, gone: u16) {
                     && net_send_closed(s, i as u16, CLOSED_GONE)
             }
             NOTIFY_PEER_FIN => net_send_closed(s, i as u16, CLOSED_PEER_FIN),
-            NOTIFY_ERROR_REFUSED => net_send_error(s, i as u16, -111i8, tag),
-            NOTIFY_ERROR_TIMEOUT => net_send_error(s, i as u16, -110i8, tag),
-            NOTIFY_ERROR_UNREACH => net_send_error(s, i as u16, answer::UNREACHABLE as i8, tag),
-            NOTIFY_CONNECTED => net_send_connected(s, i as u16),
+            NOTIFY_ERROR_REFUSED => net_send_dial_failed(s, i, answer::REFUSED as i8),
+            NOTIFY_ERROR_TIMEOUT => net_send_dial_failed(s, i, answer::TIMED_OUT as i8),
+            NOTIFY_ERROR_UNREACH => net_send_dial_failed(s, i, answer::UNREACHABLE as i8),
             _ => true, // unknown code → drop the latch
         };
         if delivered {
@@ -14279,6 +14530,11 @@ unsafe fn sweep_timers(s: &mut IpState, i: usize, gone: u16) {
         conn.ack_budget = tcp::OLD_SEGMENT_ACK_BUDGET;
     }
     let fires = s.sweep_pace != SweepPace::Held;
+    if conn.pending_close_notify == NOTIFY_CONNECTED {
+        // Its requester has yet to be told of it: nothing has been sent, and
+        // nobody has gone quiet.
+        return;
+    }
     match conn.state {
         tcp::TcpState::SynSent => {
             let event = syn_event(conn, gone, fires);
@@ -14288,20 +14544,18 @@ unsafe fn sweep_timers(s: &mut IpState, i: usize, gone: u16) {
             // tick until it ships; the backoff schedule then governs
             // genuine retransmits.
             let unsent = conn.snd_nxt == conn.iss;
+            // The dial's deadline is the clock's, not the schedule's: the
+            // time a lookup of its name took counts too.
+            let over = fires && deadline_passed(dev_millis(&*s.syscalls) as u32, conn.dial_by_ms);
             // Retransmit SYN on the exponential-backoff schedule
             // (0.5/1.5/3.5/7.5 s) so a dropped SYN recovers fast.
-            if unsent || (event && conn.retransmit_timer < 300) {
+            if !over && (unsent || (event && conn.retransmit_timer < 300)) {
                 send_tcp_control(s, i, tcp::SYN, true);
             }
-            // Connect timeout after ~15 s: emit exactly one TAGGED terminal
-            // result (TIMED_OUT) so the requester completes its connect and
-            // can drop the orphan, then free the slot. Without this the
-            // consumer (HTTP/MQTT/OTLP) would wait forever with no conn_id.
-            if conn.retransmit_timer >= 300 {
-                let tag = conn.connect_tag;
-                // Free on delivery; else latch (Closed + retry) so the
-                // requester always gets exactly one tagged terminal result.
-                if net_send_error(s, i as u16, answer::TIMED_OUT as i8, tag) {
+            if over {
+                // Given up: the dial's one answer is TIMED_OUT. The slot
+                // frees on delivery, else is latched (Closed + retry).
+                if net_send_dial_failed(s, i, answer::TIMED_OUT as i8) {
                     conn_reset(s, i);
                 } else {
                     let conn = &mut *s.tcp_conns.ptr_mut(i);
@@ -14369,7 +14623,7 @@ unsafe fn sweep_timers(s: &mut IpState, i: usize, gone: u16) {
                     if remote_ip != 0 {
                         neighbour_unpin(s, remote_ip);
                     }
-                    conn_reset(s, i);
+                    release_told_gone(s, i);
                 }
             }
         }
@@ -14389,8 +14643,7 @@ unsafe fn sweep_timers(s: &mut IpState, i: usize, gone: u16) {
             {
                 // Idle close. Closing goes the same way a CMD_CLOSE from
                 // Established does — FIN, FinWait1 — and the consumer
-                // learns through an untagged TIMED_OUT, which routes by
-                // connection id like a close does. A mirrored
+                // learns through a TIMED_OUT on its connection id. A mirrored
                 // connection's FIN waits on its standby; until it may
                 // go, the close is asked again each sweep.
                 let seq = conn.snd_nxt;
@@ -14403,7 +14656,7 @@ unsafe fn sweep_timers(s: &mut IpState, i: usize, gone: u16) {
                     s.tcp_idle_closed = s.tcp_idle_closed.wrapping_add(1);
                     continuity::on_sent(s, i, seq, 0, true, &[]);
                     continuity::on_state(s, i);
-                    let _ = net_send_error(s, i as u16, answer::TIMED_OUT as i8, 0);
+                    let _ = net_send_error(s, i as u16, answer::TIMED_OUT as i8);
                 }
                 return;
             }
@@ -14539,7 +14792,7 @@ unsafe fn give_up(s: &mut IpState, i: usize, timed_out: bool) {
         let _ = send_tcp_control(s, i, tcp::RST | tcp::ACK, false);
     }
     if timed_out && !(*s.tcp_conns.ptr(i)).consumer_closed {
-        let _ = net_send_error(s, i as u16, answer::TIMED_OUT as i8, 0);
+        let _ = net_send_error(s, i as u16, answer::TIMED_OUT as i8);
     }
     sbuf_release(s, i);
     continuity::note_given_up(s, i);

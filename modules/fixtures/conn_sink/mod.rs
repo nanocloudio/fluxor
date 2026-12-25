@@ -40,6 +40,7 @@ const NET_MSG_DATA: u8 = np::MSG_DATA;
 const NET_MSG_CLOSED: u8 = np::MSG_CLOSED;
 const NET_MSG_BOUND: u8 = np::MSG_BOUND;
 const NET_MSG_CONNECTED: u8 = np::MSG_CONNECTED;
+const NET_MSG_ERROR: u8 = np::MSG_ERROR;
 const NET_CMD_BIND: u8 = np::CMD_BIND;
 const NET_CMD_SEND: u8 = np::CMD_SEND;
 const NET_CMD_CLOSE: u8 = np::CMD_CLOSE;
@@ -126,6 +127,8 @@ pub struct SinkState {
     dial_ip: u32,
     dial_port: u16,
     dialled: u8,
+    /// The last dial made: whose answer is ours.
+    asked: np::Dial,
     open_bits: [u32; OPEN_WORDS],
     buf: [u8; BUF],
     held: [u8; SEND_MAX],
@@ -210,10 +213,11 @@ fn wanted_flags(s: &SinkState) -> u8 {
     }
 }
 
-/// `CMD_CONNECT_TO` to `dial_ip:dial_port`, tagged with this module.
+/// `CMD_CONNECT_TO` to `dial_ip:dial_port`, under this module's next dial.
 unsafe fn send_dial(s: &mut SinkState) {
     let sys = &*s.syscalls;
-    let mut p = [0u8; np::CONNECT_TO_HEAD + 4 + np::REQUESTER_TAG_LEN];
+    let dial = s.asked.next();
+    let mut p = [0u8; np::CONNECT_TO_HEAD + 4 + np::DIAL_LEN];
     let n = np::write_connect_to(
         &mut p,
         &np::ConnectTo {
@@ -221,10 +225,10 @@ unsafe fn send_dial(s: &mut SinkState) {
             flags: wanted_flags(s),
             port: s.dial_port,
             target: np::Target::V4(s.dial_ip.to_be_bytes()),
-            requester_tag: dev_requester_tag(sys),
+            dial,
         },
     );
-    let mut scratch = [0u8; 3 + np::CONNECT_TO_HEAD + 4 + np::REQUESTER_TAG_LEN];
+    let mut scratch = [0u8; 3 + np::CONNECT_TO_HEAD + 4 + np::DIAL_LEN];
     if net_write_frame(
         sys,
         s.net_out,
@@ -236,7 +240,23 @@ unsafe fn send_dial(s: &mut SinkState) {
     ) != 0
     {
         s.dialled = 1;
+        s.asked = dial;
     }
+}
+
+/// `CMD_CLOSE` on `id`, resetting it when `reset`.
+unsafe fn send_close(s: &SinkState, id: u16, reset: bool) -> bool {
+    let payload = np::close(id, reset);
+    let mut scratch = [0u8; NET_FRAME_HDR + np::CLOSE_LEN];
+    net_write_frame(
+        &*s.syscalls,
+        s.net_out,
+        NET_CMD_CLOSE,
+        payload.as_ptr(),
+        payload.len(),
+        scratch.as_mut_ptr(),
+        scratch.len(),
+    ) != 0
 }
 
 /// Write `bytes` for `id` as one CMD_SEND, holding it whole if refused.
@@ -281,18 +301,7 @@ unsafe fn abort(s: &mut SinkState) {
         return;
     }
     let sys = &*s.syscalls;
-    let payload = np::close(s.abort_id, true);
-    let mut scratch = [0u8; 8];
-    if net_write_frame(
-        sys,
-        s.net_out,
-        NET_CMD_CLOSE,
-        payload.as_ptr(),
-        3,
-        scratch.as_mut_ptr(),
-        8,
-    ) == 0
-    {
+    if !send_close(s, s.abort_id, true) {
         return;
     }
     s.abort_owed = 0;
@@ -321,8 +330,12 @@ fn set_open(s: &mut SinkState, id: u16, open: bool) {
 
 unsafe fn send_bind(s: &mut SinkState) {
     let sys = &*s.syscalls;
-    let payload = np::bind(s.port, wanted_flags(s));
-    let mut scratch = [0u8; 8];
+    let payload = np::bind(&np::Bind {
+        port: s.port,
+        flags: wanted_flags(s),
+        requester_tag: dev_requester_tag(sys),
+    });
+    let mut scratch = [0u8; NET_FRAME_HDR + np::BIND_LEN];
     net_write_frame(
         sys,
         s.net_out,
@@ -330,7 +343,7 @@ unsafe fn send_bind(s: &mut SinkState) {
         payload.as_ptr(),
         payload.len(),
         scratch.as_mut_ptr(),
-        8,
+        scratch.len(),
     );
 }
 
@@ -453,18 +466,7 @@ unsafe fn linger(s: &mut SinkState) {
         }
         s.farewell_sent += n as u16;
     }
-    let payload = np::close(id, false);
-    let mut scratch = [0u8; 8];
-    if net_write_frame(
-        sys,
-        s.net_out,
-        NET_CMD_CLOSE,
-        payload.as_ptr(),
-        payload.len(),
-        scratch.as_mut_ptr(),
-        8,
-    ) == 0
-    {
+    if !send_close(s, id, false) {
         return;
     }
     s.lingering = 0;
@@ -504,10 +506,10 @@ unsafe fn service(s: &mut SinkState) {
         let payload = &payload[..plen];
         match msg {
             NET_MSG_BOUND => {
-                if let Some((_, port, granted)) = np::bound_parts(payload) {
-                    if port == s.port {
+                if let Some(b) = np::bound_parts(payload) {
+                    if b.requester_tag == dev_requester_tag(sys) {
                         s.bound = 1;
-                        s.granted = granted;
+                        s.granted = b.flags_granted;
                         let m = b"[sink] bound";
                         dev_log(sys, 3, m.as_ptr(), m.len());
                     }
@@ -528,14 +530,17 @@ unsafe fn service(s: &mut SinkState) {
                     }
                 }
             }
-            // Our dial's session, or one we dialled elsewhere that moved
-            // here (`tls` activates a client session with CONNECTED). Another
-            // reader's dial on a fanned channel carries its own tag.
+            // Our dial's session, or one that names no dial: a session made
+            // elsewhere that moved here, or a datagram client's, neither of
+            // which was asked for on this channel. Another reader's dial on a
+            // fanned channel is under its own tag.
             NET_MSG_CONNECTED => {
                 if let Some(c) = np::connected_parts(payload) {
-                    let mine = c.requester_tag == dev_requester_tag(sys)
-                        || c.requester_tag == np::REQUESTER_TAG_NONE;
-                    if mine && !is_open(s, c.conn_id) {
+                    let own = dev_requester_tag(sys);
+                    let ours = c.dial.tag == own || c.dial.tag == np::REQUESTER_TAG_NONE;
+                    if ours && c.dial.is_some() && c.dial != s.asked {
+                        send_close(s, c.conn_id, true);
+                    } else if ours && !is_open(s, c.conn_id) {
                         set_open(s, c.conn_id, true);
                         s.granted = c.opening.flags_granted;
                         s.open += 1;
@@ -546,6 +551,20 @@ unsafe fn service(s: &mut SinkState) {
                     }
                 }
             }
+            // Our dial failed, or our bind was refused: asked again
+            // `BIND_RETRY_MS` after the last time.
+            NET_MSG_ERROR => match np::error_parts(payload) {
+                Some((np::ErrorOf::Dial(d), _)) if d == s.asked => {
+                    s.dialled = 0;
+                    let m = b"[sink] dial failed";
+                    dev_log(sys, 3, m.as_ptr(), m.len());
+                }
+                Some((np::ErrorOf::Bind(tag), _)) if tag == dev_requester_tag(sys) => {
+                    let m = b"[sink] bind refused";
+                    dev_log(sys, 3, m.as_ptr(), m.len());
+                }
+                _ => {}
+            },
             // The output horizon of a connection granted the cursors: logged,
             // so a rig can hold what a takeover kept against what the client
             // received.
@@ -652,17 +671,7 @@ unsafe fn service(s: &mut SinkState) {
                     let m = b"[sink] connection closed";
                     dev_log(sys, 3, m.as_ptr(), m.len());
                     // The id is ours until we close it.
-                    let payload = np::close(id, false);
-                    let mut scratch = [0u8; 8];
-                    net_write_frame(
-                        sys,
-                        s.net_out,
-                        NET_CMD_CLOSE,
-                        payload.as_ptr(),
-                        payload.len(),
-                        scratch.as_mut_ptr(),
-                        8,
-                    );
+                    send_close(s, id, false);
                 }
             }
             _ => {}
@@ -728,6 +737,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         s.started = 1;
         s.log_ms = now;
         s.bind_ms = now.wrapping_sub(BIND_RETRY_MS);
+        s.asked = np::Dial::none(dev_requester_tag(sys));
     }
     let owe_bind = if s.dial_port != 0 {
         s.dialled == 0

@@ -334,7 +334,7 @@ pub fn qcs_view(layer: &[u8]) -> Option<TcQuicView> {
     r.take(crypto + 8)?;
     let ranges = usize::from(r.u8()?);
     // The ACK ranges; Initial/Handshake counters, flow control, congestion.
-    r.take(16 * ranges + 2 * 8 + 3 * 8 + 3 * 8)?;
+    r.take(16 * ranges + 2 * 8 + 4 * 8 + 3 * 8)?;
     v.key_phase = r.u8()?;
     Some(v)
 }

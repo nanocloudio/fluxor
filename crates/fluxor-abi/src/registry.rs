@@ -1321,24 +1321,25 @@ pub mod msg {
         pub const MSG_MUX_DATAGRAM_RX: u8 = 0xc7;
         pub const MSG_MUX_STREAM_RESET: u8 = 0xca;
         pub const MSG_MUX_STREAM_STOPPED: u8 = 0xcb;
+        pub const MSG_MUX_STREAM_CREDIT: u8 = 0xcc;
+        pub const MSG_MUX_SESSION_CREDIT: u8 = 0xcd;
         pub const MSG_MUX_SESSION_ERROR: u8 = 0xce;
         pub const MSG_MUX_STREAM_ERROR: u8 = 0xcf;
         /// Value ranges this surface owns, each filled densely.
-        pub const RANGE_COUNT: usize = 5;
+        pub const RANGE_COUNT: usize = 4;
         /// The `i`th range this surface owns, `(first, last)`.
         pub const fn range(i: usize) -> Option<(u8, u8)> {
             match i {
                 0 => Some((0xb1, 0xb8)),
                 1 => Some((0xc0, 0xc5)),
                 2 => Some((0xc7, 0xc7)),
-                3 => Some((0xca, 0xcb)),
-                4 => Some((0xce, 0xcf)),
+                3 => Some((0xca, 0xcf)),
                 _ => None,
             }
         }
         /// Whether this surface owns message type `v`.
         pub const fn owns(v: u8) -> bool {
-            matches!(v, 0xb1..=0xb8 | 0xc0..=0xc5 | 0xc7..=0xc7 | 0xca..=0xcb | 0xce..=0xcf)
+            matches!(v, 0xb1..=0xb8 | 0xc0..=0xc5 | 0xc7..=0xc7 | 0xca..=0xcf)
         }
     }
     pub mod net_proto {

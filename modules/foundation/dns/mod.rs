@@ -1106,6 +1106,8 @@ struct DnsState {
     dot_present: u8,
     /// 1 while a CMD_CONNECT_TO is outstanding, so only one is issued.
     dot_connecting: u8,
+    /// The last dial made, which its answer names.
+    dot_asked: net_proto::Dial,
     /// When the last dial was attempted, so a refused upstream is retried at
     /// a distance rather than every step.
     dot_attempt_ms: u32,
@@ -1261,6 +1263,7 @@ impl DnsState {
         self.dot_conn_id = 0;
         self.dot_present = 0;
         self.dot_connecting = 0;
+        self.dot_asked = net_proto::Dial::none(net_proto::REQUESTER_TAG_NONE);
         self.dot_attempt_ms = 0;
         self.dot_rx_len = 0;
         self.dot_skip = 0;
@@ -1917,12 +1920,8 @@ unsafe fn dot_pump(s: &mut DnsState) {
         }
         let payload = &frame[NET_FRAME_HDR..NET_FRAME_HDR + len];
         match msg {
-            net_proto::MSG_CONNECTED => {
-                // Only the dial this module made: another consumer of a
-                // shared leg tags its own.
-                let mine = net_proto::connected_parts(payload)
-                    .filter(|c| s.dot_connecting != 0 && c.requester_tag == dev_requester_tag(sys));
-                if let Some(c) = mine {
+            net_proto::MSG_CONNECTED => match net_proto::claim_connected(payload, s.dot_asked) {
+                net_proto::Claim::Mine(c) if s.dot_connecting != 0 => {
                     s.dot_conn_id = c.conn_id;
                     s.dot_present = 1;
                     s.dot_connecting = 0;
@@ -1931,7 +1930,12 @@ unsafe fn dot_pump(s: &mut DnsState) {
                     let m: &[u8] = b"[dns] upstream connected over TLS";
                     dev_log(sys, 3, m.as_ptr(), m.len());
                 }
-            }
+                net_proto::Claim::Mine(net_proto::Connected { conn_id, .. })
+                | net_proto::Claim::Moved(net_proto::Connected { conn_id, .. })
+                | net_proto::Claim::Stale(conn_id) => dot_close(s, conn_id),
+                // Another consumer's of a shared leg.
+                net_proto::Claim::NotMine => {}
+            },
             net_proto::MSG_DATA => {
                 let Some((cid, body)) = net_proto::data_parts(payload) else {
                     continue;
@@ -1969,9 +1973,7 @@ unsafe fn dot_pump(s: &mut DnsState) {
                 s.dot_rx_len += body.len() as u16;
                 dot_drain_messages(s);
             }
-            net_proto::MSG_CLOSED | net_proto::MSG_ERROR
-                if dot_event_is_ours(s, msg, payload, dev_requester_tag(sys)) =>
-            {
+            net_proto::MSG_CLOSED | net_proto::MSG_ERROR if dot_event_is_ours(s, msg, payload) => {
                 // The peer finished with us, or the dial failed — a refused
                 // connection and a failed handshake both arrive here, and
                 // neither is distinguished from the other. A redial follows
@@ -2333,6 +2335,7 @@ unsafe fn dot_dial(s: &mut DnsState) {
     let Some((target, port)) = net_proto::Target::parse(authority) else {
         return;
     };
+    let dial = s.dot_asked.next();
     let mut payload = [0u8; net_proto::CONNECT_TO_MAX];
     let length = net_proto::write_connect_to(
         &mut payload,
@@ -2345,7 +2348,7 @@ unsafe fn dot_dial(s: &mut DnsState) {
                 DOT_DEFAULT_PORT
             }),
             target,
-            requester_tag: dev_requester_tag(s.sys()),
+            dial,
         },
     );
     if length == 0 {
@@ -2363,6 +2366,7 @@ unsafe fn dot_dial(s: &mut DnsState) {
     ) != 0
     {
         s.dot_connecting = 1;
+        s.dot_asked = dial;
     }
 }
 
@@ -2608,22 +2612,27 @@ unsafe fn doh_drain_responses(s: &mut DnsState) {
     }
 }
 
+/// Reset connection `conn_id` of the stream leg.
+unsafe fn dot_close(s: &DnsState, conn_id: u16) {
+    let payload = net_proto::close(conn_id, true);
+    let mut scratch = [0u8; NET_FRAME_HDR + net_proto::CLOSE_LEN];
+    net_write_frame(
+        s.sys(),
+        s.tls_out_chan,
+        net_proto::CMD_CLOSE,
+        payload.as_ptr(),
+        payload.len(),
+        scratch.as_mut_ptr(),
+        scratch.len(),
+    );
+}
+
 /// Give up the stream connection with a reason: `CMD_CLOSE` to the leg, so
 /// the `tls` instance releases its session rather than holding it until the
 /// peer times out, then the state cleared. The next step redials.
 unsafe fn dot_abandon(s: &mut DnsState, message: &[u8]) {
     if s.dot_present != 0 && s.tls_out_chan >= 0 {
-        let payload = net_proto::close(s.dot_conn_id, true);
-        let mut scratch = [0u8; NET_FRAME_HDR + net_proto::CLOSE_LEN];
-        net_write_frame(
-            s.sys(),
-            s.tls_out_chan,
-            net_proto::CMD_CLOSE,
-            payload.as_ptr(),
-            payload.len(),
-            scratch.as_mut_ptr(),
-            scratch.len(),
-        );
+        dot_close(s, s.dot_conn_id);
     }
     s.dot_rx_len = 0;
     s.dot_skip = 0;
@@ -6647,20 +6656,18 @@ fluxor_rt::module_facts! {
 }
 
 /// Whether a `MSG_CLOSED` / `MSG_ERROR` on the stream leg is this module's:
-/// a close or an established-connection error on the connection it holds,
-/// or a connect failure tagged with its own requester tag. Anything else is
-/// another consumer's on a shared leg.
-fn dot_event_is_ours(s: &DnsState, msg: u8, payload: &[u8], my_tag: u16) -> bool {
+/// a close or an error on the connection it holds, or the failure of the
+/// dial it is waiting on. Anything else is another consumer's on a shared
+/// leg, or answers a dial already given up.
+fn dot_event_is_ours(s: &DnsState, msg: u8, payload: &[u8]) -> bool {
     if msg == net_proto::MSG_CLOSED {
         return net_proto::closed_parts(payload)
             .is_some_and(|(cid, _)| s.dot_present != 0 && cid == s.dot_conn_id);
     }
     match net_proto::error_parts(payload) {
-        Some((_, _, tag)) if tag != net_proto::REQUESTER_TAG_NONE => {
-            s.dot_connecting != 0 && tag == my_tag
-        }
-        Some((cid, _, _)) => s.dot_present != 0 && cid == s.dot_conn_id,
-        None => false,
+        Some((net_proto::ErrorOf::Dial(d), _)) => s.dot_connecting != 0 && d == s.dot_asked,
+        Some((net_proto::ErrorOf::Conn(cid), _)) => s.dot_present != 0 && cid == s.dot_conn_id,
+        _ => false,
     }
 }
 
@@ -6707,6 +6714,7 @@ pub unsafe extern "C" fn module_new(
         // at construct looks for.
         s.tls_in_chan = dev_channel_port(s.sys(), 0, 1);
         s.tls_out_chan = dev_channel_port(s.sys(), 1, 1);
+        s.dot_asked = net_proto::Dial::none(dev_requester_tag(s.sys()));
 
         // Parse TLV params
         let is_tlv =

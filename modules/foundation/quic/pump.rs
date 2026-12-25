@@ -1099,6 +1099,23 @@ unsafe fn pump_recv_client_cert_verify(s: &mut QuicState, idx: usize) -> bool {
     pump_recv_certificate_verify_core(&mut s.conns[idx].driver)
 }
 
+/// Whether the handshake message `msg` is a Finished carrying exactly the
+/// `expected` verify data (RFC 8446 §4.4.4). The peer sets the message's
+/// length, so one of any other is refused before it is compared.
+pub fn finished_matches(msg: &[u8], expected: &[u8]) -> bool {
+    let Some(fin) = msg.get(4..) else {
+        return false;
+    };
+    if fin.len() != expected.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in fin.iter().zip(expected) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 #[inline(never)]
 unsafe fn pump_recv_client_finished(s: &mut QuicState, idx: usize) -> bool {
     let driver = &mut s.conns[idx].driver;
@@ -1130,14 +1147,7 @@ unsafe fn pump_recv_client_finished(s: &mut QuicState, idx: usize) -> bool {
     };
     let finished_key = ks.compute_finished(&ks.client_hs_secret);
     let expected = ks.finished_verify_data(&finished_key[..hl], &transcript_hash[..hl]);
-    let fin = &data[4..4 + hl];
-    let mut diff = 0u8;
-    let mut i = 0;
-    while i < hl {
-        diff |= fin[i] ^ expected[i];
-        i += 1;
-    }
-    if diff != 0 {
+    if !finished_matches(data, &expected[..hl]) {
         driver.hs_state = HandshakeState::Error;
         return true;
     }
@@ -1872,20 +1882,17 @@ unsafe fn pump_recv_server_finished(s: &mut QuicState, idx: usize) -> bool {
             return true;
         }
     };
-    if let Some(ref ks) = driver.key_schedule {
-        let finished_key = ks.compute_finished(&ks.server_hs_secret);
-        let expected = ks.finished_verify_data(&finished_key[..hl], &transcript_hash[..hl]);
-        let fin = &data[4..4 + hl];
-        let mut diff = 0u8;
-        let mut i = 0;
-        while i < hl {
-            diff |= fin[i] ^ expected[i];
-            i += 1;
+    let verified = match &driver.key_schedule {
+        Some(ks) => {
+            let finished_key = ks.compute_finished(&ks.server_hs_secret);
+            let expected = ks.finished_verify_data(&finished_key[..hl], &transcript_hash[..hl]);
+            finished_matches(data, &expected[..hl])
         }
-        if diff != 0 {
-            driver.hs_state = HandshakeState::Error;
-            return true;
-        }
+        None => false,
+    };
+    if !verified {
+        driver.hs_state = HandshakeState::Error;
+        return true;
     }
     if let Some(ref mut t) = driver.transcript {
         t.update(&data[..len]);
@@ -1940,6 +1947,25 @@ fn packet_stage(first: u8) -> u8 {
     }
 }
 
+/// Drop the long-header packet at the read cursor and go on to what its
+/// datagram carries behind it: true when there is more to read. A packet
+/// whose header does not say how long it is takes the rest with it.
+fn skip_long_packet(conn: &mut QuicConnection) -> bool {
+    let at = conn.inbound_off;
+    let end = conn.inbound_len;
+    let len = conn.inbound.get(at..end).and_then(long_packet_len);
+    match len {
+        Some(n) if n > 0 && at + n < end => {
+            conn.inbound_off = at + n;
+            true
+        }
+        _ => {
+            mark_inbound_consumed(conn);
+            false
+        }
+    }
+}
+
 unsafe fn drain_inbound_one(s: &mut QuicState, idx: usize) -> bool {
     // Captured before the long-lived `conn` borrow so the post-auth
     // migration check below can consult it without re-borrowing `s`.
@@ -1956,8 +1982,10 @@ unsafe fn drain_inbound_one(s: &mut QuicState, idx: usize) -> bool {
             && !conn.close_received
             && now.saturating_sub(conn.close_resend_ms) >= pto;
         if resend {
+            // One that finds `net_out` full is lost like any datagram: the
+            // peer's next late packet draws it again.
             let code = s.conns[idx].close_code;
-            emit_connection_close(s, idx, code, 0, &[]);
+            let _ = emit_connection_close(s, idx, code, 0, &[]);
         }
         mark_inbound_consumed(&mut s.conns[idx]);
         return false;
@@ -2021,10 +2049,9 @@ unsafe fn drain_inbound_one(s: &mut QuicState, idx: usize) -> bool {
         let level = match pkt_type {
             PKT_INITIAL => EncLevel::Initial,
             PKT_HANDSHAKE => EncLevel::Handshake,
-            _ => {
-                mark_inbound_consumed(&mut s.conns[idx]);
-                return false;
-            }
+            // 0-RTT: no early data is accepted, so no key opens it. What
+            // the datagram carries behind it is read.
+            _ => return skip_long_packet(&mut s.conns[idx]),
         };
 
         // For server: if this is the first Initial we've seen, we
@@ -2106,9 +2133,8 @@ unsafe fn drain_inbound_one(s: &mut QuicState, idx: usize) -> bool {
         };
         if space.discarded {
             // RFC 9001 §4.9: this space's keys are gone; its packets are
-            // dropped unread.
-            mark_inbound_consumed(conn);
-            return false;
+            // dropped unread, and those behind them read.
+            return skip_long_packet(conn);
         }
         if !space.keys_set {
             // Keys for this level not yet installed — leave the bytes
@@ -2129,9 +2155,10 @@ unsafe fn drain_inbound_one(s: &mut QuicState, idx: usize) -> bool {
         {
             Some(p) => p,
             None => {
+                // One packet that does not open says nothing of the next
+                // (RFC 9000 §12.2).
                 count_aead_failure(conn);
-                mark_inbound_consumed(conn);
-                return false;
+                return skip_long_packet(conn);
             }
         };
         // A packet number is used once (RFC 9000 §12.3): a copy of a
@@ -3876,6 +3903,11 @@ unsafe fn handle_stream_frame(conn: &mut QuicConnection, sf: &StreamFrame<'_>) {
         };
         let room = conn.recv_max_data.saturating_sub(conn.recv_high_total);
         let slot = &mut conn.bidi_streams[slot_idx];
+        if slot.abort.recv_reset {
+            let final_size = slot.recv_final;
+            settle_ingest(conn, after_reset(sf, final_size));
+            return;
+        }
         let taken = stream_slot_ingest(
             &mut slot.recv_off,
             &mut slot.recv_buf,
@@ -3903,6 +3935,11 @@ unsafe fn handle_stream_frame(conn: &mut QuicConnection, sf: &StreamFrame<'_>) {
     };
     let room = conn.recv_max_data.saturating_sub(conn.recv_high_total);
     let slot = &mut conn.uni_streams[slot_idx];
+    if slot.abort.recv_reset {
+        let final_size = slot.recv_final;
+        settle_ingest(conn, after_reset(sf, final_size));
+        return;
+    }
     let taken = stream_slot_ingest(
         &mut slot.recv_off,
         &mut slot.recv_buf,
@@ -3924,6 +3961,19 @@ struct Ingest {
     grew: u64,
     all_taken: bool,
     error: u64,
+}
+
+/// A STREAM frame for a stream the peer has reset: it was sent before the
+/// reset and arrived after, so its bytes are abandoned with the rest (RFC
+/// 9000 §3.2). It still may not contradict the final size.
+fn after_reset(sf: &StreamFrame<'_>, final_size: u64) -> Ingest {
+    let end = sf.offset.saturating_add(sf.data.len() as u64);
+    let contradicts = end > final_size || (sf.fin && end != final_size);
+    Ingest {
+        grew: 0,
+        all_taken: true,
+        error: if contradicts { ERR_FINAL_SIZE } else { 0 },
+    }
 }
 
 /// Apply a slot's verdict to the connection: the window spent, the
@@ -4115,9 +4165,17 @@ unsafe fn handle_reset_stream(
         return;
     }
     conn.recv_high_total = conn.recv_high_total.saturating_add(grew);
+    // What the peer sent, or said it sent, and the application never got is
+    // given back to the connection window here: no one else can. The first
+    // reset settles it; a repeated one adds nothing.
+    let mut undelivered = 0;
     if is_bidi {
         if let Some(k) = bidi_find(conn, stream_id) {
             let st = &mut conn.bidi_streams[k];
+            if !st.abort.recv_reset {
+                let delivered = st.recv_off.saturating_sub(st.recv_buf_len as u64);
+                undelivered = final_size.saturating_sub(delivered);
+            }
             st.abort.recv_reset = true;
             st.abort.recv_reset_error = app_error;
             st.recv_high = final_size;
@@ -4129,12 +4187,17 @@ unsafe fn handle_reset_stream(
         }
     } else if let Some(k) = uni_find(conn, stream_id) {
         let st = &mut conn.uni_streams[k];
+        if !st.abort.recv_reset {
+            let delivered = st.recv_off.saturating_sub(st.recv_buf_len as u64);
+            undelivered = final_size.saturating_sub(delivered);
+        }
         st.abort.recv_reset = true;
         st.abort.recv_reset_error = app_error;
         st.recv_high = final_size;
         st.recv_final = final_size;
         st.recv_buf_len = 0;
     }
+    conn.abandon_received(undelivered);
 }
 
 /// Record a peer STOP_SENDING (RFC 9000 §19.5). Not terminal: it asks
@@ -5694,10 +5757,25 @@ fn stream_room(budget: usize, payload_len: usize) -> usize {
     budget.saturating_sub(payload_len + STREAM_FRAME_HEADER)
 }
 
+/// What became of a CONNECTION_CLOSE.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseEmit {
+    /// Handed to `net_out`.
+    Sent,
+    /// `net_out` is full: nothing went, and it may be offered again.
+    Full,
+    /// This connection has nothing to send one with: no key, or no packet
+    /// number its reservation grants.
+    Unsendable,
+}
+
 /// Emit a CONNECTION_CLOSE frame (RFC 9000 §19.19 + §10.2). Picks
 /// the highest-installed encryption level so the peer can decrypt.
-/// `error_code`: QUIC transport error code (RFC 9000 §20.1) — e.g.
-///   0x00 = NO_ERROR, 0x01 = INTERNAL_ERROR, 0x0a = PROTOCOL_VIOLATION.
+/// `error_code`: for a close the application asked for
+/// (`QuicConnection::close_app`) its own code, in a frame of type 0x1d;
+/// before 1-RTT that frame is not allowed and the peer is told
+/// APPLICATION_ERROR instead, without the code (§10.2.3). Otherwise a QUIC
+/// transport error code (§20.1).
 /// `frame_cause`: frame type that triggered the error (0 if not
 /// frame-related).
 /// `reason`: optional human-readable text (≤120 bytes recommended).
@@ -5707,7 +5785,7 @@ pub(crate) unsafe fn emit_connection_close(
     error_code: u64,
     frame_cause: u64,
     reason: &[u8],
-) {
+) -> CloseEmit {
     let conn = &s.conns[idx];
     let level = if conn.one_rtt.keys_set {
         EncLevel::OneRtt
@@ -5716,19 +5794,19 @@ pub(crate) unsafe fn emit_connection_close(
     } else if conn.initial.keys_set {
         EncLevel::Initial
     } else {
-        return;
+        return CloseEmit::Unsendable;
     };
     // Build the CONNECTION_CLOSE frame.
+    let app_frame = conn.close_app && matches!(level, EncLevel::OneRtt);
+    let wire_code = if conn.close_app && !app_frame {
+        ERR_APPLICATION
+    } else {
+        error_code
+    };
     let mut frame_buf = [0u8; 256];
-    let n = build_connection_close(
-        error_code,
-        frame_cause,
-        reason,
-        false, /* transport-level */
-        &mut frame_buf,
-    );
+    let n = build_connection_close(wire_code, frame_cause, reason, app_frame, &mut frame_buf);
     if n == 0 {
-        return;
+        return CloseEmit::Unsendable;
     }
     // Wrap as a single-frame packet at the chosen level.
     let mut payload = [0u8; 256];
@@ -5763,7 +5841,7 @@ pub(crate) unsafe fn emit_connection_close(
     // 1-RTT packet: emitting past the granted block is exactly the number
     // a takeover host may be handed next.
     if matches!(level, EncLevel::OneRtt) && !s.conns[idx].one_rtt_pn_ok() {
-        return;
+        return CloseEmit::Unsendable;
     }
     let hp = keys.hp_aes;
     let mut pkt = [0u8; QUIC_DGRAM_MAX];
@@ -5781,10 +5859,23 @@ pub(crate) unsafe fn emit_connection_close(
         EncLevel::OneRtt => build_one_rtt_packet(&prot, key_phase, dcid, &payload[..n], &mut pkt),
     };
     if pkt_len == 0 {
-        return;
+        return CloseEmit::Unsendable;
     }
-    // Packet on the wire — burn the PN (deferred from the read above
-    // so a build failure doesn't leave a hole in the PN sequence).
+    let sys = &*s.syscalls;
+    let sent = send_datagram(
+        sys,
+        s.net_out,
+        &s.endpoint,
+        &s.peer_name[..s.peer_name_len as usize],
+        &peer,
+        &pkt[..pkt_len],
+        &mut s.net_scratch,
+    );
+    if !sent {
+        return CloseEmit::Full;
+    }
+    // Packet on the wire — burn the PN: one that never went leaves the
+    // number to the packet that does.
     {
         let conn = &mut s.conns[idx];
         let space = match level {
@@ -5797,22 +5888,13 @@ pub(crate) unsafe fn emit_connection_close(
     if matches!(level, EncLevel::OneRtt) {
         s.conns[idx].one_rtt_pn_commit();
     }
-    let sys = &*s.syscalls;
-    let _ = send_datagram(
-        sys,
-        s.net_out,
-        &s.endpoint,
-        &s.peer_name[..s.peer_name_len as usize],
-        &peer,
-        &pkt[..pkt_len],
-        &mut s.net_scratch,
-    );
     let conn = &mut s.conns[idx];
     conn.close_sent = true;
     conn.close_code = error_code;
     conn.close_resend_ms = dev_millis(sys);
     let msg = b"[quic] CONNECTION_CLOSE sent";
     dev_log(sys, 3, msg.as_ptr(), msg.len());
+    CloseEmit::Sent
 }
 
 /// Smallest datagram that proves a path can carry QUIC (RFC 9000 §14.1):
@@ -6333,6 +6415,9 @@ pub(crate) fn conn_timer_due(conn: &QuicConnection) -> u64 {
     }
     if conn.app_held && limit > 0 {
         due = due.min(conn.app_held_since_ms.saturating_add(limit + 1));
+    }
+    if conn.close_flush_by_ms != 0 {
+        due = due.min(conn.close_flush_by_ms);
     }
     due
 }

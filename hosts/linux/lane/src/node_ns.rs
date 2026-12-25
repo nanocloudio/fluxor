@@ -447,12 +447,19 @@ mod tests {
         };
         let (open, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let ns = NodeNamespace::create(plan).expect("the node namespace");
-        let mut held: Vec<i32> = std::fs::read_dir(format!("/proc/{}/fd", ns.holder))
-            .expect("the holder's descriptors")
-            .map(|e| e.unwrap().file_name().to_string_lossy().parse().unwrap())
-            .collect();
-        held.sort_unstable();
-        assert!(held.iter().all(|&fd| fd < 3), "{held:?}");
+        let held = || -> Vec<i32> {
+            std::fs::read_dir(format!("/proc/{}/fd", ns.holder))
+                .expect("the holder's descriptors")
+                .map(|e| e.unwrap().file_name().to_string_lossy().parse().unwrap())
+                .filter(|&fd| fd > 2)
+                .collect()
+        };
+        // Its own ends of the two pipes go once it has said it is ready.
+        let by = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !held().is_empty() && std::time::Instant::now() < by {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(held(), [], "descriptors the holder keeps");
         // The peer sees the end of file once this process lets go.
         drop(open);
         let mut b = [0u8; 1];

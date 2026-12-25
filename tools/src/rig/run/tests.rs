@@ -455,19 +455,7 @@ fn residue_reported_by_off_fails_the_teardown() {
 fn diagnose_runs_only_on_failure_and_unsupported_is_tolerated() {
     let bench = Bench::new("diagnose");
     // No "alive" line ever arrives: the fresh image is silent.
-    let (plan, profile) = bench.plan("diagnose = true", "", "");
-    // Keep `cycle` from writing the fresh image's output.
-    let mut profile = profile;
-    let table = profile.power.as_mut().unwrap();
-    let no_feed = parse_profile_str(
-        &format!(
-            "[rig]\nid = \"rig-a\"\nboard = \"stub\"\n[power]\nbackend = \"recorder\"\nlog = \"{}\"\ndiagnose = true\n",
-            bench.log.display()
-        ),
-        Path::new("/tmp/x.toml"),
-    )
-    .unwrap();
-    *table = no_feed.power.unwrap();
+    let (plan, profile) = bench.plan("silent = true\ndiagnose = true", "", "");
     let outcome = execute_plan(&plan, &profile, &RunOptions::default()).unwrap();
     assert_eq!(outcome.record.verdict, Verdict::Dark);
     let t = manifest(&outcome.run_dir).teardown.unwrap();
@@ -479,18 +467,7 @@ fn diagnose_runs_only_on_failure_and_unsupported_is_tolerated() {
 
     // Without `diagnose` in the binding the double exits 64: tolerated.
     std::fs::remove_file(&bench.log).unwrap();
-    let (plan2, profile2) = bench.plan("", "", "");
-    let mut profile2 = profile2;
-    *profile2.power.as_mut().unwrap() = parse_profile_str(
-        &format!(
-            "[rig]\nid = \"rig-a\"\nboard = \"stub\"\n[power]\nbackend = \"recorder\"\nlog = \"{}\"\n",
-            bench.log.display()
-        ),
-        Path::new("/tmp/x.toml"),
-    )
-    .unwrap()
-    .power
-    .unwrap();
+    let (plan2, profile2) = bench.plan("silent = true", "", "");
     let outcome2 = execute_plan(&plan2, &profile2, &RunOptions::default()).unwrap();
     assert_eq!(outcome2.record.verdict, Verdict::Dark);
     let t2 = manifest(&outcome2.run_dir).teardown.unwrap();
@@ -803,18 +780,9 @@ fn a_run_ended_by_a_signal_is_not_held() {
 #[test]
 fn a_target_that_never_speaks_is_dark_not_timed_out() {
     let bench = Bench::new("dark");
-    let (plan, mut profile) = bench.plan("", "", "");
-    // `cycle` without a feed: the reset writes no fresh output.
-    *profile.power.as_mut().unwrap() = parse_profile_str(
-        &format!(
-            "[rig]\nid = \"rig-a\"\nboard = \"stub\"\n[power]\nbackend = \"recorder\"\nlog = \"{}\"\n",
-            bench.log.display()
-        ),
-        Path::new("/tmp/x.toml"),
-    )
-    .unwrap()
-    .power
-    .unwrap();
+    // The previous image spoke at stage; its line reaches the console before
+    // the reset and is not this run's.
+    let (plan, profile) = bench.plan("silent = true", "", "");
     let outcome = execute_plan(&plan, &profile, &RunOptions::default()).unwrap();
     assert_eq!(outcome.record.verdict, Verdict::Dark);
     let reason = outcome.record.reason.clone().unwrap();

@@ -80,8 +80,8 @@ pub const BIND_FLAG_WAIT_SENDABLE: u8 = 0x02;
 /// ([`RequesterTag`]): the requesting module's index **+ 1**
 /// (`dev_requester_tag`), so two modules binding on one lane each claim
 /// only their own outcome, exactly as a stream dial's `CMD_CONNECT_TO` tag
-/// does. [`REQUESTER_TAG_NONE`] is an untagged bind, whose refusal no one
-/// can claim.
+/// does. A bind tagged [`REQUESTER_TAG_NONE`] is no one's: no consumer can
+/// claim its refusal.
 pub use super::super::super::registry::msg::datagram::CMD_DG_BIND;
 /// `CMD_DG_BIND` payload length.
 pub const BIND_LEN: usize = 2 + 1 + REQUESTER_TAG_LEN;
@@ -104,11 +104,10 @@ pub fn bind_parts(p: &[u8]) -> Option<(u16, u8, RequesterTag)> {
 
 /// The tag a malformed `CMD_DG_BIND` is refused on: its last two bytes,
 /// where a well-formed one carries the tag, or [`REQUESTER_TAG_NONE`] when
-/// it is shorter than a tag — as a stream's malformed `CMD_CONNECT_TO` is
-/// (`net_proto::malformed_connect_to_tag`).
+/// it is shorter than a tag — as a stream's malformed `CMD_BIND` is.
 #[inline]
 pub fn malformed_bind_tag(p: &[u8]) -> RequesterTag {
-    super::net_proto::malformed_connect_to_tag(p)
+    super::net_proto::malformed_bind_tag(p)
 }
 
 /// A `CMD_DG_BIND` payload.
@@ -191,8 +190,8 @@ pub use super::super::super::registry::msg::datagram::MSG_DG_CLOSED;
 /// ([`ERROR_LEN`] bytes): `answer` is the Fluxor answer itself, negative
 /// (`DENIED` is `-13`), never its magnitude. A refused `CMD_DG_BIND`
 /// allocated no endpoint: it names [`NO_ENDPOINT`] and carries the bind's
-/// tag, and is attributed by the tag ALONE, as a stream's connect-phase
-/// `MSG_ERROR` is. Every other error names the endpoint its command named
+/// tag, and is attributed by the tag ALONE, as a stream's refused `CMD_BIND`
+/// is. Every other error names the endpoint its command named
 /// (or [`NO_ENDPOINT`] for one the sender may not name) with tag
 /// [`REQUESTER_TAG_NONE`], and routes by `ep_id`. Providers build the
 /// payload with [`error`] and consumers read it with [`error_parts`], so no

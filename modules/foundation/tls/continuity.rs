@@ -43,7 +43,8 @@
 //                         standby enforcing another refuses the record
 //   [peer:19]             the transport peer as `ip`'s MSG_PEER reported it,
 //                         `[family][addr:16][port:2]`, all zero when none was
-//   [requester_tag:2]     a client session's requester tag (0 when accepted)
+//   [requester_tag:2]     a client session's requester tag (0 when accepted);
+//                         its dial is answered by the primary and not carried
 //   [id_result:1][id_credential:1][id_flags:4]
 //   [id_not_before:8][id_not_after:8]
 //   [id_fp_len:1][id_fp:32][id_principal_len:1][id_principal:128]
@@ -1903,7 +1904,7 @@ unsafe fn encode_checkpoint(
     e.u16(if sess.driver.is_server {
         0
     } else {
-        sess.downstream_tag
+        sess.downstream.tag
     });
     e.u8(id.result);
     e.u8(id.kind);
@@ -5241,7 +5242,8 @@ unsafe fn activate_shadow(s: &mut TlsState, sh: usize, new_epoch: u32, conn_id: 
     // The transport peer and the requester, as the session opened with them.
     sess.peer = ck.peer;
     sess.peer_have = ck.peer[0] != 0;
-    sess.downstream_tag = ck.requester_tag;
+    // Its dial was answered where it was made: here it carries the tag alone.
+    sess.downstream = net_proto::Dial::none(ck.requester_tag);
     // The peer's KeyUpdate request the old owner never answered: answered
     // here, before any record of ours (continuity_step sends it; the clear
     // side stays frozen until it has gone).
@@ -5325,8 +5327,8 @@ unsafe fn activate_shadow(s: &mut TlsState, sh: usize, new_epoch: u32, conn_id: 
     }
     // The clear-side consumer learns of the connection as of one this
     // module opened: the peer's identity record, then the held accept or
-    // connect (a client's on the requester's tag), then the peer report,
-    // before any data.
+    // connect (a client's on the requester's tag, naming no dial: nothing
+    // here dialled it), then the peer report, before any data.
     sess.held_msg_type = if ck.is_server {
         NET_MSG_ACCEPTED
     } else {

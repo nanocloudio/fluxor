@@ -247,7 +247,8 @@ fluxor_rt::name_table!(
         b"transport parameter",
         b"key update",
         b"aead limit",
-        b"protocol violation"
+        b"protocol violation",
+        b"flow control stalled"
     ]
 );
 /// `TICKET_AAD` + parity + this instance's replay scope. Derived from the
@@ -350,6 +351,10 @@ pub(crate) struct QuicState {
     app_cmd_held_type: u8,
     app_cmd_held_len: usize,
     app_cmd_held_payload: [u8; APP_HELD_MAX],
+    /// A write longer than a session ever holds was read off `app_in` and
+    /// dropped, and its refusal — session, stream — waits for room on
+    /// `app_out`. Nothing more is read until it is told.
+    app_refusal: Option<(u32, u32)>,
     /// Datagrams read from `net_in` in one step (`rx_budget`), so one busy
     /// peer takes a bounded share of a step and every connection's packets
     /// are read within a few steps.
@@ -971,6 +976,7 @@ pub unsafe extern "C" fn module_new(
     s.app_in = dev_channel_port(sys, 0, 1);
     s.app_cmd_held = false;
     s.app_cmd_held_len = 0;
+    s.app_refusal = None;
     s.rx_budget = RX_BUDGET_DEFAULT;
     s.rx_overrun = 0;
     s.resets_sent = 0;
@@ -2260,13 +2266,21 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
     // Drain Errored connections by emitting a CONNECTION_CLOSE frame
     // (RFC 9000 §10.2) carrying the transport error that ended them
-    // (§20.1), then transition to Closed.
+    // (§20.1), or the application's own code, then transition to Closed. A
+    // session its application closed in order gets there once what it sent
+    // before the close is acknowledged, or its time is up.
+    let now_ms_close = dev_millis(sys);
     let mut k = 0;
     while k < usize::from(s.live_n) {
         let i = usize::from(s.live_slots[k]);
+        if close_flush_over(&s.conns[i], now_ms_close) {
+            let code = s.conns[i].close_error;
+            s.conns[i].close_for_app(code);
+        }
         if s.conns[i].phase == ConnPhase::Errored {
             let code = s.conns[i].close_error;
             let which = match code {
+                ERR_NONE => 9,
                 ERR_STREAM_LIMIT => 0,
                 ERR_FLOW_CONTROL => 1,
                 ERR_FINAL_SIZE => 2,
@@ -2277,8 +2291,27 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 ERR_AEAD_LIMIT => 7,
                 _ => 8,
             };
-            emit_connection_close(s, i, code, 0, CLOSE_REASON.get(which));
-            s.conns[i].phase = ConnPhase::Closed;
+            let reason: &[u8] = if s.conns[i].close_app {
+                &[]
+            } else {
+                CLOSE_REASON.get(which)
+            };
+            let emit = emit_connection_close(s, i, code, 0, reason);
+            let conn = &mut s.conns[i];
+            // A full `net_out` is waited out for as long as the close itself
+            // is held (RFC 9000 §10.2), then given up on.
+            if emit == CloseEmit::Full {
+                if conn.close_at_ms == 0 {
+                    conn.close_at_ms = close_hold_until(conn, now_ms_close);
+                }
+                conn.close_blocked = now_ms_close < conn.close_at_ms;
+            } else {
+                conn.close_blocked = false;
+                conn.close_at_ms = 0;
+            }
+            if !conn.close_blocked {
+                conn.phase = ConnPhase::Closed;
+            }
         }
         k += 1;
     }
@@ -2312,12 +2345,11 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 && limit > 0
                 && now_ms_top.saturating_sub(s.conns[i].app_held_since_ms) > limit
             {
-                // A peer that keeps the connection alive while widening no
-                // window and acknowledging nothing has stalled the sender
-                // for as long as it may stay silent: the connection ends,
-                // and the held write with it, rather than wait for good.
-                emit_connection_close(s, i, 0, 0, b"flow control stalled");
-                s.conns[i].phase = ConnPhase::Closed;
+                // A peer that keeps the connection alive while making no
+                // room to send has stalled the sender for as long as it may
+                // stay silent: the connection ends, and the held write with
+                // it, rather than wait for good.
+                s.conns[i].fail(ERR_NONE);
                 let msg = b"[quic] flow control stalled";
                 dev_log(sys, 2, msg.as_ptr(), msg.len());
             }
@@ -2389,9 +2421,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 let conn = &mut s.conns[i];
                 if conn.close_sent || conn.close_received {
                     if conn.close_at_ms == 0 {
-                        conn.close_at_ms = now_ms_top
-                            .saturating_add(CLOSE_DRAIN_PTOS * u64::from(conn.pto_app()))
-                            .max(1);
+                        conn.close_at_ms = close_hold_until(conn, now_ms_top);
                     }
                     now_ms_top < conn.close_at_ms
                 } else {
@@ -2646,6 +2676,21 @@ fn beat_mark(s: &QuicState) -> u32 {
         .wrapping_add(u32::from(s.live_n))
 }
 
+/// Whether a session closed in order has nothing left to wait for: all its
+/// application sent is acknowledged, or the time for that is up.
+fn close_flush_over(c: &QuicConnection, now: u64) -> bool {
+    c.close_flush_by_ms != 0
+        && matches!(c.phase, ConnPhase::Handshaking | ConnPhase::Established)
+        && (now >= c.close_flush_by_ms || c.app_flushed())
+}
+
+/// When the state of a connection closed at `now` may be let go (RFC 9000
+/// §10.2).
+fn close_hold_until(c: &QuicConnection, now: u64) -> u64 {
+    now.saturating_add(CLOSE_DRAIN_PTOS * u64::from(c.pto_app()))
+        .max(1)
+}
+
 /// Arm the step's wake before it answers Continue: at once when work this
 /// step left is this module's own, otherwise the earliest of every timer
 /// the step tests against the clock, and nothing when none runs. Input,
@@ -2660,7 +2705,10 @@ unsafe fn quic_arm(s: &mut QuicState) {
             && c.inbound_len > 0
             && c.inbound_off < c.inbound_len
     });
-    let errored = s.conns.iter().any(|c| c.phase == ConnPhase::Errored);
+    let errored = s
+        .conns
+        .iter()
+        .any(|c| (c.phase == ConnPhase::Errored && !c.close_blocked) || close_flush_over(c, now));
     let cred = s.creds.next_wake();
     if inbound_left || errored || (handshaking && s.step_meter.started()) || cred == Some(0) {
         dev_wake_self(sys);
@@ -2719,6 +2767,8 @@ unsafe fn quic_arm(s: &mut QuicState) {
                     due = due.min(since.saturating_add(CONT_HORIZON_MS + 1));
                 }
             }
+            // Its close waits for room on `net_out`, which wakes the module.
+            ConnPhase::Errored => due = due.min(c.close_at_ms),
             ConnPhase::Closed => {
                 // Closing or draining until `close_at_ms`; one owed only its
                 // span, its application's notice or a fresh key is retried.
@@ -2953,6 +3003,8 @@ unsafe fn stream_consume_recv(conn: &mut QuicConnection, loc: StreamLoc, n: usiz
         core::ptr::copy(buf.add(n), buf, rest);
     }
     *len = rest;
+    // Delivered: the application's to acknowledge.
+    conn.recv_delivered = conn.recv_delivered.saturating_add(n as u64);
 }
 
 /// The direction/initiator flag byte for an opened or accepted event.
@@ -2966,6 +3018,13 @@ fn stream_flags(snap: &StreamSnap) -> u8 {
         f |= mux::STREAM_FLAG_LOCAL_INIT;
     }
     f
+}
+
+/// The session id connection slot `idx` goes by on the mux surface: the
+/// slot, and above it which of the slot's sessions this is, so a command for
+/// a session that ended names no later one. It fits sixteen bits.
+fn session_id(s: &QuicState, idx: usize) -> u32 {
+    idx as u32 | u32::from(s.conns[idx].session_gen) << 8
 }
 
 /// Free a slot and hand the peer credit for another stream of that kind.
@@ -3025,7 +3084,7 @@ unsafe fn stream_release(conn: &mut QuicConnection, loc: StreamLoc) {
 #[must_use]
 unsafe fn stream_deliver(s: &mut QuicState, idx: usize, loc: StreamLoc) -> bool {
     let sys = &*s.syscalls;
-    let session = idx as u32;
+    let session = session_id(s, idx);
     let snap = match stream_snap(&s.conns[idx], loc) {
         Some(v) => v,
         None => return true,
@@ -3037,7 +3096,7 @@ unsafe fn stream_deliver(s: &mut QuicState, idx: usize, loc: StreamLoc) -> bool 
     //    peer-opened one is announced here.
     if !snap.open_sent {
         if snap.locally_initiated {
-            // Answered synchronously by the open command; nothing owed.
+            // The open command was answered before the stream was taken.
             stream_app_mut(&mut s.conns[idx], loc).open_sent = true;
         } else {
             let mut body = [0u8; mux::STREAM_ACCEPTED_BODY];
@@ -3055,6 +3114,12 @@ unsafe fn stream_deliver(s: &mut QuicState, idx: usize, loc: StreamLoc) -> bool 
             }
             stream_app_mut(&mut s.conns[idx], loc).open_sent = true;
         }
+    }
+
+    // How far the application may send on it, before anything that could
+    // make it answer.
+    if !stream_credit_report(s, idx, loc) {
+        return false;
     }
 
     // 2. Ordered bytes. Every byte the peer sent, including the first —
@@ -3178,7 +3243,7 @@ unsafe fn mux_pump_downstream(s: &mut QuicState, idx: usize) {
         return;
     }
     let sys = &*s.syscalls;
-    let session = idx as u32;
+    let session = session_id(s, idx);
 
     // 1. The session itself, before anything that belongs to it. An
     //    application must never have to assume session 0, discover a
@@ -3206,6 +3271,9 @@ unsafe fn mux_pump_downstream(s: &mut QuicState, idx: usize) {
             return; // retry the whole session next step
         }
         s.conns[idx].session_opened_sent = true;
+    }
+    if !session_credit_report(s, idx) {
+        return;
     }
 
     // 2. Peer identity, for every session — the authenticated binding is
@@ -3312,7 +3380,7 @@ unsafe fn mux_emit_session_closed(s: &mut QuicState, idx: usize, reason: u8) {
         sys,
         s.app_out,
         mux::MSG_MUX_SESSION_CLOSED,
-        idx as u32,
+        session_id(s, idx),
         None,
         &body,
     ) {
@@ -3320,51 +3388,164 @@ unsafe fn mux_emit_session_closed(s: &mut QuicState, idx: usize, reason: u8) {
     }
 }
 
-/// Report a refused reliable command, so the application learns its
-/// bytes did not go out instead of watching them vanish.
-unsafe fn mux_emit_stream_error(s: &mut QuicState, idx: usize, handle: u32, answer: i8) {
-    let sys = &*s.syscalls;
-    let body = [answer as u8];
-    let _ = mux_emit(
-        sys,
+/// Tell the application how far it may send on a stream, when that has
+/// moved enough to be worth a frame (`mux::MSG_MUX_STREAM_CREDIT`). False
+/// when the channel refused it.
+///
+/// The limit is where `stream_stage_send` stops: the end of the send buffer
+/// from the acknowledged prefix, or the peer's window if that is nearer.
+/// Both only move forward, so it does too.
+unsafe fn stream_credit_report(s: &mut QuicState, idx: usize, loc: StreamLoc) -> bool {
+    fn sends<const N: usize>(send: &SendHalf<N>, abort: &StreamAbort) -> bool {
+        !send.fin && !abort.reset_pending && !abort.reset_emitted
+    }
+    let conn = &s.conns[idx];
+    let (app, open, room, window, end, settled, step) = match loc {
+        StreamLoc::Bidi(k) => {
+            let st = &conn.bidi_streams[k];
+            (
+                st.app,
+                sends(&st.send, &st.abort),
+                st.send.base.saturating_add(BIDI_SEND_BUF as u64),
+                st.flow.send_max_data,
+                st.send.end(),
+                st.send.len == 0,
+                (BIDI_SEND_BUF / 4) as u32,
+            )
+        }
+        StreamLoc::Uni(k) => {
+            let st = &conn.uni_streams[k];
+            (
+                st.app,
+                st.locally_initiated && sends(&st.send, &st.abort),
+                st.send.base.saturating_add(UNI_SEND_BUF as u64),
+                st.flow.send_max_data,
+                st.send.end(),
+                st.send.len == 0,
+                (UNI_SEND_BUF / 4) as u32,
+            )
+        }
+    };
+    if !open {
+        return true;
+    }
+    let limit = room.min(window) as u32;
+    let moved = limit.wrapping_sub(app.credit_told);
+    let used_up = app.credit_told == end as u32;
+    if app.credit_sent && (moved == 0 || (moved < step && !settled && !used_up)) {
+        return true;
+    }
+    if !mux_emit(
+        &*s.syscalls,
         s.app_out,
-        mux::MSG_MUX_STREAM_ERROR,
-        idx as u32,
-        Some(handle),
-        &body,
-    );
+        mux::MSG_MUX_STREAM_CREDIT,
+        session_id(s, idx),
+        Some(app.handle),
+        &limit.to_le_bytes(),
+    ) {
+        return false;
+    }
+    let app = stream_app_mut(&mut s.conns[idx], loc);
+    app.credit_told = limit;
+    app.credit_sent = true;
+    true
+}
+
+/// The most a session's send limit is told ahead of what it has sent: an
+/// offset modulo 2^32 reads as behind from 2^31 on (`stream_credit::fits`).
+const SESSION_CREDIT_MAX: u64 = 0x7FFF_FFFF;
+
+/// Tell the application how far it may send on the session, when the
+/// peer's connection window moved (`mux::MSG_MUX_SESSION_CREDIT`). False
+/// when the channel refused it.
+unsafe fn session_credit_report(s: &mut QuicState, idx: usize) -> bool {
+    let conn = &s.conns[idx];
+    let left = conn.send_window_left();
+    let limit = conn
+        .app_sent
+        .wrapping_add(left.min(SESSION_CREDIT_MAX) as u32);
+    let moved = limit.wrapping_sub(conn.credit_told);
+    // A window past the most that can be told moves with every write, and
+    // is told again only as the application nears it.
+    let step = if left > SESSION_CREDIT_MAX {
+        1 << 29
+    } else {
+        1
+    };
+    if conn.credit_sent && moved < step {
+        return true;
+    }
+    if !mux_emit(
+        &*s.syscalls,
+        s.app_out,
+        mux::MSG_MUX_SESSION_CREDIT,
+        session_id(s, idx),
+        None,
+        &limit.to_le_bytes(),
+    ) {
+        return false;
+    }
+    let conn = &mut s.conns[idx];
+    conn.credit_told = limit;
+    conn.credit_sent = true;
+    true
+}
+
+/// Report a refused reliable command, so the application learns its
+/// bytes did not go out instead of watching them vanish. `Full` when the
+/// application's channel has no room for the report yet.
+unsafe fn mux_refuse(s: &mut QuicState, idx: usize, handle: u32) -> Applied {
+    let session = session_id(s, idx);
+    if mux_emit_refusal(s, session, handle) {
+        Applied::Done
+    } else {
+        Applied::Full
+    }
+}
+
+/// Emit `MSG_MUX_STREAM_ERROR` for `handle` of `session`; false when the
+/// channel refused it. With no application channel there is no one to tell.
+unsafe fn mux_emit_refusal(s: &QuicState, session: u32, handle: u32) -> bool {
+    let body = [abi::answer::INVALID as i8 as u8];
+    s.app_out < 0
+        || mux_emit(
+            &*s.syscalls,
+            s.app_out,
+            mux::MSG_MUX_STREAM_ERROR,
+            session,
+            Some(handle),
+            &body,
+        )
 }
 
 // ---------------------------------------------------------------------
 // Application commands (app → quic)
 // ---------------------------------------------------------------------
 
-/// Open a stream locally, in whichever direction was asked for.
+/// The stream an open in this direction would take: its app handle and its
+/// QUIC stream id, or None when there is no slot or no peer MAX_STREAMS
+/// credit. Nothing is taken yet ([`stream_open_take`]), so an open whose
+/// answer finds no room can be planned again.
 ///
-/// Returns the app handle and the QUIC stream id, or None when there is
-/// no slot or no peer MAX_STREAMS credit. A refused open is reported to
-/// the application as STATUS_NO_CAPACITY and, where the peer is the
-/// limit, a STREAMS_BLOCKED frame tells the peer we wanted one — so a
-/// stalled application has a cause on both sides rather than silence.
-unsafe fn stream_open_local(s: &mut QuicState, cid: usize, flags: u8) -> Option<(u32, u64)> {
-    if cid >= MAX_CONNS {
-        return None;
-    }
-    let is_server = s.conns[cid].is_server;
-    let want_uni = flags & mux::STREAM_FLAG_UNI != 0;
+/// A refused open is reported to the application as STATUS_NO_CAPACITY and,
+/// where the peer is the limit, a STREAMS_BLOCKED frame tells the peer we
+/// wanted one — so a stalled application has a cause on both sides rather
+/// than silence.
+unsafe fn stream_open_plan(s: &mut QuicState, cid: usize, flags: u8) -> Option<(u32, u64)> {
     let conn = &mut s.conns[cid];
-    if want_uni {
+    let is_server = conn.is_server;
+    // The local share of each table; the rest is held for the peer's
+    // credit.
+    if flags & mux::STREAM_FLAG_UNI != 0 {
         if conn.local_uni_opened >= conn.peer_max_streams_uni {
             conn.streams_blocked_uni_pending = true;
             return None;
         }
-        // The local share of the table; the rest is held for the peer's
-        // credit.
-        let local = conn
-            .uni_streams
+        let table = &conn.uni_streams;
+        let local = table
             .iter()
             .filter(|st| st.allocated && st.locally_initiated);
-        if local.count() >= LOCAL_UNI_STREAMS {
+        if local.count() >= LOCAL_UNI_STREAMS || table.iter().all(|st| st.allocated) {
             return None;
         }
         let id = if is_server {
@@ -3372,20 +3553,17 @@ unsafe fn stream_open_local(s: &mut QuicState, cid: usize, flags: u8) -> Option<
         } else {
             next_client_uni_id(conn.next_uni_idx)
         };
-        let slot = uni_alloc(conn, id, true)?;
-        conn.next_uni_idx += 1;
-        conn.local_uni_opened = conn.local_uni_opened.saturating_add(1);
-        return Some((conn.uni_streams[slot].app.handle, id));
+        return Some((conn.next_app_handle, id));
     }
     if conn.local_bidi_opened >= conn.peer_max_streams_bidi {
         conn.streams_blocked_bidi_pending = true;
         return None;
     }
-    let local = conn
-        .bidi_streams
+    let table = &conn.bidi_streams;
+    let local = table
         .iter()
         .filter(|st| st.allocated && st.locally_initiated);
-    if local.count() >= LOCAL_BIDI_STREAMS {
+    if local.count() >= LOCAL_BIDI_STREAMS || table.iter().all(|st| st.allocated) {
         return None;
     }
     let id = if is_server {
@@ -3393,10 +3571,21 @@ unsafe fn stream_open_local(s: &mut QuicState, cid: usize, flags: u8) -> Option<
     } else {
         next_client_bidi_id(conn.next_bidi_idx)
     };
-    let slot = bidi_alloc(conn, id, true)?;
-    conn.next_bidi_idx += 1;
-    conn.local_bidi_opened = conn.local_bidi_opened.saturating_add(1);
-    Some((conn.bidi_streams[slot].app.handle, id))
+    Some((conn.next_app_handle, id))
+}
+
+/// Take the stream `id` that [`stream_open_plan`] named.
+unsafe fn stream_open_take(s: &mut QuicState, cid: usize, flags: u8, id: u64) {
+    let conn = &mut s.conns[cid];
+    if flags & mux::STREAM_FLAG_UNI != 0 {
+        if uni_alloc(conn, id, true).is_some() {
+            conn.next_uni_idx += 1;
+            conn.local_uni_opened = conn.local_uni_opened.saturating_add(1);
+        }
+    } else if bidi_alloc(conn, id, true).is_some() {
+        conn.next_bidi_idx += 1;
+        conn.local_bidi_opened = conn.local_bidi_opened.saturating_add(1);
+    }
 }
 
 /// What became of an application write.
@@ -3523,27 +3712,35 @@ unsafe fn stream_fin_local(s: &mut QuicState, cid: usize, handle: u32) -> bool {
 }
 
 /// Queue a RESET_STREAM carrying the application's opaque error code,
-/// discarding whatever was still buffered for that stream.
+/// discarding whatever was still buffered for that stream. What was never
+/// sent is no part of the stream's final size, and the connection window it
+/// had taken is given back.
 unsafe fn stream_reset_local(s: &mut QuicState, cid: usize, handle: u32, app_error: u64) -> bool {
     if cid >= MAX_CONNS {
         return false;
     }
     match locate_handle(&s.conns[cid], handle) {
         Some(StreamLoc::Bidi(k)) => {
-            let st = &mut s.conns[cid].bidi_streams[k];
+            let conn = &mut s.conns[cid];
+            let st = &mut conn.bidi_streams[k];
             st.abort.reset_pending = true;
             st.abort.reset_error = app_error;
+            let unsent = st.send.end().saturating_sub(st.send.sent);
             st.send.abandon();
+            conn.send_data_used = conn.send_data_used.saturating_sub(unsent);
             true
         }
         Some(StreamLoc::Uni(k)) => {
-            let st = &mut s.conns[cid].uni_streams[k];
+            let conn = &mut s.conns[cid];
+            let st = &mut conn.uni_streams[k];
             if !st.locally_initiated {
                 return false;
             }
             st.abort.reset_pending = true;
             st.abort.reset_error = app_error;
+            let unsent = st.send.end().saturating_sub(st.send.sent);
             st.send.abandon();
+            conn.send_data_used = conn.send_data_used.saturating_sub(unsent);
             true
         }
         None => false,
@@ -3581,37 +3778,41 @@ unsafe fn stream_stop_local(s: &mut QuicState, cid: usize, handle: u32, app_erro
 /// advance the receive windows if that has opened enough room to be
 /// worth a frame.
 ///
-/// This is the only thing that moves MAX_STREAM_DATA and MAX_DATA. The
-/// transport does not invent credit on the application's behalf: doing
+/// This and a peer's reset are all that move MAX_STREAM_DATA and MAX_DATA.
+/// The transport does not invent credit on the application's behalf: doing
 /// so would advertise buffer space that the application has not actually
-/// freed, and the peer would fill it.
-unsafe fn stream_ack_credit(s: &mut QuicState, cid: usize, handle: u32, bytes: u32) -> bool {
-    if cid >= MAX_CONNS {
-        return false;
-    }
-    let loc = match locate_handle(&s.conns[cid], handle) {
-        Some(l) => l,
-        None => return false,
-    };
+/// freed, and the peer would fill it. A stream that has ended has no window
+/// left to move, but the connection's is still owed its bytes.
+unsafe fn stream_ack_credit(s: &mut QuicState, cid: usize, handle: u32, bytes: u32) {
     let conn = &mut s.conns[cid];
-    let n = bytes as u64;
-    let flow = match loc {
-        StreamLoc::Bidi(k) => &mut conn.bidi_streams[k].flow,
-        StreamLoc::Uni(k) => &mut conn.uni_streams[k].flow,
+    let n = u64::from(bytes);
+    let (delivered, reset, flow) = match locate_handle(conn, handle) {
+        Some(StreamLoc::Bidi(k)) => {
+            let st = &mut conn.bidi_streams[k];
+            let got = st.recv_off.saturating_sub(st.recv_buf_len as u64);
+            (got, st.abort.recv_reset, &mut st.flow)
+        }
+        Some(StreamLoc::Uni(k)) => {
+            let st = &mut conn.uni_streams[k];
+            let got = st.recv_off.saturating_sub(st.recv_buf_len as u64);
+            (got, st.abort.recv_reset, &mut st.flow)
+        }
+        None => {
+            conn.credit_received(n);
+            return;
+        }
     };
-    flow.recv_consumed = flow.recv_consumed.saturating_add(n);
+    let owed = delivered.saturating_sub(flow.recv_consumed);
+    flow.recv_consumed = flow.recv_consumed.saturating_add(n.min(owed));
     // Advance by a whole window once the application is half way through
     // one — one frame per window rather than one per read.
-    if flow.recv_consumed + LOCAL_STREAM_WINDOW / FLOW_UPDATE_DIVISOR >= flow.recv_max_data {
+    if !reset
+        && flow.recv_consumed + LOCAL_STREAM_WINDOW / FLOW_UPDATE_DIVISOR >= flow.recv_max_data
+    {
         flow.recv_max_data = flow.recv_consumed.saturating_add(LOCAL_STREAM_WINDOW);
         flow.recv_max_data_tx_pending = true;
     }
-    conn.recv_data_consumed = conn.recv_data_consumed.saturating_add(n);
-    if conn.recv_data_consumed + LOCAL_CONN_WINDOW / FLOW_UPDATE_DIVISOR >= conn.recv_max_data {
-        conn.recv_max_data = conn.recv_data_consumed.saturating_add(LOCAL_CONN_WINDOW);
-        conn.max_data_tx_pending = true;
-    }
-    true
+    conn.credit_received(n);
 }
 
 const _: () = assert!(MAX_CONNS <= 255);
@@ -3650,6 +3851,17 @@ pub const RX_BUDGET_DEFAULT: u8 = 2;
 /// scheduler round trip per stream.
 const MUX_CMDS_PER_STEP: usize = 8;
 
+/// What became of an application command.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Applied {
+    /// Applied, refused with an answer, or for no session: done with.
+    Done,
+    /// A stream write its peer has made no room for yet.
+    NoRoom,
+    /// Its answer finds `app_out` full. Nothing was applied.
+    Full,
+}
+
 /// Drain up to [`MUX_CMDS_PER_STEP`] application commands.
 ///
 /// A write a session has no room for is held by that session
@@ -3657,7 +3869,8 @@ const MUX_CMDS_PER_STEP: usize = 8;
 /// session whose peer is slow to acknowledge or widen its window never
 /// stops another session's commands. Only a command ordered behind such a
 /// hold — a further write, or a close, for the same session — waits at the
-/// head of `app_in` until the hold applies.
+/// head of `app_in` until the hold applies, and one whose answer finds
+/// `app_out` full waits there for the application to read.
 unsafe fn mux_pump_upstream(s: &mut QuicState) {
     let sys = &*s.syscalls;
     let mut k = 0;
@@ -3669,11 +3882,31 @@ unsafe fn mux_pump_upstream(s: &mut QuicState) {
                 s.conns[cid].app_held_type,
                 usize::from(s.conns[cid].app_held_len),
             );
-            if mux_apply_command(s, mt, &held[..n]) {
-                s.conns[cid].app_held = false;
+            let applied = mux_apply_command(s, cid, mt, &held[..n]);
+            let now = dev_millis(sys);
+            let conn = &mut s.conns[cid];
+            match applied {
+                Applied::Done => {
+                    conn.app_held = false;
+                    conn.app_stall_ms = now
+                        .saturating_sub(conn.app_held_since_ms)
+                        .saturating_sub(HELD_WRITE_PACE_MS);
+                }
+                Applied::NoRoom => {}
+                // The application's own channel is what it waits for: no
+                // stall of the peer's.
+                Applied::Full => {
+                    conn.app_held_since_ms = now.saturating_sub(conn.app_stall_ms);
+                }
             }
         }
         k += 1;
+    }
+    if let Some((session, handle)) = s.app_refusal {
+        if !mux_emit_refusal(s, session, handle) {
+            return;
+        }
+        s.app_refusal = None;
     }
     if s.app_cmd_held {
         let held = s.app_cmd_held_payload;
@@ -3709,6 +3942,19 @@ unsafe fn mux_pump_upstream(s: &mut QuicState) {
             // than act on a truncated prefix.
             let m = b"[quic] mux frame over max - rejected";
             dev_log(sys, 2, m.as_ptr(), m.len());
+            let payload = &buf[NET_FRAME_HDR..NET_FRAME_HDR + plen];
+            if mt == mux::CMD_MUX_STREAM_SEND && plen >= mux::STREAM_DATA_PREFIX {
+                if let Some(cid) = payload_session(s, payload) {
+                    // Refused, and counted: the application did.
+                    let n = (full_plen - mux::STREAM_DATA_PREFIX) as u32;
+                    s.conns[cid].app_sent = s.conns[cid].app_sent.wrapping_add(n);
+                    let of = (mux::session_id(payload), mux::stream_id(payload));
+                    if !mux_emit_refusal(s, of.0, of.1) {
+                        s.app_refusal = Some(of);
+                        return;
+                    }
+                }
+            }
             continue;
         }
         let payload = &buf[NET_FRAME_HDR..NET_FRAME_HDR + plen];
@@ -3730,14 +3976,24 @@ unsafe fn mux_pump_upstream(s: &mut QuicState) {
 
 /// Offer one command read from `app_in`. False only when it must wait at
 /// the head: it is a write or a close for a session that already holds a
-/// write, and order within a session is the contract's promise. A write
-/// with no room for a session holding none is taken into the session's
-/// hold, and the command is done with.
+/// write, and order within a session is the contract's promise, or its
+/// answer has nowhere to go yet. A write with no room for a session holding
+/// none is taken into the session's hold, and the command is done with.
+///
+/// A command for a session that has ended, or that its application has
+/// closed, goes nowhere. The one exception is a close at once, which cuts an
+/// orderly one short.
 unsafe fn mux_offer_command(s: &mut QuicState, mt: u8, payload: &[u8]) -> bool {
-    let cid = match payload_session(payload) {
-        Some(c) => c,
-        None => return true,
+    let Some(cid) = payload_session(s, payload) else {
+        return true;
     };
+    if s.conns[cid].close_flush_by_ms != 0 {
+        let at_once = mt == mux::CMD_MUX_SESSION_CLOSE
+            && matches!(mux::session_close_parts(payload), Some((_, r, _)) if r != mux::STATUS_OK);
+        if !at_once {
+            return true;
+        }
+    }
     let ordered = matches!(mt, mux::CMD_MUX_STREAM_SEND | mux::CMD_MUX_STREAM_CLOSE);
     if ordered && s.conns[cid].app_held {
         return false;
@@ -3745,155 +4001,176 @@ unsafe fn mux_offer_command(s: &mut QuicState, mt: u8, payload: &[u8]) -> bool {
     if mt == mux::CMD_MUX_STREAM_RESET {
         // The reset discards what the stream holds, the held write with
         // it (RFC 9000 §19.4).
-        if s.conns[cid].app_held && payload.len() >= mux::STREAM_DATA_PREFIX {
-            let held = &s.conns[cid].app_held_payload[..mux::STREAM_DATA_PREFIX];
+        let conn = &mut s.conns[cid];
+        if conn.app_held && payload.len() >= mux::STREAM_DATA_PREFIX {
+            let held = &conn.app_held_payload[..mux::STREAM_DATA_PREFIX];
             if held[mux::SESSION_ID_BYTES..]
                 == payload[mux::SESSION_ID_BYTES..mux::STREAM_DATA_PREFIX]
             {
-                s.conns[cid].app_held = false;
+                let n = usize::from(conn.app_held_len).saturating_sub(mux::STREAM_DATA_PREFIX);
+                conn.app_sent = conn.app_sent.wrapping_add(n as u32);
+                conn.app_held = false;
             }
         }
     }
-    if mux_apply_command(s, mt, payload) {
-        return true;
+    match mux_apply_command(s, cid, mt, payload) {
+        Applied::Done => {
+            if mt == mux::CMD_MUX_STREAM_SEND {
+                // Room at once: no stall is running.
+                s.conns[cid].app_stall_ms = 0;
+            }
+            true
+        }
+        Applied::Full => false,
+        Applied::NoRoom => {
+            let now = dev_millis(&*s.syscalls);
+            let conn = &mut s.conns[cid];
+            conn.app_held_payload[..payload.len()].copy_from_slice(payload);
+            conn.app_held_type = mt;
+            conn.app_held_len = payload.len() as u16;
+            conn.app_held_since_ms = now.saturating_sub(conn.app_stall_ms);
+            conn.app_held = true;
+            true
+        }
     }
-    let conn = &mut s.conns[cid];
-    conn.app_held_payload[..payload.len()].copy_from_slice(payload);
-    conn.app_held_type = mt;
-    conn.app_held_len = payload.len() as u16;
-    conn.app_held_since_ms = dev_millis(&*s.syscalls);
-    conn.app_held = true;
-    true
 }
 
-/// The session a command names, when it names one that exists.
-fn payload_session(payload: &[u8]) -> Option<usize> {
+/// The connection a command's session names, while that session lives. An
+/// id whose slot has moved on to another session, or whose connection has
+/// ended, names none: the application was told, or is about to be, by
+/// `MSG_MUX_SESSION_CLOSED`.
+fn payload_session(s: &QuicState, payload: &[u8]) -> Option<usize> {
     if payload.len() < mux::SESSION_ID_BYTES {
         return None;
     }
-    let cid = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-    (cid < MAX_CONNS).then_some(cid)
+    let id = mux::session_id(payload);
+    let cid = (id & 0xFF) as usize;
+    let live = cid < MAX_CONNS
+        && session_id(s, cid) == id
+        && matches!(
+            s.conns[cid].phase,
+            ConnPhase::Handshaking | ConnPhase::Established
+        );
+    live.then_some(cid)
 }
 
-/// Apply one decoded application command. False when it cannot apply yet
-/// — a stream write with no room — and must be offered again.
-unsafe fn mux_apply_command(s: &mut QuicState, mt: u8, payload: &[u8]) -> bool {
+/// Apply one decoded application command to connection `cid`, whose session
+/// its payload names.
+unsafe fn mux_apply_command(s: &mut QuicState, cid: usize, mt: u8, payload: &[u8]) -> Applied {
     let sys = &*s.syscalls;
-    if plen_lt(payload, mux::SESSION_ID_BYTES) {
-        return true;
-    }
-    let cid = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-    if cid >= MAX_CONNS {
-        return true;
-    }
     // Stream-scoped commands share a prefix; decode it once.
     let handle = if payload.len() >= mux::STREAM_DATA_PREFIX {
-        u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]])
+        mux::stream_id(payload)
     } else {
         0
     };
     match mt {
         mux::CMD_MUX_STREAM_OPEN => {
-            let flags = if payload.len() > mux::SESSION_ID_BYTES {
-                payload[mux::SESSION_ID_BYTES]
-            } else {
-                mux::STREAM_FLAG_BIDI
-            };
-            let opened = stream_open_local(s, cid, flags);
+            let flags = payload
+                .get(mux::SESSION_ID_BYTES)
+                .copied()
+                .unwrap_or(mux::STREAM_FLAG_BIDI);
+            // Answered first and taken second: an answer with nowhere to go
+            // leaves the open as if it had not been read.
+            let planned = stream_open_plan(s, cid, flags);
             let mut body = [0u8; mux::STREAM_OPENED_BODY];
-            match opened {
+            body[1] = flags | mux::STREAM_FLAG_LOCAL_INIT;
+            let opened = match planned {
                 Some((h, quic_id)) => {
                     body[0] = mux::STATUS_OK;
-                    body[1] = flags | mux::STREAM_FLAG_LOCAL_INIT;
                     body[2..10].copy_from_slice(&quic_id.to_le_bytes());
-                    let _ = mux_emit(
-                        sys,
-                        s.app_out,
-                        mux::MSG_MUX_STREAM_OPENED,
-                        cid as u32,
-                        Some(h),
-                        &body,
-                    );
+                    h
                 }
                 None => {
                     body[0] = mux::STATUS_NO_CAPACITY;
-                    body[1] = flags | mux::STREAM_FLAG_LOCAL_INIT;
-                    let _ = mux_emit(
-                        sys,
-                        s.app_out,
-                        mux::MSG_MUX_STREAM_OPENED,
-                        cid as u32,
-                        Some(0),
-                        &body,
-                    );
+                    0
                 }
+            };
+            let answered = s.app_out < 0
+                || mux_emit(
+                    sys,
+                    s.app_out,
+                    mux::MSG_MUX_STREAM_OPENED,
+                    session_id(s, cid),
+                    Some(opened),
+                    &body,
+                );
+            if !answered {
+                return Applied::Full;
+            }
+            if let Some((_, quic_id)) = planned {
+                stream_open_take(s, cid, flags, quic_id);
             }
         }
         mux::CMD_MUX_STREAM_SEND => {
             if payload.len() < mux::STREAM_DATA_PREFIX {
-                return true;
+                return Applied::Done;
             }
-            // A write for a connection that has ended goes nowhere: the
-            // application was told (MSG_MUX_SESSION_CLOSED), and holding
-            // it would keep every command behind it waiting for good.
+            // A held write whose connection has ended goes nowhere: the
+            // application is told by MSG_MUX_SESSION_CLOSED.
             if !matches!(
                 s.conns[cid].phase,
                 ConnPhase::Handshaking | ConnPhase::Established
             ) {
-                return true;
+                return Applied::Done;
             }
             // A quiesced connection takes no new application bytes: the
             // write waits, as one with no room does, and applies once the
             // quiesce lifts.
             if s.conns[cid].cont_quiesced {
-                return false;
+                return Applied::NoRoom;
             }
             let data = &payload[mux::STREAM_DATA_PREFIX..];
-            if stream_send_closed(s, cid, handle) {
-                // The send half is closed, so its final size is fixed
-                // (RFC 9000 §4.5): these bytes can never be sent.
-                mux_emit_stream_error(s, cid, handle, abi::answer::INVALID as i8);
+            // Bytes for a send half that is closed can never be sent: its
+            // final size is fixed (RFC 9000 §4.5).
+            let staged = if stream_send_closed(s, cid, handle) {
+                Staged::Refused
             } else {
-                match stream_stage_send(s, cid, handle, data) {
-                    Staged::Taken => {}
-                    // Held by the caller and applied once there is room.
-                    Staged::Wait => return false,
-                    // Never silently dropped: the application is told.
-                    Staged::Refused => {
-                        mux_emit_stream_error(s, cid, handle, abi::answer::INVALID as i8);
+                stream_stage_send(s, cid, handle, data)
+            };
+            match staged {
+                Staged::Taken => {}
+                // Held by the caller and applied once there is room.
+                Staged::Wait => return Applied::NoRoom,
+                // Never silently dropped: the application is told.
+                Staged::Refused => {
+                    if mux_refuse(s, cid, handle) == Applied::Full {
+                        return Applied::Full;
                     }
                 }
             }
+            let conn = &mut s.conns[cid];
+            conn.app_sent = conn.app_sent.wrapping_add(data.len() as u32);
         }
         mux::CMD_MUX_STREAM_CLOSE => {
             if payload.len() < mux::STREAM_DATA_PREFIX {
-                return true;
+                return Applied::Done;
             }
             if !stream_fin_local(s, cid, handle) {
-                mux_emit_stream_error(s, cid, handle, abi::answer::INVALID as i8);
+                return mux_refuse(s, cid, handle);
             }
         }
         mux::CMD_MUX_STREAM_RESET => {
             if payload.len() < mux::STREAM_DATA_PREFIX + mux::STREAM_APP_ERROR_BODY {
-                return true;
+                return Applied::Done;
             }
             let app_error = le::u64_at(&payload[mux::STREAM_DATA_PREFIX..], 0).unwrap_or(0);
             if !stream_reset_local(s, cid, handle, app_error) {
-                mux_emit_stream_error(s, cid, handle, abi::answer::INVALID as i8);
+                return mux_refuse(s, cid, handle);
             }
         }
         mux::CMD_MUX_STREAM_STOP_SENDING => {
             if payload.len() < mux::STREAM_DATA_PREFIX + mux::STREAM_APP_ERROR_BODY {
-                return true;
+                return Applied::Done;
             }
             let app_error = le::u64_at(&payload[mux::STREAM_DATA_PREFIX..], 0).unwrap_or(0);
             if !stream_stop_local(s, cid, handle, app_error) {
-                mux_emit_stream_error(s, cid, handle, abi::answer::INVALID as i8);
+                return mux_refuse(s, cid, handle);
             }
         }
         mux::CMD_MUX_STREAM_ACK => {
             if payload.len() < mux::STREAM_DATA_PREFIX + 4 {
-                return true;
+                return Applied::Done;
             }
             let n = u32::from_le_bytes([
                 payload[mux::STREAM_DATA_PREFIX],
@@ -3901,7 +4178,7 @@ unsafe fn mux_apply_command(s: &mut QuicState, mt: u8, payload: &[u8]) -> bool {
                 payload[mux::STREAM_DATA_PREFIX + 2],
                 payload[mux::STREAM_DATA_PREFIX + 3],
             ]);
-            let _ = stream_ack_credit(s, cid, handle, n);
+            stream_ack_credit(s, cid, handle, n);
         }
         mux::CMD_MUX_DATAGRAM_SEND => {
             let data = &payload[mux::SESSION_ID_BYTES..];
@@ -3920,26 +4197,25 @@ unsafe fn mux_apply_command(s: &mut QuicState, mt: u8, payload: &[u8]) -> bool {
             }
         }
         mux::CMD_MUX_SESSION_CLOSE => {
-            // The application is done with the session. Move it to
-            // Closed; the idle sweep emits the close frame and frees the
-            // slot, and `mux_emit_session_closed` tells the application
-            // it happened. A session already over is left as it is.
-            if matches!(
-                s.conns[cid].phase,
-                ConnPhase::Handshaking | ConnPhase::Established
-            ) {
-                s.conns[cid].phase = ConnPhase::Closed;
+            let Some((_, reason, code)) = mux::session_close_parts(payload) else {
+                return Applied::Done;
+            };
+            // The largest code the frame carries (RFC 9000 §16).
+            let code = code.min((1 << 62) - 1);
+            let conn = &mut s.conns[cid];
+            if reason == mux::STATUS_OK {
+                // In order: the close goes once everything sent before it
+                // has arrived, or its time is up (`close_flush_over`).
+                conn.close_error = code;
+                conn.close_flush_by_ms =
+                    dev_millis(sys).saturating_add(u64::from(mux::SESSION_CLOSE_FLUSH_MS));
+            } else {
+                conn.close_for_app(code);
             }
         }
         _ => {}
     }
-    true
-}
-
-/// Length guard shared by the command decoders.
-#[inline(always)]
-fn plen_lt(payload: &[u8], need: usize) -> bool {
-    payload.len() < need
+    Applied::Done
 }
 
 /// The transparent (no-ALPN) byte-stream surface: log inbound bytes,
@@ -4486,6 +4762,34 @@ unsafe fn client_cids(sys: &SyscallTable, conn: &mut QuicConnection) -> bool {
     true
 }
 
+/// The slot a new server connection takes: a free one, else one whose last
+/// connection is over and owes nothing but its hold (RFC 9000 §10.2), the
+/// one nearest the end of it first. Letting a hold go early is allowed: a
+/// late packet for that connection then matches none, and draws a stateless
+/// reset instead of the close.
+///
+/// A slot is not free while its application is still owed the
+/// `MSG_MUX_SESSION_CLOSED` of the last session, nor while the peer is still
+/// owed its CONNECTION_CLOSE.
+fn server_slot(s: &QuicState) -> Option<usize> {
+    let mut oldest: Option<(u64, usize)> = None;
+    let mut i = 0;
+    while i < MAX_CONNS {
+        let c = &s.conns[i];
+        if c.phase == ConnPhase::Idle {
+            return Some(i);
+        }
+        let owes_app = c.session_opened_sent && !c.session_closed_sent;
+        let held_only =
+            c.phase == ConnPhase::Closed && c.close_at_ms != 0 && c.span_start_us == 0 && !owes_app;
+        if held_only && oldest.is_none_or(|(at, _)| c.close_at_ms < at) {
+            oldest = Some((c.close_at_ms, i));
+        }
+        i += 1;
+    }
+    oldest.map(|(_, i)| i)
+}
+
 /// Take a slot for the client at `ip:port` whose first Initial carried
 /// `dcid`: its original destination connection ID, the key every Initial it
 /// sends is matched by until it has seen ours.
@@ -4498,91 +4802,71 @@ unsafe fn alloc_server_connection(
     let framed = s.alpn_cfg_len > 0;
     // Snapshot the sampling rate before borrowing a connection slot mutably.
     let permille = s.sample_permille;
-    let mut i = 0;
-    while i < MAX_CONNS {
-        // A CLOSED or ERRORED slot is reusable: its span has been emitted
-        // (`emit_conn_span` runs on the Closed pass) and `reset()` clears the
-        // slot wholesale. Without this the pool is one-shot — with MAX_CONNS=2
-        // a server stops accepting after its second connection ever.
-        // A slot that still owes its MSG_MUX_SESSION_CLOSED is not free
-        // yet. Handing it to a new connection first would reuse the
-        // session id while the application still believes the previous
-        // session is live — every event for the new one would be read as
-        // belonging to the old.
-        let owes_close = s.conns[i].session_opened_sent && !s.conns[i].session_closed_sent;
-        let reusable = matches!(
-            s.conns[i].phase,
-            ConnPhase::Idle | ConnPhase::Closed | ConnPhase::Errored
-        ) && !owes_close;
-        if reusable {
-            let conn = &mut s.conns[i];
-            conn.reset();
-            conn.peer.ip = *ip;
-            conn.peer.port = port;
-            // The client's address is unproven until it sends a Handshake
-            // packet or a valid Retry token (RFC 9000 §8.1): until then
-            // the server sends it at most three times what it has sent.
-            conn.peer_validated = false;
-            conn.phase = ConnPhase::Handshaking;
-            // The slot has a deadline from the moment it is taken: a handshake
-            // that never decrypts a packet still ends at the idle timeout.
-            conn.last_activity_ms = dev_millis(&*s.syscalls);
-            let dl = dcid.len().min(MAX_CID_LEN);
-            conn.original_dcid[..dl].copy_from_slice(&dcid[..dl]);
-            conn.original_dcid_len = dl as u8;
-            conn.is_server = true;
-            conn.driver.is_server = true;
-            // Which application-channel encoding this connection uses.
-            // Latched per connection at allocation rather than read from
-            // module state at every use, so the frame path never has to
-            // reach back up to `QuicState` to know where a stream's
-            // bytes belong.
-            conn.framed_app_surface = framed;
-            conn.driver.hs_state = HandshakeState::RecvClientHello;
-            conn.driver.suite = CipherSuite::ChaCha20Poly1305;
+    let i = server_slot(s)?;
+    let conn = &mut s.conns[i];
+    conn.reset();
+    conn.peer.ip = *ip;
+    conn.peer.port = port;
+    // The client's address is unproven until it sends a Handshake
+    // packet or a valid Retry token (RFC 9000 §8.1): until then
+    // the server sends it at most three times what it has sent.
+    conn.peer_validated = false;
+    conn.phase = ConnPhase::Handshaking;
+    // The slot has a deadline from the moment it is taken: a handshake
+    // that never decrypts a packet still ends at the idle timeout.
+    conn.last_activity_ms = dev_millis(&*s.syscalls);
+    let dl = dcid.len().min(MAX_CID_LEN);
+    conn.original_dcid[..dl].copy_from_slice(&dcid[..dl]);
+    conn.original_dcid_len = dl as u8;
+    conn.is_server = true;
+    conn.driver.is_server = true;
+    // Which application-channel encoding this connection uses.
+    // Latched per connection at allocation rather than read from
+    // module state at every use, so the frame path never has to
+    // reach back up to `QuicState` to know where a stream's
+    // bytes belong.
+    conn.framed_app_surface = framed;
+    conn.driver.hs_state = HandshakeState::RecvClientHello;
+    conn.driver.suite = CipherSuite::ChaCha20Poly1305;
 
-            // Pick our SCID: routable under `cid_route_key`, else random;
-            // with no entropy for either, no connection is made.
-            let mut cid = [0u8; MAX_CID_LEN];
-            let n = mint_server_cid(s, &mut cid);
-            let conn = &mut s.conns[i];
-            if n == 0 {
-                s.rng_cid_fail = s.rng_cid_fail.wrapping_add(1);
-                conn.reset();
-                return None;
-            }
-            conn.our_cid = cid;
-            conn.our_cid_len = n;
-            let sys = &*s.syscalls;
-
-            // Observability: mint the `quic.connection` root trace context and
-            // start the span clock when telemetry is wired. Head-sampling is
-            // decided once here and latched in `sampled_flags`; the close path
-            // emits the span. Zero-cost (no mint) when no consumer is subscribed.
-            // Ids the pool cannot give leave the connection unsampled.
-            if dev_telemetry_enabled(sys)
-                && dev_csprng_fill(sys, conn.trace_id.as_mut_ptr(), 16) >= 0
-                && dev_csprng_fill(sys, conn.span_id.as_mut_ptr(), 8) >= 0
-            {
-                conn.sampled_flags = ingress_sample_decision(permille, &conn.trace_id);
-                conn.span_start_us = dev_micros(sys);
-            } else {
-                conn.trace_id = [0; 16];
-                conn.span_id = [0; 8];
-            }
-
-            if !take_eph_key(s, i) {
-                s.conns[i].reset();
-                return None;
-            }
-
-            // Initial keys are derived once we see the client's Initial
-            // (we need its DCID). Mark not-yet.
-            return Some(i);
-        }
-        i += 1;
+    // Pick our SCID: routable under `cid_route_key`, else random;
+    // with no entropy for either, no connection is made.
+    let mut cid = [0u8; MAX_CID_LEN];
+    let n = mint_server_cid(s, &mut cid);
+    let conn = &mut s.conns[i];
+    if n == 0 {
+        s.rng_cid_fail = s.rng_cid_fail.wrapping_add(1);
+        conn.reset();
+        return None;
     }
-    None
+    conn.our_cid = cid;
+    conn.our_cid_len = n;
+    let sys = &*s.syscalls;
+
+    // Observability: mint the `quic.connection` root trace context and
+    // start the span clock when telemetry is wired. Head-sampling is
+    // decided once here and latched in `sampled_flags`; the close path
+    // emits the span. Zero-cost (no mint) when no consumer is subscribed.
+    // Ids the pool cannot give leave the connection unsampled.
+    if dev_telemetry_enabled(sys)
+        && dev_csprng_fill(sys, conn.trace_id.as_mut_ptr(), 16) >= 0
+        && dev_csprng_fill(sys, conn.span_id.as_mut_ptr(), 8) >= 0
+    {
+        conn.sampled_flags = ingress_sample_decision(permille, &conn.trace_id);
+        conn.span_start_us = dev_micros(sys);
+    } else {
+        conn.trace_id = [0; 16];
+        conn.span_id = [0; 8];
+    }
+
+    if !take_eph_key(s, i) {
+        s.conns[i].reset();
+        return None;
+    }
+
+    // Initial keys are derived once we see the client's Initial
+    // (we need its DCID). Mark not-yet.
+    Some(i)
 }
 
 /// Whether a cached ticket was issued by `authority`.
@@ -5333,6 +5617,60 @@ pub mod test_helpers {
         (*(state as *mut QuicState)).conns[idx].handshake_confirmed = confirmed;
     }
 
+    /// Connection `idx`'s handshake (after `await_client_finished`) is
+    /// complete and confirmed: 1-RTT keys in, the earlier spaces discarded.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `QuicState`; `idx < MAX_CONNS`.
+    pub unsafe fn confirm_handshake(state: *mut u8, idx: usize) {
+        let conn = &mut (*(state as *mut QuicState)).conns[idx];
+        conn.phase = ConnPhase::Established;
+        conn.handshake_confirmed = true;
+        conn.one_rtt.keys_set = true;
+        conn.discard_space(super::EncLevel::Initial);
+        conn.discard_space(super::EncLevel::Handshake);
+    }
+
+    /// The slot a new server connection would take now.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `QuicState`.
+    pub unsafe fn next_server_slot(state: *const u8) -> Option<usize> {
+        super::server_slot(&*(state as *const QuicState))
+    }
+
+    /// The frames of the 1-RTT packet `dgram`, sent to connection `idx`,
+    /// into `out`. Returns their length, 0 when the packet does not open.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `QuicState`; `idx < MAX_CONNS`.
+    pub unsafe fn open_one_rtt(
+        state: *const u8,
+        idx: usize,
+        dgram: &[u8],
+        out: &mut [u8],
+    ) -> usize {
+        let c = &(*(state as *const QuicState)).conns[idx];
+        let hp = Aes128Hp::new(&c.one_rtt.read_keys.hp);
+        let mut copy = [0u8; 1500];
+        let n = dgram.len().min(copy.len());
+        copy[..n].copy_from_slice(&dgram[..n]);
+        let opened = parse_one_rtt_packet(
+            &c.one_rtt.read_keys,
+            &hp,
+            c.our_cid_len as usize,
+            c.one_rtt.largest_recv_pn,
+            &mut copy[..n],
+        );
+        match opened {
+            Some((at, len, _)) if len <= out.len() => {
+                out[..len].copy_from_slice(&copy[at..at + len]);
+                len
+            }
+            _ => 0,
+        }
+    }
+
     /// The ACK Delay field a 1-RTT ACK frame from connection `idx` would
     /// carry now.
     ///
@@ -5606,7 +5944,9 @@ pub mod test_helpers {
         } else {
             super::mux::STREAM_FLAG_UNI
         };
-        super::stream_open_local(s, idx, flags).map(|(_, id)| id)
+        let (_, id) = super::stream_open_plan(s, idx, flags)?;
+        super::stream_open_take(s, idx, flags, id);
+        Some(id)
     }
 
     /// Override connection `idx`'s peer `max_datagram_frame_size` so a
@@ -6459,7 +6799,7 @@ pub mod test_helpers {
     /// `state` points to an initialised `QuicState`; `idx < MAX_CONNS`.
     pub unsafe fn cont_emit_close(state: *mut u8, idx: usize) {
         let s = &mut *(state as *mut QuicState);
-        emit_connection_close(s, idx, 0x00, 0, b"closing");
+        let _ = emit_connection_close(s, idx, 0x00, 0, b"closing");
     }
 
     /// Whether connection `idx` is mirroring to a standby.

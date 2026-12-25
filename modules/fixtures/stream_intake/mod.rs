@@ -109,8 +109,12 @@ unsafe fn say(sys: &SyscallTable, text: &[u8], value: Option<u32>) {
 
 unsafe fn send_bind(s: &mut IntakeState) {
     let sys = &*s.syscalls;
-    let payload = np::bind(s.port, 0);
-    let mut scratch = [0u8; 8];
+    let payload = np::bind(&np::Bind {
+        port: s.port,
+        flags: 0,
+        requester_tag: dev_requester_tag(sys),
+    });
+    let mut scratch = [0u8; NET_FRAME_HDR + np::BIND_LEN];
     net_write_frame(
         sys,
         s.net_out,
@@ -118,7 +122,7 @@ unsafe fn send_bind(s: &mut IntakeState) {
         payload.as_ptr(),
         payload.len(),
         scratch.as_mut_ptr(),
-        8,
+        scratch.len(),
     );
 }
 
@@ -182,9 +186,10 @@ unsafe fn service(s: &mut IntakeState) {
         let id = np::conn_id_of(payload).map_or(NO_CONN, u32::from);
         match msg {
             NET_MSG_BOUND => {
-                // A bind answered for another listener's port is another
-                // reader's, on the same fanned `ip.net_out`.
-                let ours = np::bound_parts(payload).is_some_and(|(_, port, _)| port == s.port);
+                // A bind answered on another tag is another reader's, on the
+                // same fanned `ip.net_out`.
+                let ours = np::bound_parts(payload)
+                    .is_some_and(|b| b.requester_tag == dev_requester_tag(sys));
                 if ours && s.bound == 0 {
                     s.bound = 1;
                     say(sys, b"[intake] bound port=", Some(u32::from(s.port)));

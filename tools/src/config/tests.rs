@@ -11118,7 +11118,7 @@ mod boot_composition_tests {
         assert_eq!(
             t.args,
             crate::test_host::sub(
-                "module_type=$NET max_conns=200 write_buf_kib=128 listen_backlog=128 \
+                "module_type=$NET max_conns=200 write_buf_kib=256 listen_backlog=128 \
                  serves=net_route,net_policy"
             ),
             "the module it realises first, then its params and the contracts it serves"

@@ -32,6 +32,7 @@
 
 use core::ffi::c_void;
 
+use abi::contracts::net::net_proto;
 use abi::SyscallTable;
 use fluxor_abi as abi;
 
@@ -43,11 +44,20 @@ const HDR: usize = 3;
 /// CONTROL-plane frame, not per-connection — its `payload[0]` is a listener
 /// id (typically 0), NOT a routable `conn_id`. With one shared `ip` and N
 /// lanes each binding the same port, `ip` emits one BOUND per lane's bind,
-/// and every lane's TLS waits for its own (filtering by `local_port`, see
-/// `tls/mod.rs` "multi-anchor fan-out"). So BOUND must fan to ALL lanes;
-/// routing it by `payload[0]` would deliver it to one lane and wedge the
-/// others in their bind path.
-const NET_MSG_BOUND: u8 = abi::contracts::net::net_proto::MSG_BOUND;
+/// and every lane's TLS waits for its own, which carries its requester tag.
+/// So BOUND must fan to ALL lanes; routing it by `payload[0]` would deliver
+/// it to one lane and wedge the others in their bind path.
+const NET_MSG_BOUND: u8 = net_proto::MSG_BOUND;
+
+/// Whether a `MSG_ERROR` refuses a bind or a dial: it names the requester
+/// that asked and no connection, so like `NET_MSG_BOUND` it fans to every
+/// lane.
+fn refuses_a_request(payload: &[u8]) -> bool {
+    matches!(
+        net_proto::error_parts(payload),
+        Some((net_proto::ErrorOf::Bind(_) | net_proto::ErrorOf::Dial(_), _))
+    )
+}
 /// The largest frame routed, header included (`CONN_IN_ACCEPTS_RECORD`
 /// and every lane's `max_record`): whatever a transport's `net_out` may
 /// carry. A frame is forwarded whole, so a lane carries what came in.
@@ -326,10 +336,14 @@ unsafe fn route(s: &mut ConnDemuxState, sys: &SyscallTable) -> StepReturn {
     // Broadcast (fan to every live lane) when the frame is control-plane:
     //   * `payload_len < 2` — no conn_id at all (edge/control frame), or
     //   * `NET_MSG_BOUND`    — a listener bind reply whose leading id is a
-    //     listener id, not a routable conn_id; each lane's TLS waits for its
-    //     own BOUND and filters by local_port.
+    //     listener id, not a routable conn_id; each lane's TLS waits for the
+    //     BOUND on its own tag, or
+    //   * a `MSG_ERROR` that refuses a bind or a dial (`refuses_a_request`).
     // Everything else is per-connection: route by the leading u16 conn_id.
-    let is_broadcast = payload_len < 2 || msg_type == NET_MSG_BOUND;
+    let payload = core::slice::from_raw_parts(buf.add(HDR), payload_len);
+    let is_broadcast = payload_len < 2
+        || msg_type == NET_MSG_BOUND
+        || (msg_type == net_proto::MSG_ERROR && refuses_a_request(payload));
     if is_broadcast {
         s.pending_is_bcast = true;
         s.pending_mask = if s.lane_count >= 32 {

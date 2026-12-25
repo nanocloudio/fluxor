@@ -163,7 +163,7 @@ use abi::contracts::key_vault as kv;
 /// session, so the session count bounds them. It is exact for every conn id
 /// the stream contract allows. A server-mode `CMD_CONNECT_TO` that finds it
 /// full is refused downstream with `MSG_ERROR` `NO_MEMORY` on the
-/// requester's tag and never dialled, so a completion always finds a free
+/// requester's dial and never dialled, so a completion always finds a free
 /// entry.
 
 #[derive(Clone, Copy)]
@@ -222,14 +222,15 @@ struct EphKey {
 /// `stream_client` session carries no DTLS state, and its manifest restates
 /// the session's cost (`[variant.capacities]`).
 const SESSION_HEAP_BYTES: usize = match (cfg!(target_arch = "aarch64"), STREAM_CLIENT) {
-    (true, false) => 71508,
-    (true, true) => 69772,
-    (false, false) => 39676,
-    (false, true) => 38052,
+    (true, false) => 96070,
+    (true, true) => 94334,
+    (false, false) => 41302,
+    (false, true) => 39678,
 };
 const _: [(); SESSION_HEAP_BYTES] = [(); core::mem::size_of::<TlsSession>()
     + core::mem::size_of::<EphKey>()
-    + core::mem::size_of::<PassthroughConn>()];
+    + core::mem::size_of::<PassthroughConn>()
+    + core::mem::size_of::<PendingDial>()];
 const ANCHOR_HEAP_BYTES: usize = MAX_CERT_LEN + 2 + if CRED_ROTATE { MAX_CERT_LEN } else { 0 };
 const _: [(); ANCHOR_HEAP_BYTES] = [(); core::mem::size_of::<[u8; MAX_CERT_LEN]>()
     + core::mem::size_of::<u16>()
@@ -314,6 +315,7 @@ unsafe fn carve_tables(s: &mut TlsState, c: &mut Carve) -> HeapTable<u8> {
     s.sessions = c.take(n);
     s.eph = c.take(n);
     s.passthrough = c.take(n);
+    s.dials = c.take(n);
     s.anchors = c.take(a);
     s.anchor_lens = c.take(a);
     s.cred_stage_trust = c.take(if CRED_ROTATE { a * MAX_CERT_LEN } else { 0 });
@@ -770,12 +772,21 @@ unsafe fn cipher_ask(s: &TlsState, asked: u8) -> u8 {
     (asked & (flag::TRACE | credit)) | own
 }
 
-/// The most plaintext a stream granted CREDIT keeps here unsealed: one
-/// record. Its consumer's limit is always this much past what has been
-/// sealed and written on, so a command within the limit is always taken
-/// whole, whatever the sizes the consumer sends in and however long the
-/// peer reads nothing.
-const STAGE_MAX: usize = WIRE_RECORD_MAX - RECORD_HEADER_LEN - AEAD_EXPANSION;
+/// Whole records of plaintext a stream granted CREDIT may have here
+/// unsealed. A consumer hears how far it may send behind whatever else waits
+/// on its lane, so with one record it would stop after each: the rest is
+/// what it goes on writing meanwhile. Four of 8 KiB where memory is counted
+/// in megabytes; two of 1.6 KiB on the small-SRAM targets.
+#[cfg(target_arch = "aarch64")]
+const STAGE_RECORDS: usize = 4;
+#[cfg(not(target_arch = "aarch64"))]
+const STAGE_RECORDS: usize = 2;
+/// The most plaintext a stream granted CREDIT keeps here unsealed. Its
+/// consumer's limit is always this much past what has been sealed and
+/// written on, so a command within the limit is always taken whole, whatever
+/// the sizes the consumer sends in and however long the peer reads nothing.
+const STAGE_MAX: usize = STAGE_RECORDS * (WIRE_RECORD_MAX - RECORD_HEADER_LEN - AEAD_EXPANSION);
+const _: () = assert!(STAGE_MAX >= WIRE_RECORD_MAX && STAGE_MAX <= u16::MAX as usize);
 /// Room application records leave in what the cipher side takes: an alert
 /// and a KeyUpdate, sealed.
 const WIRE_RESERVE: usize =
@@ -783,7 +794,7 @@ const WIRE_RESERVE: usize =
 /// The least of a longer stage worth a record of its own while the cipher
 /// side has room for no more.
 const STAGE_RECORD_MIN: usize = 1024;
-const _: () = assert!(STAGE_RECORD_MIN <= STAGE_MAX);
+const _: () = assert!(STAGE_RECORD_MIN <= STAGE_MAX / STAGE_RECORDS);
 const _: () = assert!(
     STAGE_RECORD_MIN + RECORD_HEADER_LEN + AEAD_EXPANSION + WIRE_RESERVE <= RETX_BUF_SIZE,
     "an empty retransmit window takes the least record"
@@ -825,7 +836,7 @@ fn announce_owed(sess: &TlsSession) -> bool {
         || sess.cont.resumed_owed
         || (credited(sess) && !sess.credit_told)
 }
-/// The dial: `[sock_type][flags][af][port][addr…][tag]`. Its target is what this
+/// The dial: `[sock_type][flags][af][port][addr…][tag][dial]`. Its target is what this
 /// client authenticates the peer as (a name → `dNSName`, sent as SNI under
 /// `ca_dns`; an address → `iPAddress`, no SNI), unless `verify_hostname`
 /// overrides it.
@@ -1029,9 +1040,6 @@ struct TlsSession {
     /// verified + svid_len) + 32 B SVID = PEER_IDENTITY_MAX_TOTAL.
     pending_peer_identity: [u8; PEER_IDENTITY_MAX_TOTAL],
     pending_peer_identity_len: u8,
-    /// The client presented no certificate, which `verify_peer: 2` admits:
-    /// the session carries no peer identity and reports none.
-    anonymous_peer: bool,
 
     /// Observability: monotonic-micros start of this session's `tls.handshake`
     /// span, latched when the handshake begins and the telemetry port is wired
@@ -1070,10 +1078,10 @@ struct TlsSession {
     /// A sealed application record `cipher_out` or this session's retransmit
     /// window had no room for: the next record the peer expects, written
     /// before anything else of this session. Only this session waits on it.
-    /// A stream granted CREDIT never stalls a sealed record: it holds here,
-    /// behind room for a record header, the `tx_open` bytes of plaintext it
-    /// took and has not sealed (`flush_staged`).
-    tx_stall: [u8; WIRE_RECORD_MAX],
+    /// A stream granted CREDIT never stalls a sealed record: it holds here
+    /// the `tx_open` bytes of plaintext it took and has not sealed
+    /// (`flush_staged`), up to `STAGE_MAX`.
+    tx_stall: [u8; STAGE_MAX],
     tx_stall_len: u16,
     tx_open: u16,
     /// The send limit the consumer was last told, and whether it has been
@@ -1113,12 +1121,14 @@ struct TlsSession {
     peer: [u8; PEER_TAIL],
     peer_have: bool,
     peer_pending: bool,
-    /// Original downstream requester tag for a TLS-mediated CLIENT connect — the
-    /// tag the clear-side consumer put on its `CMD_CONNECT_TO` before TLS rewrote it
-    /// to TLS's own tag toward IP. Echoed when TLS forwards `MSG_CONNECTED`
-    /// downstream so the original requester routes it on a fanned clear_out.
-    /// `0` for inbound (server) sessions.
-    downstream_tag: net_proto::RequesterTag,
+    /// The clear consumer's dial this client session answers
+    /// (`PendingDial::downstream`): carried by the `MSG_CONNECTED` or the
+    /// `MSG_ERROR` that ends its wait. One that names no dial
+    /// (`Dial::is_some`) for an accepted session, for a datagram client,
+    /// which dials its own `authority`, and for a session that moved here,
+    /// whose dial was answered where it was made: that one keeps the
+    /// requester's tag alone.
+    downstream: net_proto::Dial,
     span_id: [u8; 8],
     /// The output horizon (reported on a clear connection granted CURSORS).
     wh: WriteHorizon,
@@ -1187,7 +1197,6 @@ impl TlsSession {
             pending_ccs_client: false,
             pending_peer_identity: [0; PEER_IDENTITY_MAX_TOTAL],
             pending_peer_identity_len: 0,
-            anonymous_peer: false,
             span_start_us: 0,
             hs_idle_steps: 0,
             err_site: 0,
@@ -1202,7 +1211,7 @@ impl TlsSession {
             aead_total: 0,
             closed_held: false,
             closed_kind: 0,
-            tx_stall: [0; WIRE_RECORD_MAX],
+            tx_stall: [0; STAGE_MAX],
             tx_stall_len: 0,
             tx_open: 0,
             tx_told: 0,
@@ -1217,7 +1226,7 @@ impl TlsSession {
             peer: [0; PEER_TAIL],
             peer_have: false,
             peer_pending: false,
-            downstream_tag: 0,
+            downstream: net_proto::Dial::none(net_proto::REQUESTER_TAG_NONE),
             span_id: [0; 8],
             wh: WriteHorizon::empty(),
             cipher_flags: 0,
@@ -1318,7 +1327,6 @@ impl TlsSession {
         self.pending_ccs = false;
         self.pending_ccs_client = false;
         self.pending_peer_identity_len = 0;
-        self.anonymous_peer = false;
         self.span_start_us = 0;
         self.err_site = 0;
         self.hs_deadline_ms = 0;
@@ -1334,7 +1342,7 @@ impl TlsSession {
         self.closed_kind = 0;
         self.tx_stall_len = 0;
         if self.tx_open != 0 {
-            let end = (RECORD_HEADER_LEN + usize::from(self.tx_open)).min(WIRE_RECORD_MAX);
+            let end = usize::from(self.tx_open).min(STAGE_MAX);
             zeroize(&mut self.tx_stall[..end]);
             self.tx_open = 0;
         }
@@ -1350,7 +1358,7 @@ impl TlsSession {
         self.peer = [0; PEER_TAIL];
         self.peer_have = false;
         self.peer_pending = false;
-        self.downstream_tag = 0;
+        self.downstream = net_proto::Dial::none(net_proto::REQUESTER_TAG_NONE);
         self.span_id = [0; 8];
         self.wh = WriteHorizon::empty();
         self.cipher_flags = 0;
@@ -1540,8 +1548,11 @@ struct TlsState {
     /// (`net_proto::flag`), granted to every connection the listener
     /// accepts as far as this module serves them.
     bind_flags: u8,
-    /// The sidebands the in-flight clear-side `CMD_CONNECT_TO` asked for.
-    pending_flags: u8,
+    /// The tag that `CMD_BIND` carried: its answer goes back on it, since
+    /// toward the transport the bind is under this module's own.
+    bind_tag: net_proto::RequesterTag,
+    /// Binds forwarded and not yet answered.
+    binds_open: u8,
     /// The sidebands the last clear-side dial asked for: what a client
     /// session resumed here by a takeover is granted.
     dial_flags: u8,
@@ -1596,26 +1607,16 @@ struct TlsState {
     /// Emitted on the `[tls] hb` line to confirm the pool stays warm.
     ecdh_pool_refill: u32,
 
-    /// Downstream requester tag of the in-flight clear-side `CMD_CONNECT_TO`,
-    /// transferred to a session's `downstream_tag` on `MSG_CONNECTED` or used to
-    /// translate a connect-failure `MSG_ERROR` back downstream.
-    pending_downstream_tag: net_proto::RequesterTag,
-    /// True while a clear-side `CMD_CONNECT_TO` is forwarded but not yet
-    /// completed (`MSG_CONNECTED` or `MSG_ERROR`). TLS serialises outbound
-    /// connects through its single tag, so a SECOND concurrent connect is
-    /// rejected with RETRY (translated downstream) rather than silently
-    /// overwriting the pending slot. The window is one dial: a TCP handshake,
-    /// and the provider's resolution when the target is a name. The
-    /// provider's positive cache is what keeps that short.
-    pending_connect_active: bool,
-    /// The identity the in-flight connect's target names (see
-    /// `TlsSession::expected`), moved into the session on `MSG_CONNECTED`.
-    pending_expected: [u8; MAX_EXPECTED_DNS],
-    pending_expected_len: u8,
-    pending_expected_is_ip: bool,
+    /// The clear consumer's dials forwarded and not yet answered, one entry
+    /// a session seat, each found by this module's own id for it.
+    dials: HeapTable<PendingDial>,
+    /// The id the last dial went to the transport under.
+    last_dial: net_proto::DialId,
     /// The control frame `clear_out` had no room for (`clear_ctl`), whole,
-    /// `clear_owed_len` bytes of it: written before anything else is read,
-    /// so what follows it on its connection stays behind it. 0 for none.
+    /// `clear_owed_len` bytes of it: written before anything else is, so
+    /// what follows it on its connection stays behind it. Until then no
+    /// frame is read that would be answered there too; every other is
+    /// (`cipher_in_head_quiet`, `clear_in_head_quiet`). 0 for none.
     clear_owed: [u8; CLEAR_OWED_MAX],
     clear_owed_len: u8,
 
@@ -1777,18 +1778,12 @@ struct TlsState {
     /// `TRANSPORT_UDP` (DTLS records on a datagram channel).
     transport: u8,
     /// TCP listener port this TLS server claims accepts on (multi-anchor
-    /// demux). Learned from the `local_port` in the `MSG_BOUND` whose port
-    /// matches [`Self::bind_port`] — i.e. the bind THIS instance issued,
-    /// not a neighbour's on a shared fan. 0 = unknown → claim every accept
-    /// (single-anchor, or a producer that forwards no port).
+    /// demux): the `local_port` of the `MSG_BOUND` carrying this module's
+    /// tag, not a neighbour's on a shared fan. 0 = unknown → claim every
+    /// accept.
     accept_port: u16,
     /// The generation the next session takes (never 0: 0 is "none").
     next_generation: u16,
-    /// Port from the `CMD_BIND` this TLS instance forwarded downstream
-    /// (toward IP). Used to recognise our own `MSG_BOUND` on a shared
-    /// `cipher_in` fan and ignore bounds belonging to other anchors.
-    /// 0 = no bind forwarded yet (accept any bound).
-    bind_port: u16,
     /// The datagram endpoint of a UDP instance (shared `datagram_endpoint`
     /// core): one bound socket for every peer, sessions keyed by the
     /// address their datagrams arrive from.
@@ -1835,6 +1830,8 @@ struct TlsState {
     clear_left: u16,
     /// A staged stream's bytes wait for the next step's crypto meter alone.
     stage_unmetered: bool,
+    /// Queued handshake output waits for the next step's crypto meter alone.
+    hs_unmetered: bool,
     clear_left_conn: u16,
     /// One inbound datagram, read whole for the DTLS record path. In module
     /// state, not on the stack: a `RECV_BUF_SIZE` local would sit in a PIC
@@ -2292,21 +2289,18 @@ pub unsafe extern "C" fn module_new(
     s.hs_intake_deferred = 0;
     s.aes_variable_time_selected = 0;
     s.clear_owed_len = 0;
-    s.pending_downstream_tag = 0;
-    s.pending_connect_active = false;
+    s.last_dial = net_proto::DIAL_NONE;
     s.bind_flags = 0;
-    s.pending_flags = 0;
+    s.bind_tag = net_proto::REQUESTER_TAG_NONE;
+    s.binds_open = 0;
     s.dial_flags = 0;
     s.cipher_grant = 0;
     s.stage_unmetered = false;
-    s.pending_expected = [0; MAX_EXPECTED_DNS];
-    s.pending_expected_len = 0;
-    s.pending_expected_is_ip = false;
+    s.hs_unmetered = false;
     s.passthrough_len = 0;
     s.transport = TRANSPORT_TCP;
     s.accept_port = 0;
     s.next_generation = 1;
-    s.bind_port = 0;
     s.dgram_ep = DatagramEndpoint::new();
     s.dtls_port = DTLS_DEFAULT_PORT;
     s.dtls_peer = [127, 0, 0, 1];
@@ -2798,6 +2792,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     let s = &mut *(state as *mut TlsState);
     s.step_meter = crypto_meter(s);
     s.step_share = s.step_meter.left();
+    s.hs_unmetered = false;
     s.step_mark_us = dev_micros(&*s.syscalls) as u32;
     match identity_deposit_step(s) {
         Ok(true) => {}
@@ -2990,11 +2985,12 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
     //                           (reads from in_buf, writes to out_buf)
     //   record_drain_outbound — drain driver.out_buf → records on cipher_out
     //
-    // The outbound drain MUST run after every pump step, not just at the
-    // end of the inner loop: e.g. ServerHello is queued at Initial level
-    // (plaintext), and immediately afterward `pump_derive_handshake_keys`
-    // installs `write_keys`. Draining only at the end would encrypt
-    // ServerHello with handshake keys — the peer can't decrypt that.
+    // The queue holds bytes, not the level they are to go at: what is
+    // drained goes under the keys installed then. So the outbound drain runs
+    // after every pump step, and a stream's new keys are installed only once
+    // the queue is empty (`handshake_output_sent`): a ServerHello goes in the
+    // clear and a client's Finished under the handshake keys however long
+    // `cipher_out` or the transport's credit keeps them waiting.
     let mut i = 0;
     while i < s.sessions.len() {
         // Observability: emit the `tls.handshake` span once the handshake has
@@ -3166,11 +3162,6 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
     }
     let mut ci_drained = 0u32;
     while !dgram(s) && ci_drained < TLS_INBOUND_DRAIN_BUDGET && !continuity_cont_out_full(s) {
-        // What the clear side is owed goes before anything a frame read here
-        // would add behind it.
-        if s.clear_owed_len > 0 {
-            break;
-        }
         let poll_ci = (sys.channel_poll)(s.cipher_in, POLL_IN);
         if poll_ci <= 0 || (poll_ci as u32 & POLL_IN) == 0 {
             break;
@@ -3185,7 +3176,9 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
             }
             did_work = true;
         }
-        if !cipher_in_head_admitted(s) {
+        // While `clear_out` is owed a frame, nothing is read that would add
+        // another behind it; what needs none goes on, for every session.
+        if !cipher_in_head_admitted(s) || (s.clear_owed_len > 0 && !cipher_in_head_quiet(s)) {
             break;
         }
         let (msg_type, payload_len) = tls_read_header(sys, s.cipher_in);
@@ -3205,9 +3198,9 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
         s.tlm.bytes_in = s.tlm.bytes_in.wrapping_add(3 + payload_len as u32);
         match msg_type {
             t if t == NET_MSG_ACCEPTED || t == NET_MSG_CONNECTED => {
-                // `[conn_id][local_port | requester_tag][flags_granted]
-                // [generation][alpn_len][alpn]`, exactly. Anything else is
-                // not a completion.
+                // `[conn_id][local_port | requester_tag, dial]
+                // [flags_granted][generation][alpn_len][alpn]`, exactly.
+                // Anything else is not a completion.
                 const OPENING_MAX: usize = net_proto::CONNECTED_FIXED + net_proto::ALPN_MAX;
                 let mut payload = [0u8; OPENING_MAX];
                 let pl = payload_len as usize;
@@ -3219,73 +3212,84 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
                     tls_discard(sys, s.cipher_in, pl - rd);
                     continue;
                 }
-                let parts = if t == NET_MSG_CONNECTED {
-                    net_proto::connected_parts(&payload[..rd])
-                        .map(|c| (c.conn_id, c.requester_tag, c.opening.flags_granted))
-                } else {
-                    net_proto::accepted_parts(&payload[..rd])
-                        .map(|a| (a.conn_id, a.local_port, a.opening.flags_granted))
-                };
-                let Some((conn_id, port_or_tag, granted)) = parts else {
-                    continue;
-                };
                 // Stream-surface routing on a fanned `cipher_in`: an
-                // outbound connect is ours ONLY when its tag is ours (or
-                // untagged, a single-consumer graph) — otherwise it belongs
-                // to another consumer and starting a handshake on its
-                // plaintext socket would corrupt it.
-                let claim = if t == NET_MSG_CONNECTED {
-                    let me = dev_requester_tag(sys);
-                    port_or_tag == net_proto::REQUESTER_TAG_NONE || port_or_tag == me
-                } else if s.mode == 0 {
+                // outbound connect is ours ONLY when it answers a dial under
+                // our tag — otherwise it belongs to another consumer and
+                // starting a handshake on its plaintext socket would corrupt
+                // it.
+                let (conn_id, granted, answers) = if t == NET_MSG_CONNECTED {
+                    let Some(c) = net_proto::connected_parts(&payload[..rd]) else {
+                        continue;
+                    };
+                    let mine = c.dial.tag == dev_requester_tag(sys);
+                    (
+                        c.conn_id,
+                        c.opening.flags_granted,
+                        mine.then_some(c.dial.id),
+                    )
+                } else {
+                    let Some(a) = net_proto::accepted_parts(&payload[..rd]) else {
+                        continue;
+                    };
                     // Client-mode TLS never listens (it only active-opens),
                     // so an inbound accept on the shared net adapter belongs
                     // to another consumer — e.g. an ssh server bound on the
                     // same host net provider. Never claim it, or we'd start a TLS
                     // handshake on that peer's plaintext stream and kill it.
-                    false
-                } else {
-                    // Server-mode inbound accept: with the bound port known,
-                    // claim only that port's accepts (multi-anchor demux).
-                    s.accept_port == 0 || port_or_tag == s.accept_port
+                    // Server-mode, with the bound port known, claims only that
+                    // port's accepts (multi-anchor demux).
+                    let mine = s.mode != 0 && (s.accept_port == 0 || a.local_port == s.accept_port);
+                    let port_only = net_proto::DIAL_NONE;
+                    (
+                        a.conn_id,
+                        a.opening.flags_granted,
+                        mine.then_some(port_only),
+                    )
                 };
                 // A new connection under an id means the id's previous
                 // holder is gone, whoever claims this one: no passthrough
                 // entry may outlive it and capture the new stream.
                 let _ = clear_passthrough(s, conn_id);
+                let Some(dial_id) = answers else {
+                    continue;
+                };
+                // The dial it completes. One under our tag that completes
+                // none is a connection no one is waiting for, and no one else
+                // claims it: closed here, before a byte goes either way.
+                let dial = take_dial(s, dial_id);
+                if t == NET_MSG_CONNECTED && dial.is_none() {
+                    transport_close(s, conn_id, &[net_proto::CLOSE_ABORT]);
+                    continue;
+                }
                 // Cleartext passthrough: a SERVER-mode TLS instance's
                 // clear-side consumer (an h1 proxy relay) dialed a cleartext
-                // backend. `pending_connect_active` in server mode is set
-                // ONLY by a clear-side dial (there is no client-side
-                // active-open), so this MSG_CONNECTED completes that backend
-                // dial. It must NOT become a TLS session — the backend speaks
-                // plaintext. Record the conn as a passthrough and relay
-                // MSG_CONNECTED down RAW; no session alloc, no ClientHello.
-                if claim && t == NET_MSG_CONNECTED && s.mode == 1 && s.pending_connect_active {
-                    let dtag = s.pending_downstream_tag;
-                    let asked = s.pending_flags;
-                    s.pending_connect_active = false;
-                    s.pending_downstream_tag = 0;
-                    s.pending_flags = 0;
+                // backend; there is no client-side active-open there, so any
+                // dial of ours is one. It must NOT become a TLS session — the
+                // backend speaks plaintext. Record the conn as a passthrough
+                // and relay MSG_CONNECTED down RAW; no session alloc, no
+                // ClientHello.
+                if let Some(dial) = dial.as_ref().filter(|_| s.mode == 1) {
                     // A passthrough relays the backend's bytes and keeps no
                     // copy of them: a transport that leaves the copy to its
                     // consumer cannot carry one.
                     let relayable = granted & flag::RETX == 0;
                     if relayable && set_passthrough(s, conn_id) {
-                        // Forward MSG_CONNECTED to the clear side under the
-                        // original downstream requester tag, so the relay
-                        // routes it on a fanned clear_out. The sidebands it
-                        // can carry are those relayed raw: the trace context,
-                        // and the send credit, since every byte relayed is a
-                        // byte of the transport's stream.
+                        // Forward MSG_CONNECTED to the clear side on the
+                        // consumer's own dial, so the relay routes it on a
+                        // fanned clear_out. The sidebands it can carry are
+                        // those relayed raw: the trace context, and the send
+                        // credit, since every byte relayed is a byte of the
+                        // transport's stream.
                         let mut out = [0u8; net_proto::CONNECTED_FIXED];
                         let n = net_proto::put_connected(
                             &mut out,
                             &net_proto::Connected {
                                 conn_id,
-                                requester_tag: dtag,
+                                dial: dial.downstream,
                                 opening: net_proto::Opening {
-                                    flags_granted: asked & granted & (flag::TRACE | flag::CREDIT),
+                                    flags_granted: dial.flags
+                                        & granted
+                                        & (flag::TRACE | flag::CREDIT),
                                     ..net_proto::Opening::PLAIN
                                 },
                             },
@@ -3295,7 +3299,7 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
                     } else {
                         // No entry to relay it under, or a connection whose
                         // bytes only its consumer may hold: the backend is
-                        // reset and the requester told on its tag (NO_MEMORY,
+                        // reset and the requester told on its dial (NO_MEMORY,
                         // EOPNOTSUPP).
                         let how = [net_proto::CLOSE_ABORT];
                         let _ = tls_write_or_count(
@@ -3311,20 +3315,18 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
                         } else {
                             abi::answer::WRONG_MODE
                         } as i8;
-                        let err = net_proto::error(conn_id, answer, dtag);
-                        let _ = clear_ctl(s, NET_MSG_ERROR, &err);
+                        refuse_dial(s, dial.downstream, answer);
                     }
-                } else if claim {
+                } else {
                     match seat_for_conn(s, conn_id) {
                         Some(idx) => {
                             s.sessions[idx].driver.is_server = t == NET_MSG_ACCEPTED;
                             s.sessions[idx].held_msg_type = t;
                             s.sessions[idx].cipher_flags = granted;
                             s.cipher_grant = granted & (flag::RETX | flag::TRACE);
-                            let asked = if t == NET_MSG_CONNECTED {
-                                s.pending_flags
-                            } else {
-                                s.bind_flags
+                            let asked = match &dial {
+                                Some(d) => d.flags,
+                                None => s.bind_flags,
                             };
                             s.sessions[idx].clear_flags =
                                 clear_grant(asked, granted, serves_credit(s));
@@ -3332,32 +3334,16 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
                             s.sessions[idx].hs_deadline_ms =
                                 dev_millis(sys).saturating_add(u64::from(s.handshake_deadline_ms));
                             s.sess_handshaking_total = s.sess_handshaking_total.wrapping_add(1);
-                            // For a client connect, carry the clear-side
-                            // consumer's original tag so the forwarded
-                            // MSG_CONNECTED routes back to it. Accepts: 0.
-                            s.sessions[idx].downstream_tag = if t == NET_MSG_CONNECTED {
-                                let dt = s.pending_downstream_tag;
-                                s.pending_downstream_tag = 0;
-                                s.pending_flags = 0;
-                                s.pending_connect_active = false; // connect completed
-                                                                  // The dial's target is the identity this
-                                                                  // session authenticates its peer as; the
-                                                                  // override stands in when no dial named one.
-                                if s.pending_expected_len > 0 {
-                                    s.sessions[idx].expected = s.pending_expected;
-                                    s.sessions[idx].expected_len = s.pending_expected_len;
-                                    s.sessions[idx].expected_is_ip = s.pending_expected_is_ip;
-                                } else if s.expected_dns_len > 0 {
-                                    s.sessions[idx].expected = s.expected_dns;
-                                    s.sessions[idx].expected_len = s.expected_dns_len as u8;
-                                    s.sessions[idx].expected_is_ip = false;
-                                }
-                                s.pending_expected_len = 0;
-                                s.pending_expected_is_ip = false;
-                                dt
-                            } else {
-                                net_proto::REQUESTER_TAG_NONE
-                            };
+                            // A client connect carries the consumer's dial,
+                            // which its answer goes back on, and the identity
+                            // that dial's target names, which this session
+                            // authenticates its peer as.
+                            if let Some(d) = &dial {
+                                s.sessions[idx].downstream = d.downstream;
+                                s.sessions[idx].expected = d.expected;
+                                s.sessions[idx].expected_len = d.expected_len;
+                                s.sessions[idx].expected_is_ip = d.expected_is_ip;
+                            }
                             // Observability: start the `tls.handshake` span and
                             // mint this session's own span id (used for the span
                             // AND forwarded downstream so HTTP parents under it).
@@ -3417,19 +3403,11 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
                                 1,
                             );
                             // For a CLIENT connect the clear-side requester is
-                            // waiting on this completion — emit a TAGGED
-                            // terminal failure downstream and clear the pending
-                            // slot so it doesn't wedge. (Accepts aren't visible
-                            // downstream until the held handshake completes.)
-                            if t == NET_MSG_CONNECTED {
-                                let dtag = s.pending_downstream_tag;
-                                s.pending_connect_active = false;
-                                s.pending_downstream_tag = 0;
-                                s.pending_flags = 0;
-                                s.pending_expected_len = 0;
-                                let err =
-                                    net_proto::error(conn_id, abi::answer::NO_MEMORY as i8, dtag);
-                                let _ = clear_ctl(s, NET_MSG_ERROR, &err);
+                            // waiting on this completion: its dial is refused.
+                            // (Accepts aren't visible downstream until the
+                            // held handshake completes.)
+                            if let Some(d) = &dial {
+                                refuse_dial(s, d.downstream, abi::answer::NO_MEMORY as i8);
                             }
                         }
                     }
@@ -3538,13 +3516,13 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
                 transport_closed(s, conn_id, kind);
             }
             t if t == NET_MSG_BOUND => {
-                // `[conn_id][local_port][flags_granted]`. On a shared
-                // `cipher_in` fan the transport emits one MSG_BOUND per
-                // anchor's CMD_BIND; claim ONLY the one whose port matches
-                // the bind THIS instance forwarded (`bind_port`), latch it
-                // to demux accepts, and forward it with this module's own
-                // grant. Another anchor's bound is neither latched nor
-                // forwarded.
+                // `[conn_id][local_port][flags_granted][requester_tag]`. On a
+                // shared `cipher_in` fan the transport emits one MSG_BOUND
+                // per anchor's CMD_BIND; claim ONLY the one carrying this
+                // module's tag, latch its port to demux accepts, and forward
+                // it with this module's own grant, on the tag the consumer's
+                // bind carried. Another anchor's bound is neither latched nor
+                // forwarded, one of the same port included.
                 let pl = payload_len as usize;
                 let mut payload = [0u8; net_proto::BOUND_LEN];
                 let rd = pl.min(net_proto::BOUND_LEN);
@@ -3555,28 +3533,30 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
                     tls_discard(sys, s.cipher_in, pl - rd);
                     continue;
                 }
-                let Some((conn_id, bp, granted)) = net_proto::bound_parts(&payload[..rd]) else {
+                let Some(b) = net_proto::bound_parts(&payload[..rd])
+                    .filter(|b| b.requester_tag == dev_requester_tag(sys))
+                else {
                     continue;
                 };
-                if s.bind_port != 0 && bp != s.bind_port {
-                    continue;
-                }
-                s.accept_port = bp;
-                s.cipher_grant = granted & (flag::RETX | flag::TRACE);
-                let grant = clear_grant(s.bind_flags, granted, serves_credit(s));
-                let out = net_proto::bound(conn_id, bp, grant);
+                s.binds_open = s.binds_open.saturating_sub(1);
+                s.accept_port = b.local_port;
+                s.cipher_grant = b.flags_granted & (flag::RETX | flag::TRACE);
+                let out = net_proto::bound(&net_proto::Bound {
+                    flags_granted: clear_grant(s.bind_flags, b.flags_granted, serves_credit(s)),
+                    requester_tag: s.bind_tag,
+                    ..b
+                });
                 let _ = clear_ctl(s, t, &out);
             }
             t if t == NET_MSG_ERROR => {
-                // `[conn_id][answer][tag]`. A tag is a dial that failed: TLS's
-                // own is translated to the one the clear-side request
-                // carried, which is all the requester knows the dial by. No
-                // tag is an established connection's error, named by its id,
-                // and stays untagged on the clear side: its dial was answered
-                // when it completed, and its requester's tag may by now name
-                // another. A session whose completion is still held has not
+                // `[conn_id][answer][tag][dial]`: a dial or a bind of ours the
+                // transport refused, told on the one the clear-side request
+                // carried, which is all its requester knows it by; or an
+                // established connection's error, named by its id on both
+                // sides. A session whose completion is still held has not
                 // answered its dial: the error ends it, and the end is the
-                // answer (`tell_session_ended`).
+                // answer (`tell_session_ended`). Another consumer's, on the
+                // shared fan, is not ours to consume.
                 let pl = payload_len as usize;
                 let mut payload = [0u8; net_proto::ERROR_LEN];
                 let rd = pl.min(net_proto::ERROR_LEN);
@@ -3587,58 +3567,40 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
                     tls_discard(sys, s.cipher_in, pl - rd);
                     continue;
                 }
-                let Some((conn_id, answer, in_tag)) = net_proto::error_parts(&payload[..rd]) else {
+                let Some((of, answer)) = net_proto::error_parts(&payload[..rd]) else {
                     continue;
                 };
-                let si = if in_tag == net_proto::REQUESTER_TAG_NONE {
-                    find_session_by_conn_id(s, conn_id)
-                } else {
-                    NO_SESSION
-                };
-                let out_tag =
-                    if si >= 0 && s.sessions[si as usize].local_close & LOCAL_CLOSE_DRAIN != 0 {
-                        // Its consumer closed it: there is no one to tell.
-                        None
-                    } else if si >= 0 && s.sessions[si as usize].held_msg_type != 0 {
-                        s.sessions[si as usize].state = SessionState::Error;
-                        s.sessions[si as usize].err_site = 67;
-                        s.last_err_site = 67;
-                        None
-                    } else if si >= 0 {
-                        Some(net_proto::REQUESTER_TAG_NONE)
-                    } else if in_tag == net_proto::REQUESTER_TAG_NONE {
-                        // Established passthrough failed: its entry goes.
-                        // Otherwise it is our bind's refusal while that bind is
-                        // outstanding (no MSG_BOUND yet), or another consumer's
-                        // connection's error.
-                        if clear_passthrough(s, conn_id) {
-                            Some(net_proto::REQUESTER_TAG_NONE)
-                        } else if s.bind_port != 0 && s.accept_port == 0 {
-                            s.bind_port = 0;
-                            Some(net_proto::REQUESTER_TAG_NONE)
-                        } else {
+                let me = dev_requester_tag(sys);
+                let tell = match of {
+                    net_proto::ErrorOf::Dial(d) if d.tag == me => {
+                        take_dial(s, d.id).map(|d| net_proto::ErrorOf::Dial(d.downstream))
+                    }
+                    net_proto::ErrorOf::Bind(tag) if tag == me => {
+                        s.binds_open = s.binds_open.saturating_sub(1);
+                        Some(net_proto::ErrorOf::Bind(s.bind_tag))
+                    }
+                    net_proto::ErrorOf::Conn(conn_id) => {
+                        let si = find_session_by_conn_id(s, conn_id);
+                        if si < 0 {
+                            // An established passthrough failed: its entry
+                            // goes. None: another consumer's connection.
+                            clear_passthrough(s, conn_id).then_some(of)
+                        } else if s.sessions[si as usize].local_close & LOCAL_CLOSE_DRAIN != 0 {
+                            // Its consumer closed it: there is no one to tell.
                             None
+                        } else if s.sessions[si as usize].held_msg_type != 0 {
+                            s.sessions[si as usize].state = SessionState::Error;
+                            s.sessions[si as usize].err_site = 67;
+                            s.last_err_site = 67;
+                            None
+                        } else {
+                            Some(of)
                         }
-                    } else if s.pending_connect_active && in_tag == dev_requester_tag(sys) {
-                        // A CONNECT failure routed to TLS carries TLS's own tag
-                        // (TLS stamped it). Only THEN consume the pending slot —
-                        // a co-wired consumer's failure (different tag) must not
-                        // cancel our connect.
-                        s.pending_connect_active = false;
-                        let dt = s.pending_downstream_tag;
-                        s.pending_downstream_tag = net_proto::REQUESTER_TAG_NONE;
-                        s.pending_flags = 0;
-                        // The dial that named this identity failed; no later
-                        // session inherits it.
-                        s.pending_expected_len = 0;
-                        Some(dt)
-                    } else {
-                        // Another consumer's failure on the shared fan.
-                        None
-                    };
-                if let Some(tag) = out_tag {
-                    let out = net_proto::error(conn_id, answer, tag);
-                    let _ = clear_ctl(s, t, &out);
+                    }
+                    _ => None,
+                };
+                if let Some(of) = tell {
+                    let _ = clear_ctl(s, t, &net_proto::error(of, answer));
                 }
             }
             t if t == NET_MSG_RETX_ACK || t == NET_MSG_RETX_REQUEST => {
@@ -3670,6 +3632,7 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
                     if let Some((_, acked_seq, isn)) = stream_retx::ack_parts(p) {
                         retx_ack(&mut s.sessions[si as usize], acked_seq, isn);
                         continuity_after_retx_ack(s, si as usize, acked_seq, isn);
+                        stage_room_moved(s, si as usize);
                     }
                 } else if let Some((_, from_seq)) = stream_retx::request_parts(p) {
                     retx_replay(s, si as usize, from_seq);
@@ -3704,6 +3667,7 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
                     if limit.wrapping_sub(sess.cipher_limit) < 0x8000_0000 {
                         sess.cipher_limit = limit;
                     }
+                    stage_room_moved(s, si as usize);
                 }
             }
             t if t == NET_MSG_PEER => {
@@ -3823,11 +3787,6 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
     // only quiesces, its consumer's acknowledgements: the cut waits for
     // those (`handle_quiesce`). Its frame at the lane head stays.
     while !clear_blocked && cl_drained < TLS_INBOUND_DRAIN_BUDGET {
-        // A request read here may be answered at once: not while an earlier
-        // answer waits.
-        if s.clear_owed_len > 0 {
-            break;
-        }
         let poll_cl = (sys.channel_poll)(s.clear_in, POLL_IN);
         if poll_cl <= 0 || (poll_cl as u32 & POLL_IN) == 0 {
             break;
@@ -3835,6 +3794,11 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
         // A frame for a session whose stalled record is still unwritten
         // stays at the lane head (`head_session_stalled`).
         if head_session_stalled(s) || !clear_in_head_admitted(s) {
+            break;
+        }
+        // A request may be answered at once: not while an earlier answer
+        // waits. The other commands go on, for every session.
+        if s.clear_owed_len > 0 && !clear_in_head_quiet(s) {
             break;
         }
         let (msg_type, payload_len) = tls_read_header(sys, s.clear_in);
@@ -3999,12 +3963,12 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
             t if t == NET_CMD_BIND || t == NET_CMD_CONNECT_TO => {
                 // Forward to cipher_out (toward the transport), asking for
                 // the sidebands this module needs for the clear request
-                // (`cipher_ask`). A CMD_CONNECT_TO is re-tagged with TLS's
-                // own module index so the transport echoes it in
-                // MSG_CONNECTED and TLS — not a co-wired consumer sharing
-                // its output — claims the resulting connection, and its
-                // target is taken as the identity the session will expect
-                // of its peer.
+                // (`cipher_ask`). Both go under this module's own tag, a dial
+                // under an id of this module's too, so the transport's answer
+                // comes to TLS — not to a co-wired consumer sharing its
+                // output — and goes back on what the consumer sent
+                // (`bind_tag`, `PendingDial`). A dial's target is taken as
+                // the identity the session will expect of its peer.
                 let pl = payload_len as usize;
                 let rd = pl.min(NET_SCRATCH_SIZE);
                 if rd > 0 {
@@ -4013,125 +3977,104 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
                 if pl > rd {
                     tls_discard(sys, s.clear_in, pl - rd);
                 }
-                let refuse = |s: &mut TlsState, answer: i8, tag: net_proto::RequesterTag| {
-                    let _ = clear_ctl(s, NET_MSG_ERROR, &net_proto::error(0, answer, tag));
-                };
-                if dgram(s) {
-                    // A DTLS instance binds its own port and dials its own
-                    // `authority`; the stream requests have no meaning here.
-                    let tag = if t == NET_CMD_BIND {
-                        net_proto::REQUESTER_TAG_NONE
-                    } else {
-                        net_proto::read_connect_to(&s.net_scratch[..rd])
-                            .map_or(net_proto::REQUESTER_TAG_NONE, |d| d.requester_tag)
-                    };
-                    refuse(s, abi::answer::WRONG_MODE as i8, tag);
-                    continue;
-                }
-                if STREAM_CLIENT && t == NET_CMD_BIND {
-                    // A client-only build listens for nothing.
-                    refuse(
-                        s,
-                        abi::answer::WRONG_MODE as i8,
-                        net_proto::REQUESTER_TAG_NONE,
-                    );
-                    continue;
-                }
-                if t == NET_CMD_BIND {
-                    let Some((port, asked)) =
-                        net_proto::bind_parts(&s.net_scratch[..rd]).filter(|_| pl == rd)
-                    else {
-                        refuse(s, abi::answer::INVALID as i8, net_proto::REQUESTER_TAG_NONE);
-                        continue;
-                    };
-                    if asked & !flag::REQUESTABLE != 0 {
-                        refuse(s, abi::answer::INVALID as i8, net_proto::REQUESTER_TAG_NONE);
-                        continue;
-                    }
-                    // Remember the port and the request from OUR CMD_BIND, to
-                    // recognise the corresponding MSG_BOUND on a shared fan
-                    // and grant its accepts.
-                    s.bind_port = port;
-                    s.bind_flags = asked;
-                    let out = net_proto::bind(port, cipher_ask(s, asked));
-                    let _ =
-                        tls_write_raw_frame(sys, s.cipher_out, t, out.as_ptr(), out.len() as u16);
-                    continue;
-                }
-                let decoded = if pl == rd {
-                    net_proto::read_connect_to(&s.net_scratch[..rd])
+                let whole = if pl == rd {
+                    &s.net_scratch[..rd]
                 } else {
-                    None
+                    &s.net_scratch[..0]
                 };
-                let Some(dial) = decoded else {
-                    // Malformed: INVALID goes to the tag the record's last two
+                if t == NET_CMD_BIND {
+                    let bind = net_proto::bind_parts(whole);
+                    let tag = match bind {
+                        Some(b) => b.requester_tag,
+                        None => net_proto::malformed_bind_tag(&s.net_scratch[..rd]),
+                    };
+                    let answer = match bind {
+                        // A DTLS instance binds its own port, and a
+                        // client-only build listens for nothing.
+                        _ if dgram(s) || STREAM_CLIENT => abi::answer::WRONG_MODE,
+                        Some(b) if b.flags & !flag::REQUESTABLE == 0 => {
+                            forward_bind(s, &b);
+                            continue;
+                        }
+                        _ => abi::answer::INVALID,
+                    };
+                    let refused = net_proto::error(net_proto::ErrorOf::Bind(tag), answer as i8);
+                    let _ = clear_ctl(s, NET_MSG_ERROR, &refused);
+                    continue;
+                }
+                let Some(req) = net_proto::read_connect_to(whole) else {
+                    // Malformed: INVALID goes to the dial the record's last
                     // bytes spell, as `read_connect_to` states.
-                    let tag = net_proto::malformed_connect_to_tag(&s.net_scratch[..rd]);
-                    refuse(s, abi::answer::INVALID as i8, tag);
+                    let dial = net_proto::malformed_connect_to_dial(&s.net_scratch[..rd]);
+                    refuse_dial(s, dial, abi::answer::INVALID as i8);
                     continue;
                 };
-                let new_tag = dial.requester_tag;
+                let (asker, asked) = (req.dial, req.flags);
                 // What the session opened by this dial will expect of its
                 // peer. The override wins; else the target names it. A
                 // server-mode instance relays a backend dial in cleartext
                 // and expects nothing.
-                let (exp, exp_len, exp_ip) = connect_expected(s, &dial.target);
-                if dial.flags & !flag::REQUESTABLE != 0 {
-                    refuse(s, abi::answer::INVALID as i8, new_tag);
-                } else if !connect_admissible(s, exp_len) {
-                    refuse(s, abi::answer::DENIED as i8, new_tag);
+                let (expected, expected_len, expected_is_ip) = connect_expected(s, &req.target);
+                if dgram(s) {
+                    // A DTLS instance dials its own `authority`; the stream
+                    // request has no meaning here.
+                    refuse_dial(s, asker, abi::answer::WRONG_MODE as i8);
+                } else if asked & !flag::REQUESTABLE != 0 {
+                    refuse_dial(s, asker, abi::answer::INVALID as i8);
+                } else if !connect_admissible(s, expected_len) {
+                    refuse_dial(s, asker, abi::answer::DENIED as i8);
                 } else if s.mode == MODE_CLIENT && !identity_dialable(s) {
                     // The label identity is not certified yet (nor, under
                     // `trust_issuer`, its anchor adopted): a handshake now
                     // could only fail. Not dialled; RETRY on the request's
-                    // tag, and the requester's backoff dials again.
+                    // dial, and the requester's backoff dials again.
                     identity_refuse_dial(s);
-                    refuse(s, abi::answer::RETRY as i8, new_tag);
+                    refuse_dial(s, asker, abi::answer::RETRY as i8);
                 } else if s.mode == MODE_CLIENT && !clock_dialable(s, sys) {
                     // The peer's certificate lifetime is enforced and no
                     // trusted clock exists yet: the handshake could only
                     // fail `no-clock`. Not dialled; RETRY on the request's
-                    // tag, so the requester dials again soon rather than
+                    // dial, so the requester dials again soon rather than
                     // backing off from a failed handshake.
                     clock_refuse_dial(s);
-                    refuse(s, abi::answer::RETRY as i8, new_tag);
-                } else if s.pending_connect_active {
-                    // SERIALIZE: a connect is already in flight and TLS
-                    // routes all mediated connects through its single tag,
-                    // so a second concurrent connect would clobber the
-                    // pending correlation. Rejected with RETRY on the new
-                    // request's tag and not forwarded; the consumer retries.
-                    refuse(s, abi::answer::RETRY as i8, new_tag);
+                    refuse_dial(s, asker, abi::answer::RETRY as i8);
                 } else if s.mode == 1 && !passthrough_has_room(s) {
                     // A server-mode dial completes as a passthrough, and none
                     // is free: refused here, before a backend connection
-                    // exists, with NO_MEMORY on the request's tag. The requester
-                    // may retry once a passthrough closes.
-                    refuse(s, abi::answer::NO_MEMORY as i8, new_tag);
-                } else {
+                    // exists, with NO_MEMORY on the request's dial. The
+                    // requester may retry once a passthrough closes.
+                    refuse_dial(s, asker, abi::answer::NO_MEMORY as i8);
+                } else if let Some((slot, mine)) = free_dial(s) {
                     let mut out = [0u8; net_proto::CONNECT_TO_MAX];
                     let n = net_proto::write_connect_to(
                         &mut out,
                         &net_proto::ConnectTo {
-                            flags: cipher_ask(s, dial.flags),
-                            requester_tag: dev_requester_tag(sys),
-                            ..dial
+                            flags: cipher_ask(s, asked),
+                            dial: mine,
+                            ..req
                         },
                     );
-                    // Latch pending ONLY after the connect was actually
-                    // written upstream; one the transport's channel has no
-                    // room for is refused, and the consumer dials again.
+                    // Pending ONLY once the connect was actually written
+                    // upstream; one the transport's channel has no room for
+                    // is refused, and the consumer dials again.
                     if n > 0 && tls_write_raw_frame(sys, s.cipher_out, t, out.as_ptr(), n as u16) {
-                        s.pending_expected = exp;
-                        s.pending_expected_len = exp_len;
-                        s.pending_expected_is_ip = exp_ip;
-                        s.pending_downstream_tag = new_tag;
-                        s.pending_flags = dial.flags;
-                        s.dial_flags = dial.flags;
-                        s.pending_connect_active = true;
+                        s.dials[slot] = PendingDial {
+                            id: mine.id,
+                            downstream: asker,
+                            flags: asked,
+                            expected,
+                            expected_len,
+                            expected_is_ip,
+                        };
+                        s.last_dial = mine.id;
+                        s.dial_flags = asked;
                     } else {
-                        refuse(s, abi::answer::RETRY as i8, new_tag);
+                        refuse_dial(s, asker, abi::answer::RETRY as i8);
                     }
+                } else {
+                    // As many dials wait on the transport as there are seats
+                    // for what they open.
+                    refuse_dial(s, asker, abi::answer::RETRY as i8);
                 }
             }
             _ => {
@@ -4158,6 +4101,7 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
             if s.sessions[i].aead_on == AEAD_DGRAM_SEAL {
                 dgram_seal_drive(s, i);
             }
+            report_credit(s, i);
             // No data before what announces the stream.
             if s.sessions[i].recv_len >= 5 && !announce_owed(&s.sessions[i]) {
                 if s.sessions[i].driver.dtls {
@@ -4178,7 +4122,6 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
                     }
                 }
             }
-            report_credit(s, i);
             // The peer's direction ended: told after everything it sent.
             if s.sessions[i].peer_closed & PEER_CLOSED_OWED != 0 {
                 tell_peer_closed(s, i);
@@ -4302,9 +4245,10 @@ unsafe fn tls_arm(s: &mut TlsState) {
     // A passthrough's bytes wait only for a channel's room, which wakes.
     if (s.clear_left > 0 && !is_passthrough(s, s.clear_left_conn))
         || s.stage_unmetered
+        || s.hs_unmetered
         || records_held(s)
         || refill
-        || (handshaking && s.step_meter.left() == 0)
+        || (handshaking && !s.step_meter.is_unbounded() && s.step_meter.left() == 0)
         || cred == Some(0)
     {
         dev_wake_self(sys);
@@ -4358,7 +4302,9 @@ fn records_held(s: &TlsState) -> bool {
         if x.driver.dtls {
             return x.recv_len > 0;
         }
-        if x.recv_len < 5 {
+        // One behind the peer's Finished waits for the application keys, and
+        // the handshake for whatever its own next step asked for.
+        if x.recv_len < 5 || (x.state == SessionState::Handshaking && peer_flight_in(&x.driver)) {
             return false;
         }
         // SAFETY: `recv_len >= 5` bytes are held at the receive head.
@@ -4485,6 +4431,104 @@ fn find_session_by_conn_id(s: &TlsState, conn_id: u16) -> i32 {
     NO_SESSION
 }
 
+// ── The clear consumer's binds and dials ────────────────
+// The transport answers a request on the tag, and for a dial the id, the
+// request carried. Toward it every request is this module's, under its own
+// tag; what the consumer sent is kept here and its answer goes back on that.
+
+/// One dial of the clear consumer's the transport has not answered yet. A
+/// zeroed entry is a free one.
+#[derive(Clone, Copy)]
+struct PendingDial {
+    /// This module's id for it, `DIAL_NONE` where the entry is free.
+    id: net_proto::DialId,
+    /// The consumer's dial.
+    downstream: net_proto::Dial,
+    /// The sidebands the consumer asked for.
+    flags: u8,
+    /// The identity its target names (`TlsSession::expected`).
+    expected: [u8; MAX_EXPECTED_DNS],
+    expected_len: u8,
+    expected_is_ip: bool,
+}
+
+impl PendingDial {
+    const FREE: Self = Self {
+        id: net_proto::DIAL_NONE,
+        downstream: net_proto::Dial::none(net_proto::REQUESTER_TAG_NONE),
+        flags: 0,
+        expected: [0; MAX_EXPECTED_DNS],
+        expected_len: 0,
+        expected_is_ip: false,
+    };
+}
+
+/// A free entry for one more dial and the dial it goes to the transport as:
+/// this module's tag, and the next id no dial still unanswered holds. `None`
+/// while every entry is taken.
+unsafe fn free_dial(s: &TlsState) -> Option<(usize, net_proto::Dial)> {
+    let slot = s.dials.iter().position(|d| d.id == net_proto::DIAL_NONE)?;
+    let last = net_proto::Dial {
+        tag: dev_requester_tag(&*s.syscalls),
+        id: s.last_dial,
+    };
+    let mut mine = last.next();
+    // Ends: the table holds far fewer entries than there are ids.
+    while s.dials.iter().any(|d| d.id == mine.id) {
+        mine = mine.next();
+    }
+    Some((slot, mine))
+}
+
+/// Take the pending dial `id` out of the table; `None` when no dial of that
+/// id waits.
+fn take_dial(s: &mut TlsState, id: net_proto::DialId) -> Option<PendingDial> {
+    if id == net_proto::DIAL_NONE {
+        return None;
+    }
+    let slot = s.dials.iter().position(|d| d.id == id)?;
+    Some(core::mem::replace(&mut s.dials[slot], PendingDial::FREE))
+}
+
+/// Answer the consumer's `dial`: it opened nothing.
+unsafe fn refuse_dial(s: &mut TlsState, dial: net_proto::Dial, answer: i8) {
+    let refused = net_proto::error(net_proto::ErrorOf::Dial(dial), answer);
+    let _ = clear_ctl(s, NET_MSG_ERROR, &refused);
+}
+
+/// Forward the consumer's bind toward the transport under this module's tag.
+/// Refused `RETRY` on the consumer's when `cipher_out` has no room for it, or
+/// while another requester's bind waits for its answer, which carries one tag
+/// for both.
+unsafe fn forward_bind(s: &mut TlsState, bind: &net_proto::Bind) {
+    let sys = &*s.syscalls;
+    let out = net_proto::bind(&net_proto::Bind {
+        port: bind.port,
+        flags: cipher_ask(s, bind.flags),
+        requester_tag: dev_requester_tag(sys),
+    });
+    let clear = s.binds_open == 0 || s.bind_tag == bind.requester_tag;
+    if clear
+        && tls_write_raw_frame(
+            sys,
+            s.cipher_out,
+            NET_CMD_BIND,
+            out.as_ptr(),
+            out.len() as u16,
+        )
+    {
+        s.bind_flags = bind.flags;
+        s.bind_tag = bind.requester_tag;
+        s.binds_open = s.binds_open.saturating_add(1);
+        return;
+    }
+    let refused = net_proto::error(
+        net_proto::ErrorOf::Bind(bind.requester_tag),
+        abi::answer::RETRY as i8,
+    );
+    let _ = clear_ctl(s, NET_MSG_ERROR, &refused);
+}
+
 // ── Cleartext-passthrough conn tracking ────────────────
 // A passthrough conn is NOT a session: no crypto state, no slot. These helpers
 // keep a packed table of one entry per session seat keyed by the full u16
@@ -4513,10 +4557,15 @@ fn is_passthrough(s: &TlsState, conn_id: u16) -> bool {
     passthrough_find(s, conn_id).is_some()
 }
 
-/// Whether one more passthrough fits.
-#[inline]
+/// Whether one more passthrough fits, every dial already on its way counted
+/// as the one it will open.
 fn passthrough_has_room(s: &TlsState) -> bool {
-    (s.passthrough_len as usize) < s.passthrough.len()
+    let dialling = s
+        .dials
+        .iter()
+        .filter(|d| d.id != net_proto::DIAL_NONE)
+        .count();
+    s.passthrough_len as usize + dialling < s.passthrough.len()
 }
 
 /// Record `conn_id` as a passthrough. False when the table is full, and
@@ -4526,10 +4575,10 @@ fn set_passthrough(s: &mut TlsState, conn_id: u16) -> bool {
     if passthrough_find(s, conn_id).is_some() {
         return true;
     }
-    if !passthrough_has_room(s) {
+    let n = s.passthrough_len as usize;
+    if n >= s.passthrough.len() {
         return false;
     }
-    let n = s.passthrough_len as usize;
     s.passthrough[n] = PassthroughConn { conn_id };
     s.passthrough_len += 1;
     true
@@ -4569,6 +4618,10 @@ unsafe fn passthrough_relay(
     data_len: usize,
 ) -> usize {
     const RELAY_CHUNK: usize = 1400;
+    if to_chan == s.clear_out && s.clear_owed_len > 0 {
+        // The kept control frame goes first (`clear_owed`).
+        return 0;
+    }
     let sys = &*s.syscalls;
     let mut buf = [0u8; RELAY_CHUNK];
     let mut taken = 0;
@@ -6326,6 +6379,20 @@ pub const fn hs_intake_decision(queued: usize, plaintext: usize) -> HsIntake {
     HsIntake::Accept
 }
 
+/// Whether the peer's last handshake message is in, its Finished: what it
+/// sends from here on is under its application keys.
+fn peer_flight_in(driver: &HandshakeDriver) -> bool {
+    match driver.hs_state {
+        HandshakeState::DeriveAppKeys
+        | HandshakeState::SendClientFinished
+        | HandshakeState::ClientDeriveAppKeys => true,
+        HandshakeState::SendCertificate | HandshakeState::SendCertificateVerify => {
+            !driver.is_server
+        }
+        _ => false,
+    }
+}
+
 /// Drain one inbound record from `recv_buf` into `driver.in_buf`,
 /// decrypting if read_keys are set. Returns true if a record was
 /// successfully processed. Caller (`module_step`'s inner loop)
@@ -6456,17 +6523,14 @@ unsafe fn record_drain_inbound_one(s: &mut TlsState, idx: usize) -> bool {
             return false;
         }
         // The peer's Finished is verified but the application keys are not
-        // installed yet (the pump's DeriveAppKeys / ClientDeriveAppKeys step
-        // runs next). A record already buffered behind that Finished is
+        // installed yet. A record already buffered behind that Finished is
         // sealed under the peer's APPLICATION keys — a client sends its
         // first request straight after its Finished, often in the same
-        // segment — so decrypting it now, under the handshake keys still in
-        // `read_keys`, would fail its tag and kill the session. Stall, as at
-        // the initial level, and let the pump install the keys first.
-        if matches!(
-            sess.driver.hs_state,
-            HandshakeState::DeriveAppKeys | HandshakeState::ClientDeriveAppKeys
-        ) {
+        // segment, and a server may send before it has the client's — so
+        // decrypting it now, under the handshake keys still in `read_keys`,
+        // would fail its tag and kill the session. Stall, as at the initial
+        // level, and let the pump install the keys first.
+        if peer_flight_in(&sess.driver) {
             return false;
         }
         // `decrypt_record` advances the AEAD sequence, and this path
@@ -6608,6 +6672,7 @@ unsafe fn record_drain_outbound(s: &mut TlsState, idx: usize) {
             } else {
                 usize::MAX
             };
+            s.hs_unmetered |= fits == 0;
             // Nor more than the cipher side takes.
             let fits = fits.min(
                 wire_room(&s.sessions[idx])
@@ -6620,6 +6685,7 @@ unsafe fn record_drain_outbound(s: &mut TlsState, idx: usize) {
             }
             let last = offset + frag == total;
             if protected && record_unit(s, frag + 1) != RecordUnit::Run {
+                s.hs_unmetered = true;
                 s.sessions[idx].hs_out_sent = offset as u16;
                 return;
             }
@@ -7133,9 +7199,9 @@ unsafe fn pump_recv_client_cert(s: &mut TlsState, idx: usize) -> bool {
     // `verify_peer: 2`: a client with no certificate sends an empty
     // Certificate (§4.4.2.4) and, having nothing to prove, no
     // CertificateVerify; it goes straight to its Finished. The
-    // session is admitted with no peer identity, so a consumer
-    // authenticates it some other way (a bearer token) or not at
-    // all. Under `verify_peer: 1` the empty message is refused below
+    // session is admitted and its `peer_identity` record says the
+    // peer presented no credential, so a consumer authenticates it
+    // some other way (a bearer token) or not at all. Under `verify_peer: 1` the empty message is refused below
     // as any certificate that does not verify.
     if s.verify_peer == VERIFY_PEER_OPTIONAL
         && certificate_msg_is_empty(&s.sessions[idx].driver.scratch[4..len])
@@ -7144,7 +7210,6 @@ unsafe fn pump_recv_client_cert(s: &mut TlsState, idx: usize) -> bool {
             return true;
         }
         end_intake(&mut s.sessions[idx].driver);
-        s.sessions[idx].anonymous_peer = true;
         s.sessions[idx].driver.hs_state = HandshakeState::RecvClientFinished;
         return true;
     }
@@ -7181,8 +7246,28 @@ unsafe fn pump_recv_client_cert_verify(s: &mut TlsState, idx: usize) -> bool {
     r
 }
 
+/// Whether everything session `idx` has queued for its peer has gone under
+/// the keys it was queued for, sending it now where it can: what a stream
+/// session waits for before it installs the keys of the next level. False
+/// leaves the step asked for again by whatever the queue waits on: room on
+/// `cipher_out`, which the refused write arms the wake for; the transport's
+/// credit or acknowledgement, which is a frame; or the next step's meter
+/// (`hs_unmetered`). The handshake deadline bounds all three. A datagram
+/// session's flight carries each message's epoch, so it never waits here.
+unsafe fn handshake_output_sent(s: &mut TlsState, idx: usize) -> bool {
+    if s.sessions[idx].driver.dtls || s.sessions[idx].driver.out_len == 0 {
+        return true;
+    }
+    record_drain_outbound(s, idx);
+    s.sessions[idx].driver.out_len == 0 && s.sessions[idx].state != SessionState::Error
+}
+
 #[inline(never)]
 unsafe fn pump_derive_handshake_keys(s: &mut TlsState, idx: usize) -> bool {
+    if !handshake_output_sent(s, idx) {
+        // A send that failed the session is a move on: the next step ends it.
+        return s.sessions[idx].state == SessionState::Error;
+    }
     let bits_per_step = ec_bits_per_step(s);
     let mut meter = s.step_meter;
     let keys =
@@ -7743,9 +7828,9 @@ unsafe fn tls_send_closed(s: &mut TlsState, conn_id: u16, kind: u8) -> bool {
 
 /// Write one control frame to the clear side, or keep it until `clear_out`
 /// has room (`clear_owed`). False, with nothing written or kept, only while
-/// an earlier one is still kept: no frame is read off either lane then, so a
-/// frame's own answer is never refused; a session ending in the step's own
-/// time waits its turn.
+/// an earlier one is still kept: no frame that is answered is read off either
+/// lane then, so a frame's own answer is never refused; a session ending in
+/// the step's own time waits its turn.
 unsafe fn clear_ctl(s: &mut TlsState, msg_type: u8, payload: &[u8]) -> bool {
     if s.clear_out < 0 {
         return true;
@@ -7782,11 +7867,12 @@ unsafe fn flush_clear_owed(s: &mut TlsState) -> bool {
 /// A client dial whose handshake never completed still holds its
 /// `MSG_CONNECTED`: the requester has not been told the connection id and
 /// is waiting on the completion of its `CMD_CONNECT_TO`, which only a
-/// `MSG_CONNECTED` or a TAGGED `MSG_ERROR` ends (net_proto `MSG_ERROR`). A
-/// `MSG_CLOSED` under an id it never learned names nothing it holds, so it
-/// would sit until its own connect timeout. It is answered instead as the
-/// connect failure it is: `[conn_id][REFUSED][requester tag]`, on the
-/// tag its dial carried, the shape every other refused dial here takes.
+/// `MSG_CONNECTED` or a `MSG_ERROR` on that dial ends. A `MSG_CLOSED` under
+/// an id it never learned names nothing it holds, so it would sit until its
+/// own connect timeout. It is answered instead as the connect failure it is,
+/// `REFUSED` on its dial, the shape every other refused dial here takes. A
+/// connect no dial of the consumer's waits on (`TlsSession::downstream`) is
+/// an error on its connection id.
 /// Every other session — established, or an accept its consumer has not
 /// seen — is told `MSG_CLOSED`: `CLOSED_GONE`, or `CLOSED_TRUNCATED` where
 /// the peer's FIN came with no close_notify and has not been told.
@@ -7797,11 +7883,13 @@ unsafe fn flush_clear_owed(s: &mut TlsState) -> bool {
 unsafe fn tell_session_ended(s: &mut TlsState, idx: usize) -> bool {
     let cid = s.sessions[idx].conn_id;
     if s.sessions[idx].held_msg_type == NET_MSG_CONNECTED {
-        let err = net_proto::error(
-            cid,
-            abi::answer::REFUSED as i8,
-            s.sessions[idx].downstream_tag,
-        );
+        let dial = s.sessions[idx].downstream;
+        let of = if dial.is_some() {
+            net_proto::ErrorOf::Dial(dial)
+        } else {
+            net_proto::ErrorOf::Conn(cid)
+        };
+        let err = net_proto::error(of, abi::answer::REFUSED as i8);
         return clear_ctl(s, NET_MSG_ERROR, &err);
     }
     let cut = s.half_close == 0
@@ -7909,6 +7997,10 @@ unsafe fn close_session(s: &mut TlsState, idx: usize) {
 /// latched and is retried per-step (the Ready-session loop) so the clear-side
 /// consumer is never stranded waiting for the accept.
 unsafe fn forward_held_completion(s: &mut TlsState, idx: usize) {
+    if s.clear_owed_len > 0 {
+        // The kept control frame goes first (`clear_owed`).
+        return;
+    }
     let conn_id = s.sessions[idx].conn_id;
     let held = s.sessions[idx].held_msg_type;
     if held != 0 {
@@ -7935,7 +8027,7 @@ unsafe fn forward_held_completion(s: &mut TlsState, idx: usize) {
                 &mut rec,
                 &net_proto::Connected {
                     conn_id,
-                    requester_tag: s.sessions[idx].downstream_tag,
+                    dial: s.sessions[idx].downstream,
                     opening,
                 },
             )
@@ -8039,6 +8131,10 @@ unsafe fn forward_held_completion(s: &mut TlsState, idx: usize) {
 
 #[inline(never)]
 unsafe fn pump_derive_app_keys(s: &mut TlsState, idx: usize) -> bool {
+    if !handshake_output_sent(s, idx) {
+        // As for the handshake keys.
+        return s.sessions[idx].state == SessionState::Error;
+    }
     let sys = &*s.syscalls;
     let mut meter = s.step_meter;
     let keys = pump_derive_app_keys_core(&mut s.sessions[idx].driver, &mut meter);
@@ -8389,14 +8485,15 @@ unsafe fn peer_id_facts(s: &TlsState, idx: usize) -> PeerIdFacts {
 }
 
 /// Build a `MSG_PEER_IDENTITY` envelope for the session and try to
-/// write it on the optional `peer_identity` output port. If the
+/// write it on the optional `peer_identity` output port: one for every
+/// session, `NO_CREDENTIAL` for a peer that presented none. If the
 /// channel is full at handshake completion, latch the envelope in
 /// `pending_peer_identity` so `service_pending_peer_identity` can
 /// retry from `module_step` on subsequent ticks. The contract is
 /// at-least-once delivery: downstream consumers may safely receive
 /// the same envelope twice (idempotent identity binding).
 unsafe fn emit_peer_identity(s: &mut TlsState, idx: usize) {
-    if s.peer_identity < 0 || s.sessions[idx].anonymous_peer {
+    if s.peer_identity < 0 {
         return;
     }
     let f = peer_id_facts(s, idx);
@@ -8530,7 +8627,7 @@ unsafe fn pump_send_client_hello(s: &mut TlsState, idx: usize) -> bool {
         if dev_csprng_fill(sys, sess.driver.client_random.as_mut_ptr(), 32) < 0
             || (!dtls && dev_csprng_fill(sys, session_id.as_mut_ptr(), 32) < 0)
         {
-            return false;
+            return true;
         }
         sess.driver.peer_session_id = session_id;
         sess.driver.peer_session_id_len = if dtls { 0 } else { 32 };
@@ -9064,7 +9161,12 @@ unsafe fn transport_closed(s: &mut TlsState, conn_id: u16, kind: u8) {
     // consumer never learned the connection id a MSG_CLOSED
     // would name.
     if si >= 0 && !own_close && s.sessions[si as usize].held_msg_type == NET_MSG_CONNECTED {
-        let _ = tell_session_ended(s, si as usize);
+        close_session(s, si as usize);
+        if s.sessions[si as usize].peer_closed & PEER_CLOSED_OWED != 0 {
+            // Not told yet: the seat, which holds the dial, stays until the
+            // step can tell it.
+            return;
+        }
         s.free_peer_closed = s.free_peer_closed.wrapping_add(1);
         continuity_session_ending(
             s,
@@ -9125,14 +9227,18 @@ unsafe fn transport_closed(s: &mut TlsState, conn_id: u16, kind: u8) {
     let _ = tls_send_closed(s, conn_id, fwd);
 }
 
-/// Whether a stream server's handshake can still complete once its peer has
-/// finished sending: only the peer's last flight is left of it, and what has
-/// arrived is still being worked through. A client may send its Finished, its
-/// request and its FIN together.
+/// Whether a stream session's handshake can still complete once its peer has
+/// finished sending. A server's: only the peer's last flight is left of it,
+/// and what has arrived is still being worked through; a client may send its
+/// Finished, its request and its FIN together. A client's: nothing is left
+/// but its own Finished to send.
 unsafe fn handshake_finishable(s: &TlsState, idx: usize) -> bool {
     let sess = &s.sessions[idx];
-    if sess.state != SessionState::Handshaking || !sess.driver.is_server || sess.driver.dtls {
+    if sess.state != SessionState::Handshaking || sess.driver.dtls {
         return false;
+    }
+    if !sess.driver.is_server {
+        return sess.driver.hs_state == HandshakeState::ClientDeriveAppKeys;
     }
     match sess.driver.hs_state {
         HandshakeState::VerifyChain
@@ -9379,6 +9485,32 @@ unsafe fn head_session_stalled(s: &TlsState) -> bool {
     si >= 0 && s.sessions[si as usize].tx_stall_len > 0
 }
 
+/// Whether the frame at the head of `cipher_in` adds nothing to `clear_out`
+/// in being read, so that it may be while a control frame is still owed
+/// there (`clear_owed`): records for a session, whose plaintext waits its
+/// turn, and what the transport says of a connection a session holds. A
+/// cleartext passthrough's frames all go on to its consumer; an opening, a
+/// close, an error and a bound are each told it.
+unsafe fn cipher_in_head_quiet(s: &TlsState) -> bool {
+    match head_frame(s, s.cipher_in) {
+        Some((
+            NET_MSG_DATA | NET_MSG_RETX_ACK | NET_MSG_RETX_REQUEST | NET_MSG_CREDIT | NET_MSG_PEER
+            | NET_MSG_TRACE_CTX,
+            conn_id,
+        )) => !is_passthrough(s, conn_id),
+        _ => false,
+    }
+}
+
+/// The same of `clear_in`: a consumer's bytes, its acknowledgements and its
+/// close are not answered on `clear_out`; a bind and a dial may be.
+unsafe fn clear_in_head_quiet(s: &TlsState) -> bool {
+    matches!(
+        head_frame(s, s.clear_in),
+        Some((NET_CMD_SEND | NET_CMD_DELIVERED | NET_CMD_CLOSE, _))
+    )
+}
+
 /// The net_proto header at the head of `chan`, consumed; `(0, 0)` when the
 /// channel is empty. A channel write is one whole record or nothing
 /// (`kernel::ipc::channel`), so a header that is there is whole, and the
@@ -9543,7 +9675,7 @@ unsafe fn stage_clear(s: &mut TlsState, idx: usize, mut remaining: usize) -> boo
         let open = usize::from(sess.tx_open);
         let n = remaining.min(STAGE_MAX.saturating_sub(open));
         if n > 0 {
-            let at = &mut sess.tx_stall[RECORD_HEADER_LEN + open..][..n];
+            let at = &mut sess.tx_stall[open..][..n];
             (sys.channel_read)(s.clear_in, at.as_mut_ptr(), n);
             sess.tx_open += n as u16;
             remaining -= n;
@@ -9561,6 +9693,15 @@ unsafe fn stage_clear(s: &mut TlsState, idx: usize, mut remaining: usize) -> boo
             s.clear_left_conn = s.sessions[idx].conn_id;
             return false;
         }
+    }
+}
+
+/// The cipher side takes more of session `idx` than it did: what is staged
+/// goes now, so the consumer hears its new limit ahead of the data behind
+/// the frame that moved it.
+unsafe fn stage_room_moved(s: &mut TlsState, idx: usize) {
+    if s.sessions[idx].tx_open > 0 && s.sessions[idx].state == SessionState::Ready {
+        flush_staged(s, idx);
     }
 }
 
@@ -9585,14 +9726,28 @@ unsafe fn flush_stages(s: &mut TlsState) -> bool {
 /// side takes them; whether any went. The rest stays plaintext, so nothing
 /// sealed ever waits: an alert or a KeyUpdate goes out past it, in room the
 /// application's records leave (`WIRE_RESERVE`).
+unsafe fn flush_staged(s: &mut TlsState, idx: usize) -> bool {
+    let went = seal_staged(s, idx);
+    if went == 0 {
+        return false;
+    }
+    let sess = &mut s.sessions[idx];
+    let open = usize::from(sess.tx_open);
+    sess.tx_stall.copy_within(went..open, 0);
+    sess.tx_open = (open - went) as u16;
+    true
+}
+
+/// `flush_staged`'s records, from the head of the stage: how many of its
+/// bytes went, which the caller takes out of it.
 // Its kilobytes of staging stay off the step's frame until it is called.
 #[inline(never)]
-unsafe fn flush_staged(s: &mut TlsState, idx: usize) -> bool {
+unsafe fn seal_staged(s: &mut TlsState, idx: usize) -> usize {
     let sys = &*s.syscalls;
-    let mut went = false;
+    let mut went = 0usize;
     let mut rec = [0u8; WIRE_RECORD_MAX];
     loop {
-        let open = usize::from(s.sessions[idx].tx_open);
+        let open = usize::from(s.sessions[idx].tx_open).saturating_sub(went);
         if open == 0 {
             return went;
         }
@@ -9632,22 +9787,14 @@ unsafe fn flush_staged(s: &mut TlsState, idx: usize) -> bool {
         }
         let sess = &mut s.sessions[idx];
         rec[RECORD_HEADER_LEN..RECORD_HEADER_LEN + rd]
-            .copy_from_slice(&sess.tx_stall[RECORD_HEADER_LEN..RECORD_HEADER_LEN + rd]);
+            .copy_from_slice(&sess.tx_stall[went..went + rd]);
         let Some(total) = seal_record_current(sess, CT_APPLICATION_DATA, rd, &mut rec) else {
             stage_failed(s, idx, 2);
             return went;
         };
         sess.wh.clear_total = sess.wh.clear_total.wrapping_add(rd as u64);
         match emit_record(s, idx, rec.as_ptr(), total) {
-            EmitOutcome::Sent | EmitOutcome::Held => {
-                let sess = &mut s.sessions[idx];
-                // SAFETY: `rd <= open <= STAGE_MAX`, so both ranges are in
-                // the stage behind its header; `copy` lets them overlap.
-                let at = sess.tx_stall.as_mut_ptr().add(RECORD_HEADER_LEN);
-                core::ptr::copy(at.add(rd), at, open - rd);
-                sess.tx_open -= rd as u16;
-                went = true;
-            }
+            EmitOutcome::Sent | EmitOutcome::Held => went += rd,
             EmitOutcome::Blocked => {
                 let sess = &mut s.sessions[idx];
                 sess.wh.clear_total = sess.wh.clear_total.wrapping_sub(rd as u64);
@@ -9710,10 +9857,13 @@ unsafe fn close_drain_step(s: &mut TlsState, idx: usize) -> bool {
 /// Tell the consumer of a stream granted CREDIT how far it may send:
 /// `STAGE_MAX` past what has been sealed and written on. First with the
 /// stream's announcement; then once a quarter of that has gone, and when
-/// everything taken has. A report `clear_out` has no room for goes later.
+/// everything taken has. A report `clear_out` has no room for goes later,
+/// and ahead of the data that follows it (`drain_clear_record`): a consumer
+/// that must write before it can read on finds its limit first.
 unsafe fn report_credit(s: &mut TlsState, idx: usize) {
     let sess = &s.sessions[idx];
-    if !credited(sess)
+    if s.clear_owed_len > 0
+        || !credited(sess)
         || sess.state != SessionState::Ready
         || sess.held_msg_type != 0
         || sess.peer_pending
@@ -10131,22 +10281,24 @@ unsafe fn drain_clear_record(
     let sys = &*s.syscalls;
     let ct_ptr = core::ptr::addr_of_mut!(s.record_scratch) as *mut u8;
     const CLEAR_FWD_CHUNK: usize = net_proto::data_capacity(CLEAR_OUT_MAX_RECORD);
+    report_credit(s, idx);
     while *off < pt_len {
         let chunk = (pt_len - *off).min(CLEAR_FWD_CHUNK);
-        let sent = tls_write_frame(
-            sys,
-            s.clear_out,
-            NET_MSG_DATA,
-            conn_id,
-            ct_ptr.add(*off),
-            chunk as u16,
-            &mut s.net_scratch,
-        );
+        // The kept control frame goes before anything else (`clear_owed`).
+        let sent = s.clear_owed_len == 0
+            && tls_write_frame(
+                sys,
+                s.clear_out,
+                NET_MSG_DATA,
+                conn_id,
+                ct_ptr.add(*off),
+                chunk as u16,
+                &mut s.net_scratch,
+            );
         if !sent {
             // The consumer has no room this step. Counted so a heartbeat
             // shows the pressure; the session is untouched.
             s.frame_write_dropped = s.frame_write_dropped.wrapping_add(1);
-            let _ = idx;
             return false;
         }
         *off += chunk;
@@ -11177,6 +11329,10 @@ pub mod test_helpers {
 /// Tell each consumer granted CURSORS its connection's output horizon when
 /// it moved. A report `clear_out` has no room for stays owed.
 unsafe fn report_write_horizons(s: &mut TlsState) {
+    if s.clear_owed_len > 0 {
+        // The kept control frame goes first (`clear_owed`).
+        return;
+    }
     let sys = &*s.syscalls;
     for idx in 0..s.sessions.len() {
         let (conn_id, through, owed) = {

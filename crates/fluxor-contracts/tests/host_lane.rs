@@ -271,9 +271,12 @@ fn the_ring_header_is_locked() {
             ring::OFF_CONS,
             ring::OFF_WAIT,
             ring::OFF_ROOM,
+            ring::OFF_READ,
+            ring::OFF_BEHIND,
+            ring::OFF_ASKED,
             ring::HEADER
         ),
-        (4, 8, 16, 24, 32, 36, 64)
+        (4, 8, 16, 24, 32, 36, 40, 48, 56, 64)
     );
     assert_eq!(ring::PAD, u32::MAX);
     assert_eq!(ring::footprint(0), 4);

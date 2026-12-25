@@ -137,7 +137,7 @@ match = { family = "linux" }
 # the netconsole that would have reported it is on that network.
 accept_cycles = true
 modules = [
-  { name = "linux_net", params = { max_conns = "user:max_conns|128", write_buf_kib = "user:write_buf_kib|128", listen_backlog = "user:listen_backlog|128" } },
+  { name = "linux_net", params = { max_conns = "user:max_conns|128", write_buf_kib = "user:write_buf_kib|256", listen_backlog = "user:listen_backlog|128" } },
 ]
 wiring = []
 

@@ -95,6 +95,19 @@ pub struct Reply {
     pub data_len: usize,
 }
 
+/// How far a dynamic lane's own consumer has come, which is not how far its
+/// rings have been emptied: the runtime takes events off one and keeps them
+/// on the consumer's channel until it reads them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reading {
+    /// The events' ring position it has read up to, and the commands' ring
+    /// position by which every command it had written by then is on that
+    /// ring. `None` until the runtime has said so.
+    pub events: Option<(u64, u64)>,
+    /// The commands' ring position this provider has taken.
+    pub taken: u64,
+}
+
 /// Where a handler sends port and lane records.
 pub struct Outbox<'a> {
     up: &'a mut [Option<Producer>],
@@ -171,6 +184,30 @@ impl Outbox<'_> {
             .iter()
             .find(|l| l.key == key)
             .map_or(View::NONE, |l| l.up.view())
+    }
+
+    /// How far dynamic lane `key`'s consumer has come; nothing known for no
+    /// such lane.
+    pub fn lane_reading(&self, key: u8) -> Reading {
+        self.lanes
+            .iter()
+            .find(|l| l.key == key)
+            .map_or(Reading::default(), |l| Reading {
+                events: l.up.reading(),
+                taken: l.down.read_to(false),
+            })
+    }
+
+    /// Have the runtime keep [`Outbox::lane_reading`] up to date for dynamic
+    /// lane `key`, or no longer. Asked before the record whose reading is
+    /// waited for is committed.
+    pub fn lane_ask_read(&mut self, key: u8, asked: bool) {
+        if let Some(l) = self.lanes.iter().find(|l| l.key == key) {
+            if l.up.ask_read(asked) && asked {
+                // A runtime with nothing to carry looks only when it is rung.
+                let _ = self.ctl.send(&[control::LANE_RING, key, dir::UP], &[]);
+            }
+        }
     }
 
     /// Report the owner a call admitted (`Call::admitted`) realised

@@ -142,7 +142,11 @@ impl Net {
         let Some(s) = self.sockets.as_mut() else {
             return Poll::Idle;
         };
+        s.readings(&mut |k| out.lane_reading(k));
         let p = s.step(&mut |k| out.lane_view(k));
+        for (k, waits) in s.awaiting_reads() {
+            out.lane_ask_read(k, waits);
+        }
         if let Some(r) = self.report.as_mut() {
             r.tick(s);
         }

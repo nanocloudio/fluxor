@@ -2014,9 +2014,31 @@ pub fn entry_schema(
     }
 }
 
+/// The keys a route may carry. Any other is refused: a key nothing reads
+/// would leave a route serving something other than what its author wrote.
+const ROUTE_KEYS: &[&str] = &[
+    "path",
+    "body",
+    "body_file",
+    "content_type",
+    "websocket",
+    "websocket_fanout",
+    "admit",
+    "retain_replay",
+    "grpc",
+    "app",
+    "proxy",
+    "fs_path",
+    "fs_list",
+    "fs_filter",
+    "source",
+    "source_index",
+    "stream",
+];
+
 /// Expand a `routes:` YAML array into flat `route_N_*` keys in the kv map.
 ///
-/// Each route object may contain:
+/// Each route object may contain ([`ROUTE_KEYS`]), among others:
 ///   - `path`: URL prefix (string)
 ///   - `body`: inline body or data section reference (string)
 ///   - `source`: "files" for fat32 file serving
@@ -2053,8 +2075,22 @@ pub fn expand_routes<S: std::hash::BuildHasher>(
         let _base = i * 10 + 10; // tags: 10, 20, 30, 40
         let obj = match route.as_object() {
             Some(o) => o,
-            None => continue,
+            None => {
+                return Err(format!(
+                    "routes[{i}]: a route is a map of keys, not `{route}`"
+                ))
+            }
         };
+        if let Some(key) = obj.keys().find(|k| !ROUTE_KEYS.contains(&k.as_str())) {
+            let path = obj
+                .get("path")
+                .and_then(|p| p.as_str())
+                .unwrap_or("no path");
+            return Err(format!(
+                "routes[{i}] ({path}): unknown key `{key}`; a route takes {}",
+                ROUTE_KEYS.join(", ")
+            ));
+        }
 
         // Path
         if let Some(path) = obj.get("path") {
@@ -2064,12 +2100,10 @@ pub fn expand_routes<S: std::hash::BuildHasher>(
         // Determine handler type and body.
         //
         // The handler id is DERIVED from the boolean route keys below and
-        // never read from the yaml: a raw `handler: 11` compiles to
-        // `STATIC` and serves an empty static body (pinned by
-        // `a_raw_handler_number_is_ignored_not_honoured`). A graph naming a
-        // number directly would make every renumbering a breaking config
-        // change, and would let a config assert a handler the serving module
-        // does not have.
+        // never read from the yaml: a raw `handler: 11` is refused as an
+        // unknown key. A graph naming a number directly would make every
+        // renumbering a breaking config change, and would let a config
+        // assert a handler the serving module does not have.
         let mut handler: u8 = handler_id::STATIC;
 
         if obj
@@ -2892,22 +2926,50 @@ mod tests {
         );
     }
 
-    /// **The trap this test exists for.** `handler` is DERIVED from the
-    /// boolean keys and never read from the yaml, so a raw `handler: 11`
-    /// compiles to handler 0 — a static route with no body, which answers
-    /// `200 OK` with `Content-Length: 0` — a misconfigured route that reads
-    /// as a working server.
-    ///
-    /// Pinned so the silence is a decision rather than a surprise. If raw
-    /// handler numbers are ever accepted, this test is where that changes.
+    /// What refuses `route`, second in its list.
+    fn route_refusal(route: serde_json::Value) -> String {
+        let mut kv: HashMap<String, Value> = HashMap::new();
+        let first = serde_json::json!({"path": "/", "body": "hi"});
+        expand_routes(&[first, route], &mut kv, None).expect_err("refused")
+    }
+
+    /// The handler is derived from the boolean keys and never read from the
+    /// yaml: a raw number is refused, not dropped, since the route without it
+    /// answers `200 OK` with an empty body and reads as a working server.
     #[test]
-    fn a_raw_handler_number_is_ignored_not_honoured() {
-        assert_eq!(
-            handler_of(serde_json::json!({"path": "/app/", "handler": 11})),
-            Some(0),
-            "a raw `handler:` number must not select a handler — use the \
-             boolean key (`app: true`) instead"
+    fn a_raw_handler_number_is_refused() {
+        let e = route_refusal(serde_json::json!({"path": "/app/", "handler": 11}));
+        assert!(
+            e.contains("routes[1] (/app/): unknown key `handler`"),
+            "{e}"
         );
+    }
+
+    /// A route key nothing reads is refused with its name, the route it is on
+    /// and the keys a route takes, a misspelt one and one of another era
+    /// alike; so is a route that is no map.
+    #[test]
+    fn an_unknown_route_key_is_refused_by_name() {
+        for key in ["template", "websockets", "Path", "content-type", ""] {
+            let e = route_refusal(serde_json::json!({"path": "/x", "body": "b", key: true}));
+            assert!(e.contains(&format!("unknown key `{key}`")), "{e}");
+            assert!(e.contains("(/x)"), "{e}");
+            for known in ROUTE_KEYS {
+                assert!(e.contains(known), "{known} is not offered: {e}");
+            }
+        }
+        assert!(route_refusal(serde_json::json!({"nothing": 1})).contains("(no path)"));
+        assert!(route_refusal(serde_json::json!("/x")).contains("routes[1]"));
+    }
+
+    /// Every key a route may carry is taken, whatever it is beside.
+    #[test]
+    fn every_known_route_key_is_taken() {
+        for key in ROUTE_KEYS {
+            let mut kv: HashMap<String, Value> = HashMap::new();
+            let route = serde_json::json!({ *key: "x" });
+            assert!(expand_routes(&[route], &mut kv, None).is_ok(), "{key}");
+        }
     }
 
     /// A route with none of the boolean keys is a static body route.

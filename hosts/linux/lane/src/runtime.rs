@@ -1786,6 +1786,27 @@ impl Lane {
         }
     }
 
+    /// How far dynamic lane `key`'s events have been taken, as their ring
+    /// counts; `None` for no such lane.
+    pub fn lane_taken(&self, key: u8) -> Option<u64> {
+        let l = self.lanes.iter().find(|l| l.key == key)?;
+        Some(l.up.read_to(false))
+    }
+
+    /// Whether the provider waits to hear how far the consumer of dynamic
+    /// lane `key` has read its events ([`Lane::lane_read`]).
+    pub fn lane_read_asked(&self, key: u8) -> bool {
+        self.lanes.iter().any(|l| l.key == key && l.up.read_asked())
+    }
+
+    /// The consumer of dynamic lane `key` has read its events up to `read`,
+    /// and every command it had written by then has been sent.
+    pub fn lane_read(&mut self, key: u8, read: u64) {
+        if let Some(l) = self.lanes.iter().find(|l| l.key == key) {
+            l.up.say_read(read, l.down.committed());
+        }
+    }
+
     /// Owner `owner` is gone: drop the calls its modules made.
     pub fn owner_gone(&mut self, owner: u64) {
         self.collect();

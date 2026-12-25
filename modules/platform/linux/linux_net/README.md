@@ -70,7 +70,7 @@ set, so most YAMLs do not name `linux_net` explicitly — they wire
 | Param | Tag | Type | Default | Range | Meaning |
 |---|---|---|---|---|---|
 | `max_conns` | 10 | u32 | 128 | 2..=65535 | Connection slots (listeners, accepted clients and outbound connects share one table); the ceiling is the `u16` connection id `net_proto` carries |
-| `write_buf_kib` | 11 | u32 | 128 | 1..=65536 | Per-connection unsent-byte backlog cap, KiB, grown as a send backs up and released with the slot |
+| `write_buf_kib` | 11 | u32 | 256 | 1..=65536 | Per-connection unsent-byte backlog cap, KiB, grown as a send backs up and released with the slot |
 | `listen_backlog` | 12 | u32 | 128 | 1..=65535 | `listen()` backlog |
 | `lanes` | 13 | u8 | 32 | 0..=255 | Workload lanes served at once, to which the build adds the node graph's (255 together at most); 0 serves no workload |
 
@@ -81,17 +81,24 @@ close are runtime commands on a lane.
 
 - An idle slot holds no buffer. A lane's commands stop being acted on —
   back-pressure on its ring, and through it on its producer — only while one
-  of its connections' backlogs is full, so a peer slow to read is buffered
-  up to `write_buf_kib` without holding up the lane's other connections, and
-  never holds up another lane.
+  of its connections' backlogs is full: one more of the largest commands
+  (48 KiB) might not fit it. By default that is past 208 KiB unsent, so a
+  peer slow to read is buffered four such commands deep without holding up
+  the lane's other connections, and never holds up another lane.
 - A consumer that asks for `flag::CREDIT` on a bind or a dial is granted it
   and told how far it may send on each connection (`stream_credit`); within
   its limits it never fills a backlog, so one peer that stops reading holds
   up nothing else. The send block a limit counts over is `write_buf_kib`
-  less one largest command (48 KiB); below 96 KiB there is no whole command
-  of room and the credit is not granted. No other sideband is served.
-- A dial has 15 s, its name's lookup and every address tried included; past
-  that every attempt is closed and the dial answered `TIMED_OUT`.
+  less one largest command, 208 KiB by default; below 96 KiB there is no
+  whole command of room and the credit is not granted. No other sideband is
+  served.
+- A dial has `CONNECT_GIVE_UP_MS` (15 s), its name's lookup and every address
+  tried included; past that every attempt is closed and the dial answered
+  `TIMED_OUT`. Every dial is answered once, on its own id, and the answer is
+  kept until the consumer's lane takes it.
+- A connection that ends keeps its id until the consumer has closed it, or
+  has read its `MSG_CLOSED` and had `CLOSED_ID_GRACE_MS` (5 s) to close since;
+  a consumer that reads nothing for 60 s loses the claim.
 - When the provider's process ends unasked, the next one serves every
   listener and datagram endpoint on, each under its id: the runtime has held
   their sockets, so clients that connected meanwhile wait in the

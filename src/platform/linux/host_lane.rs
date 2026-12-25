@@ -310,6 +310,26 @@ struct DynLane {
     open: OpenSet,
     /// The gate flags last told for it.
     told: Option<u8>,
+    /// Bytes of events its channel has taken, and of commands taken off its
+    /// channel that no longer wait here.
+    delivered: u64,
+    sent: u64,
+    /// What its consumer has yet to read, when its provider waits on that.
+    unread: Option<Unread>,
+    /// How far its provider was last told its consumer has read.
+    read: Option<u64>,
+}
+
+/// A point in a lane's events its provider waits for the consumer to read
+/// past ([`DynLane::follow`]).
+struct Unread {
+    /// Where it is on the provider's ring.
+    at: u64,
+    /// Bytes of events on the channel, or read from it, by then.
+    delivered: u64,
+    /// Once it is read: what [`DynLane::sent`] comes to when every command
+    /// the consumer had written by then has gone.
+    written: Option<u64>,
 }
 
 impl DynLane {
@@ -322,6 +342,48 @@ impl DynLane {
         self.held.extend(self.open.end());
         let later = std::mem::replace(&mut self.staged, left.commands);
         self.staged.extend(later);
+        (self.unread, self.read) = (None, None);
+    }
+
+    /// Tell a provider that asks how far the lane's consumer has read: once
+    /// it is past everything delivered when the provider's ring stood at a
+    /// point, and the commands it had written by then are on their way ahead
+    /// of the word. A read of the channel steps this module again.
+    fn follow(&mut self, lane: &mut Lane, module: usize) {
+        let taken = lane.lane_taken(self.key);
+        if !lane.lane_read_asked(self.key) {
+            self.unread = None;
+            return;
+        }
+        if self.unread.is_none() && taken != self.read && self.deliver() {
+            self.unread = taken.map(|at| Unread {
+                at,
+                delivered: self.delivered,
+                written: None,
+            });
+        }
+        let Some(u) = &mut self.unread else {
+            return;
+        };
+        if u.written.is_none() {
+            let left = channel::channel_readable_bytes(self.events) as u64;
+            if self.delivered - left < u.delivered {
+                let _ = channel::writable_as(self.events, module as ModuleId);
+                return;
+            }
+            let staged: usize = self.staged.iter().map(Vec::len).sum();
+            let waiting = staged + channel::channel_readable_bytes(self.commands);
+            u.written = Some(self.sent + waiting as u64);
+        }
+        // Records its framing cannot have leave the channel uncounted: with
+        // nothing left waiting, whatever was written has gone too.
+        let none_wait =
+            self.staged.is_empty() && channel::channel_readable_bytes(self.commands) == 0;
+        if none_wait || u.written.is_some_and(|w| self.sent >= w) {
+            lane.lane_read(self.key, u.at);
+            self.read = Some(u.at);
+            self.unread = None;
+        }
     }
 
     /// Put its events on its channel, as many as it takes now: whether none
@@ -333,6 +395,7 @@ impl DynLane {
             if w != rec.len() as i32 {
                 return false;
             }
+            self.delivered += rec.len() as u64;
             self.held.pop_front();
         }
         true
@@ -1112,6 +1175,10 @@ impl HostLane {
             held: VecDeque::new(),
             open: OpenSet::default(),
             told: None,
+            delivered: 0,
+            sent: 0,
+            unread: None,
+            read: None,
         });
         match self.hand_over(k) {
             Ok(true) => {
@@ -1199,13 +1266,16 @@ impl HostLane {
             };
             match sent {
                 Ok(n) if n < rec.len() => {
+                    l.sent += n as u64;
                     rec.drain(..n);
                 }
                 Ok(_) => {
+                    l.sent += rec.len() as u64;
                     l.staged.pop_front();
                 }
                 Err(SendError::TooBig | SendError::NoPort) => {
                     dropped += 1;
+                    l.sent += rec.len() as u64;
                     l.staged.pop_front();
                 }
                 Err(SendError::Full | SendError::Closed) => break,
@@ -1222,6 +1292,7 @@ impl HostLane {
             }
             more |= left == 0;
         }
+        l.follow(&mut self.lane, self.slot);
         if dropped > 0 {
             crate::warn!(
                 "[host_lane] module {}: lane {} dropped {dropped} record(s) its framing cannot have",

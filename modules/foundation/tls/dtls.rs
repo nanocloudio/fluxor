@@ -409,7 +409,7 @@ unsafe fn dgram_seal_begin(s: &mut TlsState, idx: usize, len: usize) -> bool {
             epoch,
             CT_APPLICATION_DATA,
             len,
-            &mut sess.tx_stall,
+            &mut sess.tx_stall[..WIRE_RECORD_MAX],
         )
     };
     let Some((mut key, nonce, data_len, total)) = begun else {
@@ -1600,7 +1600,7 @@ unsafe fn dgram_stateless_client_hello(
         sess.clear_flags = 0;
         sess.state = SessionState::Handshaking;
         sess.hs_deadline_ms = dev_millis(sys).saturating_add(u64::from(s.handshake_deadline_ms));
-        sess.downstream_tag = net_proto::REQUESTER_TAG_NONE;
+        sess.downstream = net_proto::Dial::none(net_proto::REQUESTER_TAG_NONE);
         sess.driver.hs_state = HandshakeState::RecvSecondClientHello;
     }
     s.sess_handshaking_total = s.sess_handshaking_total.wrapping_add(1);
@@ -1741,7 +1741,7 @@ unsafe fn dgram_dial(s: &mut TlsState) {
         sess.driver.is_server = false;
         sess.driver.dtls = true;
         sess.held_msg_type = NET_MSG_CONNECTED;
-        sess.downstream_tag = net_proto::REQUESTER_TAG_NONE;
+        sess.downstream = net_proto::Dial::none(net_proto::REQUESTER_TAG_NONE);
         sess.cipher_flags = 0;
         sess.clear_flags = 0;
         sess.state = SessionState::Handshaking;
@@ -1800,14 +1800,15 @@ unsafe fn dgram_cipher_in(s: &mut TlsState, did_work: &mut bool) {
             }) => {
                 if s.dgram_ep.on_bound(ep_id, local_port, requester_tag) {
                     s.accept_port = local_port;
-                    let out = net_proto::bound(0, local_port, 0);
-                    tls_write_raw_frame(
-                        sys,
-                        s.clear_out,
-                        NET_MSG_BOUND,
-                        out.as_ptr(),
-                        out.len() as u16,
-                    );
+                    // The instance's own bind: no request of the consumer's
+                    // asked for it, so it carries no one's tag.
+                    let out = net_proto::bound(&net_proto::Bound {
+                        conn_id: 0,
+                        local_port,
+                        flags_granted: 0,
+                        requester_tag: net_proto::REQUESTER_TAG_NONE,
+                    });
+                    let _ = clear_ctl(s, NET_MSG_BOUND, &out);
                 }
             }
             Some(DgEvent::Rx {

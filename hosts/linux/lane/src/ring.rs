@@ -16,7 +16,8 @@ use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use fluxor_contracts::host_lane::note;
 pub use fluxor_contracts::host_lane::ring::{
     capacity_for, capacity_noted, capacity_ok, capacity_with, footprint, CAPACITY_MAX, HEADER,
-    MAGIC, NOTE, OFF_CAP, OFF_CONS, OFF_MAX, OFF_PROD, OFF_ROOM, OFF_WAIT, PAD,
+    MAGIC, NOTE, OFF_ASKED, OFF_BEHIND, OFF_CAP, OFF_CONS, OFF_MAX, OFF_PROD, OFF_READ, OFF_ROOM,
+    OFF_WAIT, PAD,
 };
 
 /// The seals a ring's `memfd` carries before the peer sees it: its size is
@@ -137,6 +138,9 @@ fn create(max_record: u32, want: usize) -> Result<(OwnedFd, Mapping, u64), RingE
     map.u64_at(OFF_CONS).store(0, Ordering::Relaxed);
     map.u32_at(OFF_WAIT).store(0, Ordering::Relaxed);
     map.u32_at(OFF_ROOM).store(0, Ordering::Relaxed);
+    map.u64_at(OFF_READ).store(0, Ordering::Relaxed);
+    map.u64_at(OFF_BEHIND).store(0, Ordering::Relaxed);
+    map.u32_at(OFF_ASKED).store(0, Ordering::Relaxed);
     fence(Ordering::Release);
     Ok((fd, map, cap as u64))
 }
@@ -413,6 +417,32 @@ impl Producer {
         self.map.u32_at(OFF_ROOM).store(0, Ordering::SeqCst);
     }
 
+    /// How far this ring is committed, as its producer index counts.
+    pub fn committed(&self) -> u64 {
+        self.head
+    }
+
+    /// Ask the consumer's side to say how far the lane's own consumer has
+    /// read this ring ([`Producer::reading`]), or no longer to. Whether that
+    /// is news to it.
+    pub fn ask_read(&self, asked: bool) -> bool {
+        let word = self.map.u32_at(OFF_ASKED);
+        let news = word.load(Ordering::Relaxed) != u32::from(asked);
+        if news {
+            word.store(u32::from(asked), Ordering::SeqCst);
+        }
+        news
+    }
+
+    /// How far the lane's own consumer has read this ring, and the DOWN ring
+    /// position every command it had written by then is before. `None` until
+    /// it is said, and for a position nothing was committed at.
+    pub fn reading(&self) -> Option<(u64, u64)> {
+        let read = self.map.u64_at(OFF_READ).load(Ordering::Acquire);
+        let read = read.checked_sub(1).filter(|&r| r <= self.head)?;
+        Some((read, self.map.u64_at(OFF_BEHIND).load(Ordering::Acquire)))
+    }
+
     /// Whether everything committed has been released by the consumer.
     pub fn drained(&self) -> bool {
         self.map.u64_at(OFF_CONS).load(Ordering::Acquire) == self.head
@@ -458,6 +488,11 @@ impl View {
         tail: 0,
         kept: 0,
     };
+
+    /// The producer index once everything planned is committed.
+    pub fn at(&self) -> u64 {
+        self.head
+    }
 
     /// Whether a record of `len` bytes fits after what was planned; when it
     /// does it is planned, as [`Producer::push`] would place it.
@@ -631,6 +666,20 @@ impl Consumer {
         }
     }
 
+    /// Whether the producer waits to hear how far the lane's own consumer
+    /// has read ([`Consumer::say_read`]).
+    pub fn read_asked(&self) -> bool {
+        self.map.u32_at(OFF_ASKED).load(Ordering::SeqCst) != 0
+    }
+
+    /// Say that the lane's own consumer has read this ring up to `read`, and
+    /// that every command it had written by then is on the DOWN ring before
+    /// `behind`.
+    pub fn say_read(&self, read: u64, behind: u64) {
+        self.map.u64_at(OFF_BEHIND).store(behind, Ordering::Release);
+        self.map.u64_at(OFF_READ).store(read + 1, Ordering::Release);
+    }
+
     /// Take the next event into `out`, or the next note into `note`: a
     /// dynamic lane's UP ring carries both.
     pub fn pop_noted(
@@ -742,6 +791,7 @@ mod tests {
     #[test]
     fn the_bindings_ring_additions_are_locked() {
         assert_eq!(OFF_ROOM, 36);
+        assert_eq!((OFF_READ, OFF_BEHIND, OFF_ASKED), (40, 48, 56));
         assert_eq!(CAPACITY_MAX, 16 << 20);
         assert_eq!(capacity_with(1000, 0), 2008);
         assert_eq!(capacity_with(1000, 65_533), 65_536);

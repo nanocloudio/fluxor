@@ -46,7 +46,7 @@ use std::time::Duration;
 
 use fluxor_host_lane::control::{self, gate};
 use fluxor_host_lane::open_set::{Handed, Item};
-use fluxor_host_lane::provider::Poll;
+use fluxor_host_lane::provider::{Poll, Reading};
 use fluxor_host_lane::ring::View;
 
 // The stream and datagram surfaces this provider serves
@@ -194,13 +194,13 @@ const _: () = assert!(DG_ENDPOINT_SLOTS <= dgc::NO_ENDPOINT as usize);
 /// counted and logged.
 pub const PENDING_CTRL_CAP: usize = 256;
 /// Per-connection write backlog cap when the graph does not set
-/// `write_buf_kib`. 128 KiB holds a full Spectrum video frame's worth of
-/// WS fragments (~98 KB) so a slow peer can absorb one frame's
-/// transmission pause without the producer overflowing the backlog
-/// (which closes the connection). The buffer is allocated the first
-/// time a send backs up and released with the slot, so the cap is a
+/// `write_buf_kib`. A backlog keeps room for one more of the largest
+/// commands ([`CMD_MAX`]) and holds its lane without it, so 256 KiB lets a
+/// consumer be four such commands ahead of a peer that has stopped reading
+/// before the other connections of its lane wait. The buffer grows from
+/// 64 KiB as a backlog does and is released with the slot, so the cap is a
 /// per-connection worst case, not a resident cost.
-pub const WRITE_BUF_DEFAULT: usize = 128 * 1024;
+pub const WRITE_BUF_DEFAULT: usize = 256 * 1024;
 /// The largest command frame payload acted on (the command scratch). A
 /// larger frame is answered `MESSAGE_TOO_LONG` in the shape its command's requester
 /// waits on.
@@ -244,9 +244,9 @@ struct Conn {
     /// The epoll set watches the socket for room to send: its backlog waits
     /// on it.
     tx_waiting: bool,
-    /// Requester tag from `CMD_CONNECT_TO`, echoed in `MSG_CONNECTED` /
-    /// connect-failure `MSG_ERROR` so a fanned net_out routes the event back.
-    connect_tag: fluxor_abi::contracts::net::net_proto::RequesterTag,
+    /// The dial `CMD_CONNECT_TO` asked for, echoed in the `MSG_CONNECTED` or
+    /// `MSG_ERROR` that answers it.
+    dial: np::Dial,
     /// `state == 5` (resolving, no fd yet): the lookup this slot is waiting
     /// on. A result whose id does not match is stale — the slot was revoked
     /// and possibly retaken while the lookup ran — and is dropped.
@@ -269,8 +269,16 @@ struct Conn {
     /// after MSG_CLOSED the id stays the consumer's for
     /// `CLOSED_ID_GRACE_MS`, so its CMD_CLOSE can never land on a newcomer
     /// that took the same index, and a consumer that never closes cannot
-    /// pin the slot either.
+    /// pin the slot either. The grace runs from when the consumer has read
+    /// the MSG_CLOSED; `None` until then ([`sweep_held_slots`]).
     release_at: Option<std::time::Instant>,
+    /// `state == 4`: where on its lane's events the MSG_CLOSED ends, once it
+    /// is planned there; how far the lane's commands must be acted on before
+    /// the id goes, once the MSG_CLOSED is read; and when it goes whatever
+    /// the consumer has read.
+    told_at: Option<u64>,
+    behind: u64,
+    held_until: Option<std::time::Instant>,
     /// `state == 2`: the peer finished sending (`recv` returned 0). The
     /// socket stays open for the consumer to send on and is no longer read;
     /// `release_at` bounds how long it waits for the consumer's CMD_CLOSE,
@@ -321,6 +329,11 @@ struct Conn {
 /// Peers a datagram endpoint remembers the arrival address of.
 const DG_REPLY_FROM_MAX: usize = 64;
 
+/// The longest a closed connection's id waits for a consumer that has not
+/// read its MSG_CLOSED. A lane whose consumer reads nothing for this long is
+/// stopped, not slow, and its ids are not kept from every other lane.
+const CLOSED_UNREAD_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// When the contract's grace interval, from now, is over.
 fn id_grace() -> std::time::Instant {
     std::time::Instant::now() + std::time::Duration::from_millis(u64::from(CLOSED_ID_GRACE_MS))
@@ -351,9 +364,12 @@ impl Conn {
             taken: 0,
             limit_told: 0,
             tx_waiting: false,
-            connect_tag: 0,
+            dial: np::Dial::none(np::REQUESTER_TAG_NONE),
             resolve_id: 0,
             release_at: None,
+            told_at: None,
+            behind: 0,
+            held_until: None,
             peer_fin: false,
             owner: Owner::NODE,
             lane: 0,
@@ -395,6 +411,8 @@ struct Ctrl {
     /// Bytes of `frame`; 0 for no event.
     len: usize,
     item: Option<Item>,
+    /// The held slot whose end it tells ([`Conn::told_at`]).
+    ends: Option<u16>,
 }
 
 impl Ctrl {
@@ -416,6 +434,7 @@ impl Ctrl {
             frame,
             len: N + 2,
             item,
+            ends: None,
         }
     }
 
@@ -511,6 +530,11 @@ struct Lane {
     /// One of its connections' backlogs can take no further command
     /// ([`backlog_full`]): the lane's commands wait until it drains.
     held: bool,
+    /// How far its consumer has come, as the runtime last said
+    /// ([`Sockets::readings`]).
+    reading: Reading,
+    /// It holds an id whose MSG_CLOSED its consumer has not read.
+    awaits_read: bool,
 }
 
 /// The engine: the connection table, every lane, the epoll set and the
@@ -1240,13 +1264,13 @@ impl Sockets {
         let (cmd, payload) = command(rec)?;
         let owes = |answer: Ctrl| Some(Item::new(self.next_item, answer.event(), &[]));
         match cmd {
-            CMD_BIND => owes(Ctrl::of(
-                &error_frame(0, answer::IO_FAILED, np::REQUESTER_TAG_NONE),
-                None,
-            )),
+            CMD_BIND => {
+                let bind = np::ErrorOf::Bind(np::malformed_bind_tag(payload));
+                owes(Ctrl::of(&error_frame(bind, answer::IO_FAILED), None))
+            }
             CMD_CONNECT_TO => {
-                let tag = np::malformed_connect_to_tag(payload);
-                owes(Ctrl::of(&error_frame(0, answer::IO_FAILED, tag), None))
+                let dial = np::ErrorOf::Dial(np::malformed_connect_to_dial(payload));
+                owes(Ctrl::of(&error_frame(dial, answer::IO_FAILED), None))
             }
             DG_CMD_BIND => {
                 let tag = dgc::malformed_bind_tag(payload);
@@ -1348,7 +1372,7 @@ impl Sockets {
             4 => Item::new(c.item, &[], &spoken_for),
             // A dial, which is still the command that asked for it.
             _ => {
-                let failed = error_frame(0, answer::IO_FAILED, c.connect_tag);
+                let failed = error_frame(np::ErrorOf::Dial(c.dial), answer::IO_FAILED);
                 Item::new(c.item, Ctrl::of(&failed, None).event(), &[])
             }
         }
@@ -1450,6 +1474,8 @@ impl Sockets {
             out: Outq::new(),
             pending: PendingCtrl::new(),
             held: false,
+            reading: Reading::default(),
+            awaits_read: false,
         });
         self.order.push(j);
         log::info!(
@@ -1471,6 +1497,29 @@ impl Sockets {
         self.lanes[lane] = None;
         self.order.retain(|&j| j != lane);
         log::info!("[linux_net] owner slot {} lane {lane} detached", owner.slot);
+    }
+
+    /// Take how far each lane's consumer has come from `of`, by the lane's
+    /// key: before each step.
+    pub fn readings(&mut self, of: &mut dyn FnMut(u8) -> Reading) {
+        for a in self.lanes.iter_mut().flatten() {
+            a.reading = of(a.key);
+        }
+    }
+
+    /// Each lane's key, and whether what is done with its ids waits on its
+    /// consumer's reading ([`Sockets::readings`]). Asked after each step and
+    /// before its records are handed on.
+    pub fn awaiting_reads(&self) -> impl Iterator<Item = (u8, bool)> + '_ {
+        self.lanes.iter().flatten().map(|a| (a.key, a.awaits_read))
+    }
+
+    /// Slot `i` holds its id until its consumer has read its end.
+    fn awaits_read(&mut self, i: usize) {
+        let lane = usize::from(self.conns[i].lane);
+        if let Some(Some(a)) = self.lanes.get_mut(lane) {
+            a.awaits_read = true;
+        }
     }
 
     /// Lane `key`'s owner is draining: it binds nothing new.
@@ -1615,6 +1664,22 @@ impl Sockets {
         put
     }
 
+    /// [`Sockets::emit`] of control frame `c`. A held slot whose end it
+    /// tells is told where on the lane's events that is.
+    fn emit_ctrl(&mut self, lane: usize, c: &Ctrl) -> bool {
+        if !self.emit(lane, c.event(), c.item) {
+            return false;
+        }
+        if let Some(i) = c.ends {
+            let at = self.lane_out_q(lane).map(|q| q.view.at());
+            let c = &mut self.conns[usize::from(i)];
+            if c.state == 4 && usize::from(c.lane) == lane {
+                c.told_at = at;
+            }
+        }
+        true
+    }
+
     /// [`Sockets::emit`] of `msg_buf[..len]`.
     fn emit_scratch(&mut self, lane: usize, len: usize) -> bool {
         let Sockets {
@@ -1663,7 +1728,7 @@ impl Sockets {
             let Some(&c) = q.front() else {
                 return true;
             };
-            if !self.emit(lane, c.event(), c.item) {
+            if !self.emit_ctrl(lane, &c) {
                 return false;
             }
             if let Some(q) = self.lane_queue(lane) {
@@ -1802,12 +1867,26 @@ unsafe fn tell<const N: usize>(
     hand_on(st, lane, Ctrl::of(data, item.into()));
 }
 
+/// Tell the consumer of held slot `i` that it has ended, with `data`: its id
+/// is kept until that is read ([`sweep_held_slots`]).
+unsafe fn tell_end<const N: usize>(st: &mut Sockets, i: usize, data: &[u8; N]) {
+    let lane = usize::from(st.conns[i].lane);
+    let c = Ctrl {
+        ends: Some(i as u16),
+        ..Ctrl::of(data, Some(st.item(i)))
+    };
+    st.conns[i].told_at = None;
+    st.awaits_read(i);
+    hand_on(st, lane, c);
+}
+
 /// State `item` of `lane`'s open set, with nothing to tell its consumer.
 unsafe fn state(st: &mut Sockets, lane: usize, item: Item) {
     let c = Ctrl {
         frame: [0; CTRL_FRAME_MAX],
         len: 0,
         item: Some(item),
+        ends: None,
     };
     hand_on(st, lane, c);
 }
@@ -1821,7 +1900,7 @@ unsafe fn hand_on(st: &mut Sockets, lane: usize, c: Ctrl) {
     if st.lane_queue(lane).is_none() {
         return;
     }
-    if st.flush_lane(lane) && st.emit(lane, c.event(), c.item) {
+    if st.flush_lane(lane) && st.emit_ctrl(lane, &c) {
         return;
     }
     let ceiling = st.pending_ctrl_ceiling();
@@ -1878,12 +1957,15 @@ unsafe fn take_up(st: &mut Sockets, lane: usize, h: Handed) {
             CONN_TYPE_TCP
         },
         state: 4,
-        release_at: Some(id_grace()),
+        // The end was told before this provider's first event.
+        told_at: Some(0),
+        held_until: Some(std::time::Instant::now() + CLOSED_UNREAD_MAX),
         owner: lane_owner(st, lane),
         lane: lane as u16,
         item: h.number,
         ..Conn::empty()
     };
+    st.awaits_read(idx);
     let Some(socket) = h.handle else {
         return;
     };
@@ -1893,11 +1975,10 @@ unsafe fn take_up(st: &mut Sockets, lane: usize, h: Handed) {
              consumer is told it closed"
         );
         st.let_go(lane, h.number);
-        let item = st.item(idx);
         if endpoint {
-            tell(st, lane, &[DG_MSG_CLOSED, idx as u8], item);
+            tell_end(st, idx, &[DG_MSG_CLOSED, idx as u8]);
         } else {
-            tell(st, lane, &closed_frame(k.id, CLOSED_GONE), item);
+            tell_end(st, idx, &closed_frame(k.id, CLOSED_GONE));
         }
         return;
     }
@@ -1909,7 +1990,8 @@ unsafe fn take_up(st: &mut Sockets, lane: usize, h: Handed) {
     c.state = 3;
     c.port = k.port;
     c.flags = k.flags;
-    c.release_at = None;
+    c.told_at = None;
+    c.held_until = None;
     st.endpoint_bound(idx);
     log::warn!(
         "[linux_net] lane {lane}: slot {idx} taken up from an earlier provider, on port {}",
@@ -1938,14 +2020,13 @@ fn dg_error_frame(ep: u8, answer: i32, tag: dgc::RequesterTag) -> [u8; 1 + dgc::
     [DG_MSG_ERROR, e, a, t0, t1]
 }
 
-/// `MSG_ERROR [conn_id: u16 LE][answer: i8][requester_tag: u16 LE]`, framed
-/// for `send_msg`: with a tag, the terminal result of a failed dial;
-/// with tag 0, an established connection's or a bind's error. `answer` is
+/// `MSG_ERROR` about `of`, framed for `send_msg`: the one answer of a dial
+/// or bind that failed, or an established connection's error. `answer` is
 /// the Fluxor answer, carried negative as the contract's `i8` (`np::error`).
-fn error_frame(conn_id: u16, answer: i32, tag: np::RequesterTag) -> [u8; 1 + np::ERROR_LEN] {
+fn error_frame(of: np::ErrorOf, answer: i32) -> [u8; 1 + np::ERROR_LEN] {
     let mut m = [0u8; 1 + np::ERROR_LEN];
     m[0] = MSG_ERROR;
-    m[1..].copy_from_slice(&np::error(conn_id, answer as i8, tag));
+    m[1..].copy_from_slice(&np::error(of, answer as i8));
     m
 }
 
@@ -2051,18 +2132,14 @@ unsafe fn send_peer(st: &mut Sockets, lane: usize, conn_id: usize, fd: i32) {
     send_msg(st, lane, &msg);
 }
 
-/// `MSG_CONNECTED [conn_id][requester_tag][flags_granted][generation]
+/// `MSG_CONNECTED [conn_id][requester_tag][dial][flags_granted][generation]
 /// [alpn_len]`, framed for `send_msg`.
-fn connected_frame(
-    conn_id: [u8; 2],
-    tag: np::RequesterTag,
-    flags: u8,
-) -> [u8; 1 + np::CONNECTED_FIXED] {
+fn connected_frame(conn_id: u16, dial: np::Dial, flags: u8) -> [u8; 1 + np::CONNECTED_FIXED] {
     let mut m = [0u8; 1 + np::CONNECTED_FIXED];
     m[0] = MSG_CONNECTED;
     let c = np::Connected {
-        conn_id: u16::from_le_bytes(conn_id),
-        requester_tag: tag,
+        conn_id,
+        dial,
         opening: opening(flags),
     };
     let _ = np::put_connected(&mut m[1..], &c);
@@ -2083,21 +2160,32 @@ fn accepted_frame(conn_id: u16, local_port: u16, flags: u8) -> [u8; 1 + np::ACCE
     m
 }
 
-/// `MSG_BOUND [conn_id][local_port][flags_granted]`, framed for
-/// `send_msg`.
-fn bound_frame(conn_id: u16, local_port: u16, flags: u8) -> [u8; 1 + np::BOUND_LEN] {
+/// `MSG_BOUND [conn_id][local_port][flags_granted][requester_tag]`, framed
+/// for `send_msg`: the answer to `bind`, granted `flags`.
+fn bound_frame(conn_id: u16, bind: &np::Bind, flags: u8) -> [u8; 1 + np::BOUND_LEN] {
     let mut m = [0u8; 1 + np::BOUND_LEN];
     m[0] = MSG_BOUND;
-    m[1..].copy_from_slice(&np::bound(conn_id, local_port, flags));
+    m[1..].copy_from_slice(&np::bound(&np::Bound {
+        conn_id,
+        local_port: bind.port,
+        flags_granted: flags,
+        requester_tag: bind.requester_tag,
+    }));
     m
 }
 
-/// A stream bind failed or was refused: `MSG_ERROR` with no connection and
-/// no tag, so its requester never waits on a `MSG_BOUND` that will not come.
-/// The command was `item`.
-unsafe fn send_bind_refused(st: &mut Sockets, lane: usize, port: u16, answer: i32, item: u64) {
-    log::warn!("[linux_net] lane {lane}: stream bind of port {port} refused (answer {answer})");
-    let refused = error_frame(0, answer, np::REQUESTER_TAG_NONE);
+/// A stream bind failed or was refused: `MSG_ERROR` on the bind's `tag`, so
+/// its requester never waits on a `MSG_BOUND` that will not come. The
+/// command was `item`.
+unsafe fn send_bind_refused(
+    st: &mut Sockets,
+    lane: usize,
+    answer: i32,
+    tag: np::RequesterTag,
+    item: u64,
+) {
+    log::warn!("[linux_net] lane {lane}: stream bind for tag {tag} refused (answer {answer})");
+    let refused = error_frame(np::ErrorOf::Bind(tag), answer);
     tell(st, lane, &refused, Item::gone(item));
 }
 
@@ -2175,7 +2263,12 @@ fn new_bind_refusal(st: &Sockets, lane: usize, protocol: u8, port: u16) -> Optio
     }
 }
 
-unsafe fn cmd_bind(st: &mut Sockets, port: u16, asked: u8, lane: usize, item: u64) {
+unsafe fn cmd_bind(st: &mut Sockets, bind: np::Bind, lane: usize, item: u64) {
+    let np::Bind {
+        port,
+        flags: asked,
+        requester_tag: tag,
+    } = bind;
     let commander = lane_owner(st, lane);
     let flags = st.grant(asked);
     // Embedded IP modules close their listener after each accepted
@@ -2197,7 +2290,7 @@ unsafe fn cmd_bind(st: &mut Sockets, port: u16, asked: u8, lane: usize, item: u6
                 st.conns[li].flags = flags;
                 let now = st.item(li);
                 state(st, lane, now);
-                let bound = bound_frame(li as u16, port, flags);
+                let bound = bound_frame(li as u16, &bind, flags);
                 tell(st, lane, &bound, Item::gone(item));
             } else {
                 log::warn!(
@@ -2206,7 +2299,7 @@ unsafe fn cmd_bind(st: &mut Sockets, port: u16, asked: u8, lane: usize, item: u6
                     c.owner.slot,
                     commander.slot
                 );
-                send_bind_refused(st, lane, port, answer::ADDRESS_IN_USE, item);
+                send_bind_refused(st, lane, answer::ADDRESS_IN_USE, tag, item);
             }
             return;
         }
@@ -2218,21 +2311,21 @@ unsafe fn cmd_bind(st: &mut Sockets, port: u16, asked: u8, lane: usize, item: u6
         fluxor_abi::contracts::net::net_proto::grant::PROTO_TCP,
         port,
     ) {
-        send_bind_refused(st, lane, port, answer, item);
+        send_bind_refused(st, lane, answer, tag, item);
         return;
     }
 
     let slot = alloc_conn(st);
     if slot < 0 {
         log::error!("[linux_net] no free slots for listener");
-        send_bind_refused(st, lane, port, answer::NO_BUFFERS, item);
+        send_bind_refused(st, lane, answer::NO_BUFFERS, tag, item);
         return;
     }
 
     let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
     if fd < 0 {
         log::error!("[linux_net] socket() failed");
-        send_bind_refused(st, lane, port, answer::TOO_MANY_OPEN, item);
+        send_bind_refused(st, lane, answer::TOO_MANY_OPEN, tag, item);
         return;
     }
 
@@ -2260,7 +2353,7 @@ unsafe fn cmd_bind(st: &mut Sockets, port: u16, asked: u8, lane: usize, item: u6
         log::error!("[linux_net] bind() failed on port {port} (host errno {host})");
         libc::close(fd);
         let answer = fluxor_host_lane::answer::answer_of(host);
-        send_bind_refused(st, lane, port, answer, item);
+        send_bind_refused(st, lane, answer, tag, item);
         return;
     }
 
@@ -2271,7 +2364,7 @@ unsafe fn cmd_bind(st: &mut Sockets, port: u16, asked: u8, lane: usize, item: u6
     if libc::listen(fd, st.listen_backlog) < 0 {
         log::error!("[linux_net] listen() failed");
         libc::close(fd);
-        send_bind_refused(st, lane, port, answer::WRONG_MODE, item);
+        send_bind_refused(st, lane, answer::WRONG_MODE, tag, item);
         return;
     }
 
@@ -2296,8 +2389,9 @@ unsafe fn cmd_bind(st: &mut Sockets, port: u16, asked: u8, lane: usize, item: u6
     // `fluxor run` kill a healthy, already-listening host after five seconds.
     log::warn!("[linux_net] listening on port {port} (slot {idx})");
 
-    // Consumers sharing net_out filter accepts by the bound port.
-    let bound = bound_frame(idx as u16, port, flags);
+    // Consumers sharing net_out claim it by the bind's tag, and filter
+    // accepts by the bound port.
+    let bound = bound_frame(idx as u16, &bind, flags);
     let item = st.item(idx);
     tell(st, lane, &bound, item);
 }
@@ -2630,16 +2724,16 @@ unsafe fn cmd_connect_to(st: &mut Sockets, c: np::ConnectTo<'_>, lane: usize, it
         flags: asked,
         port,
         target,
-        requester_tag: tag,
+        dial: asked_as,
     } = c;
+    let refused = |answer| error_frame(np::ErrorOf::Dial(asked_as), answer);
     // STREAM-only surface (the net_proto stream surface). Datagram traffic uses
     // the datagram surface (CMD_DG_BIND / CMD_DG_SEND_TO), so a non-stream
     // sock_type is rejected with INVALID — matching the bare-metal IP module
     // and the public contract.
     const SOCK_TYPE_STREAM: u8 = 1;
     if sock_type != SOCK_TYPE_STREAM {
-        let msg = error_frame(0, answer::INVALID, tag); // no slot allocated (conn 0, u16 LE)
-        tell(st, lane, &msg, Item::gone(item));
+        tell(st, lane, &refused(answer::INVALID), Item::gone(item));
         return;
     }
     let addrs = match target {
@@ -2650,9 +2744,7 @@ unsafe fn cmd_connect_to(st: &mut Sockets, c: np::ConnectTo<'_>, lane: usize, it
     let slot = alloc_conn(st);
     if slot < 0 {
         log::error!("[linux_net] no free connection slots");
-        // Tagged terminal result (NO_MEMORY) so the requester completes.
-        let msg = error_frame(0, answer::NO_MEMORY, tag);
-        tell(st, lane, &msg, Item::gone(item));
+        tell(st, lane, &refused(answer::NO_MEMORY), Item::gone(item));
         return;
     }
     let idx = slot as usize;
@@ -2668,7 +2760,7 @@ unsafe fn cmd_connect_to(st: &mut Sockets, c: np::ConnectTo<'_>, lane: usize, it
                 sock_type,
                 alts: addrs,
                 port,
-                tag,
+                asked_as,
                 owner,
                 lane: lane as u16,
                 flags,
@@ -2690,7 +2782,7 @@ unsafe fn cmd_connect_to(st: &mut Sockets, c: np::ConnectTo<'_>, lane: usize, it
                         conn_type: sock_type,
                         state: 5,
                         port,
-                        connect_tag: tag,
+                        dial: asked_as,
                         resolve_id: id,
                         give_up_at: Some(give_up_at),
                         flags,
@@ -2701,8 +2793,7 @@ unsafe fn cmd_connect_to(st: &mut Sockets, c: np::ConnectTo<'_>, lane: usize, it
                     };
                 }
                 None => {
-                    let msg = error_frame(0, answer::NOT_FOUND, tag);
-                    tell(st, lane, &msg, Item::gone(item));
+                    tell(st, lane, &refused(answer::NOT_FOUND), Item::gone(item));
                 }
             }
         }
@@ -2747,10 +2838,11 @@ unsafe fn drain_resolved(st: &mut Sockets) -> bool {
         {
             continue; // stale: the slot was revoked while the lookup ran
         }
-        let (sock_type, port, tag, owner, lane, flags) = {
+        let (sock_type, port, asked_as, owner, lane, flags) = {
             let c = &st.conns[idx];
-            (c.conn_type, c.port, c.connect_tag, c.owner, c.lane, c.flags)
+            (c.conn_type, c.port, c.dial, c.owner, c.lane, c.flags)
         };
+        let refused = |answer| error_frame(np::ErrorOf::Dial(asked_as), answer);
         let give_up_at = st.conns[idx]
             .give_up_at
             .unwrap_or_else(std::time::Instant::now);
@@ -2764,7 +2856,7 @@ unsafe fn drain_resolved(st: &mut Sockets) -> bool {
                     sock_type,
                     alts: addrs,
                     port,
-                    tag,
+                    asked_as,
                     owner,
                     lane,
                     flags,
@@ -2775,12 +2867,11 @@ unsafe fn drain_resolved(st: &mut Sockets) -> bool {
                 start_dial(st, idx, first, dial);
             }
             Ok(_) => {
-                let msg = error_frame(0, answer::NOT_FOUND, tag);
-                tell(st, lane as usize, &msg, gone);
+                tell(st, lane as usize, &refused(answer::NOT_FOUND), gone);
             }
             Err(errno) => {
-                let msg = error_frame(0, fluxor_host_lane::answer::answer_of(errno), tag);
-                tell(st, lane as usize, &msg, gone);
+                let answer = fluxor_host_lane::answer::answer_of(errno);
+                tell(st, lane as usize, &refused(answer), gone);
             }
         }
     }
@@ -2794,10 +2885,10 @@ unsafe fn drain_resolved(st: &mut Sockets) -> bool {
             continue;
         }
         if st.conns[i].give_up_at.is_some_and(|t| now >= t) {
-            let tag = st.conns[i].connect_tag;
+            let dial = np::ErrorOf::Dial(st.conns[i].dial);
             let lane = st.conns[i].lane as usize;
             let gone = st.free(i);
-            tell(st, lane, &error_frame(0, answer::TIMED_OUT, tag), gone);
+            tell(st, lane, &error_frame(dial, answer::TIMED_OUT), gone);
             had_work = true;
         }
     }
@@ -2867,8 +2958,8 @@ struct Dial {
     /// Addresses left to try after the one being dialled now.
     alts: Vec<Resolved>,
     port: u16,
-    /// The requester's tag, echoed on the single terminal result.
-    tag: fluxor_abi::contracts::net::net_proto::RequesterTag,
+    /// Which dial of whose it is, echoed on its one answer.
+    asked_as: np::Dial,
     owner: Owner,
     /// The lane that asked, which every result of the dial answers.
     lane: u16,
@@ -2896,10 +2987,10 @@ struct Dial {
 const ATTEMPT_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How long a dial has, over its name's lookup and every address in its
-/// ladder, before it is answered `TIMED_OUT`: the `ip` module's bound, so a
-/// consumer waits as long for a silent peer here as there. The host's own is
-/// over two minutes.
-const CONNECT_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(15);
+/// ladder, before it is answered `TIMED_OUT`: the contract's bound. The
+/// host's own is over two minutes.
+const CONNECT_GIVE_UP: std::time::Duration =
+    std::time::Duration::from_millis(np::CONNECT_GIVE_UP_MS as u64);
 
 /// Open a socket and start a non-blocking connect to `addr`, answering the
 /// fd or `None` when even that could not be done.
@@ -3006,7 +3097,7 @@ unsafe fn start_dial(st: &mut Sockets, idx: usize, addr: Resolved, dial: Dial) {
             conn_type: dial.sock_type,
             state: 1,
             port: dial.port,
-            connect_tag: dial.tag,
+            dial: dial.asked_as,
             alts: dial.alts,
             attempt_started: Some(std::time::Instant::now()),
             give_up_at: Some(dial.give_up_at),
@@ -3027,7 +3118,7 @@ unsafe fn start_dial(st: &mut Sockets, idx: usize, addr: Resolved, dial: Dial) {
             conn_type: dial.sock_type,
             state: 2,
             port: dial.port,
-            connect_tag: dial.tag,
+            dial: dial.asked_as,
             owner: dial.owner,
             lane: dial.lane,
             flags: dial.flags,
@@ -3035,8 +3126,7 @@ unsafe fn start_dial(st: &mut Sockets, idx: usize, addr: Resolved, dial: Dial) {
             ..Conn::empty()
         };
         st.watch(fd, idx, libc::EPOLLIN as u32);
-        let cb = (idx as u16).to_le_bytes();
-        let msg = connected_frame(cb, dial.tag, dial.flags);
+        let msg = connected_frame(idx as u16, dial.asked_as, dial.flags);
         let item = st.item(idx);
         tell(st, dial.lane as usize, &msg, item);
         send_peer(st, dial.lane as usize, idx, fd);
@@ -3062,9 +3152,8 @@ unsafe fn dial_failed(st: &mut Sockets, idx: usize, mut dial: Dial, errno: i32) 
     log::error!("[linux_net] connect() failed errno={errno}");
     st.conns[idx] = Conn::empty();
     let msg = error_frame(
-        idx as u16,
+        np::ErrorOf::Dial(dial.asked_as),
         fluxor_host_lane::answer::answer_of(errno),
-        dial.tag,
     );
     tell(st, dial.lane as usize, &msg, Item::gone(dial.item));
 }
@@ -3089,7 +3178,7 @@ unsafe fn sweep_dials(st: &mut Sockets) -> bool {
                 c.port,
                 CONNECT_GIVE_UP.as_secs()
             );
-            let msg = error_frame(i as u16, answer::TIMED_OUT, c.connect_tag);
+            let msg = error_frame(np::ErrorOf::Dial(c.dial), answer::TIMED_OUT);
             let gone = st.free(i);
             tell(st, lane, &msg, gone);
             had_work = true;
@@ -3305,30 +3394,24 @@ unsafe fn stream_gone(st: &mut Sockets, i: usize) {
 }
 
 /// The socket is gone (reset, failed, or hung up). Close the fd, report
-/// MSG_CLOSED (`CLOSED_GONE`), and HOLD the slot (`state = 4`) rather than freeing it, so the
-/// id is not handed to the next accept until the consumer has answered with
-/// CMD_CLOSE or the contract's grace interval has passed. Freeing on the
-/// spot would let a consumer's CMD_CLOSE close a newcomer that had already
-/// taken the index.
+/// MSG_CLOSED (`CLOSED_GONE`), and HOLD the slot (`state = 4`) rather than
+/// freeing it, so the id is not handed to the next accept until the consumer
+/// has answered with CMD_CLOSE or is known to be done with it
+/// ([`sweep_held_slots`]). Freeing on the spot would let a consumer's
+/// CMD_CLOSE close a newcomer that had already taken the index.
 unsafe fn hold_closed_slot(st: &mut Sockets, i: usize) {
     let (owner, lane) = (st.conns[i].owner, st.conns[i].lane);
     let item = st.free(i).number;
     st.conns[i] = Conn {
         conn_type: CONN_TYPE_TCP,
         state: 4,
-        release_at: Some(id_grace()),
+        held_until: Some(std::time::Instant::now() + CLOSED_UNREAD_MAX),
         owner,
         lane,
         item,
         ..Conn::empty()
     };
-    let held = st.item(i);
-    tell(
-        st,
-        lane as usize,
-        &closed_frame(i as u16, CLOSED_GONE),
-        held,
-    );
+    tell_end(st, i, &closed_frame(i as u16, CLOSED_GONE));
 }
 
 /// The peer finished sending (`recv` returned 0): report MSG_CLOSED
@@ -3345,14 +3428,42 @@ unsafe fn peer_finished(st: &mut Sockets, i: usize) {
     send_msg(st, lane, &closed_frame(i as u16, CLOSED_PEER_FIN));
 }
 
-/// Release held ids whose grace interval has passed, and close the
+/// Release the held ids whose consumers are done with them, and close the
 /// half-closed connections whose consumer has not.
+///
+/// A consumer that does not answer its MSG_CLOSED is done with the id once
+/// it has read that, the grace interval has passed since, and every command
+/// it had written by then has been acted on: one written for the old
+/// connection before its end was read and still waiting on the lane would
+/// otherwise reach whoever had the id next. One that reads nothing at all
+/// loses its ids after [`CLOSED_UNREAD_MAX`].
+///
+/// Run after the lanes' commands: an empty inbox has then been acted on.
 unsafe fn sweep_held_slots(st: &mut Sockets) {
     let now = std::time::Instant::now();
+    for a in st.lanes.iter_mut().flatten() {
+        a.awaits_read = false;
+    }
     for i in 0..st.conns.len() {
         let due = st.conns[i].release_at.is_some_and(|t| now >= t);
-        if st.conns[i].state == 4 && due {
-            release_id(st, i);
+        if st.conns[i].state == 4 {
+            let c = &mut st.conns[i];
+            let Some(Some(a)) = st.lanes.get_mut(usize::from(c.lane)) else {
+                continue;
+            };
+            let read = a
+                .reading
+                .events
+                .filter(|&(read, _)| c.told_at.is_some_and(|at| read >= at));
+            let acted = a.reading.taken >= c.behind && a.inbox.recs.is_empty();
+            if (due && acted) || c.held_until.is_some_and(|t| now >= t) {
+                release_id(st, i);
+            } else if let (None, Some((_, behind))) = (c.release_at, read) {
+                c.release_at = Some(id_grace());
+                c.behind = behind;
+            } else {
+                a.awaits_read |= c.release_at.is_none();
+            }
         } else if st.conns[i].state == 2
             && st.conns[i].peer_fin
             && due
@@ -3373,7 +3484,13 @@ unsafe fn release_id(st: &mut Sockets, i: usize) {
 
 unsafe fn cmd_close(st: &mut Sockets, conn_id: u16, abort: bool) {
     let idx = conn_id as usize;
-    if idx >= st.conns.len() || st.conns[idx].state == 0 {
+    // A dial has no id for its consumer to name until it is answered: a
+    // close naming its slot is one for a connection that is gone.
+    if st
+        .conns
+        .get(idx)
+        .is_none_or(|c| matches!(c.state, 0 | 1 | 5))
+    {
         return;
     }
     if st.conns[idx].state == 4 {
@@ -3746,7 +3863,7 @@ unsafe fn poll_recv(st: &mut Sockets) -> bool {
                         }
                     }
                 }
-                let tag = st.conns[i].connect_tag;
+                let asked_as = st.conns[i].dial;
                 if let Some(fd) = winner {
                     // Close every attempt that did not win, the current one
                     // included when an earlier rung answered first.
@@ -3762,8 +3879,7 @@ unsafe fn poll_recv(st: &mut Sockets) -> bool {
                     c.racing.clear();
                     c.attempt_started = None;
                     st.rewatch(fd, i, libc::EPOLLIN as u32);
-                    let cb = (i as u16).to_le_bytes();
-                    let msg = connected_frame(cb, tag, st.conns[i].flags);
+                    let msg = connected_frame(i as u16, asked_as, st.conns[i].flags);
                     let lane = st.conns[i].lane as usize;
                     let item = st.item(i);
                     tell(st, lane, &msg, item);
@@ -3786,7 +3902,7 @@ unsafe fn poll_recv(st: &mut Sockets) -> bool {
                                 sock_type: c.conn_type,
                                 alts: core::mem::take(&mut c.alts),
                                 port: c.port,
-                                tag,
+                                asked_as,
                                 owner: c.owner,
                                 lane: c.lane,
                                 flags: c.flags,
@@ -3888,14 +4004,14 @@ unsafe fn poll_recv(st: &mut Sockets) -> bool {
     had_work
 }
 
-/// Leading payload bytes kept from an oversized command: a connection id,
-/// an endpoint id or a bind's port.
+/// Leading payload bytes kept from an oversized command: a connection id or
+/// an endpoint id.
 const OVERSIZED_HEAD: usize = 2;
 
 /// Answer a command frame larger than `CMD_MAX` with `MESSAGE_TOO_LONG`,
-/// in the shape its requester waits on: a dial's `MSG_ERROR` on its tag
-/// (`CMD_CONNECT_TO`'s last two bytes), a stream bind's untagged
-/// `MSG_ERROR`, a datagram bind's `DG_MSG_ERROR`, a
+/// in the shape its requester waits on: a dial's `MSG_ERROR` on its dial
+/// (`CMD_CONNECT_TO`'s last bytes), a stream bind's `MSG_ERROR` and a
+/// datagram bind's `DG_MSG_ERROR`, each on its tag, a
 /// datagram send's or close's `DG_MSG_ERROR` on its endpoint, and a stream
 /// command's `MSG_ERROR` on its connection. An oversized `CMD_SEND` has lost
 /// bytes from the middle of the stream, so the connection is closed after
@@ -3909,7 +4025,7 @@ unsafe fn refuse_oversized(
     msg_type: u8,
     payload_len: usize,
     head: &[u8; OVERSIZED_HEAD],
-    tail: [u8; 2],
+    tail: [u8; np::DIAL_LEN],
     item: u64,
 ) {
     const MESSAGE_TOO_LONG: i32 = answer::MESSAGE_TOO_LONG;
@@ -3919,8 +4035,13 @@ unsafe fn refuse_oversized(
     );
     match msg_type {
         CMD_CONNECT_TO => {
-            let msg = error_frame(0, MESSAGE_TOO_LONG, u16::from_le_bytes(tail));
-            tell(st, lane, &msg, Item::gone(item));
+            let dial = np::ErrorOf::Dial(np::malformed_connect_to_dial(&tail));
+            tell(
+                st,
+                lane,
+                &error_frame(dial, MESSAGE_TOO_LONG),
+                Item::gone(item),
+            );
         }
         CMD_SEND | CMD_CLOSE => {
             let conn_id = u16::from_le_bytes([head[0], head[1]]);
@@ -3929,22 +4050,18 @@ unsafe fn refuse_oversized(
             if !live || !lane_may_touch(st, lane, idx) {
                 return;
             }
-            send_msg(
-                st,
-                lane,
-                &error_frame(conn_id, MESSAGE_TOO_LONG, np::REQUESTER_TAG_NONE),
-            );
+            let error = error_frame(np::ErrorOf::Conn(conn_id), MESSAGE_TOO_LONG);
+            send_msg(st, lane, &error);
             if msg_type == CMD_SEND && st.conns[idx].state == 2 {
                 stream_gone(st, idx);
             }
         }
         CMD_BIND => {
-            let port = u16::from_le_bytes([head[0], head[1]]);
-            send_bind_refused(st, lane, port, MESSAGE_TOO_LONG, item);
+            let tag = np::malformed_bind_tag(&tail);
+            send_bind_refused(st, lane, MESSAGE_TOO_LONG, tag, item);
         }
         DG_CMD_BIND => {
-            // The tag a bind carries last, as a dial's.
-            let tag = u16::from_le_bytes(tail);
+            let tag = dgc::malformed_bind_tag(&tail);
             send_dg_bind_refused(st, lane, MESSAGE_TOO_LONG, tag, item);
         }
         DG_CMD_SEND_TO | DG_CMD_CLOSE => {
@@ -4007,13 +4124,12 @@ unsafe fn step_inner(st: &mut Sockets) -> bool {
             had_work = true; // still draining — keep getting scheduled
         }
 
-        // Drain per-connection write backlogs first. A lane with a
-        // connection on a full backlog has its commands left on its ring,
-        // the back-pressure point for `CMD_SEND`; the others go on.
-        sweep_held_slots(st);
         if drain_resolved(st) {
             had_work = true;
         }
+        // Drain per-connection write backlogs first. A lane with a
+        // connection on a full backlog has its commands left on its ring,
+        // the back-pressure point for `CMD_SEND`; the others go on.
         if drain_writes(st) {
             had_work = true;
         }
@@ -4062,12 +4178,13 @@ unsafe fn step_inner(st: &mut Sockets) -> bool {
                 if payload_len > st.cmd_buf.len() {
                     // Oversized command (past `accepts_record`): answer
                     // it with the bytes its requester is named by (a conn
-                    // id or endpoint at the front, a dial's tag at the
-                    // end).
+                    // id or endpoint at the front, a dial or a bind's tag at
+                    // the end).
                     let payload = &rec[3..];
                     let mut head = [0u8; OVERSIZED_HEAD];
                     head.copy_from_slice(&payload[..OVERSIZED_HEAD]);
-                    let tail = [payload[payload_len - 2], payload[payload_len - 1]];
+                    let mut tail = [0u8; np::DIAL_LEN];
+                    tail.copy_from_slice(&payload[payload_len - np::DIAL_LEN..]);
                     let item = item.unwrap_or_else(|| st.new_item());
                     refuse_oversized(st, lane, msg_type, payload_len, &head, tail, item);
                     had_work = true;
@@ -4079,16 +4196,14 @@ unsafe fn step_inner(st: &mut Sockets) -> bool {
                     CMD_BIND => {
                         let item = item.unwrap_or_else(|| st.new_item());
                         match np::bind_parts(&st.cmd_buf[..payload_len]) {
-                            Some((port, flags)) if flags_defined(flags) => {
-                                cmd_bind(st, port, flags, lane, item);
-                            }
+                            Some(b) if flags_defined(b.flags) => cmd_bind(st, b, lane, item),
                             _ => {
                                 log::warn!(
                                     "[linux_net] lane {lane}: malformed CMD_BIND \
                                      ({payload_len} B)"
                                 );
-                                let msg = error_frame(0, answer::INVALID, np::REQUESTER_TAG_NONE);
-                                tell(st, lane, &msg, Item::gone(item));
+                                let tag = np::malformed_bind_tag(&st.cmd_buf[..payload_len]);
+                                send_bind_refused(st, lane, answer::INVALID, tag, item);
                             }
                         }
                         had_work = true;
@@ -4106,13 +4221,14 @@ unsafe fn step_inner(st: &mut Sockets) -> bool {
                             }
                             _ => {
                                 // Malformed or an undefined flag: INVALID goes to
-                                // the tag the record's last two bytes spell, as
+                                // the dial the record's last bytes spell, as
                                 // `read_connect_to` states.
-                                let tag = np::malformed_connect_to_tag(&st.cmd_buf[..payload_len]);
+                                let dial =
+                                    np::malformed_connect_to_dial(&st.cmd_buf[..payload_len]);
                                 log::warn!(
                                     "[linux_net] malformed CMD_CONNECT_TO ({payload_len} B)"
                                 );
-                                let msg = error_frame(0, answer::INVALID, tag);
+                                let msg = error_frame(np::ErrorOf::Dial(dial), answer::INVALID);
                                 tell(st, lane, &msg, Item::gone(item));
                             }
                         }
@@ -4275,6 +4391,7 @@ unsafe fn step_inner(st: &mut Sockets) -> bool {
             }
         }
 
+        sweep_held_slots(st);
         report_limits(st);
         st.resume_parked();
         st.poll_ready();

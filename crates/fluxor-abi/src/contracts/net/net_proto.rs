@@ -296,17 +296,18 @@ pub const fn data_capacity(record: usize) -> usize {
 ///   consumer treats it as `CLOSED_GONE` and the content as incomplete.
 ///
 /// Release rule. After `MSG_CLOSED` the connection id stays RESERVED for the
-/// consumer's [`CMD_CLOSE`]: the transport does not hand it to a new accept
-/// until the consumer has closed or a bounded grace interval has elapsed
-/// ([`CLOSED_ID_GRACE_MS`]). So a consumer may always answer `MSG_CLOSED`
-/// with `CMD_CLOSE` and never hit a newcomer, and a consumer that never
-/// answers cannot leak the id for good. Both transports implement it: the
-/// bare-metal `ip` (which holds the TCP slot in CloseWait until the close,
-/// then times it out) and the process host's adapter (which holds the freed
-/// slot's id for the grace interval).
+/// consumer's [`CMD_CLOSE`]: the transport gives it to no other connection
+/// until it has taken that close or, from a consumer that sends none, until
+/// the consumer has read the `MSG_CLOSED`, a bounded grace interval has
+/// elapsed since ([`CLOSED_ID_GRACE_MS`]), and every command the consumer had
+/// written by then has been read. So a consumer may always answer
+/// `MSG_CLOSED` with `CMD_CLOSE`, however far behind it reads, and never hit
+/// a newcomer. Each transport bounds how long it waits for the read, so a
+/// consumer that has stopped cannot keep the id for good.
 pub use super::super::super::registry::msg::net_proto::MSG_CLOSED;
 /// How long a transport keeps a closed connection's id reserved for the
-/// consumer's [`CMD_CLOSE`] after [`MSG_CLOSED`] before releasing it itself.
+/// consumer's [`CMD_CLOSE`] once the consumer has read its [`MSG_CLOSED`]
+/// before releasing it itself.
 /// Five seconds: several scheduler passes on the slowest target and far
 /// longer than any consumer takes to notice a close, while short enough that
 /// a consumer which never closes cannot pin a 16-slot table through a burst.
@@ -337,52 +338,76 @@ pub fn closed_parts(payload: &[u8]) -> Option<(u16, u8)> {
 }
 
 /// Bind/listen completed. Payload: `[conn_id: u16 LE][local_port: u16 LE]
-/// [flags_granted: u8]` ([`BOUND_LEN`] bytes). `local_port` echoes the port
-/// from the consumer's `CMD_BIND`; a multi-anchor consumer records it and
-/// matches it against the `local_port` of later `MSG_ACCEPTED` frames.
-/// `flags_granted` is what every connection the listener accepts carries.
+/// [flags_granted: u8][requester_tag: u16 LE]` ([`BOUND_LEN`] bytes).
+/// `requester_tag` echoes the `CMD_BIND`'s, so on a fanned `net_out` each
+/// consumer takes only its own binds, two of the same port included.
+/// `local_port` echoes the bind's too: a consumer with several listeners
+/// records it and matches it against the `local_port` of later
+/// `MSG_ACCEPTED` frames. `flags_granted` is what every connection the
+/// listener accepts carries.
 pub use super::super::super::registry::msg::net_proto::MSG_BOUND;
 /// `MSG_BOUND` payload length.
-pub const BOUND_LEN: usize = CONN_ID_LEN + 2 + 1;
+pub const BOUND_LEN: usize = CONN_ID_LEN + 2 + 1 + REQUESTER_TAG_LEN;
 
-/// `(conn_id, local_port, flags_granted)` of a `MSG_BOUND` payload, or
-/// `None` unless it is exactly one.
+/// A `MSG_BOUND` payload.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Bound {
+    pub conn_id: u16,
+    pub local_port: u16,
+    pub flags_granted: u8,
+    pub requester_tag: RequesterTag,
+}
+
+/// Read a `MSG_BOUND` payload; `None` unless it is exactly one.
 #[inline]
-pub fn bound_parts(p: &[u8]) -> Option<(u16, u16, u8)> {
+pub fn bound_parts(p: &[u8]) -> Option<Bound> {
     if p.len() != BOUND_LEN || p[4] & !flag::GRANTABLE != 0 {
         return None;
     }
-    Some((le::read_u16(p, 0), le::read_u16(p, 2), p[4]))
+    Some(Bound {
+        conn_id: le::read_u16(p, 0),
+        local_port: le::read_u16(p, 2),
+        flags_granted: p[4],
+        requester_tag: le::read_u16(p, 5),
+    })
 }
 
-/// A `MSG_BOUND` payload.
+/// The payload of a `MSG_BOUND`.
 #[inline]
 #[must_use]
-pub fn bound(conn_id: u16, local_port: u16, flags_granted: u8) -> [u8; BOUND_LEN] {
-    let c = conn_id.to_le_bytes();
-    let p = local_port.to_le_bytes();
-    [c[0], c[1], p[0], p[1], flags_granted]
+pub fn bound(b: &Bound) -> [u8; BOUND_LEN] {
+    let c = b.conn_id.to_le_bytes();
+    let p = b.local_port.to_le_bytes();
+    let t = b.requester_tag.to_le_bytes();
+    [c[0], c[1], p[0], p[1], b.flags_granted, t[0], t[1]]
 }
 
 /// Outbound connect completed. Payload: `[conn_id: u16 LE]
-/// [requester_tag: u16 LE][flags_granted: u8][generation: u16 LE]
-/// [alpn_len: u8][alpn…]` ([`CONNECTED_FIXED`] + `alpn_len` bytes
-/// exactly). `requester_tag` echoes the tag of the `CMD_CONNECT_TO` that
-/// opened it, so that when `net_out` is fanned to several stream consumers
-/// each claims only the connections it opened.
+/// [requester_tag: u16 LE][dial: u16 LE][flags_granted: u8]
+/// [generation: u16 LE][alpn_len: u8][alpn…]` ([`CONNECTED_FIXED`] +
+/// `alpn_len` bytes exactly). `requester_tag` and `dial` echo the
+/// `CMD_CONNECT_TO` it answers, so each consumer of a fanned `net_out`
+/// claims only the connections it opened, and of those only the one its
+/// present dial opened. `dial` is [`DIAL_NONE`] on a connection no dial here
+/// opened: one a session takeover moved to this host ([`Claim::Moved`]). A
+/// consumer reads it with [`claim_connected`].
 pub use super::super::super::registry::msg::net_proto::MSG_CONNECTED;
 /// `MSG_CONNECTED`'s length without its protocol name.
-pub const CONNECTED_FIXED: usize = CONN_ID_LEN + REQUESTER_TAG_LEN + OPENING_HEAD;
+pub const CONNECTED_FIXED: usize = CONN_ID_LEN + DIAL_LEN + OPENING_HEAD;
 
 /// A `MSG_CONNECTED` payload.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Connected<'a> {
     pub conn_id: u16,
-    pub requester_tag: RequesterTag,
+    pub dial: Dial,
     pub opening: Opening<'a>,
 }
 
 /// Read a `MSG_CONNECTED` payload; `None` unless it is exactly one.
+///
+/// This is the reader of a stage that passes the record on, and of a
+/// consumer that looks `dial` up among several of its own. A consumer with
+/// one dial at a time uses [`claim_connected`].
 #[inline]
 pub fn connected_parts(p: &[u8]) -> Option<Connected<'_>> {
     if p.len() < CONNECTED_FIXED {
@@ -390,54 +415,112 @@ pub fn connected_parts(p: &[u8]) -> Option<Connected<'_>> {
     }
     Some(Connected {
         conn_id: le::read_u16(p, 0),
-        requester_tag: le::read_u16(p, 2),
-        opening: read_opening(p, 4)?,
+        dial: Dial::read(p, CONN_ID_LEN),
+        opening: read_opening(p, CONN_ID_LEN + DIAL_LEN)?,
     })
+}
+
+/// Whose connection a `MSG_CONNECTED` announces, to one consumer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Claim<'a> {
+    /// The answer to the consumer's present dial.
+    Mine(Connected<'a>),
+    /// A connection an earlier dial of this consumer opened after the
+    /// consumer had given that dial up. No one else will claim this id, so
+    /// the consumer closes it: `CMD_CLOSE` with [`CLOSE_ABORT`].
+    Stale(u16),
+    /// A live connection this consumer's peer on another host opened, which
+    /// a session takeover moved here: on this consumer's tag, naming no
+    /// dial. One that cannot carry the connection on closes it, as it does a
+    /// stale one: no one else will claim it.
+    Moved(Connected<'a>),
+    /// Another consumer's, or a malformed record: not this consumer's
+    /// business.
+    NotMine,
+}
+
+/// Read a `MSG_CONNECTED` payload as the consumer whose present dial is
+/// `mine` ([`Dial::none`] while it has none open).
+#[inline]
+pub fn claim_connected(p: &[u8], mine: Dial) -> Claim<'_> {
+    match connected_parts(p) {
+        Some(c) if c.dial.tag != mine.tag => Claim::NotMine,
+        Some(c) if !c.dial.is_some() => Claim::Moved(c),
+        Some(c) if c.dial == mine => Claim::Mine(c),
+        Some(c) => Claim::Stale(c.conn_id),
+        _ => Claim::NotMine,
+    }
 }
 
 /// Write a `MSG_CONNECTED` payload into `buf`; its length, or `None` when
 /// `buf` cannot hold it or the protocol name is over [`ALPN_MAX`] bytes.
 #[inline]
 pub fn put_connected(buf: &mut [u8], c: &Connected<'_>) -> Option<usize> {
-    buf.get_mut(..4)?;
-    buf[0..2].copy_from_slice(&c.conn_id.to_le_bytes());
-    buf[2..4].copy_from_slice(&c.requester_tag.to_le_bytes());
-    put_opening(buf, 4, &c.opening)
+    let at = CONN_ID_LEN + DIAL_LEN;
+    let head = buf.get_mut(..at)?;
+    head[..CONN_ID_LEN].copy_from_slice(&c.conn_id.to_le_bytes());
+    head[CONN_ID_LEN..].copy_from_slice(&c.dial.bytes());
+    put_opening(buf, at, &c.opening)
 }
 
-/// Error. Payload: `[conn_id: u16 LE][answer: i8][requester_tag: u16 LE]`
-/// ([`ERROR_LEN`] bytes); `answer` is the Fluxor answer itself, negative,
-/// never its magnitude. An error with tag [`REQUESTER_TAG_NONE`] is an
-/// established connection's (or a bind's) and routes by `conn_id`. An error
-/// with a tag is a connect-phase failure and is attributed by tag ALONE:
-/// its `conn_id` is meaningless on that path — the id already allocated if
-/// the dial failed after allocation, and `0` if it failed before (bad
-/// `sock_type`, no free slot), which is indistinguishable from a valid id
-/// `0` — so a consumer matches a connect failure on `requester_tag`, never
-/// on a conn_id it has not yet been assigned.
+/// Error. Payload: `[conn_id: u16 LE][answer: i8][requester_tag: u16 LE]
+/// [dial: u16 LE]` ([`ERROR_LEN`] bytes); `answer` is the Fluxor answer
+/// itself, negative, never its magnitude. What failed is one of three
+/// things ([`ErrorOf`]):
+///
+/// - a dial: `dial` is the refused `CMD_CONNECT_TO`'s, and so is the tag;
+/// - a bind: `dial` is [`DIAL_NONE`] and the tag is the refused
+///   `CMD_BIND`'s;
+/// - an established connection, named by `conn_id`: both are zero.
+///
+/// `conn_id` is 0 on the first two, which have no connection. 0 is also a
+/// connection's id, so a consumer never reads it there: [`error_parts`]
+/// answers which of the three it is.
 pub use super::super::super::registry::msg::net_proto::MSG_ERROR;
 /// `MSG_ERROR` payload length.
-pub const ERROR_LEN: usize = CONN_ID_LEN + 1 + REQUESTER_TAG_LEN;
+pub const ERROR_LEN: usize = CONN_ID_LEN + 1 + DIAL_LEN;
 
-/// `(conn_id, answer, requester_tag)` of a `MSG_ERROR` payload, or `None`
-/// unless it is exactly one. This accessor exists so no consumer re-derives
-/// the tag/conn_id discriminator from literal offsets — mis-reading it is
-/// exactly how a module claims another module's connect failure.
+/// What a `MSG_ERROR` is about.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ErrorOf {
+    /// An established connection.
+    Conn(u16),
+    /// A `CMD_CONNECT_TO`: it opened nothing.
+    Dial(Dial),
+    /// A `CMD_BIND` with this tag: it listens nowhere.
+    Bind(RequesterTag),
+}
+
+/// `(what, answer)` of a `MSG_ERROR` payload, or `None` unless it is
+/// exactly one.
 #[inline]
-pub fn error_parts(p: &[u8]) -> Option<(u16, i8, RequesterTag)> {
+pub fn error_parts(p: &[u8]) -> Option<(ErrorOf, i8)> {
     if p.len() != ERROR_LEN {
         return None;
     }
-    Some((le::read_u16(p, 0), p[2] as i8, le::read_u16(p, 3)))
+    let dial = Dial::read(p, CONN_ID_LEN + 1);
+    let of = if dial.is_some() {
+        ErrorOf::Dial(dial)
+    } else if dial.tag != REQUESTER_TAG_NONE {
+        ErrorOf::Bind(dial.tag)
+    } else {
+        ErrorOf::Conn(le::read_u16(p, 0))
+    };
+    Some((of, p[CONN_ID_LEN] as i8))
 }
 
-/// A `MSG_ERROR` payload.
+/// A `MSG_ERROR` payload: `of` refused with, or ended by, `answer`.
 #[inline]
 #[must_use]
-pub fn error(conn_id: u16, answer: i8, tag: RequesterTag) -> [u8; ERROR_LEN] {
+pub fn error(of: ErrorOf, answer: i8) -> [u8; ERROR_LEN] {
+    let (conn_id, dial) = match of {
+        ErrorOf::Conn(id) => (id, Dial::none(REQUESTER_TAG_NONE)),
+        ErrorOf::Dial(d) => (0, d),
+        ErrorOf::Bind(tag) => (0, Dial::none(tag)),
+    };
     let c = conn_id.to_le_bytes();
-    let t = tag.to_le_bytes();
-    [c[0], c[1], answer as u8, t[0], t[1]]
+    let d = dial.bytes();
+    [c[0], c[1], answer as u8, d[0], d[1], d[2], d[3]]
 }
 
 /// The stream's peer: who is at the other end of `conn_id`. Payload:
@@ -505,33 +588,60 @@ pub fn peer_parts(payload: &[u8]) -> Option<(u16, u8, [u8; 16], u16)> {
 
 // ─── Upstream: consumer → provider ───────────────────────────────────
 
-/// Bind to a port and listen. Payload: `[port: u16 LE][flags: u8]`
-/// ([`BIND_LEN`] bytes); `flags` asks for sidebands ([`flag`]) on every
-/// connection the listener accepts. Answered `MSG_BOUND` with the grant, or
-/// `MSG_ERROR` (`INVALID` for an undefined flag bit). The bind is made as the
-/// owner the kernel attests for the channel it arrived on, never as one the
-/// record names.
+/// Bind to a port and listen. Payload: `[port: u16 LE][flags: u8]
+/// [requester_tag: u16 LE]` ([`BIND_LEN`] bytes); `flags` asks for
+/// sidebands ([`flag`]) on every connection the listener accepts. Answered
+/// `MSG_BOUND` with the grant, or `MSG_ERROR` ([`ErrorOf::Bind`];
+/// `INVALID` for an undefined flag bit), each carrying the tag. A bind is
+/// always tagged (`dev_requester_tag`): the refusal of one tagged
+/// [`REQUESTER_TAG_NONE`] reads as an error on connection 0. The bind is
+/// made as the owner the kernel attests for the channel it arrived on,
+/// never as one the record names.
 pub use super::super::super::registry::msg::net_proto::CMD_BIND;
 /// `CMD_BIND` payload length.
-pub const BIND_LEN: usize = 2 + 1;
+pub const BIND_LEN: usize = 2 + 1 + REQUESTER_TAG_LEN;
 
-/// `(port, flags)` of a `CMD_BIND` payload, or `None` unless it is exactly
-/// one. The flags are returned as sent; a provider refuses bits outside
+/// A `CMD_BIND` payload.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Bind {
+    pub port: u16,
+    pub flags: u8,
+    pub requester_tag: RequesterTag,
+}
+
+/// Read a `CMD_BIND` payload; `None` unless it is exactly one. The flags
+/// are returned as sent; a provider refuses bits outside
 /// [`flag::REQUESTABLE`].
 #[inline]
-pub fn bind_parts(p: &[u8]) -> Option<(u16, u8)> {
+pub fn bind_parts(p: &[u8]) -> Option<Bind> {
     if p.len() != BIND_LEN {
         return None;
     }
-    Some((le::read_u16(p, 0), p[2]))
+    Some(Bind {
+        port: le::read_u16(p, 0),
+        flags: p[2],
+        requester_tag: le::read_u16(p, 3),
+    })
 }
 
-/// A `CMD_BIND` payload.
+/// The payload of a `CMD_BIND`.
 #[inline]
 #[must_use]
-pub fn bind(port: u16, flags: u8) -> [u8; BIND_LEN] {
-    let b = port.to_le_bytes();
-    [b[0], b[1], flags]
+pub fn bind(b: &Bind) -> [u8; BIND_LEN] {
+    let p = b.port.to_le_bytes();
+    let t = b.requester_tag.to_le_bytes();
+    [p[0], p[1], b.flags, t[0], t[1]]
+}
+
+/// The tag a malformed `CMD_BIND` is refused on: its last two bytes, where
+/// a well-formed one carries the tag, or [`REQUESTER_TAG_NONE`] when it is
+/// shorter than a tag.
+#[inline]
+pub fn malformed_bind_tag(payload: &[u8]) -> RequesterTag {
+    match payload.len().checked_sub(REQUESTER_TAG_LEN) {
+        Some(at) => le::read_u16(payload, at),
+        None => REQUESTER_TAG_NONE,
+    }
 }
 
 /// Send data on a connection. Payload: `[conn_id: u16 LE][data…]`, at least
@@ -583,7 +693,7 @@ pub fn close(conn_id: u16, abort: bool) -> [u8; CLOSE_LEN] {
 
 /// Initiate an outbound connection to a target.
 /// Payload: `[sock_type: u8][flags: u8][af: u8][port: u16 LE][addr…]
-/// [requester_tag: u16 LE]`
+/// [requester_tag: u16 LE][dial: u16 LE]`
 ///
 /// - `af = AF_INET (4)`: `addr` is 4 bytes, network order.
 /// - `af = AF_INET6 (6)`: `addr` is 16 bytes, network order.
@@ -599,10 +709,20 @@ pub fn close(conn_id: u16, abort: bool) -> [u8; CLOSE_LEN] {
 /// surface's values, so the two surfaces spell an address the same way. Only
 /// `SOCK_TYPE_STREAM` is accepted; any other `sock_type`, an undefined flag
 /// bit, a name outside 1..=253 bytes, or an `af` the provider does not serve
-/// fails `INVALID` synchronously on the requester tag. A failed resolution is
-/// `NOT_FOUND` on the tag. The `requester_tag` is echoed in `MSG_CONNECTED` /
-/// `MSG_ERROR`; it carries the requesting module's index **+ 1**
-/// (`dev_requester_tag`), never the raw index, or [`REQUESTER_TAG_NONE`].
+/// fails `INVALID` synchronously. A failed resolution is `NOT_FOUND`.
+///
+/// `requester_tag` and `dial` are the [`Dial`]: the requesting module's index
+/// **+ 1** (`dev_requester_tag`), never the raw index, and an id of the
+/// requester's choosing, non-zero and carried by no other dial of its still
+/// unanswered.
+///
+/// Every dial is answered exactly once, with a `MSG_CONNECTED` or a
+/// `MSG_ERROR` carrying its [`Dial`], and the provider keeps the answer until
+/// `net_out` takes it. A transport answers within [`CONNECT_GIVE_UP_MS`] of
+/// reading the record; a stage above one (`tls`) adds its own bounded
+/// handshake. A dial cannot be withdrawn: a requester that no longer wants
+/// one dials again under another id, and closes what the old one opens
+/// ([`Claim::Stale`]).
 ///
 /// Emit with [`write_connect_to`], read with [`read_connect_to`]; parse a
 /// `host[:port]` authority with [`Target::parse`] so a literal is never
@@ -621,8 +741,13 @@ pub const AF_INET6: u8 = 6;
 pub const MAX_NAME_LEN: usize = 253;
 /// Bytes before `addr…` in a `CMD_CONNECT_TO` payload.
 pub const CONNECT_TO_HEAD: usize = 1 + 1 + 1 + 2;
-/// Largest `CMD_CONNECT_TO` payload: head, a name with its length, a tag.
-pub const CONNECT_TO_MAX: usize = CONNECT_TO_HEAD + 1 + MAX_NAME_LEN + REQUESTER_TAG_LEN;
+/// The longest a transport leaves a `CMD_CONNECT_TO` unanswered, resolving
+/// its name included. At this age an attempt is given up and answered
+/// `TIMED_OUT`, so a requester that waits longer than this for its answer
+/// knows one is coming.
+pub const CONNECT_GIVE_UP_MS: u32 = 15_000;
+/// Largest `CMD_CONNECT_TO` payload: head, a name with its length, a dial.
+pub const CONNECT_TO_MAX: usize = CONNECT_TO_HEAD + 1 + MAX_NAME_LEN + DIAL_LEN;
 
 /// Where a connection is opened to. The name variant borrows the caller's
 /// bytes: nothing here allocates, and a provider that resolves copies the
@@ -935,14 +1060,15 @@ pub struct ConnectTo<'a> {
     /// else the protocol default.
     pub port: u16,
     pub target: Target<'a>,
-    pub requester_tag: RequesterTag,
+    /// Whose dial this is, and which of theirs.
+    pub dial: Dial,
 }
 
 /// Compose a `CMD_CONNECT_TO` payload into `buf`, answering its length,
 /// or `0` when `buf` cannot hold it or the name is not one `AF_NAME`
 /// carries.
 pub fn write_connect_to(buf: &mut [u8], c: &ConnectTo<'_>) -> usize {
-    let n = CONNECT_TO_HEAD + c.target.wire_len() + REQUESTER_TAG_LEN;
+    let n = CONNECT_TO_HEAD + c.target.wire_len() + DIAL_LEN;
     if buf.len() < n {
         return 0;
     }
@@ -970,18 +1096,18 @@ pub fn write_connect_to(buf: &mut [u8], c: &ConnectTo<'_>) -> usize {
             at += name.len();
         }
     }
-    buf[at..at + REQUESTER_TAG_LEN].copy_from_slice(&c.requester_tag.to_le_bytes());
-    at + REQUESTER_TAG_LEN
+    buf[at..at + DIAL_LEN].copy_from_slice(&c.dial.bytes());
+    at + DIAL_LEN
 }
 
 /// Read a `CMD_CONNECT_TO` payload. `None` for a malformed record — a
 /// truncated address, an unknown `af`, a name of 0 or over 253 bytes or
-/// holding a NUL or a non-ASCII byte, or a length other than the head, the
-/// address and the tag exactly — which the provider answers `INVALID` on the
-/// record's last two bytes read as a tag ([`malformed_connect_to_tag`]):
-/// the emitter is broken either way, and those bytes are the closest thing
-/// to its name. The flags are returned as sent; a provider refuses bits
-/// outside [`flag::REQUESTABLE`] on the tag.
+/// holding a NUL or a non-ASCII byte, a dial id of [`DIAL_NONE`], or a
+/// length other than the head, the address and the dial exactly — which the
+/// provider answers `INVALID` on the record's last four bytes read as a dial
+/// ([`malformed_connect_to_dial`]): the emitter is broken either way, and
+/// those bytes are the closest thing to its name. The flags are returned as
+/// sent; a provider refuses bits outside [`flag::REQUESTABLE`] on the dial.
 pub fn read_connect_to(payload: &[u8]) -> Option<ConnectTo<'_>> {
     if payload.len() < CONNECT_TO_HEAD {
         return None;
@@ -1015,7 +1141,11 @@ pub fn read_connect_to(payload: &[u8]) -> Option<ConnectTo<'_>> {
         }
         _ => return None,
     };
-    if rest.len() != used + REQUESTER_TAG_LEN {
+    if rest.len() != used + DIAL_LEN {
+        return None;
+    }
+    let dial = Dial::read(rest, used);
+    if !dial.is_some() {
         return None;
     }
     Some(ConnectTo {
@@ -1023,17 +1153,17 @@ pub fn read_connect_to(payload: &[u8]) -> Option<ConnectTo<'_>> {
         flags,
         port,
         target,
-        requester_tag: le::read_u16(rest, used),
+        dial,
     })
 }
 
-/// The tag a provider answers a malformed `CMD_CONNECT_TO` on: the
-/// record's last two bytes LE, where the tag sits, or
-/// `REQUESTER_TAG_NONE` when the record is shorter than a tag.
-pub fn malformed_connect_to_tag(payload: &[u8]) -> RequesterTag {
-    match payload.len().checked_sub(REQUESTER_TAG_LEN) {
-        Some(at) => le::read_u16(payload, at),
-        None => REQUESTER_TAG_NONE,
+/// The dial a provider answers a malformed `CMD_CONNECT_TO` on: the
+/// record's last four bytes, where the dial sits, or no dial of no one when
+/// the record is shorter than one.
+pub fn malformed_connect_to_dial(payload: &[u8]) -> Dial {
+    match payload.len().checked_sub(DIAL_LEN) {
+        Some(at) => Dial::read(payload, at),
+        None => Dial::none(REQUESTER_TAG_NONE),
     }
 }
 
@@ -1046,15 +1176,80 @@ pub const SOCK_TYPE_STREAM: u8 = 1;
 /// `u16` LE wherever it appears on the wire.
 pub type RequesterTag = u16;
 
-/// `requester_tag` value meaning "no routing tag": a consumer that does not
-/// tag its connects, and every established-connection error.
+/// The `requester_tag` that names no one: what an established connection's
+/// `MSG_ERROR` carries, since the connection's id routes it.
 ///
-/// The wire tag is the requester's **module index + 1**, so `0` can never be a
-/// valid tag (module index `0` maps to wire tag `1`). Encode with
-/// `dev_requester_tag`; a filtering consumer claims a frame iff its tag equals
-/// the consumer's own `dev_requester_tag` OR is `REQUESTER_TAG_NONE`
-/// (sole-consumer graphs).
+/// The wire tag is the requester's **module index + 1**, so `0` is never a
+/// module's own (module index `0` maps to wire tag `1`). Encode with
+/// `dev_requester_tag`. Every bind and dial carries its module's tag, and a
+/// consumer claims an answer only when the tag is its own.
 pub const REQUESTER_TAG_NONE: RequesterTag = 0;
+
+/// A dial's id among its requester's own: any non-zero `u16` no other
+/// unanswered dial of that requester carries.
+pub type DialId = u16;
+/// Wire width of a [`Dial`]: `[requester_tag: u16 LE][dial: u16 LE]`.
+pub const DIAL_LEN: usize = REQUESTER_TAG_LEN + 2;
+/// The [`DialId`] of no dial.
+pub const DIAL_NONE: DialId = 0;
+
+/// One `CMD_CONNECT_TO`, as its answer names it: the requester, and which
+/// of the requester's dials.
+///
+/// A requester may give a dial up (its own deadline passed, the work that
+/// wanted it is gone) and dial again before the first is answered. The id
+/// is what tells the two answers apart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Dial {
+    pub tag: RequesterTag,
+    pub id: DialId,
+}
+
+impl Dial {
+    /// No dial open, for the requester `tag`.
+    #[inline]
+    #[must_use]
+    pub const fn none(tag: RequesterTag) -> Self {
+        Self { tag, id: DIAL_NONE }
+    }
+
+    /// Whether this names a dial.
+    #[inline]
+    #[must_use]
+    pub const fn is_some(&self) -> bool {
+        self.id != DIAL_NONE
+    }
+
+    /// The requester's dial after this one. Ids are used in turn and skip
+    /// [`DIAL_NONE`], so one comes round again only after 65,534 others.
+    #[inline]
+    #[must_use]
+    pub const fn next(self) -> Self {
+        let id = match self.id.wrapping_add(1) {
+            DIAL_NONE => 1,
+            id => id,
+        };
+        Self { tag: self.tag, id }
+    }
+
+    /// The dial at `p[at..at + DIAL_LEN]`. Callers check the length first.
+    #[inline]
+    fn read(p: &[u8], at: usize) -> Self {
+        Self {
+            tag: le::read_u16(p, at),
+            id: le::read_u16(p, at + REQUESTER_TAG_LEN),
+        }
+    }
+
+    /// The dial as the wire carries it.
+    #[inline]
+    #[must_use]
+    pub const fn bytes(&self) -> [u8; DIAL_LEN] {
+        let t = self.tag.to_le_bytes();
+        let i = self.id.to_le_bytes();
+        [t[0], t[1], i[0], i[1]]
+    }
+}
 
 // Netif state propagation: drivers emit state transitions as
 // `MSG_NETIF_STATE` frames on a dedicated `netif_state` output port;

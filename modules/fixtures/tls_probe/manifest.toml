@@ -33,7 +33,7 @@ direction = "output"
 content_type = "NetProto"
 required = true
 buffer_size = 2048
-max_record = 264
+max_record = 266
 
 [[resources]]
 requires_contract = "channel"

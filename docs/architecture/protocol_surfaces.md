@@ -63,6 +63,14 @@ send, receive, close, error. The contract is stream-only: only
 report (`MSG_PEER` 0x07) names the stream's remote end once, before its
 first data.
 
+Binds and dials are answered exactly once each, by name. A bind carries its
+module's `requester_tag`, echoed in `MSG_BOUND` or the refusal. A dial
+carries the tag and an id of the module's own (`Dial`), echoed in
+`MSG_CONNECTED` or `MSG_ERROR` within `CONNECT_GIVE_UP_MS` (15 s) of the
+transport reading it, name resolution included. A module that gives a dial
+up makes the next under another id, and closes the connection the abandoned
+one opens after all.
+
 Four sidebands ride the stream's own channel as surfaces of their own,
 each owning a dense range of the `net_tlv` values: `stream_retx`
 (0xD0–0xD2, the retransmission hand-off to a consumer that keeps its own
@@ -119,8 +127,8 @@ form.
 A bind's outcome is attributed by its requester tag, the stream
 surface's (`RequesterTag`, the requesting module's index + 1): two
 modules binding on one lane each claim only the `MSG_DG_BOUND` or the
-refusal on their own tag, exactly as a stream dial's `CMD_CONNECT_TO`
-tag is echoed in `MSG_CONNECTED` and a connect-phase `MSG_ERROR`. A
+refusal on their own tag, as a stream bind's is in `MSG_BOUND` and its
+`MSG_ERROR`. A
 refused bind allocated no endpoint, so it names `NO_ENDPOINT` (0xFF,
 never 0, which is an endpoint); endpoint ids are 0..=254.
 
@@ -261,7 +269,10 @@ open/close, stream open/accept/close, per-stream send/receive,
 per-stream and per-session error, readiness signalling.
 
 Every stream-scoped message carries `session_id` (u32 LE, the
-transport association) and `stream_id` (u32 LE, per session). The
+transport association) and `stream_id` (u32 LE, per session). Both are
+opaque. A `session_id` names one session, not the provider's slot for it:
+the next session in that slot has another id, and a command that arrives
+for a session already over is dropped. The
 `stream_id` is an OPAQUE LOCAL HANDLE, not the transport's own stream
 identity: data-plane commands address a stream by the handle, and the
 wire id travels as metadata on the opened/accepted event for the
@@ -269,17 +280,32 @@ applications that need it (HTTP/3 names streams by it in GOAWAY and
 PRIORITY_UPDATE). Neither is derivable from the other.
 
 Stream open takes bidi / unidirectional / urgent flags; opened and
-accepted events add a generic initiator bit. Receive credit is
+accepted events add a generic initiator bit. Every open is answered
+exactly once. Receive credit is
 `CMD_MUX_STREAM_ACK` (0xB5): the consumer's acknowledgement is what
-advances the provider's receive windows. Send backpressure is the command
-channel itself, per session: a `CMD_MUX_STREAM_SEND` the provider has no
+advances the provider's receive windows, and it is owed for every byte
+delivered, though the stream has ended since; bytes a reset kept from
+being delivered are the provider's to give back.
+
+Send credit is `MSG_MUX_STREAM_CREDIT` (0xCC) and
+`MSG_MUX_SESSION_CREDIT` (0xCD): how far the consumer may send on one
+stream, and over all the session's streams. A write within both limits is
+taken at once, so a consumer that keeps within them never makes one
+session wait for another's peer. Past them, backpressure is the command
+channel: a `CMD_MUX_STREAM_SEND` the provider has no
 room for yet is held by its session and applied once there is room, while
 other sessions' commands go on; a further write or close for that session
 waits at the channel's head, so the consumer's own channel write is what
 waits — a write is never dropped, truncated or refused for want of room,
-only for a stream that cannot take it at all. A session whose peer leaves
-a held write blocked for the idle timeout in force is closed. Abrupt
-termination is `CMD_MUX_STREAM_RESET` (0xB7) /
+only for a stream that cannot take it at all. A session whose peer keeps
+its writes waiting for the idle timeout in force is closed, whether over
+one write or a run of them.
+
+`CMD_MUX_SESSION_CLOSE` (0xB1) with `STATUS_OK` closes in order: what the
+consumer sent before it is delivered first, for at most
+`SESSION_CLOSE_FLUSH_MS`. Any other reason closes at once. Either way the
+peer is told, with the application code the command carries. Abrupt
+termination of a stream is `CMD_MUX_STREAM_RESET` (0xB7) /
 `CMD_MUX_STREAM_STOP_SENDING` (0xB8) outbound and
 `MSG_MUX_STREAM_RESET` (0xCA) / `MSG_MUX_STREAM_STOPPED` (0xCB) inbound,
 each carrying an opaque application error code the provider never
@@ -291,8 +317,8 @@ negotiated. The negotiated ALPN itself crosses as opaque bytes on
 `MSG_MUX_SESSION_OPENED`, so choosing behaviour from it is the
 consumer's decision, not the transport's.
 
-The live consumers are the `quic` module (provider), the `mux_echo`
-fixture, and downstream HTTP/3 and MQTT-over-QUIC modules. `quic` bounds one reliable write at
+The provider is the `quic` module. Its consumers are `remote_channel`, the
+`mux_echo` fixture, and downstream HTTP/3 and MQTT-over-QUIC modules. `quic` bounds one reliable write at
 `MUX_QUIC_STREAM_SEND_MAX` (1200 bytes) — a transport bound, not a
 profile restriction — and refuses an oversize write rather than
 truncating it. It keeps every byte it sends until the peer acknowledges

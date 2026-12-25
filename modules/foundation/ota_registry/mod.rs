@@ -97,7 +97,9 @@ const MAX_TAG_LEN: usize = 32;
 /// Longest directive record a frame carries.
 const DIRECTIVE_RECORD_MAX: usize = 256;
 
-const CONNECT_TIMEOUT_MS: u64 = 10_000;
+/// The longest a dial is waited on. Its transport answers within
+/// `CONNECT_GIVE_UP_MS`, and a secured one takes a handshake more.
+const CONNECT_TIMEOUT_MS: u64 = net_proto::CONNECT_GIVE_UP_MS as u64 + 10_000;
 const RESPONSE_TIMEOUT_MS: u64 = 30_000;
 const BACKOFF_INIT_MS: u64 = 2_000;
 const BACKOFF_MAX_MS: u64 = 60_000;
@@ -109,7 +111,7 @@ enum Phase {
     Init = 0,
     /// CMD_CONNECT_TO queued for the current request.
     Connecting = 1,
-    /// Waiting for MSG_CONNECTED with our requester tag.
+    /// Waiting for the answer to the dial made (`State::asked`).
     WaitConnect = 2,
     /// Request bytes queued; response header not complete yet.
     RecvHeader = 3,
@@ -162,6 +164,8 @@ struct State {
     fetching: u8,
     conn_id: u16,
     conn_present: u8,
+    /// The last dial made, which its answer names.
+    asked: net_proto::Dial,
 
     state_start_ms: u64,
     backoff_ms: u64,
@@ -424,19 +428,24 @@ unsafe fn stage_ctrl(s: &State, arg: &mut [u8]) -> i32 {
 /// not this request's: a frame is taken only from the connection present.
 unsafe fn close_conn(s: &mut State) {
     if s.conn_present == 1 {
-        let sys = &*s.syscalls;
-        let payload = net_proto::close(s.conn_id, false);
-        let _ = net_write_frame(
-            sys,
-            s.net_out,
-            NET_CMD_CLOSE,
-            payload.as_ptr(),
-            payload.len(),
-            s.net_buf.as_mut_ptr(),
-            NET_BUF_SIZE,
-        );
+        send_close(s, s.conn_id, false);
         s.conn_present = 0;
     }
+}
+
+/// `CMD_CLOSE` on `conn_id`, resetting it when `reset`.
+unsafe fn send_close(s: &State, conn_id: u16, reset: bool) {
+    let payload = net_proto::close(conn_id, reset);
+    let mut scratch = [0u8; NET_FRAME_HDR + net_proto::CLOSE_LEN];
+    let _ = net_write_frame(
+        &*s.syscalls,
+        s.net_out,
+        NET_CMD_CLOSE,
+        payload.as_ptr(),
+        payload.len(),
+        scratch.as_mut_ptr(),
+        scratch.len(),
+    );
 }
 
 unsafe fn enter_backoff(s: &mut State) {
@@ -949,21 +958,24 @@ unsafe fn pump_net(s: &mut State) -> bool {
     }
     let payload = core::slice::from_raw_parts(nbuf.add(3), payload_len);
     match msg_type {
-        NET_MSG_CONNECTED => {
-            if let (Some(c), Phase::WaitConnect) = (net_proto::connected_parts(payload), s.phase) {
-                let tag = c.requester_tag;
-                if tag == net_proto::REQUESTER_TAG_NONE || tag == dev_requester_tag(sys) {
-                    s.conn_id = c.conn_id;
-                    s.conn_present = 1;
-                    let len = build_request(s);
-                    s.tx_len = len as u16;
-                    s.tx_sent = 0;
-                    s.state_start_ms = dev_millis(sys);
-                    s.phase = Phase::RecvHeader;
-                    let _ = flush_tx(s);
-                }
+        NET_MSG_CONNECTED => match net_proto::claim_connected(payload, s.asked) {
+            net_proto::Claim::Mine(c) if s.phase == Phase::WaitConnect => {
+                s.conn_id = c.conn_id;
+                s.conn_present = 1;
+                let len = build_request(s);
+                s.tx_len = len as u16;
+                s.tx_sent = 0;
+                s.state_start_ms = dev_millis(sys);
+                s.phase = Phase::RecvHeader;
+                let _ = flush_tx(s);
             }
-        }
+            // The answer to a dial given up on, or a transfer begun on
+            // another host: nothing here will use it.
+            net_proto::Claim::Mine(net_proto::Connected { conn_id, .. })
+            | net_proto::Claim::Moved(net_proto::Connected { conn_id, .. })
+            | net_proto::Claim::Stale(conn_id) => send_close(s, conn_id, true),
+            net_proto::Claim::NotMine => {}
+        },
         NET_MSG_DATA => {
             let Some((cid, mut data)) = net_proto::data_parts(payload) else {
                 return true;
@@ -1038,15 +1050,14 @@ unsafe fn pump_net(s: &mut State) -> bool {
             }
         }
         NET_MSG_ERROR => {
-            // Claim only an established error on the CURRENT connection, or
-            // a connect-phase failure carrying this module's tag.
-            let Some((cid, _, tag)) = net_proto::error_parts(payload) else {
-                return true;
-            };
-            let ours = if tag == net_proto::REQUESTER_TAG_NONE {
-                s.conn_present == 1 && cid == s.conn_id
-            } else {
-                s.phase == Phase::WaitConnect && tag == dev_requester_tag(sys)
+            // Ours is an error on the connection present, or the failure of
+            // the dial being waited on.
+            let ours = match net_proto::error_parts(payload) {
+                Some((net_proto::ErrorOf::Conn(cid), _)) => s.conn_present == 1 && cid == s.conn_id,
+                Some((net_proto::ErrorOf::Dial(d), _)) => {
+                    s.phase == Phase::WaitConnect && d == s.asked
+                }
+                _ => false,
             };
             if ours {
                 log_err(s, b"[ota_reg] net error");
@@ -1196,7 +1207,7 @@ unsafe fn pump(s: &mut State) -> StepReturn {
                 return StepReturn::Continue;
             }
             let mut payload = [0u8; CONNECT_TO_MAX];
-            let tag = dev_requester_tag(sys);
+            let dial = s.asked.next();
             let n = write_connect_to(
                 &mut payload,
                 &net_proto::ConnectTo {
@@ -1204,7 +1215,7 @@ unsafe fn pump(s: &mut State) -> StepReturn {
                     flags: 0,
                     port: s.peer_port,
                     target: dial_target(s),
-                    requester_tag: tag,
+                    dial,
                 },
             );
             let wrote = net_write_frame(
@@ -1217,6 +1228,7 @@ unsafe fn pump(s: &mut State) -> StepReturn {
                 NET_BUF_SIZE,
             );
             if wrote > 0 {
+                s.asked = dial;
                 s.state_start_ms = dev_millis(sys);
                 s.phase = Phase::WaitConnect;
             }
@@ -1292,6 +1304,7 @@ pub unsafe extern "C" fn module_new(
     s.net_in = in_chan;
     s.net_out = out_chan;
     s.phase = Phase::Init;
+    s.asked = net_proto::Dial::none(dev_requester_tag(&*s.syscalls));
     s.directive_chan = -1;
     s.hasher = Sha256::new();
     s.manifest_hasher = Sha256::new();

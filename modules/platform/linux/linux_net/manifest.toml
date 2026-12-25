@@ -51,7 +51,7 @@ range = [2, 65535]
 name = "write_buf_kib"
 tag = 11
 type = "u32"
-default = 128
+default = 256
 range = [1, 65536]
 
 # `listen()` backlog: the SYN queue that absorbs a connect burst.

@@ -36,7 +36,11 @@
 //   session_id: u32 LE
 //     Transport-association handle. One mux-capable transport (one QUIC
 //     connection, one SCTP association) maps to one session_id. Allocated
-//     by the provider and announced in MSG_MUX_SESSION_OPENED.
+//     by the provider and announced in MSG_MUX_SESSION_OPENED. Opaque: a
+//     consumer compares it and echoes it, and does not index by it. An id
+//     names one session, not the slot that held it: a later session in the
+//     same slot has another id, so a command still on its way to a session
+//     that ended reaches no other. The provider drops such a command.
 //
 //   stream_id: u32 LE
 //     Stream-within-session handle. Per-session namespace — stream_id
@@ -61,10 +65,14 @@
 // provider reclaims a handle only after the stream's terminal event
 // (MSG_MUX_STREAM_CLOSED / _RESET) has actually been delivered.
 //
-// Continuity integration: a QUIC `session_id` is the natural unit of
-// `transport_migratable` continuity. A migrated QUIC connection
-// retains its session_id; session control EPOCH_BUMP / RELOCATE
-// coordinate the migration with anchors / workers above.
+// Continuity integration: a QUIC connection is the natural unit of
+// `transport_migratable` continuity. A migrated connection keeps its
+// stream_ids; the provider that takes it over announces it with
+// MSG_MUX_SESSION_OPENED under a session_id of its own. Session control
+// EPOCH_BUMP / RELOCATE coordinate the migration with anchors / workers
+// above.
+
+use crate::wire::le;
 
 /// Frame header size (msg_type + len).
 pub const FRAME_HDR: usize = 3;
@@ -156,15 +164,36 @@ pub const STATUS_RESET: u8 = 6;
 ///
 /// Optionally followed by [app_error: u64 LE], which the provider places
 /// in the transport's application-close frame (QUIC CONNECTION_CLOSE of
-/// type 0x1d). The provider does not interpret the code.
+/// type 0x1d; 0 when absent). The provider does not interpret the code. A
+/// session whose handshake is not complete has no application close to
+/// send: the peer is told only that the application closed it (QUIC type
+/// 0x1c, APPLICATION_ERROR).
+///
+/// `reason` says how:
+///
+/// - `STATUS_OK` closes in order. Everything the consumer sent on the
+///   session before this command goes out first, a held write included, and
+///   the peer is told of the close once it has acknowledged all of it. A
+///   peer that does not is given [`SESSION_CLOSE_FLUSH_MS`], after which
+///   the session closes with what is left unsent.
+/// - Any other status closes at once: what is held, queued or
+///   unacknowledged is dropped.
+///
+/// The provider drops commands for the session that follow this one, except
+/// that a later close at once ends an earlier one still flushing. Either
+/// way MSG_MUX_SESSION_CLOSED follows when the session is gone.
 pub use super::super::super::registry::msg::mux::CMD_MUX_SESSION_CLOSE;
+/// The longest a [`CMD_MUX_SESSION_CLOSE`] with `STATUS_OK` waits for the
+/// peer to acknowledge what was sent before it.
+pub const SESSION_CLOSE_FLUSH_MS: u32 = 10_000;
 
 /// Open a stream within an existing session.
 /// Payload: [session_id: u32 LE] [flags: u8].
 /// `flags` carries STREAM_FLAG_BIDI / STREAM_FLAG_UNI /
-/// STREAM_FLAG_URGENT. Provider responds with MSG_MUX_STREAM_OPENED,
-/// whose `status` is STATUS_NO_CAPACITY when no slot or no peer
-/// MAX_STREAMS credit is available.
+/// STREAM_FLAG_URGENT. Provider responds with exactly one
+/// MSG_MUX_STREAM_OPENED, whose `status` is STATUS_NO_CAPACITY when no slot
+/// or no peer MAX_STREAMS credit is available. One session's opens are
+/// answered in the order they were sent.
 pub use super::super::super::registry::msg::mux::CMD_MUX_STREAM_OPEN;
 
 /// Close the LOCAL SEND HALF of a stream — the clean end-of-stream
@@ -176,16 +205,22 @@ pub use super::super::super::registry::msg::mux::CMD_MUX_STREAM_CLOSE;
 /// Send bytes on a stream.
 /// Payload: [session_id: u32 LE] [stream_id: u32 LE] [data: ...].
 ///
-/// Reliable and all-or-nothing: a write is never truncated. One the
-/// provider has no room for yet — its stream's send buffer or flow-control
-/// window is full — is held by its session and applied once there is
-/// room; commands for other sessions go on. A further write or close for
-/// the same session waits behind it at the head of the command channel,
-/// so the channel backs up and the application's own channel write is
-/// what waits. A session whose peer leaves a held write blocked for the
-/// idle timeout in force is closed. A write that can never apply — an
-/// unknown stream, one whose send half is closed, or one larger than the
-/// stream's whole send buffer — is refused with MSG_MUX_STREAM_ERROR.
+/// Reliable and all-or-nothing: a write is never truncated. How far the
+/// consumer may send is what MSG_MUX_STREAM_CREDIT and
+/// MSG_MUX_SESSION_CREDIT last said: a write within both limits is taken at
+/// once, so a consumer that keeps within them never waits on one stream's
+/// peer to send on another.
+///
+/// A write past a limit is held by its session and applied once there is
+/// room. Commands for other sessions go on, but a further write or close
+/// for the same session waits behind it at the head of the command channel,
+/// and every other session's commands wait with it. A session whose peer
+/// keeps its writes waiting for the idle timeout in force is closed: that
+/// long for one write, or over a run of held writes with none finding room
+/// at once, each that is taken counting for a second against it. A write
+/// that can never apply — an unknown stream, one whose send half is closed,
+/// or one larger than the stream's whole send buffer — is refused with
+/// MSG_MUX_STREAM_ERROR.
 pub use super::super::super::registry::msg::mux::CMD_MUX_STREAM_SEND;
 
 /// Acknowledge a flow-control credit grant from the consumer (consumer
@@ -195,7 +230,11 @@ pub use super::super::super::registry::msg::mux::CMD_MUX_STREAM_SEND;
 /// This is what advances the provider's MAX_STREAM_DATA and MAX_DATA
 /// windows. A consumer that never sends it will eventually be stalled by
 /// the peer running out of credit — the provider must not invent credit
-/// on the consumer's behalf.
+/// on the consumer's behalf. Every byte of MSG_MUX_STREAM_RX is owed one,
+/// though its stream has since been closed or reset: the session's window
+/// is shared by all its streams. Bytes never delivered, because the peer
+/// reset the stream first, are the provider's to give back. An
+/// acknowledgement for more than was delivered counts for what was.
 pub use super::super::super::registry::msg::mux::CMD_MUX_STREAM_ACK;
 
 /// Send an unreliable datagram on the session (RFC 9221 QUIC DATAGRAM).
@@ -334,7 +373,34 @@ pub use super::super::super::registry::msg::mux::MSG_MUX_STREAM_RESET;
 /// choosing. `app_error` is opaque.
 pub use super::super::super::registry::msg::mux::MSG_MUX_STREAM_STOPPED;
 
-// Opcodes 0xCC and 0xCD are unallocated.
+/// How far the consumer may send on one stream moved.
+/// Payload: [session_id: u32 LE] [stream_id: u32 LE] [limit: u32 LE].
+///
+/// `limit` is an offset into the stream: bytes of its CMD_MUX_STREAM_SEND
+/// data counted from the first, modulo 2^32. A consumer that has sent `sent`
+/// bytes may send `n` more while `stream_credit::fits(sent, n, limit)`, and
+/// while MSG_MUX_SESSION_CREDIT's limit, counted over all the session's
+/// streams, allows it too.
+///
+/// The first report follows the stream's MSG_MUX_STREAM_OPENED, or the
+/// MSG_MUX_STREAM_ACCEPTED of a bidirectional one; until then the limit is
+/// 0. Later ones come as the peer's acknowledgements and window updates make
+/// room, not per packet: once a quarter of the stream's send buffer has come
+/// free, when the consumer had used all it was given, and when everything
+/// sent has been acknowledged. A limit never moves back. Nothing is reported
+/// for a stream whose send half is closed or reset.
+pub use super::super::super::registry::msg::mux::MSG_MUX_STREAM_CREDIT;
+
+/// How far the consumer may send on the session, over all its streams.
+/// Payload: [session_id: u32 LE] [limit: u32 LE].
+///
+/// The transport's window on the whole association (QUIC MAX_DATA) as the
+/// consumer counts it: every data byte of every CMD_MUX_STREAM_SEND the
+/// consumer has sent on the session, those answered with
+/// MSG_MUX_STREAM_ERROR included, from its MSG_MUX_SESSION_OPENED on, modulo
+/// 2^32. Reported after that event, before any stream's credit, and then
+/// each time the peer moves the window. A limit never moves back.
+pub use super::super::super::registry::msg::mux::MSG_MUX_SESSION_CREDIT;
 
 /// Generic session-scoped error.
 /// Payload: [session_id: u32 LE] [answer: i8].
@@ -343,11 +409,11 @@ pub use super::super::super::registry::msg::mux::MSG_MUX_SESSION_ERROR;
 /// Generic stream-scoped error.
 /// Payload: [session_id: u32 LE] [stream_id: u32 LE] [answer: i8].
 ///
-/// This is how a refused reliable command is reported. A provider that
-/// cannot take a `CMD_MUX_STREAM_SEND` whole — no capacity, no
-/// flow-control credit, unknown handle — emits this rather than
-/// truncating or silently dropping the write, so the consumer knows the
-/// bytes did not go out and can retry them.
+/// This is how a refused reliable command is reported. A provider that can
+/// never take a `CMD_MUX_STREAM_SEND` whole — an unknown stream, one whose
+/// send half is closed, more than its send buffer holds — emits this rather
+/// than truncating or silently dropping the write, so the consumer knows the
+/// bytes did not go out. Retried under backpressure rather than dropped.
 pub use super::super::super::registry::msg::mux::MSG_MUX_STREAM_ERROR;
 
 // ─── Payload layout helpers ────────────────────────────────────────
@@ -357,6 +423,46 @@ pub use super::super::super::registry::msg::mux::MSG_MUX_STREAM_ERROR;
 /// `MSG_MUX_STREAM_RX`):
 /// `[session_id:4][stream_id:4] = 8 bytes`.
 pub const STREAM_DATA_PREFIX: usize = SESSION_ID_BYTES + STREAM_ID_BYTES;
+
+/// Payload length of `MSG_MUX_STREAM_CREDIT`.
+pub const STREAM_CREDIT_LEN: usize = STREAM_DATA_PREFIX + 4;
+/// Payload length of `MSG_MUX_SESSION_CREDIT`.
+pub const SESSION_CREDIT_LEN: usize = SESSION_ID_BYTES + 4;
+
+/// `(session_id, stream_id, limit)` of a `MSG_MUX_STREAM_CREDIT` payload,
+/// or `None` unless it is exactly one.
+#[inline]
+pub fn stream_credit_parts(p: &[u8]) -> Option<(u32, u32, u32)> {
+    if p.len() != STREAM_CREDIT_LEN {
+        return None;
+    }
+    Some((session_id(p), stream_id(p), le::read_u32(p, 8)))
+}
+
+/// `(session_id, limit)` of a `MSG_MUX_SESSION_CREDIT` payload, or `None`
+/// unless it is exactly one.
+#[inline]
+pub fn session_credit_parts(p: &[u8]) -> Option<(u32, u32)> {
+    if p.len() != SESSION_CREDIT_LEN {
+        return None;
+    }
+    Some((session_id(p), le::read_u32(p, 4)))
+}
+
+/// `(session_id, reason, app_error)` of a `CMD_MUX_SESSION_CLOSE` payload,
+/// `app_error` 0 when it carries none, or `None` unless it is exactly one.
+#[inline]
+pub fn session_close_parts(p: &[u8]) -> Option<(u32, u8, u64)> {
+    const BARE: usize = SESSION_ID_BYTES + 1;
+    if p.len() != BARE && p.len() != BARE + APP_ERROR_BYTES {
+        return None;
+    }
+    let mut code = 0u64;
+    for (i, b) in p.iter().enumerate().skip(BARE) {
+        code |= u64::from(*b) << (8 * (i - BARE));
+    }
+    Some((session_id(p), p[SESSION_ID_BYTES], code))
+}
 
 /// Payload length of `MSG_MUX_STREAM_OPENED` after the session+stream
 /// prefix: `[status:1][flags:1][quic_stream_id:8]`.

@@ -328,6 +328,15 @@ pub mod refuse {
 /// [36..40) room: u32, atomic    — the producer, refused for want of room,
 ///                                 is asleep until the consumer releases a
 ///                                 record; the consumer then rings once
+/// [40..48) read: u64, atomic    — on a dynamic lane's UP ring, one more
+///                                 than the position the lane's own consumer
+///                                 has read up to; 0 until that is known
+/// [48..56) behind: u64, atomic  — the DOWN ring position by which every
+///                                 command that consumer had written by then
+///                                 is on that ring
+/// [56..60) asked: u32, atomic   — the producer waits on `read`: the
+///                                 consumer's side keeps it up to date only
+///                                 while this is set
 /// [64..)   data area
 /// ```
 ///
@@ -362,6 +371,9 @@ pub mod ring {
     pub const OFF_CONS: usize = 24;
     pub const OFF_WAIT: usize = 32;
     pub const OFF_ROOM: usize = 36;
+    pub const OFF_READ: usize = 40;
+    pub const OFF_BEHIND: usize = 48;
+    pub const OFF_ASKED: usize = 56;
 
     /// What a record of `len` bytes takes of the ring: its length word and
     /// its bytes, padded to 4.

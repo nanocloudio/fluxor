@@ -3242,11 +3242,6 @@ members = ["net_proto", "stream_retx", "stream_trace", "stream_cursor", "stream_
   [[msgset.range]]
   surface = "mux"
   first = 0xCA
-  last = 0xCB
-
-  [[msgset.range]]
-  surface = "mux"
-  first = 0xCE
   last = 0xCF
 
   [[msgset.msg]]
@@ -3663,6 +3658,16 @@ members = ["net_proto", "stream_retx", "stream_trace", "stream_cursor", "stream_
   surface = "mux"
   name = "MSG_MUX_STREAM_STOPPED"
   value = 0xCB
+
+  [[msgset.msg]]
+  surface = "mux"
+  name = "MSG_MUX_STREAM_CREDIT"
+  value = 0xCC
+
+  [[msgset.msg]]
+  surface = "mux"
+  name = "MSG_MUX_SESSION_CREDIT"
+  value = 0xCD
 
   [[msgset.msg]]
   surface = "mux"

@@ -177,7 +177,7 @@ omit_capabilities = ["transport.anchor.stream.secure"]
 # The count is the module scope's.
 [variant.capacities]
 heap_per_param = { params = [
-    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 38052, aarch64 = 69772 } },
+    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 39678, aarch64 = 94334 } },
     { tag = 20, default = 0, bytes_each = 3496 },
 ] }
 
@@ -302,8 +302,8 @@ content_type = "OctetStream"
 # which the module takes as one block at construction and carves. `base` is
 # the module's arena (`HEAP_BASE_BYTES`: the block header, its rounding, the
 # canary and each table's alignment). `sessions` (tag 30) counts a session
-# with its pre-computed ephemeral key and its cleartext-passthrough entry
-# (`SESSION_HEAP_BYTES`); `anchors` (tag 31) an anchor slot with its length
+# with its pre-computed ephemeral key, its cleartext-passthrough entry and
+# its entry for a dial in flight (`SESSION_HEAP_BYTES`); `anchors` (tag 31) an anchor slot with its length
 # and, where credentials rotate (aarch64), its staging slot
 # (`ANCHOR_HEAP_BYTES`); `trust_issuer` (tag 20, 0 or 1) the issuer-path
 # check of a renewed chain (`ISSUER_CHECK_HEAP_BYTES`). Each figure is held
@@ -314,7 +314,7 @@ content_type = "OctetStream"
 # construct.
 [capacities]
 heap_per_param = { base = 256, params = [
-    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 39676, aarch64 = 71508 } },
+    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 41302, aarch64 = 96070 } },
     { tag = 31, default = { default = 2, aarch64 = 8 }, bytes_each = { default = 2050, aarch64 = 4098 } },
     { tag = 20, default = 0, bytes_each = 3496 },
 ] }

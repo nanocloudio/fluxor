@@ -120,7 +120,7 @@ Defaults are aarch64's, with the MCU-class figure after the slash:
 
 - `lanes` (16 / 0) — workload lanes, to which the composer adds the node
   graph's, read by the kernel as the module is instantiated; on an
-  MCU-class target each takes `LANE_HEAP_BYTES` (1948 B) of heap;
+  MCU-class target each takes `LANE_HEAP_BYTES` (1972 B) of heap;
   `lane_endpoints` (16) — datagram endpoints per lane; `lane_pairs` (16) —
   same-node stream halves per lane; `lane_events` (8) — each lane's own
   event queue.
@@ -186,7 +186,15 @@ own, or for the node its first armed one no workload owns (`UNREACHABLE`
 with none, or with the peer table full of live peers) — and `AF_NAME` is
 resolved here before the SYN goes out. A dial asking for a sideband the
 surface does not define (`flags` outside `TRACE | CURSORS`) is refused
-`INVALID` on its tag.
+`INVALID`.
+
+Every dial is answered once, `MSG_CONNECTED` or a `MSG_ERROR`, each echoing
+the dial's requester tag and id. The answer is kept until the lane's events
+channel takes it, ahead of anything else of that connection, and comes within
+the contract's `CONNECT_GIVE_UP_MS` (15 s) of the command: a lookup and the
+handshake after it share that time, and a dial still unanswered at its end
+fails `TIMED_OUT`. A `CMD_CLOSE` cannot end a dial, whose connection has no id
+the consumer knows yet.
 
 The stub resolver is this module's: it owns the datagram path and the DHCP
 lease's DNS server, so resolution needs no sibling module and no contract of
@@ -198,7 +206,7 @@ DHCP's are, and only from port 53 of that server. Two dials of one name in
 flight share one query. A query unanswered after 3 s is sent once more with a
 fresh CSPRNG-drawn id; a second silence, a negative answer (NXDOMAIN, an
 error code, NOERROR with no A record), or no resolver to ask fails the dial
-`NOT_FOUND` on its requester tag. `RETRY` means every pending slot is taken,
+`NOT_FOUND`. `RETRY` means every pending slot is taken,
 or the CSPRNG had no id to give.
 
 Answers are cached by TTL per owner — the node and each workload lane hold
@@ -380,7 +388,10 @@ in no others.
 
 Giving up resets the connection (RST), tells the consumer `TIMED_OUT` where
 it has not closed itself, then `CLOSED`, and frees the slot under the
-id-reservation rule. A CMD_CLOSE with bytes still staged is honoured in
+[id rule](../../../docs/architecture/network.md#when-an-id-may-be-given-again):
+the id waits, for 60 s at most, until the lane's events channel has been seen
+empty since the `CLOSED` was written, then for the consumer's `CMD_CLOSE` or
+the grace interval. A CMD_CLOSE with bytes still staged is honoured in
 order: the FIN goes once the last of them has.
 
 A connection granted `RETX` — its consumer (`tls`) keeps the exact bytes it

@@ -11,6 +11,8 @@ binding says:
                      the console has emitted all of it, then appends a
                      fresh-boot marker and a line of output to it, the way a
                      real reset makes a console reopen and the new image talk.
+  silent     (bool)  `cycle` still waits for the console, then appends
+                     nothing: a new image that never speaks.
   diagnose   (bool)  implement `diagnose` (default: exit 64, unsupported).
   fail_diagnose (bool) `diagnose` exits 1.
   fail_off   (bool)  `off` exits 1.
@@ -67,9 +69,10 @@ def main():
         feed = binding.get("feed")
         if feed:
             drained(feed)
-            with open(feed, "a") as f:
-                f.write("B:\n")
-                f.write("T:fresh image alive\n")
+            if not binding.get("silent"):
+                with open(feed, "a") as f:
+                    f.write("B:\n")
+                    f.write("T:fresh image alive\n")
         json.dump({"ok": True, "info": f"{verb} done"}, sys.stdout)
         return 0
     if verb == "off":

@@ -2,6 +2,7 @@
 //!
 //! Implements a basic TCP state machine for client and server connections.
 
+use super::abi::contracts::net::net_proto::{Dial, REQUESTER_TAG_NONE};
 use super::ipv4;
 
 /// TCP header minimum length (no options)
@@ -234,9 +235,11 @@ pub struct TcpConn {
     /// On the push queue (`push_queue`): staged bytes or a pending FIN wait
     /// on this connection, and the step's drain will try them.
     pub queued: bool,
-    /// What the lane had read when this released id was reserved
-    /// (`release_told_gone`): the id is handed out again only once the lane
-    /// has read past every command that could have named it.
+    /// For a released id held for its consumer (`release_told_gone`): first
+    /// the count of the lane's event channel found empty when the notice was
+    /// sent (`LaneState::evt_emptied`), then, with the notice read, what the
+    /// lane had read of its commands (`LaneState::bytes_read`). The id is
+    /// handed out again only once the lane has read past both.
     pub lane_mark: u32,
 
     // NewReno congestion control
@@ -299,11 +302,13 @@ pub struct TcpConn {
     pub sbuf_head: u32,
     pub sbuf_seq: u32,
     pub sbuf_len: u32,
-    /// Requester tag from `CMD_CONNECT_TO` (the connecting module's index plus
-    /// one), echoed in `MSG_CONNECTED` so a fanned `net_out` routes the event
-    /// back to the consumer that opened the connection. `0` = untagged. Only
-    /// set for outbound (client) conns; inbound accepts leave it `0`.
-    pub connect_tag: super::abi::contracts::net::net_proto::RequesterTag,
+    /// The `CMD_CONNECT_TO` that opened this connection, which its one answer
+    /// names (`MSG_CONNECTED`, or `MSG_ERROR` for a dial that failed). No dial
+    /// for an accepted connection or a listener.
+    pub dial: Dial,
+    /// The wall clock at which that dial is given up, still in SYN-SENT
+    /// (`net_proto::CONNECT_GIVE_UP_MS` after it was read).
+    pub dial_by_ms: u32,
     /// Head-sampling decision latched ONCE at accept: the W3C trace-flags
     /// (`TRACE_FLAGS_SAMPLED` or 0) emitted for this connection's span AND
     /// propagated downstream. Read — never recomputed — at span close.
@@ -393,7 +398,8 @@ impl TcpConn {
             sbuf_head: 0,
             sbuf_seq: 0,
             sbuf_len: 0,
-            connect_tag: 0,
+            dial: Dial::none(REQUESTER_TAG_NONE),
+            dial_by_ms: 0,
             sampled_flags: 0,
             chal_budget: CHALLENGE_ACK_PEER_BUDGET,
             ack_budget: OLD_SEGMENT_ACK_BUDGET,

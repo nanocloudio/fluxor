@@ -215,7 +215,7 @@ buffer_size = 1024
 heap_per_param = { base = { default = 2272, aarch64 = 16777216 }, params = [
     { tag = 34, default = { default = 5840, aarch64 = 8388608 }, bytes_each = { default = 1, aarch64 = 0 } },
     { tag = 32, default = 0, bytes_each = { default = 1628, aarch64 = 0 } },
-    { tag = 12, default = { default = 0, aarch64 = 16 }, bytes_each = { default = 1948, aarch64 = 0 } },
+    { tag = 12, default = { default = 0, aarch64 = 16 }, bytes_each = { default = 1972, aarch64 = 0 } },
     { tag = 14, default = 0, bytes_each = { default = 36, aarch64 = 0 } },
 ] }
 

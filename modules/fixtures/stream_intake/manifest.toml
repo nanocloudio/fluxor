@@ -28,7 +28,7 @@ direction = "output"
 content_type = "NetProto"
 required = true
 # CMD_BIND and CMD_CLOSE, header included.
-max_record = 6
+max_record = 8
 
 [[ports]]
 name = "bytes"
