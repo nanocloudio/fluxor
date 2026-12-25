@@ -252,6 +252,27 @@ pub const CONTENT_TYPES: &[&str] = &[
     // the sink back to the exporter, per
     // `crates/fluxor-abi/src/contracts/video_scanout.rs`.
     "VideoScanoutOutcome",
+    // An application's named controls — a hashed name the application chose,
+    // a value, a seat and where the change came from: fixed 16-byte records
+    // per `crates/fluxor-abi/src/contracts/input/control.rs`. What a binder
+    // makes of device input, and what a remote peer or an agent sends one.
+    "ControlEvents",
+    // The state of a drawn document's inputs: the `ControlEvents` record
+    // with an element id's hash for a name. A type of its own, so a
+    // document's inputs reach an application only through a binding map.
+    "ScreenEvents",
+    // What a binder tells its application — which device paths a control is
+    // bound to and what each prints, which device a seat last used, who sits
+    // where: fixed 16-byte records per
+    // `crates/fluxor-abi/src/contracts/input/binding.rs`.
+    "BindingFacts",
+    // What a binder acted on, with the host's clock, for a replay: fixed
+    // 32-byte records per the same contract.
+    "InputJournal",
+    // The debounced state of a bank of up to 32 switches, sent whole when a
+    // pin changes: fixed 8-byte records per
+    // `crates/fluxor-abi/src/contracts/input/switches.rs`.
+    "SwitchEvents",
 ];
 
 /// The `LEN`-byte records of `bytes`, in order: an exact-size iterator whose
@@ -434,6 +455,13 @@ pub const CONTENT_RATE_CLASS: &[RateClass] = &[
     Control, // AccessibilityTree
     Control, // AccessibilityActions
     Control, // VideoScanoutOutcome
+    // A record per change of something a person holds, like the device
+    // events they come from.
+    Control, // ControlEvents
+    Control, // ScreenEvents
+    Control, // BindingFacts
+    Control, // InputJournal
+    Control, // SwitchEvents
 ];
 
 const _: () = assert!(CONTENT_RATE_CLASS.len() == CONTENT_TYPES.len());
@@ -535,6 +563,11 @@ pub const CONTENT_FRAMING: &[Framing] = &[
     Streamed, // AccessibilityTree
     Streamed, // AccessibilityActions
     Streamed, // VideoScanoutOutcome
+    Streamed, // ControlEvents
+    Streamed, // ScreenEvents
+    Streamed, // BindingFacts
+    Streamed, // InputJournal
+    Streamed, // SwitchEvents
 ];
 
 const _: () = assert!(CONTENT_FRAMING.len() == CONTENT_TYPES.len());

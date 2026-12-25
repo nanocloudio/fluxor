@@ -10,7 +10,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
 use fluxor_abi::contracts::input::{key, pointer};
-use fluxor_host_lane::input_queue::{RecordQueue, Wheel};
+use fluxor_host_lane::input_queue::RecordQueue;
+use fluxor_host_lane::key_table;
+use fluxor_provider_window::capture::{CaptureNode, Mouse};
 use fluxor_provider_window::display::Wired;
 use fluxor_provider_window::display_surface::Picture;
 use fluxor_provider_window::ime_target::Area;
@@ -19,13 +21,16 @@ use fluxor_provider_window::window_input::{
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase,
+    WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyLocation, NamedKey};
 use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::platform::wayland::EventLoopBuilderExtWayland;
 use winit::platform::x11::EventLoopBuilderExtX11;
-use winit::window::{ImePurpose, Window, WindowAttributes, WindowId};
+use winit::window::{CursorGrabMode, ImePurpose, Window, WindowAttributes, WindowId};
 
 /// The picture to show, as the serve loop last presented it.
 #[derive(Default)]
@@ -58,6 +63,8 @@ struct Shared {
     frame: Mutex<Frame>,
     input: Mutex<Input>,
     ime: Mutex<ImeRequest>,
+    /// The nodes that capture the pointer, read when a button goes down or up.
+    captures: Mutex<Vec<CaptureNode>>,
     /// Readable while the window thread has queued something for the serve
     /// loop.
     ready: OwnedFd,
@@ -107,6 +114,7 @@ impl WindowBackend {
             frame: Mutex::default(),
             input: Mutex::default(),
             ime: Mutex::default(),
+            captures: Mutex::default(),
             ready,
         });
         let for_thread = Arc::clone(&shared);
@@ -138,8 +146,7 @@ impl WindowBackend {
                     window: None,
                     surface: None,
                     shared: for_thread,
-                    cursor: (0, 0),
-                    buttons: 0,
+                    mouse: Mouse::default(),
                     modifiers: 0,
                     text: TextInput::default(),
                 };
@@ -185,6 +192,13 @@ impl WindowBackend {
         self.wake();
     }
 
+    /// `nodes` are the nodes that capture the pointer from here on.
+    pub fn set_captures(&self, nodes: Vec<CaptureNode>) {
+        if let Ok(mut captures) = self.shared.captures.lock() {
+            *captures = nodes;
+        }
+    }
+
     /// Run `f` over the queued input; clears the wake descriptor first, so
     /// input queued while `f` runs wakes the loop again.
     pub fn take(&self, f: impl FnOnce(&mut Input)) {
@@ -211,9 +225,7 @@ struct WindowApp {
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     shared: Arc<Shared>,
-    /// The pointer's last position, in surface pixels.
-    cursor: (i16, i16),
-    buttons: u8,
+    mouse: Mouse,
     modifiers: u8,
     text: TextInput,
 }
@@ -227,6 +239,15 @@ fn button_bit(button: MouseButton) -> u8 {
         MouseButton::Forward => pointer::BTN_FORWARD,
         MouseButton::Other(_) => 0,
     }
+}
+
+/// The kernel's code for the key of `event`; 0 for a key without one.
+fn kernel_code(event: &KeyEvent) -> u16 {
+    event
+        .physical_key
+        .to_scancode()
+        .and_then(|code| u16::try_from(code).ok())
+        .unwrap_or(0)
 }
 
 /// The key contract's `key_code` for a window's logical key.
@@ -380,28 +401,36 @@ impl ApplicationHandler<()> for WindowApp {
                     | held(state.super_key(), key::MOD_META);
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor = window_input::surface_point(position.x, position.y, self.scale);
-                self.pointer(pointer::KIND_MOVE, 0, self.buttons, self.cursor);
+                let at = window_input::surface_point(position.x, position.y, self.scale);
+                self.mouse(|mouse, modifiers, out| mouse.moved(at, modifiers, out));
             }
             WindowEvent::CursorEntered { .. } => {
-                self.pointer(pointer::KIND_ENTER, 0, self.buttons, self.cursor);
+                self.mouse(|mouse, modifiers, out| {
+                    mouse.crossed(pointer::KIND_ENTER, modifiers, out);
+                });
             }
             WindowEvent::CursorLeft { .. } => {
-                self.pointer(pointer::KIND_LEAVE, 0, self.buttons, self.cursor);
+                self.mouse(|mouse, modifiers, out| {
+                    mouse.crossed(pointer::KIND_LEAVE, modifiers, out);
+                });
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let bit = button_bit(button);
-                let kind = if state == ElementState::Pressed {
-                    self.buttons |= bit;
-                    pointer::KIND_DOWN
-                } else {
-                    self.buttons &= !bit;
-                    pointer::KIND_UP
-                };
-                self.pointer(kind, 0, self.buttons, self.cursor);
+                let down = state == ElementState::Pressed;
+                let nodes = self
+                    .shared
+                    .captures
+                    .lock()
+                    .map(|nodes| nodes.clone())
+                    .unwrap_or_default();
+                let asked = self
+                    .mouse(|mouse, modifiers, out| mouse.button(bit, down, modifiers, &nodes, out));
+                if asked == Some(true) {
+                    self.capture();
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let (unit, (dx, dy)) = match delta {
+                let (unit, by) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => {
                         (pointer::WHEEL_DETENTS, window_input::wheel_from_lines(x, y))
                     }
@@ -410,19 +439,7 @@ impl ApplicationHandler<()> for WindowApp {
                         window_input::wheel_from_pixels(by.x, by.y, self.scale),
                     ),
                 };
-                if self.wired.pointer {
-                    self.shared.lock_input().pointer.push_wheel(&Wheel {
-                        pointer_id: 0,
-                        unit,
-                        buttons: self.buttons,
-                        modifiers: self.modifiers,
-                        x: self.cursor.0,
-                        y: self.cursor.1,
-                        dx,
-                        dy,
-                    });
-                    self.shared.signal();
-                }
+                self.mouse(|mouse, modifiers, out| mouse.wheel(unit, by, modifiers, out));
             }
             WindowEvent::Touch(touch) => {
                 // Pointer 0 is the mouse; contacts follow it.
@@ -442,6 +459,16 @@ impl ApplicationHandler<()> for WindowApp {
                 is_synthetic: false,
                 ..
             } => {
+                let pressed = event.state == ElementState::Pressed;
+                // The Escape that lets the mouse go is the host's.
+                if pressed && event.logical_key == Key::Named(NamedKey::Escape) && self.let_go() {
+                    return;
+                }
+                let kernel = kernel_code(&event);
+                // A keypad key that types has the keypad's own code, not that
+                // of the main key with the same character.
+                let keypad = event.location == KeyLocation::Numpad
+                    && matches!(event.logical_key, Key::Character(_));
                 {
                     let mut input = self.shared.lock_input();
                     let input = &mut *input;
@@ -453,14 +480,15 @@ impl ApplicationHandler<()> for WindowApp {
                     };
                     self.text.key(
                         &KeyInput {
-                            pressed: event.state == ElementState::Pressed,
+                            pressed,
                             repeat: event.repeat,
                             modifiers: self.modifiers,
-                            key_code: key_code(&event.logical_key),
-                            scan_code: event
-                                .physical_key
-                                .to_scancode()
-                                .map_or(0, |code| code.min(u32::from(u16::MAX)) as u16),
+                            key_code: if keypad {
+                                key_table::key_code(kernel)
+                            } else {
+                                key_code(&event.logical_key)
+                            },
+                            scan_code: key_table::scan_code(kernel),
                             text: event.text.as_deref(),
                         },
                         self.wired.text,
@@ -487,7 +515,20 @@ impl ApplicationHandler<()> for WindowApp {
                 self.shared.signal();
             }
             WindowEvent::Focused(false) => {
-                self.text.end(&mut self.shared.lock_input().text);
+                // The keyboard is heard no more: nothing stays held, and the
+                // mouse is the user's again.
+                self.modifiers = 0;
+                self.let_go();
+                {
+                    let mut input = self.shared.lock_input();
+                    self.text.end(&mut input.text);
+                    let mut unwired = RecordQueue::default();
+                    self.text.release_all(if self.wired.keys {
+                        &mut input.keys
+                    } else {
+                        &mut unwired
+                    });
+                }
                 self.shared.signal();
             }
             WindowEvent::Resized(size) => {
@@ -496,9 +537,66 @@ impl ApplicationHandler<()> for WindowApp {
             _ => {}
         }
     }
+
+    /// The mouse's own motion, which alone says how a captured one moves: the
+    /// window system reports no position that would.
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if self.mouse.is_captured() {
+                let scale = self.scale;
+                self.mouse(|mouse, modifiers, out| mouse.motion(delta, scale, modifiers, out));
+            }
+        }
+    }
 }
 
 impl WindowApp {
+    /// Put the mouse through `f`, its records queued for the serve loop.
+    /// `None`, and nothing done, with `pointer` unwired.
+    fn mouse<T>(&mut self, f: impl FnOnce(&mut Mouse, u8, &mut RecordQueue) -> T) -> Option<T> {
+        if !self.wired.pointer {
+            return None;
+        }
+        let done = f(
+            &mut self.mouse,
+            self.modifiers,
+            &mut self.shared.lock_input().pointer,
+        );
+        self.shared.signal();
+        Some(done)
+    }
+
+    /// Take the mouse for this window: locked in place where the window
+    /// system can, else confined to the window. One that can do neither
+    /// leaves the mouse as it is.
+    fn capture(&mut self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let grabbed = window
+            .set_cursor_grab(CursorGrabMode::Locked)
+            .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
+        if let Err(e) = grabbed {
+            fluxor_host_lane::warn!("the window system does not capture the pointer: {e}");
+            return;
+        }
+        window.set_cursor_visible(false);
+        self.mouse(Mouse::capture);
+    }
+
+    /// Let a captured mouse go. Whether it was captured.
+    fn let_go(&mut self) -> bool {
+        if self.mouse(Mouse::let_go) != Some(true) {
+            return false;
+        }
+        if let Some(window) = self.window.as_ref() {
+            // The window system has ended the grab itself when this fails.
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            window.set_cursor_visible(true);
+        }
+        true
+    }
+
     fn pointer(&mut self, kind: u8, id: u8, buttons: u8, at: (i16, i16)) {
         if !self.wired.pointer {
             return;

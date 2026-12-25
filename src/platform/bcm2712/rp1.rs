@@ -1,5 +1,5 @@
-//! RP1 over the PCIe BAR: the probe the boot reports and the active
-//! cooler's PWM.
+//! RP1 over the PCIe BAR: the probe the boot reports, the registers behind
+//! the header's pins ([`HEADER`]) and the active cooler's PWM.
 //!
 //! The RP1 chip is a separate silicon die connected to BCM2712 via PCIe x4.
 //! GPU firmware configures PCIe and maps RP1 into the ARM's physical address
@@ -10,6 +10,8 @@
 //! maps it (rp1-peripherals.pdf): GPIO bank0 at +0xd_0000, its SYS_RIO at
 //! +0xe_0000, PWM at +0x9_c000, GPIO bank2 at +0xd_8000 and its pads at
 //! +0xf_8000.
+
+use super::rp1_gpio::{Bank, Registers};
 
 /// RP1 peripheral base (start of RP1 address space on PCIe BAR)
 const RP1_PERI_BASE: usize = 0x1c_0000_0000;
@@ -39,6 +41,36 @@ pub fn gpio_read_all() -> u32 {
     // SAFETY: RIO_IN is a fixed MMIO register; read is side-effect free.
     unsafe { core::ptr::read_volatile((RP1_SYS_RIO0_BASE + RIO_IN) as *const u32) }
 }
+
+/// RP1's registers through the PCIe BAR.
+pub struct Mmio;
+
+impl Registers for Mmio {
+    fn read(&self, offset: usize) -> u32 {
+        // SAFETY: a register of the RP1 aperture, which boot_mmu maps as
+        // device memory; reading a pin's registers has no side effect.
+        unsafe { core::ptr::read_volatile((RP1_PERI_BASE + offset) as *const u32) }
+    }
+
+    fn write(&self, offset: usize, value: u32) {
+        // SAFETY: as `read`; `rp1_gpio` writes a pin's own registers, and
+        // the set and clear aliases of the ones the pins share.
+        unsafe { core::ptr::write_volatile((RP1_PERI_BASE + offset) as *mut u32, value) }
+    }
+}
+
+/// RP1's UART0, whose transmit and receive are GPIO 14 and 15.
+const RP1_UART0_BASE: usize = RP1_PERI_BASE + 0x3_0000;
+
+/// The pins the console is on, which no module may claim.
+const CONSOLE_PINS: u32 = if super::uart::UART_BASE == RP1_UART0_BASE {
+    (1 << 14) | (1 << 15)
+} else {
+    0
+};
+
+/// The header's pins, GPIO 0 to 27.
+pub static HEADER: Bank<Mmio> = Bank::new(Mmio, CONSOLE_PINS);
 
 // ==========================================================================
 // RP1 PWM — active-cooler ("pwm-fan") force-on

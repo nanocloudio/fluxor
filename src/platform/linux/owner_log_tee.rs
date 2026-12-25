@@ -138,10 +138,12 @@ static SCHED_TID: OnceLock<std::thread::ThreadId> = OnceLock::new();
 static ATTRIBUTION_READY: crate::arch::atomic::AtomicBool =
     crate::arch::atomic::AtomicBool::new(false);
 
-/// Write one line to the process's stderr, the sink's stream. A stderr that
-/// cannot take it drops the line: the log never stops the runtime.
-fn to_stderr(line: core::fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stderr().lock(), "{line}");
+/// Write one line to the process's stderr, the sink's stream, whole: the
+/// providers write to it too, and so do the graph's own outputs through the
+/// terminal's. A stderr that cannot take it drops the line: the log never
+/// stops the runtime.
+pub(super) fn to_stderr(line: core::fmt::Arguments<'_>) {
+    let _ = fluxor_host_lane::log::write_whole(&mut std::io::stderr().lock(), line);
 }
 
 /// The facade's sink on Linux: filter, stderr or the run's file, and the

@@ -1,26 +1,38 @@
-//! `fluxor-provider-evdev`: serve a graph's evdev pointer, or its surface's
-//! traits authority, on the lane the runtime started it with.
+//! `fluxor-provider-evdev`: serve a graph's pointer, gamepads or keyboards, or
+//! its surface's traits authority, on the lane the runtime started it with.
 
 #![allow(
     unsafe_code,
-    reason = "the device is read with open(2) and read(2) on a raw descriptor, which a FIFO \
-              written by another process shares"
+    reason = "a device is read with open(2) and read(2) on a raw descriptor, which a FIFO written \
+              by another process shares, asked with ioctl(2), and waited for with epoll(7) and \
+              inotify(7)"
 )]
+
+mod devices;
+mod serve_gamepad;
+mod serve_keyboard;
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use fluxor_abi::answer;
+use fluxor_host_lane::control::wants;
 use fluxor_host_lane::input_queue::RecordQueue;
 use fluxor_host_lane::provider::{self, Call, Handler, Identity, Outbox, Poll, Provider, Wake};
 use fluxor_host_lane::ring::Push;
 use fluxor_provider_evdev::pointer::{EvdevPointer, EVENT_SIZE};
 use fluxor_provider_evdev::surface::{self, ch, Authority};
-use fluxor_provider_evdev::{Args, SurfaceArgs, PORTS};
+use fluxor_provider_evdev::{
+    Args, GamepadArgs, KeyboardArgs, SurfaceArgs, GAMEPAD_PORTS, KEYBOARD_PORTS, PORTS,
+};
 
 /// How often a device at end of file (a FIFO whose writer closed it) is
 /// read again: such a descriptor is always readable, so it is not woken on.
 const EOF_BEAT: Duration = Duration::from_millis(100);
+
+/// The longest a module sleeps that wakes on its devices alone: it has
+/// nothing to do at any time of its own.
+const IDLE: Duration = Duration::from_secs(60);
 
 struct Pointer {
     fd: Option<OwnedFd>,
@@ -207,28 +219,42 @@ impl Handler for Surface {
     }
 }
 
-fn serve_surface() {
-    let args = match SurfaceArgs::parse(&provider::args()) {
-        Ok(a) => a,
-        Err(why) => {
-            let _ = provider::unable(&format!("argument refused: {why}"));
-            std::process::exit(1);
-        }
-    };
-    let ports = surface::ports();
-    let id = Identity {
+/// Say why this provider cannot serve, and end.
+fn refuse(why: &str) -> ! {
+    let _ = provider::unable(why);
+    std::process::exit(1);
+}
+
+/// The instance's argument as `parse` reads it.
+fn argument<A>(parse: impl FnOnce(&str) -> Result<A, String>) -> A {
+    parse(&provider::args()).unwrap_or_else(|why| refuse(&format!("argument refused: {why}")))
+}
+
+/// The lane, for a module with `ports` that takes `wants` beside records.
+fn connect(ports: &str, wants: u8) -> Provider {
+    Provider::connect(&Identity {
         contracts: &[],
-        ports: &ports,
+        ports,
         requires: 0,
-        wants: 0,
-    };
-    let mut lane = match Provider::connect(&id) {
-        Ok(l) => l,
-        Err(e) => {
-            fluxor_host_lane::error!("{e}");
-            std::process::exit(1);
-        }
-    };
+        wants,
+    })
+    .unwrap_or_else(|e| {
+        fluxor_host_lane::error!("{e}");
+        std::process::exit(1)
+    })
+}
+
+/// Serve until the runtime stops this provider.
+fn serve(lane: &mut Provider, handler: &mut impl Handler) {
+    if let Err(e) = lane.serve(handler) {
+        fluxor_host_lane::error!("{e}");
+        std::process::exit(1);
+    }
+}
+
+fn serve_surface() {
+    let args = argument(SurfaceArgs::parse);
+    let mut lane = connect(&surface::ports(), 0);
     fluxor_host_lane::info!(
         "[linux_surface_traits] authority cfg {}x{} (geometry: the display's record when \
          `display` is wired, else config; modalities and gamepads from {} every {:?}; audio: \
@@ -243,33 +269,12 @@ fn serve_surface() {
         started: Instant::now(),
         scanned: None,
     };
-    if let Err(e) = lane.serve(&mut s) {
-        fluxor_host_lane::error!("{e}");
-        std::process::exit(1);
-    }
+    serve(&mut lane, &mut s);
 }
 
 fn serve_pointer() {
-    let args = match Args::parse(&provider::args()) {
-        Ok(a) => a,
-        Err(why) => {
-            let _ = provider::unable(&format!("argument refused: {why}"));
-            std::process::exit(1);
-        }
-    };
-    let id = Identity {
-        contracts: &[],
-        ports: PORTS,
-        requires: 0,
-        wants: 0,
-    };
-    let mut lane = match Provider::connect(&id) {
-        Ok(l) => l,
-        Err(e) => {
-            fluxor_host_lane::error!("{e}");
-            std::process::exit(1);
-        }
-    };
+    let args = argument(Args::parse);
+    let mut lane = connect(PORTS, 0);
     let mut p = Pointer {
         fd: open(&args.path),
         at_eof: false,
@@ -278,21 +283,36 @@ fn serve_pointer() {
         rbuf: vec![0u8; EVENT_SIZE * 64],
         rbuf_len: 0,
     };
-    if let Err(e) = lane.serve(&mut p) {
-        fluxor_host_lane::error!("{e}");
-        std::process::exit(1);
-    }
+    serve(&mut lane, &mut p);
+}
+
+fn serve_gamepad() {
+    let args = argument(GamepadArgs::parse);
+    let mut pads = serve_gamepad::Gamepad::new(&args)
+        .unwrap_or_else(|e| refuse(&format!("waiting for devices: {e}")));
+    // Ends are taken for the one input alone: a provider that takes them and
+    // has no input left is not started again when it fails.
+    let mut lane = connect(GAMEPAD_PORTS, if args.feedback { wants::ENDS } else { 0 });
+    serve(&mut lane, &mut pads);
+}
+
+fn serve_keyboard() {
+    let args = argument(KeyboardArgs::parse);
+    let mut keyboard = serve_keyboard::Keyboard::new(&args)
+        .unwrap_or_else(|e| refuse(&format!("waiting for devices: {e}")));
+    let mut lane = connect(KEYBOARD_PORTS, 0);
+    serve(&mut lane, &mut keyboard);
 }
 
 fn main() {
     match provider::module().as_deref() {
         Some("linux_pointer") => serve_pointer(),
+        Some("linux_input_gamepad") => serve_gamepad(),
+        Some("linux_input_keyboard") => serve_keyboard(),
         Some("linux_surface_traits") => serve_surface(),
-        other => {
-            let _ = provider::unable(&format!(
-                "serves `linux_pointer` and `linux_surface_traits`; told {other:?}"
-            ));
-            std::process::exit(1);
-        }
+        other => refuse(&format!(
+            "serves `linux_pointer`, `linux_input_gamepad`, `linux_input_keyboard` and \
+             `linux_surface_traits`; told {other:?}"
+        )),
     }
 }

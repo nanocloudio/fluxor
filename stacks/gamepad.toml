@@ -6,11 +6,13 @@
 # (`gamepad.events`), so any consumer (game, emulator,
 # input-handler module) wiring to `gamepad.events` is target-
 # portable: `from: gamepad.events` resolves to USB-HID on pico2w,
-# libinput on linux, Web Gamepad API in the browser, etc.
+# the host's input devices on linux, Web Gamepad API in the browser, etc.
 #
 # The contract wire shape lives at
 # `crates/fluxor-abi/src/contracts/input/gamepad.rs` — W3C-mapped 16-button,
-# 4-axis snapshots with optional rumble.
+# 4-axis states with the centre button and the triggers' travel beside
+# them, sent on change. A producer with motors takes rumble commands on a
+# `feedback` input.
 
 [stack]
 name = "gamepad"
@@ -21,7 +23,7 @@ match = { family = "wasm" }
 modules = [{ name = "gamepad", type = "wasm_browser_gamepad" }]
 wiring = []
 
-# ── Linux host: libinput / evdev passthrough
+# ── Linux host: every pad under /dev/input
 [[variant]]
 match = { family = "linux" }
 modules = [{ name = "gamepad", type = "linux_input_gamepad" }]

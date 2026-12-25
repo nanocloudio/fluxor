@@ -27,6 +27,13 @@ The pieces:
 
 `fluxor inspect` lists every available target.
 
+The runtime half of this page is how RP targets work. The bcm2712 kernel
+brings nothing up from the `hardware:` section: a module claims the header
+pins its own parameters name, GPIO 0 to 27, through the `gpio` contract. A
+pin another module holds is refused with `RETRY`, and the console's two
+(GPIO 14 and 15, on a board whose console is RP1's UART0) with `DENIED`. A
+module's pins are freed when it goes and when the graph is rebuilt.
+
 ## Resource ownership discipline
 
 Hardware resource ownership is explicit and declared, not opportunistic:

@@ -207,6 +207,11 @@ Source: `crates/fluxor-contracts/src/lib.rs`.
 | 41 | `AccessibilityTree` | The tree an application that draws its own controls publishes so assistive technology can reach them: nodes with a role, states, bounds in surface pixels, name, value and description, in batches applied whole (`crates/fluxor-abi/src/contracts/accessibility.rs`) |
 | 42 | `AccessibilityActions` | What a platform mirror of that tree sends back, fixed 12-byte records: a press, a focus move, a value set by assistive technology, and a request for the whole tree |
 | 43 | `VideoScanoutOutcome` | What a `display.scanout` sink did with one `VideoScanout` frame, fixed 48-byte records back to the exporter: presented (queued, composited or displayed), stale, dropped or refused, the transfer mode used and the sink's current generation and extent (`crates/fluxor-abi/src/contracts/video_scanout.rs`) |
+| 44 | `ControlEvents` | An application's own controls, fixed 16-byte records: a control by the hash of the name the application gave it, its value, the seat it is on and what it came from (`crates/fluxor-abi/src/contracts/input/control.rs`) |
+| 45 | `ScreenEvents` | The input elements of a drawn document, in the same record by the hash of the element's id: a device, which a binding map turns into controls |
+| 46 | `BindingFacts` | What an `input_binder` tells the application, fixed 16-byte records: what is bound to a control and its label, the device last used, the seat of each device (`crates/fluxor-abi/src/contracts/input/binding.rs`) |
+| 47 | `InputJournal` | What an `input_binder` acted on, fixed 32-byte records with the host's clock, which replayed give the same controls |
+| 48 | `SwitchEvents` | A bank of up to 32 debounced pins, fixed 8-byte records sent on change (`crates/fluxor-abi/src/contracts/input/switches.rs`) |
 
 Codec identity is deliberately not part of this table. Encoded surfaces are
 generic (`AudioEncoded` / `VideoEncoded`): a content type names a

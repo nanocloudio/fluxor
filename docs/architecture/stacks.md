@@ -653,6 +653,13 @@ another project. Typical providers: a document compiler that turns an
 application's HTML and CSS into a document image, a package packer, a
 font-atlas generator.
 
+Fluxor also provides `binding_compiler`, the usual provider of
+`@binding_compiler`: an application's binding map in, the image
+`input_binder` runs out ([input-maps.md](../guides/input-maps.md)). Its
+params are `elements`, the files that list the input elements of the
+documents the application draws, usually a second output of the step that
+compiles them, and `map`, for a profile compiled apart from its map.
+
 ### Bytes in a blob param
 
 A blob param's value is its bytes written out, `{ hex: "…" }` or

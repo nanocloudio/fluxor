@@ -1,0 +1,73 @@
+version = "1.0.0"
+hardware_targets = ["linux"]
+# The host's gamepads: the evdev source of `GamepadEvents`. It reads every
+# gamepad and joystick under `/dev/input`, or the one named by `path`, and
+# writes pad records (`abi::contracts::input::gamepad`) on `events`, each pad
+# in the standard layout.
+#
+# A pad that arrives takes the lowest free slot and keeps it while it is
+# plugged in; the contract has four, and a fifth pad waits for one. It sends
+# `MSG_CONNECTION` with its USB ids and then its state (`MSG_STATE`, and
+# `MSG_STATE_EXT` with the centre button and the triggers' travel). After that
+# a pad sends what one of its reports changed, once, and nothing at rest. One
+# that goes sends states with nothing held and then `MSG_CONNECTION`.
+#
+# A pad listed in the community table shared with the browser producer
+# (`src/platform/wasm/host/gamepads.txt`) is read by it, any other by the
+# kernel's gamepad codes. A joystick with neither is reported in its own
+# numbering, as `MAPPING_LEGACY`.
+#
+# A slow consumer delays a pad and loses no press: while the lane is full a
+# pad's newer state takes the place of the one that waits, unless a button
+# would then never be seen to go down or up.
+#
+# `path` may also be a FIFO that carries `input_event` records, for a run with
+# no hardware. It is a pad of the kernel's gamepad codes while something
+# writes it: sticks of 16 bits on `ABS_X`, `ABS_Y`, `ABS_RX` and `ABS_RY`,
+# triggers of 0 to 1023 on `ABS_Z` and `ABS_RZ`, the D-pad on `ABS_HAT0X` and
+# `ABS_HAT0Y`.
+
+# A host provider serves it, out of the runtime's process: the build realises
+# an instance as `fluxor-provider-evdev`, each port one lane channel, the
+# params below the provider's argument.
+[host_provider]
+runtime = "fluxor-provider-evdev"
+channels = [
+  { output = "events", entry = "GamepadEvents:bytes:16" },
+  { input = "feedback", entry = "GamepadEvents:bytes:16" },
+]
+args = ["path"]
+# Input is delayed by a slow consumer, never lost.
+overload = "block"
+# It reads the host's input devices.
+privileges = ["input"]
+
+[[ports]]
+name = "events"
+direction = "output"
+content_type = "GamepadEvents"
+required = true
+
+# `CMD_RUMBLE` records, played on the pad's two motors. A length of 0 holds
+# until the pad's next command, and the kernel times no effect past 32767 ms.
+# Every motor stops when this input closes. With it wired, pads are opened to
+# be written to as well; one this node may only read stays still.
+[[ports]]
+name = "feedback"
+direction = "input"
+content_type = "GamepadEvents"
+required = false
+# A command names a pad by its slot, which is this module's to give out.
+one_producer = true
+
+# Tag 10 — the one device node to read, or a FIFO of input_event records;
+# empty for every pad.
+[[params]]
+name = "path"
+tag = 10
+type = "str"
+default = ""
+
+# Module-scope observability — exempt.
+[observability]
+exempt = "Linux-host hardware shim — evdev input via the host OS; observed via host tooling, not an on-silicon data path"

@@ -10,10 +10,15 @@ hardware_targets = ["wasm"]
 # raster the surface presents. Wheel and trackpad scroll arrive as
 # `KIND_WHEEL` records, at most one per unit per animation frame.
 #
+# A press in a node the application publishes with
+# `accessibility::HOST_ACTION_POINTER_CAPTURE`, and a double click on
+# the surface, capture the pointer; the browser lets it go on Escape or
+# when the page loses the focus. `KIND_CAPTURE_START` and
+# `KIND_CAPTURE_END` say when, in order with the records around them,
+# and motion between them is `KIND_MOVE_REL`.
+#
 # Used by the `pointer` platform stack (stacks/pointer.toml) to
-# resolve `platform.pointer: {}` on wasm targets. A pointer-to-gamepad
-# overlay such as `touch_gamepad_overlay` consumes this
-# port to render virtual DPAD/button widgets driven by touch.
+# resolve `platform.pointer: {}` on wasm targets.
 
 [[ports]]
 name = "events"

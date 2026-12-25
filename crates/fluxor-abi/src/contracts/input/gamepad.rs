@@ -3,16 +3,23 @@
 // Layer: contracts/input (public, stable).
 //
 // Wire shape modelled on the W3C Gamepad API: up to 16 digital
-// buttons + up to 4 analog axes per device, plus connection
-// metadata. Producers include hardware USB-HID gamepads (pico2w,
-// pi5), a host provider reading the host's input devices, the browser's
-// Gamepad API (wasm_browser_gamepad), and pointer-mapped overlay
-// transformers (touch_gamepad_overlay).
+// buttons + up to 4 analog axes per device, the centre button and
+// the triggers' travel beside them, plus connection metadata.
+// Producers include a host provider reading the host's input devices, the
+// browser's Gamepad API (wasm_browser_gamepad), and a document that draws a
+// pad.
 //
-// Consumers (games, emulators, UI input handlers) read from any
-// channel with this contract — same wire shape regardless of which
-// producer is on the other end. That's the whole point of the
-// capability-surface model.
+// Consumers (a binder, a UI) read from any channel with this contract —
+// same wire shape regardless of which producer is on the other end.
+//
+// A producer reports a pad in the standard layout: one whose device
+// numbers its buttons otherwise is remapped before it is sent, and one that
+// cannot be is reported as `MAPPING_LEGACY`.
+//
+// A producer sends a record on every change and nothing in between: a
+// local ring loses no record, so what a pad last said is what it holds.
+// One that loses the pad, or can no longer read it, sends a state with
+// nothing held.
 //
 // Frame format (uniform per opcode for cheap dispatch):
 //   [msg_type: u8] [pad: u8] [pad: u16 LE] [payload: 12 bytes]
@@ -41,6 +48,10 @@ pub const OFF_AXIS_RY: usize = 14;
 pub const OFF_MAPPING: usize = 6;
 pub const OFF_VENDOR_ID: usize = 8;
 pub const OFF_PRODUCT_ID: usize = 10;
+/// Byte offsets of the `MSG_STATE_EXT` payload fields.
+pub const OFF_BUTTON_BITS_EXT: usize = 6;
+pub const OFF_L2: usize = 8;
+pub const OFF_R2: usize = 10;
 /// Byte offsets of the `CMD_RUMBLE` payload fields.
 pub const OFF_EFFECT_KIND: usize = 5;
 pub const OFF_DURATION_MS: usize = 6;
@@ -49,10 +60,8 @@ pub const OFF_WEAK: usize = 9;
 
 // ── Downstream: producer → consumer ──────────────────────────────────
 
-/// Full gamepad state snapshot. Producers emit at any cadence; the
-/// canonical pattern is one snapshot per producer step when state
-/// has changed, plus an idle snapshot every ~16ms so consumers can
-/// distinguish "held button" from "stale channel".
+/// Full gamepad state snapshot, sent when any of it has changed. There is
+/// no idle snapshot: a pad at rest sends nothing and wakes nothing.
 ///
 /// Payload (12 bytes):
 ///   [gamepad_id:    u8]      slot, 0..MAX_GAMEPADS-1
@@ -77,15 +86,32 @@ pub const MSG_STATE: u8 = 0x01;
 ///   [pad:           u32 LE]
 pub const MSG_CONNECTION: u8 = 0x02;
 
+/// The rest of a pad's state: buttons past the sixteen of `MSG_STATE`, and
+/// how far the triggers are pulled. Sent when any of it has changed, beside
+/// the `MSG_STATE` that carries the triggers' digital bits.
+///
+/// Payload (12 bytes):
+///   [gamepad_id:      u8]
+///   [connected:       u8]      as in MSG_STATE
+///   [button_bits_ext: u16 LE]  bit i = button[16 + i] pressed; BTN_CENTRE
+///                              is bit 0
+///   [l2:              u16 LE]  left trigger, 0..=32767
+///   [r2:              u16 LE]  right trigger
+///   [pad:             u32 LE]
+pub const MSG_STATE_EXT: u8 = 0x03;
+
 // ── Upstream: consumer → producer ────────────────────────────────────
 
-/// Rumble / haptic effect. Optional capability; producers MAY ignore
-/// (e.g. USB-HID without force feedback, browsers on Safari).
+/// Rumble / haptic effect, on a pad producer's `feedback` input. Optional
+/// capability; producers MAY ignore it (a pad without motors, a browser
+/// without the API). A producer whose `feedback` input closes stops every
+/// pad's motors.
 ///
 /// Payload (12 bytes):
 ///   [gamepad_id:    u8]
 ///   [effect_kind:   u8]      0 = stop, 1 = dual-rumble
-///   [duration_ms:   u16 LE]  effect length, 0..65535
+///   [duration_ms:   u16 LE]  effect length; 0 = until the next command for
+///                            the pad
 ///   [strong:        u8]      0..255, low-frequency motor amplitude
 ///   [weak:          u8]      0..255, high-frequency motor amplitude
 ///   [pad:           u8 * 6]
@@ -112,6 +138,15 @@ pub const BTN_DPAD_UP: u8 = 12;
 pub const BTN_DPAD_DOWN: u8 = 13;
 pub const BTN_DPAD_LEFT: u8 = 14;
 pub const BTN_DPAD_RIGHT: u8 = 15;
+/// The centre (home, guide) button: W3C index 16, bit 0 of
+/// `MSG_STATE_EXT.button_bits_ext`.
+pub const BTN_CENTRE: u8 = 16;
+/// A trigger pulled all the way.
+pub const TRIGGER_MAX: u16 = 32_767;
+
+/// `CMD_RUMBLE.effect_kind`.
+pub const EFFECT_STOP: u8 = 0;
+pub const EFFECT_DUAL_RUMBLE: u8 = 1;
 
 // ── Producer capacity ────────────────────────────────────────────────
 
@@ -149,6 +184,14 @@ pub enum Event {
         vendor_id: u16,
         product_id: u16,
     },
+    /// `MSG_STATE_EXT`: a slot's further buttons and trigger travel.
+    StateExt {
+        gamepad_id: u8,
+        connected: bool,
+        button_bits_ext: u16,
+        l2: u16,
+        r2: u16,
+    },
     /// `CMD_RUMBLE`: a haptic effect for a slot.
     Rumble {
         gamepad_id: u8,
@@ -183,6 +226,13 @@ pub const fn decode(b: &[u8; EVENT_SIZE]) -> Option<Event> {
             vendor_id: le::read_u16(b, OFF_VENDOR_ID),
             product_id: le::read_u16(b, OFF_PRODUCT_ID),
         }),
+        MSG_STATE_EXT => Some(Event::StateExt {
+            gamepad_id,
+            connected: b[OFF_CONNECTED] != 0,
+            button_bits_ext: le::read_u16(b, OFF_BUTTON_BITS_EXT),
+            l2: le::read_u16(b, OFF_L2),
+            r2: le::read_u16(b, OFF_R2),
+        }),
         CMD_RUMBLE => Some(Event::Rumble {
             gamepad_id,
             effect_kind: b[OFF_EFFECT_KIND],
@@ -194,7 +244,78 @@ pub const fn decode(b: &[u8; EVENT_SIZE]) -> Option<Event> {
     }
 }
 
+/// The record for `event`.
+pub const fn encode(event: &Event) -> [u8; EVENT_SIZE] {
+    let mut b = [0u8; EVENT_SIZE];
+    match *event {
+        Event::State {
+            gamepad_id,
+            connected,
+            button_bits,
+            axis_lx,
+            axis_ly,
+            axis_rx,
+            axis_ry,
+        } => {
+            b[OFF_MSG_TYPE] = MSG_STATE;
+            b[OFF_GAMEPAD_ID] = gamepad_id;
+            b[OFF_CONNECTED] = connected as u8;
+            le::put_u16(&mut b, OFF_BUTTON_BITS, button_bits);
+            le::put_u16(&mut b, OFF_AXIS_LX, axis_lx as u16);
+            le::put_u16(&mut b, OFF_AXIS_LY, axis_ly as u16);
+            le::put_u16(&mut b, OFF_AXIS_RX, axis_rx as u16);
+            le::put_u16(&mut b, OFF_AXIS_RY, axis_ry as u16);
+        }
+        Event::Connection {
+            gamepad_id,
+            connected,
+            mapping,
+            vendor_id,
+            product_id,
+        } => {
+            b[OFF_MSG_TYPE] = MSG_CONNECTION;
+            b[OFF_GAMEPAD_ID] = gamepad_id;
+            b[OFF_CONNECTED] = connected as u8;
+            b[OFF_MAPPING] = mapping;
+            le::put_u16(&mut b, OFF_VENDOR_ID, vendor_id);
+            le::put_u16(&mut b, OFF_PRODUCT_ID, product_id);
+        }
+        Event::StateExt {
+            gamepad_id,
+            connected,
+            button_bits_ext,
+            l2,
+            r2,
+        } => {
+            b[OFF_MSG_TYPE] = MSG_STATE_EXT;
+            b[OFF_GAMEPAD_ID] = gamepad_id;
+            b[OFF_CONNECTED] = connected as u8;
+            le::put_u16(&mut b, OFF_BUTTON_BITS_EXT, button_bits_ext);
+            le::put_u16(&mut b, OFF_L2, l2);
+            le::put_u16(&mut b, OFF_R2, r2);
+        }
+        Event::Rumble {
+            gamepad_id,
+            effect_kind,
+            duration_ms,
+            strong,
+            weak,
+        } => {
+            b[OFF_MSG_TYPE] = CMD_RUMBLE;
+            b[OFF_GAMEPAD_ID] = gamepad_id;
+            b[OFF_EFFECT_KIND] = effect_kind;
+            le::put_u16(&mut b, OFF_DURATION_MS, duration_ms);
+            b[OFF_STRONG] = strong;
+            b[OFF_WEAK] = weak;
+        }
+    }
+    b
+}
+
 const _: () = assert!(OFF_GAMEPAD_ID + 1 == OFF_CONNECTED);
+const _: () = assert!(OFF_CONNECTED + 1 == OFF_BUTTON_BITS_EXT);
+const _: () = assert!(OFF_BUTTON_BITS_EXT + 2 == OFF_L2);
+const _: () = assert!(OFF_L2 + 2 == OFF_R2);
 const _: () = assert!(OFF_CONNECTED + 1 == OFF_BUTTON_BITS);
 const _: () = assert!(OFF_BUTTON_BITS + 2 == OFF_AXIS_LX);
 const _: () = assert!(OFF_AXIS_LX + 2 == OFF_AXIS_LY);

@@ -1,0 +1,56 @@
+version = "0.1.0"
+hardware_targets = ["rp2350", "bcm2712", "process", "wasm", "rp2040"]
+
+# The application behind an `input_binder`, for a test or a demo: logs every
+# control and what is bound to it, and answers the binder as an application
+# does.
+#
+#   [control] <name>=<x>,<y> seat=<n> source=<n>      MSG_STATE
+#   [control] <name>! seat=<n> source=<n>             MSG_PULSE
+#   [control] <name>+<x>,<y> seat=<n> source=<n>      MSG_DELTA
+#   [bound] <name>: <label>, <label>
+#   [caught] <label>
+#
+# A control not in `names` is logged as its hash in hexadecimal.
+#
+# Params (PIC schema via define_params!):
+#   names    the names of the controls it reads, comma-separated
+#   menu     a control: pressed, it swaps the two sets of `sets`
+#   sets     the two sets, comma-separated, the first one on at the start
+#   motor    a control whose value goes to `rumble`
+#   rumble   the feedback output it goes to
+
+[[ports]]
+name = "controls"
+index = 0
+direction = "input"
+content_type = "ControlEvents"
+required = true
+
+[[ports]]
+name = "shell"
+index = 1
+direction = "input"
+content_type = "ControlEvents"
+
+[[ports]]
+name = "facts"
+index = 2
+direction = "input"
+content_type = "BindingFacts"
+
+[[ports]]
+name = "commands"
+index = 0
+direction = "output"
+content_type = "FmpMessage"
+
+[[ports]]
+name = "feedback"
+index = 1
+direction = "output"
+content_type = "ControlEvents"
+
+# Module-scope observability — exempt.
+[observability]
+exempt = "test fixture; its '[control]' and '[bound]' log lines are the observable"

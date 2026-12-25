@@ -45,7 +45,9 @@
 //   [52..54]  name_len    u16  at most NAME_MAX
 //   [54..56]  value_len   u16  at most VALUE_MAX
 //   [56..58]  desc_len    u16  at most DESC_MAX
-//   [58..60]  0           u16
+//   [58]      host_action u8   HOST_ACTION_*: what the host does itself when
+//                              the node is pressed
+//   [59]      0           u8
 //
 // For a range node, `value` is the spoken text of the value ("50%"). An
 // editable node's value longer than VALUE_MAX is published as the window of
@@ -55,6 +57,13 @@
 // SECRETS. A `STATE_SECRET` node's `value` is empty, always: the secret
 // never enters the tree. Its `value_now` carries the value's length in
 // scalar values, so offsets, deletion and a spoken character count work.
+//
+// HOST ACTIONS. Some things a platform does only inside the user's own
+// gesture, which has ended by the time a graph hears of the press. A node
+// that names one asks the host for it: when a press begins or ends within
+// the node's published bounds, the host runs the action at once, and the
+// press reaches the application as any other does. A disabled node runs
+// none.
 //
 // ACTION RECORDS (platform → application). Fixed 12 bytes:
 //
@@ -130,7 +139,16 @@ pub const OFF_SEL_FOCUS: usize = 48;
 pub const OFF_NAME_LEN: usize = 52;
 pub const OFF_VALUE_LEN: usize = 54;
 pub const OFF_DESC_LEN: usize = 56;
-pub const OFF_NODE_RESERVED: usize = 58;
+pub const OFF_HOST_ACTION: usize = 58;
+pub const OFF_NODE_RESERVED: usize = 59;
+
+/// Host actions a node can ask for.
+pub const HOST_ACTION_NONE: u8 = 0;
+/// Capture the pointer on the surface: motion then arrives relative, until
+/// the user lets it go (`input::pointer`, CAPTURE).
+pub const HOST_ACTION_POINTER_CAPTURE: u8 = 1;
+/// Number of allocated host actions.
+pub const HOST_ACTION_COUNT: u8 = 2;
 
 /// Live-region politeness (`live`, and an ANNOUNCE's `politeness`).
 pub const LIVE_OFF: u8 = 0;
@@ -236,6 +254,8 @@ pub struct Node<'a> {
     pub value_now: i32,
     pub sel_anchor: u32,
     pub sel_focus: u32,
+    /// `HOST_ACTION_*`.
+    pub host_action: u8,
     pub name: &'a str,
     pub value: &'a str,
     pub description: &'a str,
@@ -251,6 +271,7 @@ impl Node<'_> {
             && self.role < ROLE_COUNT
             && self.live <= LIVE_ASSERTIVE
             && self.states & !STATES_KNOWN == 0
+            && self.host_action < HOST_ACTION_COUNT
             && self.name.len() <= NAME_MAX
             && self.value.len() <= VALUE_MAX
             && self.description.len() <= DESC_MAX
@@ -274,7 +295,7 @@ pub enum Record<'a> {
 pub enum Fault {
     /// A `msg` byte outside `MSG_*`.
     UnknownMsg,
-    /// A non-zero flags or reserved byte.
+    /// A non-zero flags or reserved byte, or an unallocated host action.
     Reserved,
     /// A `len` past `MAX_LEN`: the record boundary is lost.
     Oversize,
@@ -316,7 +337,7 @@ fn parse_node(p: &[u8]) -> Result<Node<'_>, Fault> {
     if p.len() < NODE_FIXED {
         return Err(Fault::BadLen);
     }
-    if le::read_u16(p, OFF_NODE_RESERVED) != 0 {
+    if p[OFF_NODE_RESERVED] != 0 || p[OFF_HOST_ACTION] >= HOST_ACTION_COUNT {
         return Err(Fault::Reserved);
     }
     let name_len = le::read_u16(p, OFF_NAME_LEN) as usize;
@@ -365,6 +386,7 @@ fn parse_node(p: &[u8]) -> Result<Node<'_>, Fault> {
         value_now: le::read_i32(p, OFF_VALUE_NOW),
         sel_anchor: le::read_u32(p, OFF_SEL_ANCHOR),
         sel_focus: le::read_u32(p, OFF_SEL_FOCUS),
+        host_action: p[OFF_HOST_ACTION],
         name: text(&p[NODE_FIXED..v0])?,
         value: text(&p[v0..d0])?,
         description: text(&p[d0..])?,
@@ -509,8 +531,8 @@ pub fn write_node(out: &mut [u8], node: &Node<'_>) -> Option<usize> {
     p[OFF_VALUE_LEN..OFF_VALUE_LEN + 2].copy_from_slice(&(node.value.len() as u16).to_le_bytes());
     p[OFF_DESC_LEN..OFF_DESC_LEN + 2]
         .copy_from_slice(&(node.description.len() as u16).to_le_bytes());
+    p[OFF_HOST_ACTION] = node.host_action;
     p[OFF_NODE_RESERVED] = 0;
-    p[OFF_NODE_RESERVED + 1] = 0;
     let v0 = NODE_FIXED + node.name.len();
     let d0 = v0 + node.value.len();
     p[NODE_FIXED..v0].copy_from_slice(node.name.as_bytes());
@@ -644,8 +666,9 @@ const _: () = assert!(OFF_SEL_ANCHOR + 4 == OFF_SEL_FOCUS);
 const _: () = assert!(OFF_SEL_FOCUS + 4 == OFF_NAME_LEN);
 const _: () = assert!(OFF_NAME_LEN + 2 == OFF_VALUE_LEN);
 const _: () = assert!(OFF_VALUE_LEN + 2 == OFF_DESC_LEN);
-const _: () = assert!(OFF_DESC_LEN + 2 == OFF_NODE_RESERVED);
-const _: () = assert!(OFF_NODE_RESERVED + 2 == NODE_FIXED);
+const _: () = assert!(OFF_DESC_LEN + 2 == OFF_HOST_ACTION);
+const _: () = assert!(OFF_HOST_ACTION + 1 == OFF_NODE_RESERVED);
+const _: () = assert!(OFF_NODE_RESERVED + 1 == NODE_FIXED);
 const _: () = assert!(MAX_LEN == 18_492);
 const _: () = assert!(MAX_LEN <= u16::MAX as usize);
 const _: () = assert!(STATES_KNOWN == STATE_SELECTION * 2 - 1);

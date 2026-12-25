@@ -74,6 +74,7 @@ How to build and run things with the system.
 - [guides/audio.md](guides/audio.md) — audio pipeline architecture and format handling
 - [guides/music_player.md](guides/music_player.md) — music-player pipeline and track control model
 - [guides/asset_banks.md](guides/asset_banks.md) — banks, cursors, and control mapping
+- [guides/input-maps.md](guides/input-maps.md) — an application's controls and what binds them
 - [guides/input_system.md](guides/input_system.md) — input actions, controls, and dispatch
 - [guides/input_gestures.md](guides/input_gestures.md) — gesture recognition and command bindings
 - [guides/displays.md](guides/displays.md) — display/touch configuration and pixel pipeline

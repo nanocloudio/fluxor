@@ -1,0 +1,763 @@
+# Gamepads whose own numbering is not the standard pad's, by vendor, product
+# and version: which of the device's buttons, axes and hats each part of the
+# standard pad is.
+#
+# This is an altered extract of SDL_GameControllerDB, made by
+# tools/import_gamepads.py: not the original, and in another format. The original
+# is https://github.com/mdqinc/SDL_GameControllerDB, under this licence:
+#
+#   Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
+#
+#   This software is provided 'as-is', without any express or implied
+#   warranty.  In no event will the authors be held liable for any damages
+#   arising from the use of this software.
+#
+#   Permission is granted to anyone to use this software for any purpose,
+#   including commercial applications, and to alter it and redistribute it
+#   freely, subject to the following restrictions:
+#
+#   1. The origin of this software must not be misrepresented; you must not
+#      claim that you wrote the original software. If you use this software
+#      in a product, an acknowledgment in the product documentation would be
+#      appreciated but is not required.
+#   2. Altered source versions must be plainly marked as such, and must not be
+#      misrepresented as being the original software.
+#   3. This notice may not be removed or altered from any source distribution.
+#
+# A row is
+#
+#   <vendor> <product> <version> <21 parts, comma-separated> <name>
+#
+# the ids in hex. The parts are the standard pad's buttons 0 to 16 and then
+# its axes 0 to 3 (`input::gamepad`). Each is a button's number `4`; an axis
+# `a2`, one half of it `+a2` or `-a2`, or turned round `a2~`; a hat's
+# direction `h0.1` (1 up, 2 right, 4 down, 8 left); or nothing, for a part
+# the pad does not have. Numbers count the device's buttons and axes in the
+# order its kernel driver reports them, the hats' axes apart.
+0001 0001 0003 0,1,2,3,4,5,6,7,8,9,11,12,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a2,a3 Nintendo Wii Remote
+0001 0002 0011 1,0,2,3,4,5,13,16,,17,14,15,8,9,10,11,12,a0,a1,, ODROID Go 2
+0003 0003 0002 1,0,3,2,4,5,,,6,7,,,,,,,,a0,a1,, Miroof Virtual Gamepad
+0003 0003 0302 1,0,2,3,4,5,6,7,8,9,14,15,10,11,12,13,16,a1,a0,a3,a2 GameForce Controller
+0010 0082 0111 1,2,0,3,4,5,6,7,12,9,,,h0.1,h0.4,h0.8,h0.2,8,,,, Akishop Customs PS360 Fightstick
+0078 0006 0110 2,1,3,0,6,7,4,5,8,9,,,,,,,,a0,a1,, Microntek Joystick
+0079 0006 0107 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a4 USB Gamepad
+0079 0011 0100 2,1,,,,,,,8,9,,,a4,a0,a1,a2,,,,, USB Gamepad
+0079 0011 0110 1,2,0,3,6,4,7,5,8,9,,,-a1,+a1,-a0,+a0,,,,, Retro Controller
+0079 0011 0111 1,2,0,3,6,5,7,4,8,9,,,-a1,+a1,-a0,+a0,,,,, Sega Saturn
+0079 0016 0111 1,2,0,3,4,5,6,7,8,9,,,,,,,,a0,a1,, Retro Fighters D6
+0079 0122 0111 0,1,2,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 ZhiXu GuliKit D
+0079 0126 0111 2,1,3,0,4,5,,,8,9,,,-a1,+a1,-a0,+a0,,,,, SNES Controller
+0079 1800 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Mayflash Wii U Pro Adapter
+0079 1803 0111 2,3,0,1,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,11,a0,a1,a2,a3 Mayflash Wii DolphinBar
+0079 181a 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Venom PS4 Arcade Joystick
+0079 181b 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Venom PS4 Arcade Joystick
+0079 181c 0110 0,1,3,4,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Mobapad Chitu HD
+0079 181c 0111 0,1,3,4,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,15,a0,a1,a2,a3 TGZ Controller
+0079 1830 0111 1,2,0,3,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,, Arcade Fightstick F300
+0079 1843 0110 1,0,2,3,,7,a3,a4,,9,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,a5,a2 Mayflash GameCube Adapter
+0079 1844 0110 1,0,2,3,,7,a3,a4,,9,,,12,14,15,13,,a0,a1,a5,a2 Mayflash GameCube Controller
+0079 1845 0110 1,0,2,3,,7,a3,a4,,9,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,a5,a2 NEXiLUX GameCube Adapter
+0079 1846 0110 1,0,2,3,,7,4,5,,9,,,12,14,15,13,,a0,a1,a5~,a2~ Nintendo GameCube Adapter
+0079 18d2 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Mayflash Magic NS
+0079 18d4 0100 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 GPD Win 2 Controller
+0079 954e 0110 1,2,,,7,5,4,,,9,,,12,14,15,13,,a0,a1,a5,a2 Hyperkin N64 Adapter
+00ff 01cb 0110 0,1,2,3,4,5,,,6,7,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,, Sony PlayStation Portable
+0111 1419 0109 0,1,3,4,6,7,a5,a4,,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 SteelSeries Stratus XL
+0111 1431 011b 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,32,a0,a1,a2,a3 SteelSeries Stratus Duo
+0171 0419 0100 0,1,2,3,4,5,a5,a4,9,6,7,8,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a2,a3 Amazon Luna Controller
+0378 0003 0003 11,12,13,14,17,18,a5,a2,15,16,21,22,5,6,3,4,,a0,a1,a3,a4 TRBot Virtual Joypad
+03f0 038d 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 HyperX Clutch
+03f0 048d 0100 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 HyperX Clutch
+0403 97c1 0111 0,4,1,5,6,7,,,2,3,,,-a1,+a1,-a0,+a0,,,,, Retrode Adapter
+040b 6533 0100 0,1,,,,,,,2,3,,,,,,,,a0,a1,, Competition Pro
+0428 4001 0100 1,2,0,3,4,5,6,7,8,9,,,-a1,+a1,-a0,+a0,,,,, Gravis GamePad Pro
+044f b300 0110 0,2,1,3,4,6,5,7,9,10,11,12,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a2,a3 Thrustmaster Firestorm Dual Power
+044f b303 0110 0,2,1,3,4,6,8,9,,,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Thrustmaster Firestorm Dual Analog 2
+044f b304 0110 0,2,1,3,4,6,5,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Thrustmaster Firestorm Dual Power
+044f b312 0110 0,2,1,3,4,6,5,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Thrustmaster Vibrating Gamepad
+044f b315 0101 0,2,1,3,4,6,5,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Thrustmaster Dual Analog 3.2
+044f b315 0110 0,2,1,3,4,6,5,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Thrustmaster Dual Analog 4
+044f b320 0110 0,2,1,3,4,6,5,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Thrustmaster Dual Trigger
+044f b323 0100 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a5 Thrustmaster Dual Trigger PlayStation Controller
+044f b326 0402 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Thrustmaster GP XID
+044f b655 0100 1,2,0,3,4,5,a1~,a2~,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,,, Thrustmaster FGT Rumble
+044f d007 0100 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Thrustmaster T Mini
+044f d008 0100 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a5 Thrustmaster Run N Drive PlayStation Controller
+044f d009 0100 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Thrustmaster Run N Drive PlayStation Controller
+044f d00e 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Thrustmaster eSwap Pro Controller
+045e 0003 0100 0,1,3,4,6,5,7,2,9,8,,,,,,,,a0,a1,, Microsoft SideWinder
+045e 0007 0100 0,1,3,4,6,5,7,2,8,9,,,,,,,,a0,a1,, Microsoft SideWinder
+045e 000e 0100 0,1,3,4,6,7,,,9,8,,,h0.1,h0.4,h0.8,h0.2,,,,, Microsoft SideWinder Freestyle Pro
+045e 0027 0100 0,1,2,3,,,4,5,,,,,-a1,+a1,-a0,+a0,,,,, Microsoft SideWinder Plug and Play
+045e 0028 0100 3,2,1,0,6,7,8,,4,5,,,h0.1,h0.4,h0.8,h0.2,,,,a0,a1~ Microsoft Dual Strike
+045e 0202 0100 0,1,3,4,5,2,a2,a5,6,7,8,9,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a4 Xbox Controller
+045e 0285 0100 0,1,3,4,5,2,a2,a5,6,7,8,9,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a4 Microsoft Xbox Controller
+045e 0289 0121 0,1,3,4,5,2,a2,a5,6,7,8,9,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a4 Microsoft Xbox Controller
+045e 028e 0001 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a4 Microsoft Xbox 360 Controller
+045e 028e 0100 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox 360 Controller
+045e 028e 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 GPD Win Max 2 6800U Controller
+045e 028e 0102 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox 360 Controller
+045e 028e 0104 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox 360 Controller
+045e 028e 0110 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox 360 Controller
+045e 028e 0114 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox 360 Controller
+045e 028e 0120 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 XInput Adapter
+045e 028e 0147 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox 360 Controller
+045e 028e 0210 0,1,2,3,4,5,a2,a5,6,7,9,10,12,13,14,15,8,a0,a1,a3,a4 MSI GC20 V2
+045e 028e 0303 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Be1 GC101 Xbox 360 Controller
+045e 028e 0570 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Torid
+045e 028e 0572 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox 360 Controller
+045e 028e 0573 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Speedlink Torid
+045e 028e 1130 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox One Elite 2
+045e 028e 2020 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 SpeedLink Xeox Pro Analog
+045e 028e 2156 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox 360 Controller
+045e 028e 2362 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox 360 Controller
+045e 0291 0107 0,1,2,3,4,5,a2,a5,6,7,9,10,13,14,11,12,8,a0,a1,a3,a4 Xbox 360 Controller
+045e 02a1 0100 0,1,2,3,4,5,a2,a5,6,7,9,10,13,14,11,12,8,a0,a1,a3,a4 Xbox 360 Controller
+045e 02a1 0107 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox 360 Controller
+045e 02a1 0114 0,1,2,3,4,5,a2,a5,6,7,9,10,13,14,11,12,8,a0,a1,a3,a4 Xbox 360 Receiver
+045e 02a1 0630 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox 360 Controller
+045e 02d1 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox One Controller
+045e 02d1 0102 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox One Controller
+045e 02d1 0203 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox One Controller
+045e 02dd 0203 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox One Controller
+045e 02e0 0903 0,1,2,3,4,5,a2,a5,6,7,8,9,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a3,a4 Xbox One Controller
+045e 02e3 0203 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox One Elite
+045e 02e3 0902 0,1,3,4,6,7,a6,a5,136,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Xbox One Elite
+045e 02ea 0000 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox One Controller
+045e 02ea 0301 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox One Controller
+045e 02ea 0408 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox One Controller
+045e 02ea 050b 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox One Controller
+045e 02ea 050d 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox One Controller
+045e 02ea 050f 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox One Controller
+045e 02ea 0511 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox One Controller
+045e 02ea 0515 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox One Controller
+045e 02ea 0516 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox One Controller
+045e 02ea 0517 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox One Controller
+045e 02fd 0903 0,1,3,4,6,7,a5,a4,15,11,13,14,h0.1,h0.4,h0.8,h0.2,16,a0,a1,a2,a3 Xbox One Controller
+045e 02fd 1130 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox One Controller
+045e 0719 0100 0,1,2,3,4,5,a2,a5,6,7,9,10,13,14,11,12,8,a0,a1,a3,a4 Xbox 360 Controller
+045e 0b00 0407 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox One Elite 2
+045e 0b00 0408 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox One Elite 2
+045e 0b05 0902 0,1,3,4,6,7,a6,a5,136,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Xbox One Elite Series 2
+045e 0b05 0903 0,1,3,4,6,7,a6,a5,17,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Microsoft Xbox One Elite 2
+045e 0b0a 0405 1,0,3,2,4,5,6,7,8,9,11,12,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Xbox One Controller
+045e 0b12 0501 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox Series Controller
+045e 0b12 0505 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox Series Controller
+045e 0b12 0507 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox Series Controller
+045e 0b12 0509 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox One Controller
+045e 0b12 050b 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox Series Controller
+045e 0b12 050d 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox Series Controller
+045e 0b12 050f 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox Series Controller
+045e 0b12 0511 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox Series Controller
+045e 0b12 0514 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox One Controller
+045e 0b12 0515 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox Series Controller
+045e 0b12 0516 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox Series Controller
+045e 0b12 0517 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Microsoft Xbox Series Controller
+045e 0b13 0501 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Xbox Series Controller
+045e 0b13 0505 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Xbox Series Controller
+045e 0b13 0507 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Xbox Series Controller
+045e 0b13 0509 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Xbox Series Controller
+045e 0b13 0511 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Xbox Series Controller
+045e 0b13 0513 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Xbox Series Controller
+045e 0b13 0515 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Xbox Series Controller
+045e 0b13 0517 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Xbox Series Controller
+045e 0b13 0522 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Xbox Series Controller
+045e 0b13 0523 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Xbox Series Controller
+045e 0b20 0513 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Xbox One Controller
+045e 0b20 0517 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Xbox One Controller
+045e 0b20 0523 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Xbox One Controller
+045e 0b22 0513 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Xbox One Elite 2 Controller
+045e 0b22 0517 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Xbox One Controller
+046d c20a 0110 0,1,3,4,6,5,7,2,8,,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a4 Logitech WingMan RumblePad
+046d c211 0110 0,1,3,4,6,7,9,10,2,8,,,h0.1,h0.4,h0.8,h0.2,5,a0,a1,a3,a4 Logitech WingMan RumblePad
+046d c216 0110 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Logitech Dual Action
+046d c216 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Logitech Dual Action
+046d c218 0110 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Logitech RumblePad 2
+046d c219 0110 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Logitech RumblePad 2
+046d c219 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Logitech F710
+046d c21a 0110 1,2,0,3,4,5,6,7,8,9,,,-a1,+a1,-a0,+a0,,,,, Logitech Precision
+046d c21d 4014 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Logitech F310
+046d c21e 2019 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Logitech F510
+046d c21e 2020 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Logitech F510
+046d c21f 0305 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Logitech F710
+046d cad1 0000 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Logitech Chillstream
+046d cad1 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Logitech Chillstream
+046d cad2 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Precision Controller
+047d 4005 0100 1,2,0,3,4,5,6,7,8,9,,,-a1,+a1,-a0,+a0,,,,, Gravis Eliminator Pro
+047d 4006 0110 1,2,0,3,4,5,6,7,9,8,,,-a3,+a3,-a5,+a5,,a0,a1,a4,a2 Eliminator AfterShock
+047d 4007 0100 a2,2,4,5,6,7,,,8,9,0,,,,,,3,a0,a1,, Gravis Xterminator Force
+04b4 010a 0100 0,1,3,4,6,5,7,2,,8,,,-a1,+a1,-a0,+a0,,,,, Sega Saturn
+04b4 2411 0111 0,1,3,4,6,7,a5,a4,10,11,12,13,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Flydigi Vader 2
+04b4 2412 0101 0,1,2,3,4,5,a5,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,14,a0,a1,a2,a3 Flydigi APEX 4
+04b4 2412 0111 0,1,3,4,6,7,a5,a4,10,11,12,13,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Flydigi Vader 2
+04d8 0082 0003 1,0,3,2,,,,,4,5,,,-a1,+a1,-a0,+a0,,,,, IMS PCU0
+04d8 ea4a 0111 0,1,2,3,,,,,4,,,,,,,,,,,, icedragon.io STAC Dance Pad
+04d8 ea4b 0111 0,1,2,3,,,,,4,,,,,,,,,,,, icedragon.io STAC Dance Pad
+04d9 0f16 0100 2,1,3,0,6,7,4,5,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 Sony PlayStation Adapter
+04e8 046e 011b 0,1,3,4,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Mocute 053X M59
+04e8 a000 011b 0,1,3,4,6,7,,,10,11,,,h0.1,h0.4,h0.8,h0.2,15,a0,a1,a2,a3 Samsung EIGP20
+0502 1309 0110 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Anbernic RG P01
+050d 0803 0110 0,1,2,3,4,6,5,7,8,10,12,11,h0.1,h0.4,h0.8,h0.2,9,a0,a1,a3,a2 Belkin Nostromo N45
+054c 0268 0000 14,13,15,12,10,11,8,9,0,3,1,2,4,6,7,5,16,a0,a1,a2,a3 PS3 Controller
+054c 0268 0100 14,13,15,12,10,11,a12,a13,0,3,1,2,4,6,7,5,16,a0,a1,a2,a3 PS3 Controller
+054c 0268 0110 14,13,15,12,10,11,8,9,0,3,1,2,4,6,7,5,16,a0,a1,a2,a3 PS3 Controller
+054c 0268 0111 14,13,15,12,10,11,8,9,0,3,1,2,4,6,7,5,16,a0,a1,a2,a3 PS3 Controller
+054c 0268 8000 0,1,3,2,4,5,a2,a5,8,9,11,12,13,14,15,16,10,a0,a1,a3,a4 PS3 Controller
+054c 0268 8100 0,1,3,2,4,5,a2,a5,8,9,11,12,13,14,15,16,10,a0,a1,a3,a4 PS3 Controller
+054c 0268 8110 0,1,3,2,4,5,a2,a5,8,9,11,12,13,14,15,16,10,a0,a1,a3,a4 PS3 Controller
+054c 0268 8111 0,1,3,2,4,5,a2,a5,8,9,11,12,13,14,15,16,10,a0,a1,a3,a4 PS3 Controller
+054c 05c4 0100 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 PS4 Controller
+054c 05c4 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 PS4 Controller
+054c 05c4 8001 0,1,3,2,4,5,a2,a5,8,9,11,12,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a3,a4 PS4 Controller
+054c 05c4 8100 0,1,3,2,4,5,a2,a5,8,9,11,12,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a3,a4 PS4 Controller
+054c 05c4 8111 0,1,3,2,4,5,a2,a5,8,9,11,12,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a3,a4 PS4 Controller
+054c 09cc 0001 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Sony DualShock 4
+054c 09cc 0100 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 PS4 Controller
+054c 09cc 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 PS4 Controller
+054c 09cc 8001 0,1,3,2,4,5,a2,a5,8,9,11,12,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a3,a4 PS4 Controller
+054c 09cc 8100 0,1,3,2,4,5,a2,a5,8,9,11,12,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a3,a4 PS4 Controller
+054c 09cc 8111 0,1,3,2,4,5,a2,a5,8,9,11,12,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a3,a4 PS4 Controller
+054c 0ba0 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 PS4 Controller
+054c 0ba0 8111 0,1,3,2,4,5,a2,a5,8,9,11,12,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a3,a4 PS4 Controller
+054c 0cda 0111 2,1,3,0,6,7,4,5,8,9,,,-a1,+a1,-a0,+a0,,,,, Sony PlayStation Classic Controller
+054c 0ce6 0100 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 PS5 Controller
+054c 0ce6 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 PS5 Controller
+054c 0ce6 8100 0,1,3,2,4,5,a2,a5,8,9,11,12,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a3,a4 PS5 Controller
+054c 0ce6 8111 0,1,3,2,4,5,a2,a5,8,9,11,12,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a3,a4 PS5 Controller
+054c 0df2 0100 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 PS5 Controller
+054c 0df2 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 PS5 Controller
+054c 0df2 8100 0,1,3,2,4,5,a2,a5,8,9,11,12,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a3,a4 PS5 Controller
+054c 0df2 8111 0,1,3,2,4,5,a2,a5,8,9,11,12,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a3,a4 PS5 Controller
+054c 0e5f 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 PS5 Access Controller
+054c 1337 0111 1,2,0,3,4,5,,,8,9,,,12,13,15,14,,a0,a1,a2,a3 Sony PlayStation Vita
+056e 2003 0110 2,3,0,1,4,5,6,7,10,11,8,9,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Elecom U3613M
+056e 2007 0110 2,3,0,1,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Elecom W01U
+057e 0330 0001 0,1,3,2,4,5,6,7,8,9,11,12,13,14,15,16,10,a0,a1,a2,a3 Nintendo Wii U Pro Controller
+057e 0337 0000 0,1,3,2,,6,a2,a5,,7,,,8,9,10,11,,a0,a1,a3,a4 GameCube Adapter
+057e 1337 0000 0,1,3,2,4,5,,,8,9,,,10,11,12,13,,a0,a1,a2,a3 Nintendo 3DS
+057e 2006 0000 0,1,3,2,5,6,7,8,9,10,12,13,14,15,16,17,11,a0,a1,a2,a3 Nintendo Switch Combined Joy-Cons
+057e 2006 0001 0,1,2,3,4,5,,,13,8,10,,,,,,,,,, Nintendo Joy-Con (L)
+057e 2006 8001 16,15,14,17,6,8,,,4,9,12,,,,,,,a1,a0~,, Nintendo Joy-Con (L)
+057e 2007 0001 0,1,2,3,4,5,,,12,9,11,,,,,,,,,, Nintendo Joy-Con (R)
+057e 2007 8001 1,2,0,3,4,6,,,9,8,10,,,,,,,a1~,a0,, Nintendo Joy-Con (R)
+057e 2008 0000 0,1,3,2,5,6,7,8,9,10,12,13,14,15,16,17,11,a0,a1,a2,a3 Nintendo Switch Combined Joy-Cons
+057e 2009 0001 0,1,2,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Nintendo Switch Pro Controller
+057e 2009 0200 1,0,3,2,9,10,a4,a5,4,6,7,8,11,12,13,14,5,a0,a1,a2,a3 Nintendo Switch Pro Controller
+057e 2009 8001 0,1,3,2,5,6,7,8,9,10,12,13,h0.1,h0.4,h0.8,h0.2,11,a0,a1,a2,a3 Nintendo Switch Pro Controller
+057e 2009 8111 0,1,3,2,5,6,7,8,9,10,12,13,h0.1,h0.4,h0.8,h0.2,11,a0,a1,a2,a3 Nintendo Switch Pro Controller
+057e 2017 0001 0,1,3,2,5,6,7,8,9,10,,,h0.1,h0.4,h0.8,h0.2,,,,, NSO SNES Controller
+057e 2017 8001 0,1,3,2,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,,,,, NSO SNES Controller
+057e 2017 8111 0,1,3,2,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,,,,, NSO SNES Controller
+057e 2019 0001 1,0,,,4,5,6,10,,9,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,, NSO N64 Controller
+057e 2019 8001 0,1,,,6,7,8,9,,11,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,, NSO N64 Controller
+057e 2019 8111 0,1,,,6,7,8,9,,11,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,, NSO N64 Controller
+057e 201e 8111 0,1,,,,2,,4,,5,,,h0.1,h0.4,h0.8,h0.2,6,,,, NSO Sega Genesis Controller
+057e 2066 0111 0,3,1,4,12,10,,,,7,9,,,,,,8,a1~,a0,, Nintendo Joy-Con 2 (R)
+057e 2067 0111 6,5,4,7,9,10,,,,2,3,,,,,,11,a1,a0~,, Nintendo Joy-Con 2 (L)
+057e 2069 0111 0,1,2,3,12,4,13,5,14,6,15,7,11,8,10,9,16,a0,a1~,a2,a3~ Nintendo Switch 2 Pro Controller
+057e 2073 0111 1,3,0,2,13,5,12,4,,6,,,11,8,10,9,16,a0,a1~,a2,a3~ NSO GameCube Controller
+0583 2050 0110 0,1,2,3,4,5,6,7,10,11,8,9,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Rockfire PlayStation Bridge
+0583 2060 0110 1,0,3,2,4,5,,,6,7,,,-a1,+a1,-a0,+a0,,,,, iBuffalo Super Famicom Controller
+0583 a000 0110 0,1,2,3,4,5,6,7,,,,,-a1,+a1,-a0,+a0,,,,, Rockfire MaxFire G08XU
+05a0 3232 0001 0,1,3,4,6,7,,,10,11,,,-a1,+a1,-a0,+a0,,,,, 8BitDo Zero
+05a0 3232 0108 0,1,3,4,6,7,,,10,11,,,-a1,+a1,-a0,+a0,,,,, 8BitDo Zero
+05ac 022d 011b 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,33,a0,a1,a2,a3 GameSir G4s
+05ac 055b 0110 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 GameSir G3w
+05ac 057a 0111 0,1,3,4,6,7,8,9,10,11,13,16,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 GameSir G5
+05ac 061a 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,15,a0,a1,a2,a3 GameSir T3 2.02
+05ac 3232 0001 0,1,2,3,6,7,4,5,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 VR Box Controller
+05e3 0732 0100 2,1,3,0,6,7,4,5,9,8,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Austgame Twin Pad
+05ef 0003 0100 2,3,0,1,4,5,6,7,10,11,8,9,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 InterAct AxisPad
+05fd 262a 0100 3,4,0,1,6,7,8,9,10,11,2,5,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 InterAct HammerHead FX
+05fd 3000 0100 3,4,0,1,6,2,7,5,,,,,,,,,,a0,a1,, InterAct GoPad
+05fd 3002 0100 2,3,0,1,4,5,6,7,10,11,8,9,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 InterAct AxisPad
+06a3 0107 0100 2,3,0,1,6,4,7,5,,,,,-a1,+a1,-a0,+a0,,,,, Saitek P220
+06a3 0109 0100 2,3,0,1,4,5,6,7,,,8,9,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 Saitek P880
+06a3 040b 0100 1,2,0,3,4,5,6,7,9,8,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 Saitek P990 Dual Analog
+06a3 040c 0111 1,2,0,3,6,7,4,5,8,12,10,11,h0.1,h0.4,h0.8,h0.2,9,a0,a1,a3,a2 Saitek P2900
+06a3 0510 0100 0,1,3,4,7,2,6,5,,,,,-a1,+a1,-a0,+a0,,,,, Saitek P150
+06a3 5f0d 0110 1,2,0,3,4,5,6,7,9,8,,,h0.1,h0.4,h0.8,h0.2,11,a0,a1,a3,a2 Saitek P2600
+06a3 f518 0110 1,2,0,3,4,5,a2,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a4 Saitek P3200 Rumble
+06a3 f620 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a4 Saitek PS2700 Rumble
+06a3 f622 0111 1,2,0,3,4,5,+a3,-a3,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a4 Cyborg V3 Rumble
+06a3 f623 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a4 Saitek Cyborg PlayStation Controller
+06a3 ff0c 0110 2,3,0,1,4,5,6,7,11,10,8,9,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 Saitek P2500 Force Rumble
+06f0 0003 0003 11,12,13,14,17,18,a5,a2,15,16,21,22,5,6,3,4,,a0,a1,a3,a4 TRBot Virtual Joypad
+06f7 0001 0100 0,3,,,6,7,9,,,8,,,10,11,12,13,,a0,a1,, N64 Adaptoid
+0704 9801 0001 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Vivo GP2031
+0738 3180 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Mad Catz Alpha PS3 Fightstick
+0738 3250 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Mad Catz Fightpad Pro PS3 Controller
+0738 3285 0110 1,2,0,3,4,6,5,7,8,9,,,h0.1,h0.4,h0.8,h0.2,12,,,, Mad Catz Fightpad
+0738 3384 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Mad Catz TES PS3 Fightstick
+0738 3480 0111 1,2,0,3,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Mad Catz PS3 Fightstick
+0738 4716 0410 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Mad Catz Xbox 360 Controller
+0738 4738 0490 0,1,2,3,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a2,a3 Mad Catz Xbox 360 Controller
+0738 5266 0125 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Mad Catz CTRLR
+0738 8180 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Mad Catz Alpha PS4 Fightstick
+0738 8250 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Mad Catz Fightpad Pro PS4 Controller
+0738 8384 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Mad Catz TES PS4 Fightstick
+0738 8480 0111 1,2,0,3,4,5,a3,a4,8,9,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Mad Catz PS4 Fightstick
+0738 8818 0110 1,2,0,3,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Mad Catz Joystick
+0738 8838 0110 1,2,0,3,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Mad Catz Joystick
+073b a104 0100 0,2,1,3,6,9,4,5,7,8,,,-a1,+a1,-a0,+a0,,,,, Suncom SFX Plus
+07b5 004f 0100 2,3,0,1,4,6,5,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Mega World Logic 3 Controller
+07b5 0312 0110 2,3,0,1,4,6,5,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 Mega World Logic 3 Controller
+07b5 0315 0110 2,3,0,1,4,6,5,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 Impact
+07b5 9903 0100 2,4,3,5,6,8,7,9,11,1,10,0,,,,,,a0,a1,, Thrustmaster Firestorm Digital 2
+0810 0001 0110 2,1,3,0,6,7,4,5,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 Twin PlayStation Adapter
+0810 0003 0110 2,1,3,0,6,7,4,5,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 USB Gamepad
+0810 e501 0110 2,1,3,0,4,5,,6,8,9,,,-a1,+a1,-a0,+a0,,,,, NEXT SNES Controller
+081f e401 0110 2,1,3,0,4,5,,,8,9,,,-a1,+a1,-a0,+a0,,,,, Super Famicom Controller
+0925 0005 0100 2,1,3,0,6,7,4,5,9,8,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 SmartJoy PlayStation Adapter
+0925 03e8 0101 1,0,3,2,a4,a5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a2,a3 Mayflash Wii Classic Adapter
+0925 1700 0110 1,2,,,5,7,9,,,8,,,12,14,15,13,,a0,a1,a2~,a3 PS SS N64 Adapter
+0925 8866 0100 2,1,3,0,6,7,4,5,9,8,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 MP8866 Super Dual Box
+0926 8888 0100 0,1,2,3,,6,a4,a5,,7,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3~ Cyber Gadget GameCube Controller
+0955 7210 0111 0,1,2,3,4,5,a5,a4,,7,8,9,h0.1,h0.4,h0.8,h0.2,13,a0,a1,a2,a3 NVIDIA Controller
+0955 7214 0001 0,1,2,3,4,5,a3,a4,14,6,7,8,h0.1,h0.4,h0.8,h0.2,16,a0,a1,a2,a5 NVIDIA Controller
+0955 7214 0111 0,1,2,3,4,5,a3,a4,14,6,7,8,h0.1,h0.4,h0.8,h0.2,16,a0,a1,a2,a5 NVIDIA Controller
+0a68 0003 0003 11,12,13,14,17,18,a5,a2,15,16,21,22,5,6,3,4,,a0,a1,a3,a4 TRBot Virtual Joypad
+0ae4 0702 0111 4,2,8,3,,0,,1,6,7,,,,,,,9,a0,a1,, Taito Egret II Mini Controller
+0ae4 0703 0111 4,2,8,3,,0,,1,6,7,,,,,,,9,a0,a1,, Taito Egret II Mini Control Panel
+0b05 4500 0031 0,1,2,3,4,5,a5,a4,9,10,7,8,h0.1,h0.4,h0.8,h0.2,6,a0,a1,a2,a3 ASUS Gamepad
+0b05 4500 0040 0,1,2,3,4,5,a5,a4,9,10,7,8,h0.1,h0.4,h0.8,h0.2,6,a0,a1,a2,a3 ASUS Gamepad
+0b05 7905 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 ASUS ROG Kunai 3
+0b05 7906 0100 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 ASUS ROG Kunai 3
+0b43 0003 0100 2,1,3,0,6,7,4,5,8,9,10,11,12,14,15,13,,a0,a1,a5,a2 EMS Production PS2 Adapter
+0c12 0005 0100 0,1,2,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 Manta DualShock 2
+0c12 0005 0110 2,3,0,1,4,5,6,7,10,11,8,9,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 InterAct AxisPad
+0c12 0e10 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Zeroplus P4
+0c12 0e16 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 PS3 Controller
+0c12 0e20 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Brook Mars PS4 Controller
+0c12 0e21 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Brook Mars PS4 Controller
+0c12 0e30 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Brook Audio Fighting Board PS3 Controller
+0c12 0e31 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Brook Audio Fighting Board PS4 Controller
+0c12 0ef7 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,,,, Brook Universal Fighting Board
+0c12 1e10 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Zeroplus P4
+0c12 2e18 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Zeroplus PS4 Controller
+0c45 4320 0110 0,1,2,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 XEOX SL6556 BK
+0ca3 0024 0111 2,1,3,0,6,4,7,5,,9,,,,,,,8,a0,a1,, 8BitDo M30
+0ca3 0025 0111 2,1,,,,,,5,,9,,,-a4,+a4,-a3,+a3,,,,, Sega Genesis Mini 3B Controller
+0ca3 0027 0111 2,1,3,0,,4,,5,8,9,,,-a1,+a1,-a0,+a0,,,,, Astro City Mini
+0ca3 0028 0111 2,1,3,0,,4,,5,8,9,,,,,,,,a0,a1,, Astro City Mini
+0de0 0003 0003 11,12,13,14,17,18,a5,a2,15,16,21,22,5,6,3,4,,a0,a1,a3,a4 TRBot Virtual Joypad
+0e19 1001 0110 1,0,,,,,,,3,2,,,-a1,+a1,-a0,+a0,,,,, Aquaplus Piece
+0e60 1110 0111 2,1,,,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,, Retro Fighters Brawler64 Pro
+0e6a 4011 0110 0,,,,,,,,,,,,,,,,,a0,a1,, Atari CX Controller
+0e6f 0109 0111 1,2,0,3,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,12,,,, PDP PS3 Versus Fighting
+0e6f 011e 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Rock Candy PS3 Controller
+0e6f 011f 0100 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Rock Candy
+0e6f 0128 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 PDP PS3 Rock Candy Controller
+0e6f 012f 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 PDP PS3 Controller
+0e6f 0130 0101 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 EA Sports PS3 Controller
+0e6f 0131 0100 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PDP EA Sports Controller
+0e6f 0139 0213 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Afterglow Prismatic Controller 048-007-NA
+0e6f 0139 0620 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Afterglow Xbox One Controller
+0e6f 0139 4300 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Afterglow Prismatic Controller
+0e6f 0146 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,,,,,8,a0,a1,a3,a4 Rock Candy Xbox One Controller
+0e6f 0164 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PDP Battlefield One
+0e6f 0180 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Faceoff Pro Nintendo Switch Controller
+0e6f 0181 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Faceoff Deluxe Pro Nintendo Switch Controller
+0e6f 0184 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Faceoff Deluxe Nintendo Switch Controller
+0e6f 0185 0111 1,0,2,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 PDP Fightpad Pro Gamecube Controller
+0e6f 0187 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Rock Candy Nintendo Switch Controller
+0e6f 0188 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Afterglow Deluxe Nintendo Switch Controller
+0e6f 0203 0111 1,2,0,3,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,12,,,, Victrix Pro PS4 Fightstick
+0e6f 0207 0111 1,2,0,3,4,5,6,7,8,9,10,,h0.1,h0.4,h0.8,h0.2,12,,,, Victrix Pro PS4 Fightstick
+0e6f 0213 0100 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Afterglow Xbox 360 Controller
+0e6f 0214 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 PS3 Controller
+0e6f 02a7 0223 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PDP Raven Black Xbox One Controller
+0e6f 02a8 0223 0,1,2,3,4,5,6,7,8,9,11,12,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a2,a3 PDP Xbox One Controller
+0e6f 02b2 010f 0,1,2,3,4,5,a2,a5,6,7,9,10,12,13,14,15,,a0,a1,a3,a4 PDP Xbox One Controller
+0e6f 02b8 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PDP Afterglow Xbox One Controller
+0e6f 02b8 0213 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PDP Afterglow Xbox One Controller
+0e6f 02c8 0112 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PDP Kingdom Hearts Controller
+0e6f 02d7 6406 0,1,2,3,4,5,a2,a5,6,7,9,10,14,13,14,13,,a0,a1,a3,a4 PDP Black Camo Xbox Series Controller
+0e6f 02d8 6406 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PDP Xbox Series Controller
+0e6f 02da 6408 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Logic3 Afterglow Xbox Series Controller
+0e6f 02ef 6407 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PDP Xbox Series Kinetic Controller
+0e6f 02f1 0000 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PDP Xbox Atomic
+0e6f 0301 0200 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Logic3 Controller
+0e6f 0315 0200 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox 360 Controller
+0e6f 0401 0100 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Gamestop Logic3 Controller
+0e6f 0413 0100 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Xbox Controller
+0e6f 1112 0110 1,0,2,3,,,,,8,9,,,h0.1,h0.4,h0.8,h0.2,,,,, Unico MVS Mini Pad
+0e6f 1113 0111 2,3,1,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Saffun Controller
+0e6f f501 0110 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Logic3 Gamepad
+0e8f 0003 0110 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 PS3 Controller
+0e8f 0008 0110 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Gasia PlayStation Gamepad
+0e8f 0012 0110 0,1,2,3,4,6,5,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 GreenAsia Joystick
+0e8f 1006 0100 2,1,3,0,6,7,4,5,8,11,9,10,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 GreenAsia Electronics Controller
+0e8f 3010 0110 0,1,3,4,5,6,7,2,,9,,,h0.1,h0.4,h0.8,h0.2,,,,, Mayflash Saturn Adapter
+0e8f 3013 0101 ,3,2,0,9,5,10,1,6,7,,,h0.1,h0.4,h0.8,h0.2,8,a0,a1,, iCode Retro Adapter
+0e8f 3013 0110 1,2,0,3,6,7,8,,8,9,,,h0.4,h0.8,h0.2,h0.1,,a0,a1,a3~,a2 Mayflash Adapter
+0e8f 310d 0110 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 SZMY Power 3 Turbo
+0e8f 3114 0110 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 SZMY Power PS3 Controller
+0f0d 0009 0110 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Natec Genesis P44
+0f0d 0010 0111 1,2,0,3,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,12,,,, Hori Fightstick 3
+0f0d 0011 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Hori Real Arcade Pro 3
+0f0d 0016 0100 0,1,2,3,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,10,,,, Hori Real Arcade Pro EXSE
+0f0d 0022 0111 1,2,0,3,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,12,,,, Hori Real Arcade Pro 3
+0f0d 004d 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Hori Gem Pad 3
+0f0d 005e 0111 1,2,0,3,4,5,a3,a4,8,9,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Hori Fighting Commander 4 PS4 Controller
+0f0d 005f 0111 1,2,0,3,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Hori Fighting Commander 4 PS3 Controller
+0f0d 0066 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Horipad 4 PS4 Controller
+0f0d 0067 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Horipad One
+0f0d 006a 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Hori Real Arcade Pro 4
+0f0d 006b 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Hori Real Arcade Pro 4
+0f0d 006d 0120 0,1,2,3,4,5,+a2,+a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Hori EDGE 301
+0f0d 006e 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Horipad 4 PS3 Controller
+0f0d 0084 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Hori Fighting Commander
+0f0d 0085 0110 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Hori Fighting Commander PS3 Controller
+0f0d 0086 0102 0,1,2,3,4,5,6,7,8,9,11,12,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a2,a3 Hori Fighting Commander Xbox 360 Controller
+0f0d 0087 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,,,, Hori Fighting Stick mini 4 PS4 Controller
+0f0d 0088 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,,,, Hori Fighting Stick mini 4 PS3 Controller
+0f0d 0092 0111 1,2,0,3,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,,,,, Hori Pokken Tournament DX Pro
+0f0d 00aa 0111 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Hori Real Arcade Pro for Nintendo Switch
+0f0d 00c1 0110 1,2,0,3,4,5,6,7,8,9,,,-a1,+a1,-a0,+a0,12,,,, Retro Bit Legacy16
+0f0d 00c1 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Horipad Nintendo Switch Controller
+0f0d 00ee 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,13,a0,a1,a2,a5 Horipad Mini 4
+0f0d 00f6 0001 0,1,2,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Horipad Switch Controller
+0f0d 00fb 0111 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Hori Hatsune Miku 39S
+0f0d 0137 0113 1,0,3,2,4,5,a2,a5,6,7,,,h0.1,h0.4,h0.8,h0.2,8,,,, Hori Fighting Stick Mini
+0f0d 0138 0111 1,2,,,,,,,8,9,,,h0.1,h0.4,h0.8,h0.2,,,,, Hori PC Engine Mini Controller
+0f0d 0150 0409 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Hori Fighting Commander Octa Xbox One
+0f0d 0185 0115 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Hori Switch Split Pad Pro
+0f0d 0185 0117 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Hori Split Pad Fit
+0f0d 0196 0091 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Horipad Steam
+0f0d 01ab 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Horipad Steam
+0f30 010b 0110 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 Jess Tech GGE909 PC Recoil
+0f30 0110 0110 2,3,0,1,4,6,5,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 Jess Tech Dual Analog Rumble
+0f30 0111 0110 2,3,0,1,4,6,5,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 Jess Tech Colour Rumble Pad
+0f30 0112 0110 2,3,0,1,4,6,5,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 Saitek P380
+0f30 1012 0110 0,1,2,3,5,4,7,6,8,9,,,,,,,,a0,a1,, Qanba Joystick Plus
+0f30 1112 0111 2,0,1,3,5,7,4,6,10,9,,,h0.1,h0.4,h0.8,h0.2,8,a0,a1,, Qanba Arcade Joystick
+1002 9000 0111 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo FC30 Pro
+1008 01e5 0101 1,0,3,4,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a4 Anbernic Handheld
+1038 1412 0001 0,1,3,4,6,7,a2,a3,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 SteelSeries Free
+1038 1430 0175 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 SteelSeries Stratus Duo
+1038 1431 0175 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 SteelSeries Stratus Duo
+1038 1441 0100 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,15,a0,a1,a2,a3 SteelSeries Nimbus Cloud
+10f5 018f 0001 0,1,2,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Turtle Beach Rematch Nintendo Switch Controller
+10f5 7008 0103 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Turtle Beach Recon
+10f5 7013 0000 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Turtle Beach ReactR
+10f5 7013 0100 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Turtle Beach ReactR
+11c0 4001 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 PS4 Controller
+11c0 5503 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Acrux Gamepad
+11c0 9105 0111 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Torid
+11c1 9101 0111 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 EasySMX
+11c2 9107 0111 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Be1 GC101 Controller 1.03
+11c3 9107 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Be1 GC101 Controller 1.03
+11c9 55f0 0111 0,1,2,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 HJC Gamepad
+11ec a7e1 0110 0,1,2,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Nintendo Switch
+11ff 3331 0110 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 PC Controller
+11ff 3341 0110 2,1,3,0,6,7,4,5,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 PS2 Controller
+1234 0004 0100 7,6,,,13,12,5,,,4,,,3,2,1,0,,a0,a1,, RetroUSB N64 RetroPort
+1235 ab12 0110 2,1,3,0,4,5,,,6,7,,,-a1,+a1,-a0,+a0,,,,, 8BitDo SFC30
+1235 ab21 0110 1,0,4,3,6,7,,,10,11,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,, 8BitDo SFC30
+124b 4d01 0100 0,1,2,3,4,5,6,7,8,9,11,12,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a3,a2 Nyko Airflo EX
+1292 4e47 0100 0,1,3,2,,,,,8,9,,,h0.1,h0.4,h0.8,h0.2,,,,, NeoGeo X Arcade Stick
+12bd c003 0110 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Joypad Alpha Shock
+12bd d015 0110 2,1,3,0,4,5,,,8,9,,,-a1,+a1,-a0,+a0,,,,, Tomee SNES Controller
+1345 1000 0110 0,1,2,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Genius Maxfire Grandias 12
+1345 3008 0110 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Nyko CORE
+145f 01c5 0110 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Trust Gamepad
+145f 0231 0110 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 PS3 Controller
+146b 0609 0114 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Nacon Asymmetric PS4 Controller
+146b 0902 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Bigben
+146b 0c01 0110 0,1,2,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Nacon GC400ES
+146b 0d01 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Revolution Pro Controller
+146b 0d13 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Revolution Pro Controller 3
+146b 5500 0111 0,1,2,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Bigben Interactive Gamepad
+14d8 6208 0111 1,2,0,3,4,5,6,7,8,12,,,-a1,+a1,-a0,+a0,9,,,, HitBox PS3 PC Analog Mode
+14d8 cd07 0111 0,1,3,2,4,5,6,7,8,9,,,,,,,,a0,a1,, Toodles 2008 Chimp PC PS3 Controller
+1532 0401 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Razer Panthera PS4 Controller
+1532 0402 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Razer Panthera PS3 Controller
+1532 0705 0100 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,21,a0,a1,a2,a3 Razer Raiju Mobile
+1532 0900 0111 0,1,2,3,4,5,a5,a4,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a2,a3 Razer Serval
+1532 0900 3a16 0,1,2,3,4,5,a5,a4,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a2,a3 Razer Serval
+1532 0a03 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Razer Wildcat
+1532 0a14 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Razer Wolverine Ultimate Xbox Controller
+1532 0a29 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Razer Wolverine V2 Xbox Controller
+1532 1000 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Razer Raiju
+1532 1008 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,13,a0,a1,a2,a5 Razer Panthera PS4 Evo Arcade Stick
+1532 100a 0001 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,13,a0,a1,a2,a5 Razer Raiju Tournament Edition
+1532 100b 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Razer Wolverine PS5 Controller
+1532 1100 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Razer Raion PS4 Fightpad
+1689 fd01 0124 0,1,2,3,4,5,a2,a5,6,7,9,10,13,14,11,12,8,a0,a1,a3,a4 Razer Onza Classic Edition
+1689 fe00 0124 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Razer Sabertooth
+16c0 05e1 0101 4,3,1,0,2,5,,,6,7,,,11,12,13,14,9,a0,a1,, XinMo Dual Arcade
+16c0 05e1 0110 1,2,0,3,,4,,5,9,8,,,-a1,+a1,-a0,+a0,,,,, Ultimate Atari Fight Stick
+1740 057f 0101 5,3,4,2,6,7,-a4,-a5,8,1,,,9,10,12,11,,a0,a1,a2,a3 Raphnet GC and N64 Adapter
+1781 0a99 0101 0,,,,,,,,,,,,,,,,,a0,a1,, Retronic Adapter
+187c 0600 0110 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 Alienware Dual Compatible Game PlayStation Controller
+18d1 9400 0100 0,1,2,3,4,5,a5,a4,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a2,a3 Google Stadia Controller
+18d1 9400 0111 0,1,2,3,4,5,a5,a4,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a2,a3 Google Stadia Controller
+1915 0040 0001 0,1,3,4,6,7,a5,a4,10,11,12,13,h0.1,h0.4,h0.8,h0.2,21,a0,a1,a2,a3 Flydigi Vader 2
+1915 7856 0110 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Uniplay U6
+1949 0402 0000 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Ipega PG9118
+1949 0402 0021 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,17,a0,a1,a2,a3 Amazon Fire Controller
+1949 0402 011b 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,161,a0,a1,a2,a3 Ipega PG 9069
+1949 0403 011b 0,1,3,4,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Ipega PG9099
+1949 0419 0111 0,1,2,3,4,5,a3,a4,6,7,10,11,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a2,a5 Amazon Luna Controller
+1a34 0809 0110 0,1,2,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 SL6566
+1a34 0836 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 PS3 Controller
+1a34 f705 0110 1,2,0,3,,7,a3,a4,,9,,,12,14,15,13,,a0,a1,a5,a2 HuiJia GameCube Adapter
+1bad f016 0490 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Mad Catz Xbox 360 Controller
+1bad f02e 0490 0,1,2,3,4,5,a2,a5,6,7,,,h0.1,h0.4,h0.8,h0.2,8,,,, Mad Catz Fightpad SFxT
+1bad f038 0490 0,1,2,3,4,5,a2,a5,6,7,,,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Street Fighter IV Fightstick TE
+1bad f501 0533 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Hori Pad EX Turbo 2
+1bad f503 0533 0,1,2,3,4,5,6,7,8,9,,,,,,,10,,,, Hori Fightstick VX
+1bad f904 0100 0,1,2,3,4,5,a2,a5,6,7,,,h0.1,h0.4,h0.8,h0.2,8,,,, PDP Xbox 360 Versus Fighting
+1c59 0024 0110 0,1,2,3,4,5,,,6,7,,,,,,,,a0,a1,, THEC64 Joystick
+1c59 0026 0110 2,1,3,0,4,5,,,6,7,,,,,,,,a0,a1,, THEGamepad
+1d57 0020 0110 0,1,2,3,4,5,,,6,7,,,-a1,+a1,-a0,+a0,,,,, Tomee SNES Adapter
+1d5a 1802 0003 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Nokia GC 5000
+1d79 0301 0110 2,1,3,0,6,7,4,5,8,9,,,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a2,a3 Dual Box Wii Classic Adapter
+1dd8 000b 0110 5,3,4,2,8,9,6,7,12,13,10,11,h0.1,h0.4,h0.8,h0.2,15,a0,a1,a2,a3 Buffalo BSGP1601
+1dd8 000e 0110 0,1,4,5,6,2,7,3,8,9,10,11,,,,,,a0,a1,, Savior
+1eaf 0024 0110 2,1,3,0,,,,,8,9,,,-a1,+a1,-a0,+a0,,,,, Clockwork Pi DevTerm
+1f4f 0008 0111 1,2,0,3,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,, NeoGeo PS3 Controller
+2002 9000 0111 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo NES30 Pro
+20bc 1264 0111 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,30,a0,a1,a2,a3 Betop Controller
+20bc 504d 0111 0,1,3,4,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Beitong A1T2 BFM
+20bc 5500 0001 0,1,3,4,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Betop AX1 BFM
+20bc 5500 0110 0,1,3,4,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 ShanWan Gamepad
+20bc 5500 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 GameSir G3w
+20bc 5656 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 GameSir T4w
+20d6 0dad 0001 0,1,2,3,4,5,a5,a4,,6,7,8,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Moga Pro
+20d6 2002 0101 0,1,2,3,4,5,a2,a5,7,6,9,10,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a4 PowerA Xbox One Controller
+20d6 2005 0150 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PowerA Xbox Series Controller
+20d6 200b 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PowerA Xbox Series Controller
+20d6 200f 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,7,a0,a1,a3,a4 PowerA Xbox Series Controller
+20d6 2065 0102 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PowerA Xbox Series Controller
+20d6 2802 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PowerA Xbox One Controller
+20d6 4001 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a4 PowerA Fusion Pro 2 Controller
+20d6 4002 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a4 PowerA Xbox One Spectra Infinity
+20d6 4005 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PowerA Advantage Xbox Series Controller
+20d6 6271 0001 0,1,2,3,4,5,a5,a4,9,6,7,8,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Moga Pro 2
+20d6 792a 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 BDA PS4 Fightpad
+20d6 89e5 0001 0,1,2,3,4,5,a5,a4,9,6,7,8,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Moga 2
+20d6 a710 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Mayflash Magic NS
+20d6 a711 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 PowerA Core Controller
+20d6 a712 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 PowerA Fusion Nintendo Switch Fight Pad
+20d6 a713 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 PowerA Nintendo Switch Controller
+20d6 a714 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 PowerA Spectra Nintendo Switch Controller
+20d6 ca6d 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 PowerA Pro Ex
+20e8 5860 0101 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Cideko AK08b
+2185 0102 0110 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 FF GP1
+22ba 0107 0101 0,1,3,2,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a5,a2 Technology Innovation PlayStation Adapter
+22ba 1020 0101 2,1,3,0,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a2 Jess Technology Controller
+24c6 5300 0100 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PowerA
+24c6 531a 0100 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PowerA Mini Pro Ex
+24c6 541a 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PowerA Xbox One Mini Controller
+24c6 543a 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PowerA 1428124-01
+24c6 581a 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 PowerA Xbox One Controller
+24c6 5b02 0202 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Thrustmaster GPX
+24c6 5d04 0124 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Razer Sabertooth
+24c6 5d04 0125 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Razer Sabertooth
+24c6 891a 0100 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 MOGA XP5X Plus
+24c6 891b 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 BDA MOGA XP5X Plus
+24c6 892a 0100 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,22,a0,a1,a2,a3 MOGA XP5A Plus
+24c6 892b 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 MOGA XP5A Plus
+24c6 fafe 0100 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Rock Candy Xbox 360 Controller
+2560 0570 0111 2,1,,,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,, Retro Fighters Brawler64 Pro
+2563 0523 0110 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 ShanWan Gamepad
+2563 0526 0110 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 ShanWan Gamepad
+2563 0527 0110 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,, ShanWan Gamepad
+2563 0575 0110 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 ShanWan Gamepad
+2563 0575 0111 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Ipega PG 9099
+2563 0578 0111 2,1,3,0,4,5,6,7,8,9,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Retro Fighters D6
+2563 057a 0201 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Cosmic Byte Ares Controller
+2563 0676 0000 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,, ShanWan Gamepad
+25f0 83c1 0110 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Goodbetterbest Controller
+25f0 83c2 0110 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Gioteck VX2 PS3 Controller
+25f0 83c3 0110 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 GT VX2
+25f0 c121 0110 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Gioteck PS3 Controller
+2717 3144 0129 0,1,3,4,6,7,a7,a6,10,11,13,14,h0.1,h0.4,h0.8,h0.2,20,a0,a1,a2,a5 XiaoMi Controller
+27f8 0bbf 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Razer Kishi
+2810 0009 0100 1,0,4,3,6,7,,,10,11,,,-a1,+a1,-a0,+a0,,,,, 8BitDo SFC30
+2820 0009 0100 1,0,4,3,6,7,,,10,11,,,117,122,119,120,,,,, 8BitDo SNES30
+2836 0001 0102 0,3,1,2,4,5,a2,a5,,,6,7,8,9,10,11,14,a0,a1,a3,a4 OUYA Controller
+2836 0001 0103 0,3,1,2,4,5,a2,a5,,,6,7,8,9,10,11,14,a0,a1,a3,a4 OUYA Controller
+2836 0001 0104 0,3,1,2,4,5,12,13,14,16,6,7,8,9,10,11,,a0,a1,a3,a4 OUYA Controller
+289b 0003 0101 0,4,1,5,6,7,,,2,3,,,,,,,,a0,a1,, Raphnet 4nes4snes
+289b 0032 0101 0,7,1,8,,2,4,5,,3,,,10,11,12,13,,a0,a1,a3,a4 Raphnet GC and N64 Adapter
+289b 003c 0101 0,1,,,4,5,2,,,3,,,10,11,12,13,,a0,a1,, Raphnet N64 Adapter
+289b 0042 0101 0,1,,,,,,,2,3,,,-a1,+a1,-a0,+a0,,,,, Raphnet Dual NES Adapter
+289b 0060 0101 0,7,1,8,,2,4,5,,3,,,10,11,12,13,,a0,a1,a3,a4 Raphnet GC and N64 Adapter
+289b 0061 0101 0,1,,,4,5,2,,,3,,,10,11,12,13,,a0,a1,, Raphnet N64 Adapter
+289b 0063 0101 0,1,,,4,5,2,,,3,,,10,11,12,13,,a0,a1,, Raphnet N64 Adapter
+289b 0064 0101 0,1,,,4,5,2,,,3,,,10,11,12,13,,a0,a1,, Raphnet N64 Adapter
+289b 0065 0000 0,7,1,8,,2,4,5,,3,,,10,11,12,13,,a0,a1,a3,a4 Raphnet GameCube Adapter
+289b 0065 0101 0,7,1,8,,2,4,5,,3,,,10,11,12,13,,a0,a1,a3,a4 Raphnet GameCube Adapter
+289b 0080 0101 1,4,0,5,6,7,,,2,3,,,12,13,14,15,,,,, Raphnet Wii Classic Adapter V3
+289b 0080 0220 1,4,0,5,6,7,,,2,3,,,12,13,14,15,,,,, Raphnet Wii Classic Adapter
+28de 1102 0001 0,1,2,3,4,5,a2,a3,6,7,9,,12,14,15,13,8,a0,a1,, Valve Steam Controller
+28de 1102 0111 2,3,4,5,6,7,8,9,10,11,13,,17,18,19,20,12,a0,a1,a2,a3 Valve Steam Controller
+28de 1105 0001 0,1,2,3,4,5,a2,a3,6,7,9,,12,14,15,13,8,a0,a1,, Valve Steam Controller
+28de 1106 0001 0,1,2,3,4,5,a2,a3,6,7,9,,12,14,15,13,8,a0,a1,, Valve Steam Controller
+28de 1142 0001 0,1,2,3,4,5,a2,a3,6,7,9,,12,14,15,13,8,a0,a1,, Valve Steam Controller
+28de 1142 0111 2,3,4,5,6,7,a7,a6,10,11,13,,17,18,19,20,12,a0,a1,a2,a3 Valve Steam Controller
+28de 11fc 0001 0,1,2,3,4,5,a2,a5,6,7,9,10,,,,,8,a0,a1,a3,a4 Valve Steam Controller
+28de 11ff 0001 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Steam Virtual Gamepad
+28de 1201 0001 0,1,2,3,4,5,a2,a3,6,7,9,,12,14,15,13,8,a0,a1,, Valve Steam Controller
+28de 1201 0111 2,3,4,5,6,7,a7,a6,10,11,13,14,-a5,+a5,-a4,+a4,12,a0,a1,a2,a3 Valve Steam Controller
+28de 1202 0001 0,1,2,3,4,5,a2,a3,6,7,9,,12,14,15,13,8,a0,a1,, Valve Steam Controller
+28de 1205 0110 3,4,5,6,7,8,a9,a8,11,12,14,15,16,17,18,19,13,a0,a1,a2,a3 Valve Steam Deck
+28de 1205 0111 3,4,5,6,7,8,a9,a8,11,12,14,15,16,17,18,19,13,a0,a1,a2,a3 Valve Steam Deck
+294b 3004 0011 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Snakebyte Xbox Series Controller
+2c22 2000 0111 1,2,0,3,4,5,a3,a4,8,9,10,,h0.1,h0.4,h0.8,h0.2,12,,,, Qanba Drone Arcade PS4 Joystick
+2c22 2010 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Qanba Drone 2 Arcade Joystick PS5 Controller
+2c22 2012 0111 1,2,0,3,4,5,6,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Qanba Drone 2 Arcade Joystick PS4 Controller
+2c22 2300 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Qanba Obsidian Arcade Joystick PS4 Controller
+2c22 2302 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Qanba Obsidian Arcade Joystick PS3 Controller
+2c22 2500 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Qanba Dragon Arcade Joystick PS4 Controller
+2c22 2502 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Qanba Dragon Arcade Joystick PS3 Controller
+2dc8 0651 0100 0,1,3,4,8,6,9,7,,11,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,, 8BitDo M30
+2dc8 1003 0111 0,1,3,4,7,9,6,8,10,11,,,h0.1,h0.4,h0.8,h0.2,,,,, 8BitDo NES30
+2dc8 1080 0100 0,1,3,4,7,9,6,8,10,11,,,h0.1,h0.4,h0.8,h0.2,,,,, 8BitDo NES30
+2dc8 2000 0000 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 8BitDo Pro 2 Xbox Controller
+2dc8 2000 0106 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 8BitDo Pro 2 Xbox Controller
+2dc8 2003 0107 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 8BitDo Ultimate C Xbox Controller
+2dc8 200a 0200 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,,a0,a1,, 8BitDo M30 Xbox Controller
+2dc8 2019 0114 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 8BitDo Ultimate Mini Wired Xbox Controller
+2dc8 2025 0114 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 8BitDo Ultimate C Xbox Controller
+2dc8 2101 0100 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Xbox One SN30 Pro
+2dc8 2101 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Xbox One SN30 Pro
+2dc8 2830 0100 1,0,4,3,6,7,,,10,11,,,-a1,+a1,-a0,+a0,,,,, 8BitDo SFC30
+2dc8 2862 0100 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo SN30 Pro
+2dc8 2865 0100 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo N30 Pro 2
+2dc8 2869 0100 0,1,,,6,7,8,9,,11,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo N64
+2dc8 2869 0111 0,1,,,6,7,8,9,,11,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo N64
+2dc8 286a 0100 0,3,1,4,,10,a5,a4,,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo GameCube
+2dc8 3010 0111 1,0,4,3,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Pro 2
+2dc8 3011 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Ultimate
+2dc8 3012 0100 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Ultimate
+2dc8 3012 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Ultimate
+2dc8 3013 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Ultimate
+2dc8 3015 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Ultimate C
+2dc8 3016 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Ultimate C
+2dc8 3017 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Ultimate C
+2dc8 3019 0001 0,1,,,6,7,8,9,10,11,13,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo 64
+2dc8 3019 0111 0,1,,,6,7,8,9,10,11,13,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo 64
+2dc8 301b 0001 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Ultimate 2C
+2dc8 301d 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Ultimate 2C
+2dc8 3100 0111 0,1,3,4,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,2,a0,a1,a2,a3 8BitDo Adapter
+2dc8 3101 0111 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,2,a0,a1,a2,a3 8BitDo Receiver
+2dc8 3102 0111 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,2,a0,a1,a2,a3 8BitDo Receiver
+2dc8 3103 0111 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,2,a0,a1,a2,a3 8BitDo Receiver
+2dc8 3104 0111 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,2,a0,a1,a2,a3 8BitDo Receiver
+2dc8 3106 0100 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 8BitDo Adapter 2
+2dc8 3106 0110 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 8BitDo Ultimate
+2dc8 3106 0114 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 8BitDo Ultimate
+2dc8 310a 0114 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 8BitDo Ultimate 2C
+2dc8 310b 0114 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 8BitDo Ultimate 2
+2dc8 3230 0100 1,0,4,3,6,7,,,10,11,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo Zero 2
+2dc8 3810 0100 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo FC30 Pro
+2dc8 3820 0100 1,0,4,3,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,2,a0,a1,a2,a3 8BitDo NES30 Pro
+2dc8 5006 0111 0,1,3,4,6,7,8,9,10,11,,,h0.1,h0.4,h0.8,h0.2,2,a0,a1,a2,a3 8BitDo M30
+2dc8 5101 0100 0,1,3,4,,6,,7,10,11,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo M30
+2dc8 5103 0100 1,0,4,3,6,7,,,10,11,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo SN30
+2dc8 5104 0100 1,0,,,,,,,10,11,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo N30
+2dc8 5107 0100 0,1,3,4,6,7,a8,9,10,11,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo P30
+2dc8 5108 0100 0,1,3,4,6,7,a8,9,10,11,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo P30
+2dc8 5109 0100 1,0,,,,,,,10,11,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo Dogbone
+2dc8 5111 0100 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Lite SE
+2dc8 5111 0111 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Lite SE
+2dc8 5112 0100 1,0,4,3,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Lite 2
+2dc8 5112 0111 1,0,4,3,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Lite 2
+2dc8 6000 0100 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo SF30 Pro
+2dc8 6000 0111 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo SF30 Pro
+2dc8 6001 0000 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a4 8BitDo SN30 Pro
+2dc8 6001 0111 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo SN30 Pro
+2dc8 6002 0111 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo SN30 Pro Plus
+2dc8 6006 0100 1,0,4,3,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Pro 2
+2dc8 6006 0111 1,0,4,3,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Pro 2
+2dc8 6007 0111 1,0,4,3,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo Ultimate
+2dc8 6009 0100 1,0,4,3,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Pro 3
+2dc8 6009 0111 1,0,4,3,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Pro 3
+2dc8 6012 0001 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Ultimate 2
+2dc8 6012 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Ultimate 2
+2dc8 6100 0100 1,0,4,3,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,2,a0,a1,a2,a3 8BitDo SF30 Pro
+2dc8 6101 0000 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a4 8BitDo SN30 Pro
+2dc8 6101 0100 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,2,a0,a1,a2,a3 8BitDo SN30 Pro
+2dc8 6102 0100 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo SN30 Pro Plus
+2dc8 6728 0100 0,1,3,4,8,6,9,7,,10,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo S30
+2dc8 9000 0111 1,0,4,3,6,7,a4,a5,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo FC30 Pro
+2dc8 9001 0111 1,0,4,3,6,7,a4,a5,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo NES30 Pro
+2dc8 9012 0111 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a4 8BitDo SN30 Pro
+2dc8 9015 0111 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo N30 Pro 2
+2dc8 9018 0111 1,0,4,3,6,7,,,10,11,,,-a1,+a1,-a0,+a0,,,,, 8BitDo Zero 2
+2dc8 901b 0001 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Ultimate 3 Xbox Controller
+2dc8 9020 0100 1,0,4,3,6,7,8,9,10,11,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Micro
+2dc8 9020 0111 1,0,4,3,6,7,8,9,10,11,,,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo Micro
+2dc8 9025 0001 0,1,3,4,6,7,,,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 8BitDo NEOGEO
+2dc8 ab21 0110 1,0,4,3,6,7,,,10,11,,,-a1,+a1,-a0,+a0,,,,, 8BitDo SFC30
+2e24 0bff 0111 1,2,,,4,5,6,,,9,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Hyperkin N64 Adapter
+2e24 1128 0100 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Hyperkin Competitor
+2e24 1688 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Hyperkin X91
+2e24 200b 0001 1,0,,,4,5,14,,,9,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,, Hyperkin Admiral N64 Controller
+2e24 386a 0110 0,1,,,2,3,,,4,5,,,,,,,,a0,a1,, Hyperkin Trooper 2
+2e8a 10d9 0111 0,1,2,3,,,,,4,,,,,,,,,,,, icedragon.io STAC2 Dance Pad
+2e8a 10dd 0111 0,2,1,3,10,11,a3,a4,17,16,8,9,4,5,6,7,18,a0,a1,a2,a5 Hand Held Legend GC Ultimate
+2e8a 10df 0111 1,0,3,2,10,11,a3,a4,17,16,8,9,4,5,6,7,18,a0,a1,a2,a5 Hand Held Legend ProGCC
+2e8a 10e9 0111 8,9,10,11,,,,,12,,,,,,,,,,,, icedragon.io STAC2 Dance Pad
+2e95 434b 0111 0,1,2,3,4,5,a3,a4,6,7,8,9,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a2,a5 Scuf Envision
+2e95 434d 0111 0,1,2,3,4,5,a3,a4,6,7,8,9,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a2,a5 Scuf Envision
+2e95 434e 0111 0,1,2,3,4,5,a3,a4,6,7,8,9,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a2,a5 Scuf Envision
+2f24 002d 0111 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 JYS Adapter
+2f24 0073 0111 1,4,0,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,,,a2,a3 Mayflash Magic NS
+2f24 008a 0111 1,4,0,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,,,a2,a3 JYS Adapter
+2f24 0091 0100 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 EasySMX ESM-9101
+2f24 00f7 0101 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Mayflash Magic S Pro
+3250 1001 0000 0,1,,,,,,,2,3,,,h0.1,h0.4,h0.8,h0.2,4,,,, Atari VCS Classic Controller
+3250 1001 0111 0,1,,,,,,,2,3,,,h0.1,h0.4,h0.8,h0.2,4,,,, Atari VCS Classic Controller
+3250 1001 0144 0,1,,,,,,,2,3,,,h0.1,h0.4,h0.8,h0.2,4,,,, Atari VCS Classic Controller
+3250 1001 0146 0,1,,,,,,,2,3,,,h0.1,h0.4,h0.8,h0.2,4,,,, Atari VCS Classic Controller
+3250 1002 0000 0,1,2,3,4,5,a5,a4,9,8,6,7,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a2,a3 Atari VCS Modern Controller
+3250 1002 0111 0,1,3,2,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Atari VCS Modern Controller
+3250 1002 0145 0,1,3,2,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Atari VCS Modern Controller
+3250 1002 0146 0,1,3,2,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Atari VCS Modern Controller
+3250 1002 0147 0,1,2,3,4,5,+a5,-a4,9,8,6,7,h0.1,h0.4,h0.8,h0.2,10,a0,a1,a2,a3 Atari VCS Modern Controller
+3285 0305 0100 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Nacon MGX Pro
+3285 0607 0111 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 Nacon GC100
+3285 0607 0112 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Nacon GC100
+3285 0c03 0111 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Nacon GC100
+3285 0d16 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Nacon Revolution 5 Pro
+3285 0d17 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Nacon Revolution 5 Pro
+3285 0d18 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Nacon Revolution 5 Pro
+3285 0d19 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 Nacon Revolution 5 Pro
+3537 1004 0144 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 GameSir T4 Kaleid
+3537 1007 0110 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Anbernic RG P01
+3537 100b 0119 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 GameSir Cyclone 2
+3537 1046 0001 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Anbernic RG P01
+3537 1058 0201 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 GameSir K1
+3537 1094 0110 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 GameSir Tegenaria Lite
+3537 1097 0201 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 GameSir Kaleid Flux
+358a 0102 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Backbone One
+358a 0202 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Backbone One
+358a 0203 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Backbone One
+358a 0204 0111 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Backbone One
+374e 0111 0200 0,,1,,3,4,2,,,9,,,h0.1,h0.4,h0.8,h0.2,,a0,a1,, M64 Pro Controller
+37d7 2414 0104 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Flydigi Direwolf 4
+3820 0009 0100 1,0,4,3,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 8BitDo NES30 Pro
+3964 1082 0110 0,1,3,4,6,7,a5,a4,10,11,13,14,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 Retro Fighters Xbox S4 Pro
+4131 3519 0100 0,1,2,3,4,5,+a2,+a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a4,a4 LeadJoy Xeno Plus
+484b 1000 0100 1,0,2,3,4,5,12,13,10,15,,,6,7,8,9,,a0,a1,, GO-Advance Controller
+484b 1000 0101 1,0,2,3,4,5,14,15,12,17,13,16,8,9,10,11,,a0,a1,, GO-Advance Controller
+484b 1100 0100 0,1,3,2,4,5,6,7,12,13,14,15,8,9,10,11,16,a0,a1,a2,a3 GO-Super Gamepad
+484b 1101 0100 1,0,2,3,4,5,6,7,8,9,11,12,13,14,15,16,,a0,a1,a2,a3 RetroGame Joypad
+62dd a715 0111 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 PowerA Fusion Nintendo Switch Arcade Stick
+62dd a716 0000 1,2,0,3,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 PowerA Fusion Pro Nintendo Switch Controller
+6666 0667 0100 2,1,3,0,6,7,4,5,8,11,9,10,12,14,15,13,,a0,a1,a2,a3 Sony PlayStation Adapter
+6666 8804 0100 2,1,3,0,6,7,4,5,9,8,10,11,12,14,15,13,,a0,a1,a2,a3 Super Joy Box 5 Pro
+7545 0104 0111 1,2,0,3,4,5,a3,a4,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a5 SZMY Power DS4 Controller
+7545 1122 0110 2,1,3,0,4,5,6,7,8,9,10,11,h0.1,h0.4,h0.8,h0.2,12,a0,a1,a2,a3 SZMY Power Gamepad
+8000 1002 0111 1,2,0,3,4,5,6,7,8,9,,,-a1,+a1,-a0,+a0,,,,, 8BitDo NES30
+8555 061b 0110 0,1,3,4,6,7,8,9,10,11,13,14,h0.1,h0.4,h0.8,h0.2,,a0,a1,a2,a3 GameSir G4 Pro
+dead beef 0102 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Hidromancer Controller
+f000 0003 0100 1,5,0,4,6,7,,,2,3,,,,,,,,a0,a1,, RetroPad
+f000 00f1 0100 1,5,0,4,6,7,,,2,3,,,-a1,+a1,-a0,+a0,,,,, Super RetroPort
+fade c001 0000 0,1,2,3,4,5,a2,a5,6,7,9,10,h0.1,h0.4,h0.8,h0.2,8,a0,a1,a3,a4 Flydigi Vader 5 Pro
+ffff ffff 0100 0,1,3,4,5,2,a2,a5,6,7,8,9,h0.1,h0.4,h0.8,h0.2,,a0,a1,a3,a4 Xbox Controller

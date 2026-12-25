@@ -1,0 +1,43 @@
+# Fluxor's compiler of binding maps as a build-time stack: a map in, the
+# image `input_binder` runs out (docs/guides/input-maps.md).
+#
+# Fits the `binding_compiler` name a graph's `map:` builds through
+# (`build: "@binding_compiler"`), which follows the build-step interface:
+# `input` is the absolute path of the step's `from`; `output` carries the
+# image, `diagnostics` one line per error with its file, line and column,
+# and `exit` the exit code, 0 for a map. `elements` names the lists of the
+# documents' input elements the map is held to, usually another step's
+# output (`${asset:<name>}`), and `map` the map a file of one profile is
+# for (modules/foundation/binding_compiler/manifest.toml).
+#
+#   modules:
+#     - name: input
+#       type: input_binder
+#       map:
+#         build: "@binding_compiler"
+#         from: ../bindings/game.yaml
+stack: binding_compiler
+version: 0.1.0
+
+params:
+  input:
+    type: string
+    required: true
+    example: /srv/bindings/game.yaml
+  elements:
+    type: string
+    default: ""
+  map:
+    type: string
+    default: ""
+
+exports:
+  output: binding_compiler.output
+  diagnostics: binding_compiler.diagnostics
+  exit: binding_compiler.exit
+
+modules:
+  - name: binding_compiler
+    input: ${param:input}
+    elements: ${param:elements}
+    map: ${param:map}

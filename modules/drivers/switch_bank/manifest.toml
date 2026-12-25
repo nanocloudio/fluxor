@@ -1,0 +1,43 @@
+version = "1.0.0"
+type = "Source"
+hardware_targets = ["rp2350", "bcm2712"]
+# Holds and windows are timed on the wall clock.
+timer_class = "wall_clock"
+# A bank of up to 32 switches on GPIO pins, debounced and sent together
+# (`abi::contracts::input::switches`): one record with every pin's state when
+# any of them has changed, and one at the start.
+#
+#   - name: panel
+#     type: switch_bank
+#     pins: [2, 3, 4, 5]
+#
+# Params (PIC schema via define_params!):
+#   pins          the GPIO of each switch, a list of up to 32 in bank order;
+#                 a record's bit i is the i-th of them
+#   pull          none, up (default) or down, for every pin
+#   active_low    1 (default) when a pressed switch pulls its pin low
+#   debounce_ms   how long a pin must stay at its new level before the change
+#                 counts, 0 to 1000 (default 5)
+#   bank          which bank the records name, 0 to 7 (default 0)
+#
+# On rp2350 the pins' edges wake it and nothing does at rest. On bcm2712 pins
+# have no edge watch, so it reads them every half `debounce_ms`, held between
+# 1 and 5 ms, and keeps its domain from sleeping longer than that.
+
+[[ports]]
+name = "events"
+direction = "output"
+content_type = "SwitchEvents"
+required = true
+# A record is 8 bytes. While the ring is full the newest state waits, and
+# pins pressed and released meanwhile are sent ahead of it.
+buffer_size = 256
+max_record = 8
+
+[[resources]]
+requires_contract = "gpio"
+access = "read"
+
+# Module-scope observability — exempt.
+[observability]
+exempt = "GPIO sensor — emits state-change records, no sustained byte stream"

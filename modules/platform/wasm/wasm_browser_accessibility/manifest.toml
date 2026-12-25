@@ -27,6 +27,11 @@ hardware_targets = ["wasm"]
 # `wasm_browser_keyboard`'s output. With `tree` unwired the module keeps one
 # text field over the surface and its records name no node.
 #
+# A node may ask for one thing the platform does only inside the user's own
+# gesture (`HOST_ACTION_*`): when a press begins and ends in the node, the
+# page runs it before the press's event returns, and the press reaches the
+# application on `wasm_browser_pointer`'s output as any other.
+#
 # The application's names, values and descriptions are placed in the page's
 # DOM, where the browser's extensions can read them; that is what makes
 # them reachable. A secret node carries no value and none enters the page.

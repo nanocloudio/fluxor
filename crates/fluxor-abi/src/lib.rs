@@ -231,12 +231,20 @@ pub mod contracts {
     pub mod workload;
     pub mod input {
         pub mod action;
+        /// How device input becomes named controls: the compiled map, and
+        /// the binder's commands, facts and journal.
+        pub mod binding;
         pub mod button;
+        /// An application's named controls (`ControlEvents`) and a drawn
+        /// document's inputs (`ScreenEvents`).
+        pub mod control;
         pub mod gamepad;
         pub mod key;
         pub mod midi;
         pub mod pointer;
         pub mod surface_traits;
+        /// A bank of switches read together (`SwitchEvents`).
+        pub mod switches;
         /// Text and composition records (`TextEvents`).
         pub mod text;
     }

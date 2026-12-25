@@ -4,14 +4,13 @@
 # per-target pointer producer. Every variant emits the
 # `input::pointer` contract on a `pointer.events` output port.
 #
-# Consumers include direct pointer-driven graphs (drawing,
-# pointer-controlled games) and pointer-to-other transformers
-# (touch_gamepad_overlay maps virtual on-screen buttons to gamepad
-# events; touch_keyboard_overlay similarly for keyboard).
+# Consumers are pointer-driven graphs (drawing, pointer-controlled
+# games, an application that draws its own controls).
 #
 # Contract wire shape: `crates/fluxor-abi/src/contracts/input/pointer.rs` —
 # W3C Pointer Events (down/up/move/cancel + 5 button flags +
-# pressure + modifiers).
+# pressure + modifiers), the wheel, and motion while the host holds
+# the pointer captured.
 
 [stack]
 name = "pointer"

@@ -34,7 +34,18 @@ fn the_drawn_ui_content_types_hold_their_bytes() {
         RateClass::Control,
         "a sink's answers"
     );
-    assert_eq!(CONTENT_TYPES.len(), 0x2C);
+    for (name, byte) in [
+        ("ControlEvents", 0x2C),
+        ("ScreenEvents", 0x2D),
+        ("BindingFacts", 0x2E),
+        ("InputJournal", 0x2F),
+        ("SwitchEvents", 0x30),
+    ] {
+        assert_eq!(position(name), byte, "{name}");
+        assert_eq!(CONTENT_RATE_CLASS[byte], RateClass::Control, "{name}");
+        assert_eq!(CONTENT_FRAMING[byte], Framing::Streamed, "{name}");
+    }
+    assert_eq!(CONTENT_TYPES.len(), 0x31);
     assert_eq!(CONTENT_FRAMING[position("VideoDraw")], Framing::Streamed);
     assert_eq!(CONTENT_FRAMING[position("VideoRaster")], Framing::Streamed);
 }

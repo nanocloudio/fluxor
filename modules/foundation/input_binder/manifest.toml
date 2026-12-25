@@ -1,0 +1,227 @@
+version = "0.1.0"
+hardware_targets = ["rp2350", "bcm2712", "wasm", "process", "rp2040"]
+
+# Input binder: device input in, an application's named controls out
+# (`abi::contracts::input::{binding, control}`). What is bound to what is the
+# application's binding map (docs/guides/input-maps.md), compiled by the
+# graph:
+#
+#   - name: input
+#     type: input_binder
+#     map:
+#       build: "@binding_compiler"
+#       from: bindings/app.yaml
+#
+# Params (PIC schema via define_params!):
+#   map            the compiled map
+#   state_bytes    the heap the map and the tables over it may take; a map
+#                  that takes more is refused at the start
+#   holders        elements held on the screen, and controls held by remote
+#                  devices and agents, at once
+#   overrides      bindings of the players' own, all seats together
+#   profile_nodes  bindings and sources a profile from `load` may have; 0
+#                  for no such profile
+#   peer_tag       on: each record on `remote` has its peer's fingerprint
+#                  ahead of it, as `remote_channel` gives it under its own
+#                  `peer_tag`, and each peer is a device of its own
+#
+# Every input takes one producer, so a pad slot or a pointer id is always one
+# device's. A graph in which the application answers on `commands` or
+# `feedback`, or a drawn document both reads `ui` and gives `screen`, has a
+# loop: it declares `scheduler: { accept_cycles: true }`.
+#
+# `buffer_size`: records are 8 to 48 bytes, so a ring of 1024 holds 20 to 100
+# of them, and a graph that wires every port still fits a microcontroller. A
+# full output ring loses nothing: what is owed is written when there is room.
+
+[[ports]]
+name = "keys"
+index = 0
+direction = "input"
+content_type = "KeyEvents"
+buffer_size = 1024
+one_producer = true
+
+[[ports]]
+name = "pads"
+index = 1
+direction = "input"
+content_type = "GamepadEvents"
+buffer_size = 1024
+one_producer = true
+# The host's own pads.
+
+[[ports]]
+name = "virtual_pads"
+index = 2
+direction = "input"
+content_type = "GamepadEvents"
+buffer_size = 1024
+one_producer = true
+# A pad a document draws.
+
+[[ports]]
+name = "screen"
+index = 3
+direction = "input"
+content_type = "ScreenEvents"
+buffer_size = 1024
+one_producer = true
+
+[[ports]]
+name = "keys_claimed"
+index = 4
+direction = "input"
+content_type = "ControlEvents"
+buffer_size = 256
+one_producer = true
+# Any control held here means the seat's keys are being typed into
+# something, and none of them is a binding's until it is let go.
+
+[[ports]]
+name = "commands"
+index = 5
+direction = "input"
+content_type = "FmpMessage"
+buffer_size = 512
+one_producer = true
+
+[[ports]]
+name = "pointer"
+index = 6
+direction = "input"
+content_type = "PointerEvents"
+buffer_size = 1024
+one_producer = true
+# Bound only while the pointer is captured.
+
+[[ports]]
+name = "switches"
+index = 7
+direction = "input"
+content_type = "SwitchEvents"
+buffer_size = 256
+one_producer = true
+
+[[ports]]
+name = "feedback"
+index = 8
+direction = "input"
+content_type = "ControlEvents"
+buffer_size = 512
+one_producer = true
+# MSG_FEEDBACK from the application: levels for the motors the map binds.
+
+[[ports]]
+name = "load"
+index = 9
+direction = "input"
+content_type = "OctetStream"
+buffer_size = 1024
+one_producer = true
+# LOAD_* records: what `overrides` gave out before, and profiles compiled
+# apart from the map.
+
+[[ports]]
+name = "remote"
+index = 10
+direction = "input"
+content_type = "ControlEvents"
+buffer_size = 1024
+one_producer = true
+
+[[ports]]
+name = "remote_sessions"
+index = 11
+direction = "input"
+content_type = "OctetStream"
+buffer_size = 512
+one_producer = true
+# `remote_channel`'s `session` output: a session that ends lets go of what
+# its device held.
+
+[[ports]]
+name = "agent"
+index = 12
+direction = "input"
+content_type = "ControlEvents"
+buffer_size = 1024
+one_producer = true
+
+[[ports]]
+name = "replay"
+index = 13
+direction = "input"
+content_type = "InputJournal"
+buffer_size = 4096
+one_producer = true
+# From its first record until it closes, the binder acts on this alone.
+
+[[ports]]
+name = "controls"
+index = 0
+direction = "output"
+content_type = "ControlEvents"
+buffer_size = 2048
+
+[[ports]]
+name = "shell"
+index = 1
+direction = "output"
+content_type = "ControlEvents"
+buffer_size = 512
+# Controls the map gives `to: shell`.
+
+[[ports]]
+name = "ui"
+index = 2
+direction = "output"
+content_type = "ControlEvents"
+buffer_size = 512
+# Controls the map gives `to: ui`.
+
+[[ports]]
+name = "facts"
+index = 3
+direction = "output"
+content_type = "BindingFacts"
+buffer_size = 2048
+
+[[ports]]
+name = "rumble"
+index = 4
+direction = "output"
+content_type = "GamepadEvents"
+buffer_size = 512
+# CMD_RUMBLE, for the `feedback` input of the `pads` producer.
+
+[[ports]]
+name = "overrides"
+index = 5
+direction = "output"
+content_type = "OctetStream"
+buffer_size = 1024
+# The players' own bindings after each change, as LOAD_* records to keep and
+# give back on `load`.
+
+[[ports]]
+name = "journal"
+index = 6
+direction = "output"
+content_type = "InputJournal"
+buffer_size = 4096
+
+[capacities]
+# The map and its tables, from the heap: one byte per `state_bytes` (params
+# tag 2), on top of the two blocks' headers.
+heap_per_param = { base = 128, params = [
+    { tag = 2, default = { default = 65536, thumbv6m = 8192, thumbv8m = 8192 }, bytes_each = 1 },
+] }
+
+[build]
+# A step takes a handful of records, so the smaller code is worth more here
+# than the faster.
+opt_level = "z"
+
+[observability]
+exempt = "human-input device — event-rate is the metric that matters, not byte throughput"

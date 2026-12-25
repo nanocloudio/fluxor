@@ -1,0 +1,63 @@
+version = "1.0.0"
+hardware_targets = ["linux"]
+# The host's keyboards: the evdev source of `KeyEvents`. It reads every
+# keyboard under `/dev/input` (a device with every letter), or the one named
+# by `path`, and writes key records (`abi::contracts::input::key`) on
+# `events`. Several keyboards are one: a key is down while any of them holds
+# it.
+#
+# `scan_code` is the key's USB HID usage, `key_code` its code on a US layout,
+# whatever layout the host uses, and a keypad key has the keypad's own code
+# whatever Num Lock says. A key with neither, most media keys among them,
+# sends nothing. The kernel's autorepeat is flagged `KEY_REPEAT`.
+#
+# It knows no layout, so it sends no `MSG_LABEL`, and it sends no text, so no
+# key is flagged `KEY_TEXT`. An application that takes typing on a Linux host
+# takes it from its window (`linux_display`).
+#
+# A keyboard that goes away sends an up for every key it held. After the
+# kernel has dropped events the keyboard is asked what it holds, and what
+# changed goes out as downs and ups.
+#
+# `path` may also be a FIFO that carries `input_event` records, for a run with
+# no hardware; when its writer closes it, what it held is released.
+
+# A host provider serves it, out of the runtime's process: the build realises
+# an instance as `fluxor-provider-evdev`, its port one lane channel, the
+# params below the provider's argument.
+[host_provider]
+runtime = "fluxor-provider-evdev"
+channels = [{ output = "events", entry = "KeyEvents:bytes:8" }]
+args = ["path", "grab"]
+# Input is delayed by a slow consumer, never lost.
+overload = "block"
+# It reads the host's input devices.
+privileges = ["input"]
+
+[[ports]]
+name = "events"
+direction = "output"
+content_type = "KeyEvents"
+required = true
+
+# Tag 10 — the one device node to read, or a FIFO of input_event records;
+# empty for every keyboard.
+[[params]]
+name = "path"
+tag = 10
+type = "str"
+default = ""
+
+# Tag 11 — 1 keeps each keyboard for this node alone: the console, the
+# desktop and every other reader hear nothing of it while the node runs. Each
+# is taken once it holds no key. 0 reads beside them.
+[[params]]
+name = "grab"
+tag = 11
+type = "u8"
+default = 0
+range = [0, 1]
+
+# Module-scope observability — exempt.
+[observability]
+exempt = "Linux-host hardware shim — evdev input via the host OS; observed via host tooling, not an on-silicon data path"

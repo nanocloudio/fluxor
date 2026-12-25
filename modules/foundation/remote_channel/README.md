@@ -30,9 +30,9 @@ The manifest's parameter table states each in full.
 | 8 | `exchange` | `none` | `near`, `far` or `none` ([Exchange endpoint](#exchange-endpoint)) |
 | 9 | `resume` | 0 | 1: number, retain and resume records across sessions ([Resume](#resume)) |
 | 10 | `window` | 0 | `resume`: retained bytes per channel; 0 is four records at the channel's maximum |
-| 11 | `keepalive_ms` | 1000 | An open session silent this long sends a proof of life (`ACK` under `resume`, `PING` otherwise); one that hears nothing for three of these is ended. 0: never |
+| 11 | `keepalive_ms` | 1000 | An open session silent this long sends a proof of life (`ACK` under `resume`, `PING` otherwise); one that hears nothing for three of these is ended. A link that carries input sets it near 100, so a peer that vanished is noticed in about 300 ms. 0: never |
 | 12 | `sessions` | 1 | `net` `listen`: sessions served at once, 1..=`SESSIONS_MAX` |
-| 13 | `peer_tag` | 0 | 1: every local record carries a 32-byte peer fingerprint prefix |
+| 13 | `peer_tag` | 0 | 1: every local record carries a 32-byte peer fingerprint prefix, and the `session` output names each session's peer |
 | 14 | `retain_ms` | derived | `resume` with several sessions: how long a peer with no session keeps its slot |
 
 A session that has not bound its peer and exchanged tables 10 s after the
@@ -124,7 +124,25 @@ a slow session holds up only itself. What the local side sees depends on
 
 A `bytes` channel has no records to merge, route or prefix, so it needs one
 session and no `peer_tag`; a `near` endpoint serves one requester's ids, so
-one session. The `session` output reports open while any session is.
+one session.
+
+The `session` output reports open while any session is
+(`MSG_SESSION_UP`, `MSG_SESSION_DOWN`): the current state, never a stale one.
+Under `peer_tag` it also reports each session by its peer's fingerprint and
+its ordinal (`MSG_PEER_UP`, `MSG_PEER_DOWN`), so a consumer that keeps what
+each peer holds can let one peer's go while the others carry on:
+
+- Every session that opened and ended has its `MSG_PEER_DOWN`, however full
+  the output was meanwhile. It is written once every record of the session
+  has been delivered on its channel or counted lost.
+- A session that ended before its `MSG_PEER_UP` could be written has only the
+  `MSG_PEER_DOWN`.
+- A newer session of the same peer, and one that takes the place an ended
+  session held, waits in its setup until that end is written. So the order for
+  one peer is always the old session's end, then the new one's opening, then
+  the new one's records.
+- A consumer that never reads `session` therefore holds back the next session;
+  leave the output unwired when nothing reads it.
 
 ## Resume
 

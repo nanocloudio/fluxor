@@ -15,11 +15,17 @@
 //! with no control character while neither Ctrl nor Meta is held. Every
 //! other key (Backspace, Enter, arrows, shortcuts) reaches the application
 //! unflagged and is the application's to act on. While an input method is
-//! composing it owns the keyboard: keys produce no record until the
-//! composition ends.
+//! composing it owns the keyboard: a key pressed then produces no record
+//! until the composition ends.
+//!
+//! NO KEY STAYS DOWN. A window stops hearing the keyboard when it loses the
+//! focus, so every key held is released there ([`TextInput::release_all`]).
+//! A release is sent for the keys whose press was, whatever happened in
+//! between, and for no others.
 
 use fluxor_abi::contracts::input::{key, pointer, text};
 use fluxor_host_lane::input_queue::RecordQueue;
+pub use fluxor_host_lane::key_table::{key_code_for_char, key_codes};
 
 /// Wheel deltas for a window's line scroll of `(x, y)` lines, in 1/120
 /// detent. A window reports the way the content moves (positive: right and
@@ -79,70 +85,6 @@ pub fn pointer_record(
     pointer::encode(&event).unwrap_or([0; pointer::EVENT_SIZE])
 }
 
-/// Key codes of keys that are named, not typed: the values the key
-/// contract's `key_code` carries for them.
-pub mod key_codes {
-    pub const BACKSPACE: u16 = 8;
-    pub const TAB: u16 = 9;
-    pub const ENTER: u16 = 13;
-    pub const SHIFT: u16 = 16;
-    pub const CONTROL: u16 = 17;
-    pub const ALT: u16 = 18;
-    pub const PAUSE: u16 = 19;
-    pub const CAPS_LOCK: u16 = 20;
-    pub const ESCAPE: u16 = 27;
-    pub const SPACE: u16 = 32;
-    pub const PAGE_UP: u16 = 33;
-    pub const PAGE_DOWN: u16 = 34;
-    pub const END: u16 = 35;
-    pub const HOME: u16 = 36;
-    pub const ARROW_LEFT: u16 = 37;
-    pub const ARROW_UP: u16 = 38;
-    pub const ARROW_RIGHT: u16 = 39;
-    pub const ARROW_DOWN: u16 = 40;
-    pub const PRINT_SCREEN: u16 = 44;
-    pub const INSERT: u16 = 45;
-    pub const DELETE: u16 = 46;
-    pub const META: u16 = 91;
-    pub const CONTEXT_MENU: u16 = 93;
-    /// F1; F2 to F24 follow it.
-    pub const F1: u16 = 112;
-    pub const NUM_LOCK: u16 = 144;
-    pub const SCROLL_LOCK: u16 = 145;
-}
-
-/// The key code of the key that types `c` on a US layout, or 0 for a
-/// character no key code is allocated for.
-pub fn key_code_for_char(c: char) -> u16 {
-    let code = match c {
-        'a'..='z' => c.to_ascii_uppercase() as u32,
-        'A'..='Z' | '0'..='9' | ' ' => c as u32,
-        ')' => '0' as u32,
-        '!' => '1' as u32,
-        '@' => '2' as u32,
-        '#' => '3' as u32,
-        '$' => '4' as u32,
-        '%' => '5' as u32,
-        '^' => '6' as u32,
-        '&' => '7' as u32,
-        '*' => '8' as u32,
-        '(' => '9' as u32,
-        ';' | ':' => 186,
-        '=' | '+' => 187,
-        ',' | '<' => 188,
-        '-' | '_' => 189,
-        '.' | '>' => 190,
-        '/' | '?' => 191,
-        '`' | '~' => 192,
-        '[' | '{' => 219,
-        '\\' | '|' => 220,
-        ']' | '}' => 221,
-        '\'' | '"' => 222,
-        _ => 0,
-    };
-    code as u16
-}
-
 /// The text a key press commits: what the window reports for the key, when
 /// it has no control character and neither Ctrl nor Meta is held. A window
 /// reports Backspace, Enter and Escape as control characters; those are
@@ -165,15 +107,25 @@ pub struct KeyInput<'a> {
     pub repeat: bool,
     pub modifiers: u8,
     pub key_code: u16,
+    /// The key's HID usage; 0 for a key that has none.
     pub scan_code: u16,
     /// The text the window says the key produced.
     pub text: Option<&'a str>,
 }
 
-/// The window's text state: whether an input method is composing.
+/// A key whose press was sent and whose release was not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    scan_code: u16,
+    key_code: u16,
+}
+
+/// The window's keyboard state: the keys held, and whether an input method is
+/// composing.
 #[derive(Default)]
 pub struct TextInput {
     composing: bool,
+    held: Vec<Held>,
 }
 
 impl TextInput {
@@ -181,35 +133,71 @@ impl TextInput {
         self.composing
     }
 
+    /// Where the key of `input` stands among those held: keys are told apart
+    /// by position, and by key code when they have none.
+    fn held_at(&self, input: &KeyInput<'_>) -> Option<usize> {
+        self.held.iter().position(|h| {
+            if input.scan_code != 0 {
+                h.scan_code == input.scan_code
+            } else {
+                h.scan_code == 0 && h.key_code == input.key_code
+            }
+        })
+    }
+
     /// The records of one key transition: its text as COMMITs on `texts`
     /// (when `text_wired`), and the key record on `keys`, flagged `KEY_TEXT`
-    /// when a COMMIT was sent for it. Nothing while a composition is in
-    /// progress.
+    /// when a COMMIT was sent for it.
+    ///
+    /// A press while a composition is in progress sends nothing. A press that
+    /// is no repeat is sent as one even for a key held here: its release was
+    /// missed. A repeat of a key not held here is its press: the press itself
+    /// went elsewhere. A key with neither a position nor a code has no key
+    /// record, only its text.
     pub fn key(
-        &self,
+        &mut self,
         input: &KeyInput<'_>,
         text_wired: bool,
         keys: &mut RecordQueue,
         texts: &mut RecordQueue,
     ) {
+        let held = self.held_at(input);
+        if !input.pressed {
+            if let Some(i) = held {
+                let key = self.held.swap_remove(i);
+                keys.push(&released(key, input.modifiers));
+            }
+            return;
+        }
         if self.composing {
             return;
         }
-        let committed = input.pressed
-            && text_wired
-            && key_text(input.text, input.modifiers).is_some_and(|t| commit(t, texts));
+        let committed =
+            text_wired && key_text(input.text, input.modifiers).is_some_and(|t| commit(t, texts));
+        if input.scan_code == 0 && input.key_code == 0 {
+            return;
+        }
         keys.push(&key::encode(&key::KeyEvent {
-            kind: if input.pressed {
-                key::KIND_DOWN
-            } else {
-                key::KIND_UP
-            },
+            kind: key::KIND_DOWN,
             modifiers: input.modifiers,
-            repeat: input.pressed && input.repeat,
+            repeat: input.repeat && held.is_some(),
             text: committed,
             key_code: input.key_code,
             scan_code: input.scan_code,
         }));
+        if held.is_none() {
+            self.held.push(Held {
+                scan_code: input.scan_code,
+                key_code: input.key_code,
+            });
+        }
+    }
+
+    /// The window hears the keyboard no more: every key held is released.
+    pub fn release_all(&mut self, keys: &mut RecordQueue) {
+        for key in self.held.drain(..) {
+            keys.push(&released(key, 0));
+        }
     }
 
     /// The input method's preedit changed. `cursor` is its highlighted
@@ -272,6 +260,18 @@ impl TextInput {
             texts.push(&record[..n]);
         }
     }
+}
+
+/// The release of `key`, with the code its press had.
+fn released(key: Held, modifiers: u8) -> [u8; key::EVENT_SIZE] {
+    key::encode(&key::KeyEvent {
+        kind: key::KIND_UP,
+        modifiers,
+        repeat: false,
+        text: false,
+        key_code: key.key_code,
+        scan_code: key.scan_code,
+    })
 }
 
 /// Queue `committed` as COMMIT records, split at scalar boundaries with

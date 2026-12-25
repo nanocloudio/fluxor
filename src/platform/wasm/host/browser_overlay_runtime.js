@@ -46,6 +46,13 @@
   };
   for (let d = 0; d <= 9; d++) KEYCODE[String(d)] = 48 + d;
   for (let c = 0; c < 26; c++) KEYCODE[String.fromCharCode(97 + c)] = 65 + c;
+  // The `KeyboardEvent.code` of the same key: the names above are codes
+  // themselves, but for a digit's and a letter's.
+  function keyCodeName(name) {
+    if (/^[0-9]$/.test(name)) return 'Digit' + name;
+    if (/^[a-z]$/.test(name)) return 'Key' + name.toUpperCase();
+    return name;
+  }
 
   const LABEL_MAX = 64; // untrusted-text cap
 
@@ -171,39 +178,54 @@
   //    its slot `'virtual'` and the poller keeps its pads off it. A pad
   //    declared past the contract's slots reports nothing.
   //
-  //    A queue the graph holds no module for is never drained, so each
-  //    push keeps its queue within HOST_QUEUE_CAP, oldest records first
-  //    out.
+  //    KEYS. A drawn key follows the rules of a real one (`installKeyboard`,
+  //    host_shims.js): a press of one already held lets it go first, and a
+  //    release of one not held says nothing.
+  //
+  //    Records go through `fluxor.pushInput`, which keeps each queue within
+  //    its cap when the graph holds no module that drains it. On a page
+  //    without host_shims.js they are kept within HOST_QUEUE_CAP here,
+  //    oldest records first out.
   const HOST_GAMEPAD_SLOTS = 4;   // input::gamepad::MAX_GAMEPADS
   const HOST_QUEUE_CAP = 256;
   function makeHostSinks(win) {
     win = win || root;
-    const gpQ = win.__fluxor_gamepad_queue || (win.__fluxor_gamepad_queue = []);
-    const kbQ = win.__fluxor_keyboard_queue || (win.__fluxor_keyboard_queue = []);
-    const acQ = win.__fluxor_action_queue || (win.__fluxor_action_queue = []);
+    for (const cls of ['gamepad', 'keyboard', 'action']) {
+      if (!win['__fluxor_' + cls + '_queue']) win['__fluxor_' + cls + '_queue'] = [];
+    }
     const slots = win.__fluxor_gamepad_slots
       || (win.__fluxor_gamepad_slots = new Array(HOST_GAMEPAD_SLOTS).fill(null));
-    // The host that steps the kernel in this realm wakes the module that
-    // drains the class (`fluxor.noteInput`, host_shims.js).
-    const push = (queue, rec, cls) => {
+    const heldKeys = new Set();
+    const push = (cls, rec) => {
+      if (win.fluxor && typeof win.fluxor.pushInput === 'function') {
+        win.fluxor.pushInput(win, cls, rec);
+        return;
+      }
+      const queue = win['__fluxor_' + cls + '_queue'];
       queue.push(rec);
       if (queue.length > HOST_QUEUE_CAP) queue.splice(0, queue.length - HOST_QUEUE_CAP);
-      if (win.fluxor && typeof win.fluxor.noteInput === 'function') win.fluxor.noteInput(cls);
     };
+    const pushKey = (r, down) => push('keyboard', {
+      kind: down ? 0x01 : 0x02, modifiers: 0, flags: 0, keyCode: r.keyCode,
+      scanCode: win.fluxor && typeof win.fluxor.keyUsage === 'function'
+        ? win.fluxor.keyUsage(keyCodeName(r.name)) : 0,
+    });
     return makeSinks((r) => {
       if (r.class === 'gamepad') {
         if (!(r.id >= 0 && r.id < HOST_GAMEPAD_SLOTS)) return;
         slots[r.id] = 'virtual';
-        push(gpQ, { kind: 0x01, gamepadId: r.id, connected: 1, buttonBits: r.buttonBits,
-          axisLx: r.axisLx, axisLy: r.axisLy, axisRx: r.axisRx, axisRy: r.axisRy }, 'gamepad');
+        push('gamepad', { kind: 0x01, gamepadId: r.id, connected: 1, buttonBits: r.buttonBits,
+          axisLx: r.axisLx, axisLy: r.axisLy, axisRx: r.axisRx, axisRy: r.axisRy });
       } else if (r.class === 'key') {
-        push(kbQ, { kind: r.down ? 0x01 : 0x02, modifiers: 0, flags: 0,
-          keyCode: r.keyCode, scanCode: 0 }, 'keyboard');
+        if (heldKeys.delete(r.name)) pushKey(r, false);
+        if (!r.down) return;
+        heldKeys.add(r.name);
+        pushKey(r, true);
       } else if (r.class === 'action') {
         // The kernel action queue carries an f32; non-numeric param
         // values (e.g. select option ids) coerce to 0 there but reach
         // the app-level hook intact.
-        push(acQ, { hash: r.hash, value: typeof r.value === 'number' ? r.value : 0 }, 'action');
+        push('action', { hash: r.hash, value: typeof r.value === 'number' ? r.value : 0 });
         if (typeof win.__fluxor_action === 'function') win.__fluxor_action(r.actionId, r.value);
       }
     });
@@ -717,17 +739,29 @@
       node.className = 'fx-ctl fx-keyboard';
       node.dataset.id = spec.id;
       const keys = spec.keys || defaultKeyRow();
+      const held = new Map(); // key identity → what lets it go
       for (const k of keys) {
         const kb = el('button');
         kb.className = 'fx-key';
         kb.textContent = cap(k.label || k.key);
         const sym = k.key;
-        kb.addEventListener('pointerdown', (ev) => { if (ev.preventDefault) ev.preventDefault(); sinks.key(sym, true); kb.classList.add('fx-active'); });
-        kb.addEventListener('pointerup', () => { sinks.key(sym, false); kb.classList.remove('fx-active'); });
-        kb.addEventListener('pointercancel', () => { sinks.key(sym, false); kb.classList.remove('fx-active'); });
+        const up = () => {
+          if (!held.delete(sym)) return;
+          sinks.key(sym, false);
+          kb.classList.remove('fx-active');
+        };
+        kb.addEventListener('pointerdown', (ev) => {
+          if (ev.preventDefault) ev.preventDefault();
+          held.set(sym, up);
+          sinks.key(sym, true);
+          kb.classList.add('fx-active');
+        });
+        kb.addEventListener('pointerup', up);
+        kb.addEventListener('pointercancel', up);
+        kb.addEventListener('pointerleave', up);
         node.appendChild(kb);
       }
-      return { node, spec, release: () => {} };
+      return { node, spec, release: () => { for (const up of Array.from(held.values())) up(); } };
     }
 
     function buildStatus(spec) {
@@ -1224,8 +1258,7 @@
   // raster a module renders + hit-tests in. When a canvas is mounted (any
   // raster-rendering module, e.g. content_controls), that is the canvas's own
   // rect + raster width/height, so a 240×80 content panel yields panel-local
-  // coords and a 960×540 display yields 960×540. Canvas-less surfaces (the
-  // gamepad overlay, hit-tested against the canonical 960×540 region table) use
+  // coords and a 960×540 display yields 960×540. A canvas-less surface uses
   // the element rect + a 960×540 fallback. This is the mapping for a page
   // that carries this file without host_shims.js; the full-wasm host maps
   // with `fluxor.surfacePoint` there, which also knows the extent of a

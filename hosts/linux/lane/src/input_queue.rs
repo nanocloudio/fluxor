@@ -55,6 +55,67 @@ impl RecordQueue {
         }
     }
 
+    /// Add relative motion of `(dx, dy)`, summed into the newest queued record
+    /// when that is relative motion of the same pointer, buttons and
+    /// modifiers: a mouse that reports a thousand times a second still sends
+    /// one record between two relays. A sum past a record's range continues in
+    /// a further record.
+    pub fn push_motion(&mut self, pointer_id: u8, buttons: u8, modifiers: u8, dx: i32, dy: i32) {
+        let (mut dx, mut dy) = (dx, dy);
+        let part = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        if let Some(back) = self.records.back_mut() {
+            let prior = <&[u8; pointer::EVENT_SIZE]>::try_from(back.as_slice())
+                .ok()
+                .and_then(pointer::decode)
+                .filter(|e| {
+                    e.kind == pointer::KIND_MOVE_REL
+                        && e.pointer_id == pointer_id
+                        && e.buttons == buttons
+                        && e.modifiers == modifiers
+                });
+            if let Some(prior) = prior {
+                let (sum_x, sum_y) = (i32::from(prior.x) + dx, i32::from(prior.y) + dy);
+                let merged = pointer::Event {
+                    x: part(sum_x),
+                    y: part(sum_y),
+                    ..prior
+                };
+                if let Some(bytes) = pointer::encode(&merged) {
+                    back.copy_from_slice(&bytes);
+                    dx = sum_x - i32::from(merged.x);
+                    dy = sum_y - i32::from(merged.y);
+                }
+            }
+        }
+        while dx != 0 || dy != 0 {
+            let event = pointer::Event {
+                pointer_id,
+                kind: pointer::KIND_MOVE_REL,
+                buttons,
+                modifiers,
+                wheel_unit: 0,
+                pressure: if buttons != 0 {
+                    pointer::PRESSURE_DEFAULT
+                } else {
+                    0
+                },
+                x: part(dx),
+                y: part(dy),
+                dx: 0,
+                dy: 0,
+            };
+            let Some(bytes) = pointer::encode(&event) else {
+                return;
+            };
+            self.push(&bytes);
+            dx -= i32::from(event.x);
+            dy -= i32::from(event.y);
+        }
+    }
+
     /// Add a wheel movement, summed into the newest queued record when that
     /// is a wheel record of the same pointer, unit, buttons and modifiers:
     /// between two relays a pointer sends one wheel record a unit. A sum

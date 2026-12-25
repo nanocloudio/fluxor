@@ -175,7 +175,7 @@ icache = "core"
 [providers]
 # A workload reaches none of these; its `fs` is the node graph's workload layer
 # (`owner_fs`).
-platform = ["metal_device", "pcie_device", "platform_nic_ring", "workload"]
+platform = ["gpio", "metal_device", "pcie_device", "platform_nic_ring", "workload"]
 workload = []
 
 # Where the part holds a device-unique key: the customer OTP rows the

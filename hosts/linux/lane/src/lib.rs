@@ -47,6 +47,7 @@ pub mod control;
 /// A served contract's call framing: the contract's.
 pub use fluxor_contracts::host_lane::call as frame;
 pub mod input_queue;
+pub mod key_table;
 pub mod link;
 pub mod log;
 pub mod node_ns;

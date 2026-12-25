@@ -3,10 +3,17 @@ hardware_targets = ["wasm"]
 
 # Browser keyboard input source. The host page listens for DOM
 # keydown/keyup events and this module emits them as
-# `input::key::MSG_EVENT` records on the output port. A held key is
-# reported once, a keydown an input method owns is not reported, and
-# a key whose effect arrived on `TextEvents` (through
-# `wasm_browser_accessibility`'s text field) carries `KEY_TEXT`.
+# `input::key::MSG_EVENT` records on the output port. `scan_code` is
+# the key's place on the keyboard, whatever the layout: the USB HID
+# usage of `KeyboardEvent.code`. A held key is reported once, a keydown
+# an input method owns is not reported, and a key whose effect arrived
+# on `TextEvents` (through `wasm_browser_accessibility`'s text field)
+# carries `KEY_TEXT`. Every held key goes up when the page loses the
+# keyboard: when its window loses the focus or it is hidden.
+#
+# Where the browser tells the keyboard's layout, one
+# `input::key::MSG_LABEL` record a writing key says what is printed on
+# it, at the start and again when the layout changes.
 #
 # One module per input class, as the capability-surface model asks. Used by
 # the `keyboard` platform stack (stacks/keyboard.toml) to resolve

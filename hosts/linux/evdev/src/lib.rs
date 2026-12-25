@@ -1,15 +1,26 @@
 //! `fluxor-provider-evdev` — the Linux host's input devices as a host
-//! provider, serving two modules (the composer's `module_type` word says
+//! provider, serving four modules (the composer's `module_type` word says
 //! which):
 //!
 //! - `linux_pointer`: Linux `input_event` records from an evdev node (or a
 //!   FIFO carrying the same layout, for a run with no hardware) as pointer
 //!   records (`abi::contracts::input::pointer`) on its one channel,
 //!   `events`. The decoding is [`pointer`]; the argument is [`Args`].
+//! - `linux_input_gamepad`: every gamepad's events as pad records in the
+//!   standard layout, and the rumbles of its `feedback` input
+//!   ([`gamepad`]; argument [`GamepadArgs`]).
+//! - `linux_input_keyboard`: every keyboard's events as one stream of key
+//!   records ([`keyboard`]; argument [`KeyboardArgs`]).
 //! - `linux_surface_traits`: the surface's traits authority, the input
 //!   devices present among its facts ([`surface`]; argument
 //!   [`SurfaceArgs`]).
+//!
+//! The decoding is this library, a function of the events a device gives
+//! ([`event`]); the binary holds the devices.
 
+pub mod event;
+pub mod gamepad;
+pub mod keyboard;
 pub mod pointer;
 pub mod surface;
 
@@ -49,6 +60,90 @@ impl SurfaceArgs {
                             "display" => a.display = true,
                             "audio" => a.audio = true,
                             _ => return Err(format!("`wired` names {port:?}, no port")),
+                        }
+                    }
+                }
+                _ => return Err(format!("unknown argument `{k}`")),
+            }
+        }
+        Ok(a)
+    }
+}
+
+/// The channel table `linux_input_gamepad`'s provider states in its `HELLO`
+/// (its `[host_provider]` states the same table): `events` out, then the
+/// `feedback` input.
+pub const GAMEPAD_PORTS: &str = "GamepadEvents:bytes:16;GamepadEvents:bytes:16";
+
+/// Channel indices, in [`GAMEPAD_PORTS`] order.
+pub mod gamepad_ch {
+    pub const EVENTS: usize = 0;
+    pub const FEEDBACK: usize = 1;
+}
+
+/// `linux_input_gamepad`'s argument.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GamepadArgs {
+    /// The one device node, or FIFO of events, to read; empty for every pad.
+    pub path: String,
+    /// Whether `feedback` is wired: pads are then opened to be written to as
+    /// well, and its end is heard.
+    pub feedback: bool,
+}
+
+impl GamepadArgs {
+    pub fn parse(text: &str) -> Result<GamepadArgs, String> {
+        let mut a = GamepadArgs::default();
+        for (k, v) in fluxor_contracts::provider_args::parse(text)? {
+            match k.as_str() {
+                "path" => a.path = v,
+                "wired" => {
+                    for port in v.split(',').filter(|p| !p.is_empty()) {
+                        match port {
+                            "events" => {}
+                            "feedback" => a.feedback = true,
+                            _ => return Err(format!("`wired` names {port:?}, no port")),
+                        }
+                    }
+                }
+                _ => return Err(format!("unknown argument `{k}`")),
+            }
+        }
+        Ok(a)
+    }
+}
+
+/// The channel table `linux_input_keyboard`'s provider states in its `HELLO`
+/// (its `[host_provider]` states the same table).
+pub const KEYBOARD_PORTS: &str = "KeyEvents:bytes:8";
+
+/// `linux_input_keyboard`'s argument.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyboardArgs {
+    /// The one device node, or FIFO of events, to read; empty for every
+    /// keyboard.
+    pub path: String,
+    /// Keep each keyboard for this process alone.
+    pub grab: bool,
+}
+
+impl KeyboardArgs {
+    pub fn parse(text: &str) -> Result<KeyboardArgs, String> {
+        let mut a = KeyboardArgs::default();
+        for (k, v) in fluxor_contracts::provider_args::parse(text)? {
+            match k.as_str() {
+                "path" => a.path = v,
+                "grab" => {
+                    a.grab = match v.as_str() {
+                        "0" => false,
+                        "1" => true,
+                        _ => return Err(format!("`grab` is 0 or 1, not {v:?}")),
+                    }
+                }
+                "wired" => {
+                    for port in v.split(',').filter(|p| !p.is_empty()) {
+                        if port != "events" {
+                            return Err(format!("`wired` names {port:?}, no port"));
                         }
                     }
                 }

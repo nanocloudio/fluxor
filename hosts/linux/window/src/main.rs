@@ -17,7 +17,8 @@
 //! In window mode the window is an input source: pointer, key and text
 //! records go up as the window reports them, positions in surface pixels;
 //! a refused record waits in its queue. The `tree` stream places the
-//! window's input method at the focused editable node, or turns it off.
+//! window's input method at the focused editable node, or turns it off, and
+//! says which nodes capture the mouse when they are clicked.
 
 #![allow(
     unsafe_code,
@@ -33,6 +34,7 @@ use std::time::Duration;
 use fluxor_host_lane::input_queue::RecordQueue;
 use fluxor_host_lane::provider::{self, Call, Handler, Identity, Outbox, Poll, Provider, Wake};
 use fluxor_host_lane::ring::Push;
+use fluxor_provider_window::capture::CaptureNode;
 use fluxor_provider_window::display::{self, ch, Args, Mode};
 use fluxor_provider_window::display_surface::{Picture, RasterSink};
 use fluxor_provider_window::ime_target::{Area, ImeTarget};
@@ -45,10 +47,12 @@ struct Display {
     frame_counter: u32,
     /// A file that could not be written stops the file mode.
     failed: bool,
-    /// The accessibility tree followed for the input method, when `tree`
-    /// is wired, and the placement last handed to the window.
+    /// The accessibility tree followed for the input method and the nodes
+    /// that capture the mouse, when `tree` is wired, and what was last handed
+    /// to the window of each.
     ime: Option<ImeTarget>,
     ime_area: Option<Area>,
+    captures: Vec<CaptureNode>,
     window: Option<WindowBackend>,
     /// Headless mode's input script, being played.
     script: Option<fluxor_provider_window::events::Player>,
@@ -138,6 +142,13 @@ impl Handler for Display {
                         w.set_ime(area);
                     }
                 }
+                let captures = ime.captures();
+                if captures != self.captures {
+                    if let Some(w) = self.window.as_ref() {
+                        w.set_captures(captures.clone());
+                    }
+                    self.captures = captures;
+                }
             }
             _ => {}
         }
@@ -163,6 +174,7 @@ impl Handler for Display {
                 std::time::Instant::now(),
                 self.args.wired,
                 &mut fluxor_provider_window::events::Sinks {
+                    captures: &self.captures,
                     pointer: &mut self.pointer,
                     keys: &mut self.keys,
                     text: &mut self.text,
@@ -264,6 +276,7 @@ fn main() {
         failed: false,
         ime: args.wired.tree.then(ImeTarget::new),
         ime_area: None,
+        captures: Vec::new(),
         window,
         script,
         pointer: RecordQueue::default(),

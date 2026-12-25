@@ -4,16 +4,17 @@ Fluxor's input architecture rests on two layered concepts:
 
 1. a **surface family** — typed channel content the graph carries, one
    content type per input class;
-2. a **role discipline** — sources emit raw source events, mapper
-   modules own application meaning, and consumers read the resolved
-   surface only.
+2. a **role discipline** — sources say what a device did, one binder
+   turns that into the controls an application named, and the
+   application says what a control does.
 
 This document is the input peer of `av_capability_surface.md`,
 `protocol_surfaces.md`, and `monitor-protocol.md`. The guiding rule is
 the one stated in [vision.md](../vision.md): a button is not a GPIO pin, a keyboard
 is not a Bluetooth peripheral. Input providers describe what happened
-on a labelled control; application meaning belongs in mapper modules
-or graph configuration.
+on a labelled control. An application names its own controls and ships
+what binds them as data ([input-maps.md](../guides/input-maps.md)); no
+Fluxor module, parameter or host behaviour knows what one of them does.
 
 ---
 
@@ -27,12 +28,17 @@ shape regardless of which producer is on the other end:
 
 | Surface             | Carries                                      | Typical producers                                              |
 |---------------------|----------------------------------------------|----------------------------------------------------------------|
-| `KeyEvents`         | Keyboard transitions (logical + physical key) | `wasm_browser_keyboard`, the host's display window, hardware scan-code readers |
+| `KeyEvents`         | Keyboard transitions (logical + physical key) | `wasm_browser_keyboard`, the host's keyboard reader, the host's display window, hardware scan-code readers |
 | `PointerEvents`     | Unified mouse / touch / stylus events, and the wheel | `wasm_browser_pointer`, the host's pointer reader, the host's display window, touchscreen drivers |
 | `TextEvents`        | Committed text, compositions, deletions and selection moves from the platform's text machinery | `wasm_browser_accessibility`, the host's display window |
 | `AccessibilityTree` | The controls an application draws, as a tree of nodes | the application itself                                    |
 | `AccessibilityActions` | What assistive technology or a pointer did to a mirrored control | `wasm_browser_accessibility`                      |
-| `GamepadEvents`     | Gamepad state snapshots                      | `wasm_browser_gamepad`, `touch_gamepad_overlay`   |
+| `GamepadEvents`     | Gamepad state, on change; rumble the other way | `wasm_browser_gamepad`, the host's gamepad reader, a document that draws a pad |
+| `SwitchEvents`      | A bank of up to 32 debounced pins, on change | `modules/drivers/switch_bank`                                  |
+| `ScreenEvents`      | The input elements of a drawn document, by element id | the module that draws the document                    |
+| `ControlEvents`     | An application's own controls, by name       | `modules/foundation/input_binder`, a remote device's binder, an agent |
+| `BindingFacts`      | What is bound to each control, its label, who sits where | `modules/foundation/input_binder`                  |
+| `InputJournal`      | What the binder acted on, for replay         | `modules/foundation/input_binder`                              |
 | `MidiEvents`        | Pre-decoded MIDI 1.0 channel-voice events    | `usb_midi_host`                                                |
 | `OctetStream` (button wire) | Debounced single-button transitions  | `modules/drivers/button`, `flash_rp` (BOOTSEL), `wasm_browser_button` |
 | `FmpMessage`        | Semantic commands after mapping              | `modules/foundation/gesture`, `wasm_browser_action`                    |
@@ -65,10 +71,21 @@ Fixed 8-byte frame modelled on the W3C UIEvents `KeyboardEvent` spec:
 [key_code: u16 LE] [scan_code: u16 LE]
 ```
 
-`key_code` is the logical key after keymap; `scan_code` is the
-physical code (USB HID usage, or the host input device's own code). Games and emulators
-key on `scan_code` (layout-independent); terminals and text editors
-key on `key_code`.
+`key_code` is the logical key after keymap; `scan_code` is the key's
+position, as its USB HID usage (page 0x07), on every host. A producer
+that reads another numbering translates it. A binding goes by
+`scan_code`, so W, A, S and D are the same four keys on every layout;
+terminals and text editors go by `key_code`.
+
+A producer releases every key it holds when it loses the keyboard: the
+page is hidden or loses focus, the window does, the device goes. No key
+stays down because its release went to somebody else.
+
+`MSG_LABEL` is a second record of the same size, `[0x02][0;3]
+[scan_code: u16][label: u16]`: what the host's layout prints on that key.
+A producer that can tell sends it when it learns it and when the layout
+changes; `key::decode` answers nothing for it, so a consumer of keys
+skips it.
 
 Byte 3 is a flags byte, with two bits allocated and the rest zero:
 
@@ -93,8 +110,12 @@ unified surface for mouse, touch, and stylus.
 [x: i16 LE] [y: i16 LE] [dx: i16 LE] [dy: i16 LE]
 ```
 
-Event kinds: down, up, move, cancel, enter, leave, relative move and
-wheel. `pointer_id` lets multiple pointers coexist on one channel.
+Event kinds: down, up, move, cancel, enter, leave, relative move,
+wheel, and the start and end of a capture. Between those two the
+pointer is captured: it has no position, its motion is relative, and it
+belongs to the application, not to what is drawn under it. An element
+asks for the capture with a host action, which the host performs in the
+press itself. `pointer_id` lets multiple pointers coexist on one channel.
 `x` and `y` are in **surface pixels**: the pixels of the raster the
 surface presents, whatever size the page or window shows it at (see
 [vocabulary.md](vocabulary.md)).
@@ -226,10 +247,73 @@ either; they arrive on `TextEvents` naming the node.
 ### `GamepadEvents` — `crates/fluxor-abi/src/contracts/input/gamepad.rs`
 
 Fixed 16-byte frame modelled on the W3C Gamepad API: up to 16 digital
-buttons plus up to 4 analogue axes per device, delivered as full state
-snapshots. The canonical producer pattern is one snapshot per step
-when state has changed, plus an idle snapshot roughly every 16 ms so
-consumers can distinguish a held button from a stale channel.
+buttons plus up to 4 analogue axes per device, delivered as full state.
+`MSG_STATE_EXT` carries the rest beside it: the centre button, and how far
+the triggers are pulled. A producer sends a record on every change and
+nothing in between: a local ring loses none, so what a pad last said is
+what it holds, and a pad at rest wakes nobody.
+
+A pad reports in the W3C standard layout. A host that reads a pad's own
+numbering remaps it by the device table the host ships
+(`src/platform/wasm/host/gamepads.txt`, imported from SDL's controller
+database by `tools/import_gamepads.py`); a pad that cannot be remapped is
+reported as `MAPPING_LEGACY`.
+
+`CMD_RUMBLE` goes the other way, on a producer's `feedback` input: the
+levels of one slot's two motors, held until the next command. The motors
+stop when the sender goes.
+
+### `SwitchEvents` — `crates/fluxor-abi/src/contracts/input/switches.rs`
+
+Fixed 8-byte record: `[msg][bank][pins][0][state: u32 LE]`, the debounced
+state of one bank of up to 32 pins, bit i for pin i pressed. A driver
+sends it when it starts and on every change.
+
+### Controls — `crates/fluxor-abi/src/contracts/input/control.rs`
+
+A **control** is something the application named: a button, a stick, a
+slider it wants to read. The record is fixed, 16 bytes:
+
+```text
+[msg: u8] [seat: u8] [source: u8] [0] [control: u32 LE]
+[x: i16 LE] [y: i16 LE] [origin: u16 LE] [contact: u16 LE]
+```
+
+`control` is the FNV-1a32 of the name, as an action's is; Fluxor ships no
+table of names. The kind of a control (`button`, `axis`, `level`, `stick`,
+`delta`, `point`, `feedback`) is declared by whoever owns the name and is
+not repeated in the record.
+
+| `msg` | Meaning |
+|---|---|
+| `MSG_STATE` | the holder now holds the control at (`x`, `y`) |
+| `MSG_PULSE` | a press and its release in one: an activation by assistive technology, or a tap whose two records both waited |
+| `MSG_DELTA` | motion since this holder's last; summed |
+| `MSG_RELEASE_ALL` | everything the holder holds is released |
+| `MSG_FEEDBACK` | from the application to the binder: motor levels of a feedback output |
+
+A local ring loses no record, so nothing repeats and nothing times out. A
+producer retries a refused write; meanwhile a newer state replaces an
+older one, a press replaced by its own release becomes a pulse, releases
+and pulses are never discarded, and motion is summed. A consumer that
+merges several holders itself uses `fluxor_sdk::input::merge`, which has
+the one rule for each kind.
+
+Two content types share the record. In `ControlEvents` the name is the
+application's; in `ScreenEvents` it is the id of an element of a drawn
+document, which is a device like any other. Validation keeps them apart,
+so a document's elements reach an application only through its map.
+
+`source` and `origin` are what a binder writes from the port a record came
+in on. They are not evidence of who acted: a decision that needs a person
+takes a signature, not a record.
+
+### Binding — `crates/fluxor-abi/src/contracts/input/binding.rs`
+
+The binding map an application ships, compiled; the commands that switch
+its sets, profiles and seats; `BindingFacts`; the records a player's own
+bindings are kept in; and the `InputJournal`. `input_binder` holds the map
+and acts on it ([input-maps.md](../guides/input-maps.md)).
 
 ### `MidiEvents` — `crates/fluxor-abi/src/contracts/input/midi.rs`
 
@@ -244,7 +328,8 @@ One byte per debounced state transition (`0x01` pressed, `0x00`
 released), carried on `OctetStream` so untyped sinks can also tap a
 button stream. Producers emit only debounced transitions, never
 duplicates, so the timing logic (click counting, long-press dwell)
-lives in exactly one place: `modules/foundation/gesture`.
+lives in exactly one place: `modules/foundation/gesture`. A panel of
+several buttons is a `SwitchEvents` bank.
 
 ### Action wire — `crates/fluxor-abi/src/contracts/input/action.rs`
 
@@ -255,6 +340,9 @@ hash as the FMP command type. Only the hash travels on the wire; the
 consumer matches the same hash of the same string, so the two sides
 agree without a shared vocabulary table. Fluxor carries no verb
 vocabulary of its own.
+
+An action is a one-off request to a module. Something that is held is a
+control: it has a seat, a value and a release.
 
 ### `SurfaceTraits` — `crates/fluxor-abi/src/contracts/input/surface_traits.rs`
 
@@ -315,27 +403,30 @@ content type alone and declare no capability names.
 
 ## 4. Roles
 
-Three input roles sit above the surface family:
+Four input roles sit above the surface family:
 
-- **Source** — captures raw source events or state and encodes no
-  application semantics. A button driver emits debounced transitions;
-  it does not emit `play` or `pause`. Per-platform drivers expose the
-  same wire shape (`wasm_browser_keyboard` and a hardware scan-code
-  reader both emit `KeyEvents`), so downstream modules are
-  platform-agnostic.
-- **Mapper** — translates raw source input into consumer-facing
-  input or semantic commands, and owns all timing and binding
-  knowledge. `modules/foundation/gesture` consumes button bytes and
-  emits FMP commands (`next`, `prev`, `toggle`, `select`,
-  `long_press`, `on`, `off`, remappable per graph);
-  `touch_gamepad_overlay` consumes `PointerEvents` and
-  emits `GamepadEvents`.
-- **Consumer** — executes semantic commands or consumes mapped state,
-  without depending on whether input was physical, virtual, local, or
-  remote.
+- **Source** — says what a device did and encodes no application
+  semantics. A button driver emits debounced transitions; it does not
+  emit `play` or `pause`. Per-platform drivers expose the same wire
+  shape (`wasm_browser_keyboard` and a hardware scan-code reader both
+  emit `KeyEvents`), so downstream modules are platform-agnostic. A
+  drawn document's input elements are a source too: it reports them by
+  their ids and does not know what they are for.
+- **Binder** — `modules/foundation/input_binder` turns every source into
+  the application's own controls, as the application's map says. It has
+  the device knowledge, the seats, the shaping and the merging, and no
+  knowledge of what a control does.
+- **Mapper** — translates raw source input into semantic commands, and
+  owns all timing. `modules/foundation/gesture` consumes button bytes and
+  emits FMP commands (`next`, `prev`, `toggle`, `select`, `long_press`,
+  `on`, `off`, remappable per graph).
+- **Consumer** — executes commands or reads its own controls, without
+  depending on whether input was physical, drawn, remote, an agent's or
+  replayed.
 
-Sources and mappers are replaceable; application modules consume the
-resolved surface only.
+An application's own modules read `ControlEvents`. They read a device's
+records only to edit text (`KeyEvents` and `TextEvents` for the field that
+has focus) or to hit-test what they draw (`PointerEvents`).
 
 ### Safety boundary
 
@@ -359,5 +450,6 @@ enforcement path is not.
   hardware-facing input modules build on.
 - [browser_capability_surface.md](browser_capability_surface.md) — how browser DOM
   events map onto these surfaces.
+- [input-maps.md](../guides/input-maps.md) — how an application writes its map.
 - [input_system.md](../guides/input_system.md), [input_gestures.md](../guides/input_gestures.md) — guide-level
   treatment of the source / gesture / action layering.

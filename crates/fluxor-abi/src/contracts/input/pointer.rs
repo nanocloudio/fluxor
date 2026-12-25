@@ -5,9 +5,7 @@
 // Wire shape modelled on the W3C Pointer Events spec: unified
 // surface for mouse, touch, and stylus input. Producers include
 // the browser DOM (wasm_browser_pointer), a host provider reading the
-// host's input devices, a host window, and touchscreen drivers. Pointer-mapped overlay
-// transformers (touch_gamepad_overlay, touch_keyboard_overlay) CONSUME
-// this contract and emit something else.
+// host's input devices, a host window, and touchscreen drivers.
 //
 // Record (fixed 16 bytes, little-endian):
 //
@@ -22,6 +20,13 @@
 //   [10..12]  y           i16
 //   [12..14]  dx          i16  horizontal wheel delta (0 unless KIND_WHEEL)
 //   [14..16]  dy          i16  vertical wheel delta
+//
+// CAPTURE. While a host holds the pointer captured there is no position:
+// motion arrives as KIND_MOVE_REL. KIND_CAPTURE_START and KIND_CAPTURE_END
+// mark when that begins and ends, so a consumer never takes a click that
+// captured the pointer, or one on the page around the surface, for one made
+// while it was captured. Capture starts from a control the application
+// published with `accessibility::HOST_ACTION_POINTER_CAPTURE`.
 //
 // SURFACE PIXELS are the pixels of the raster presented on the surface,
 // whatever its size; `x`, `y` and pixel wheel deltas are in them.
@@ -76,6 +81,11 @@ pub const KIND_MOVE_REL: u8 = 7;
 /// Wheel or scroll: `wheel_unit`, `dx` and `dy` carry the motion; `x`/`y`
 /// are the pointer's position as for any event.
 pub const KIND_WHEEL: u8 = 8;
+/// The host captured the pointer: `buttons` are those held, and `x`/`y` are
+/// zero. A button held already when capture starts was not pressed under it.
+pub const KIND_CAPTURE_START: u8 = 9;
+/// The host let the pointer go: nothing is held.
+pub const KIND_CAPTURE_END: u8 = 10;
 
 // ── Wheel units (msg.wheel_unit, KIND_WHEEL only) ────────────────────
 

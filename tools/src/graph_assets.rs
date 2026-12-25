@@ -1689,9 +1689,20 @@ pub fn build_bindings(config: &Value) -> Vec<String> {
     out
 }
 
-/// Is `line` one of the runtime's own log records (`[<time> <LEVEL> …] …`)
-/// rather than a line the build step wrote to its diagnostics?
+/// Is `line` the runtime's log rather than a line the build step wrote to
+/// its diagnostics: a record of its own (`[<time> <LEVEL> …] …`), or a host
+/// provider's (`fluxor-provider-<name>: <LEVEL> …`)? A provider's error is
+/// kept: it may be all there is to say why the step failed.
 fn is_runtime_log(line: &str) -> bool {
+    let provider = line
+        .strip_prefix("fluxor-provider-")
+        .and_then(|l| l.split_once(": "));
+    if let Some((_, rest)) = provider {
+        return matches!(
+            rest.split_whitespace().next(),
+            Some("WARN" | "INFO" | "DEBUG" | "TRACE")
+        );
+    }
     let Some(rest) = line.strip_prefix('[') else {
         return false;
     };
@@ -4384,11 +4395,14 @@ mod tests {
         let stderr = "[2026-11-08T10:00:00Z INFO  fluxor_runtime] loading config\n\
                       page.html:3:7: error: unknown property `colour`\n\
                       [1762596000000 WARN  fluxor::kernel] slow step\n\n\
+                      fluxor-provider-terminal: INFO [cli] exit code latched: 1\n\
+                      fluxor-provider-terminal: ERROR [cli] `file0_in` ended short\n\
                       page.css:9:1: error: unclosed block\n";
         assert_eq!(
             diagnostics(stderr),
             [
                 "page.html:3:7: error: unknown property `colour`",
+                "fluxor-provider-terminal: ERROR [cli] `file0_in` ended short",
                 "page.css:9:1: error: unclosed block"
             ]
         );

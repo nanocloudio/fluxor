@@ -1,6 +1,7 @@
 //! wasm_browser_keyboard: the page's keyboard, as `input::key` records.
 //!
-//! The page queues a record per DOM keydown/keyup; each step moves every
+//! The page queues a record per DOM keydown/keyup, and a label for each
+//! writing key where the browser tells the layout; each step moves every
 //! queued record to `events`. The page defers each key by one task so it can
 //! flag `KEY_TEXT` on a key whose effect arrived on `TextEvents`.
 //!
@@ -34,7 +35,7 @@ fluxor_rt::module_facts! { state: State }
 
 /// A record the contract allows on the edge.
 fn admit(record: &[u8; key::EVENT_SIZE]) -> bool {
-    key::decode(record).is_some()
+    key::decode(record).is_some() || key::decode_label(record).is_some()
 }
 
 /// # Safety

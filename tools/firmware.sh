@@ -115,7 +115,7 @@ fi
 # `store_publish::WASM_HOST_FILES`.
 WASM_HOST_FILES=""
 if [[ "$RUST_TARGET" == wasm32-* ]]; then
-    WASM_HOST_FILES="runtime.html host_shims.js fluxor-worker.js browser_overlay_runtime.js endpoint_runtime.js browser_surface.css"
+    WASM_HOST_FILES="runtime.html host_shims.js fluxor-worker.js gamepads.txt browser_overlay_runtime.js endpoint_runtime.js browser_surface.css"
 fi
 
 if [[ -n "${FIRMWARE_PLAN_ONLY:-}" ]]; then

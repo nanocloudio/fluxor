@@ -498,6 +498,11 @@ fn stop_core(domain_id: usize, core_id: usize, stop: fn(usize) -> !) -> ! {
 /// Prepare, bridge and instantiate the installed config, with every other
 /// domain parked: `(modules loaded, bridges)`, or why it could not.
 fn rebuild(platform: &Smp) -> Result<(usize, usize), &'static str> {
+    // What the platform holds for the old graph's modules (their pins), which
+    // the new graph's may claim.
+    for i in 0..scheduler::module_slots() {
+        hal::release_platform_handles(i as scheduler::ModuleId);
+    }
     let staged = scheduler::prepare_graph().map_err(|_| "graph preparation failed")?;
     let bridges = match cross::bridge_edges() {
         Ok(n) => n,

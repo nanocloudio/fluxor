@@ -526,6 +526,7 @@ name = "in"
 direction = "input"
 wake_bytes = 512    # unread bytes that wake the module (default by rate class)
 latency_us = 2000   # how long a remainder below it may wait (default by rate class)
+one_producer = true # refuse a second edge into this input (default: fan in)
 ```
 
 `steps = "every_pass"` steps the module in every pass of its domain and

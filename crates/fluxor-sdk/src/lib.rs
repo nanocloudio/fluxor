@@ -58,6 +58,10 @@ pub mod gpu;
 
 pub mod video;
 
+/// Named controls: what several holders make of one, and what a device
+/// prints on its buttons and keys.
+pub mod input;
+
 /// The whole-tree check of the accessibility contract.
 pub mod accessibility;
 

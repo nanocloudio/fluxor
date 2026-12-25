@@ -59,6 +59,7 @@ const INPUT_TYPES: &[&str] = &[
     "TextEvents",
     "AccessibilityActions",
     "SurfaceTraits",
+    "SwitchEvents",
 ];
 
 /// Port directions, as the manifest states them.
@@ -700,6 +701,7 @@ mod tests {
                     record_floor: 0,
                     inline_body_param: None,
                     forwards: None,
+                    one_producer: false,
                     wake_bytes: None,
                     latency_us: None,
                 })

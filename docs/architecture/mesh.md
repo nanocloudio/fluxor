@@ -397,7 +397,10 @@ routing each record by its peer's key fingerprint).
   counted; one not yet begun waits for the next session. A consumer
   that must not wait for a member that is down refuses its requests
   toward that member on `MSG_SESSION_DOWN` rather than waiting out its
-  own deadline.
+  own deadline. With `peer_tag` the output also names the peer of every
+  session that opens (`MSG_PEER_UP`) and ends (`MSG_PEER_DOWN`), the end
+  after the session's last record, so a consumer that keeps state for each
+  peer lets one peer's go and keeps the others'.
 - **Exchanges cross as exchanges.** One instance may also carry one
   exchange endpoint: the near side stands in for a provider on the peer,
   the far side for the requester, so a requester reaches a remote provider

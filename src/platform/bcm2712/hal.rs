@@ -202,10 +202,22 @@ fn bcm_class_routed_call(
 }
 
 /// Handles the bcm2712 platform's own provider tables can hand out at once:
-/// its NIC rings and bound PCIe devices and MSI vectors.
+/// its NIC rings, bound PCIe devices and MSI vectors, and the header's pins.
 fn bcm_platform_handle_slots() -> usize {
     crate::platform::bcm2712::nic_ring::MAX_NIC_RINGS
         + crate::platform::bcm2712::pcie::MAX_BOUND_HANDLES
+        + crate::platform::bcm2712::rp1_gpio::PINS
+}
+
+/// The `gpio` contract: RP1's header pins.
+fn bcm_gpio_dispatch(
+    handle: i32,
+    opcode: u32,
+    arg: &mut [u8],
+    _data: crate::kernel::module::user_span::UserSpan<'_>,
+) -> i32 {
+    let me = crate::kernel::exec::scheduler::current_module_id();
+    super::rp1::HEADER.dispatch(me, handle, opcode, arg)
 }
 
 fn bcm_init_providers() {
@@ -220,6 +232,7 @@ fn bcm_init_providers() {
     use crate::kernel::module::provider;
     use crate::kernel::module::provider::contract as dev_class;
     provider::register(dev_class::WORKLOAD, bcm_workload_dispatch);
+    provider::register(dev_class::HAL_GPIO, bcm_gpio_dispatch);
     provider::register_vtable(&NIC_RING_VTABLE);
     provider::register_platform_handle_slots(bcm_platform_handle_slots);
 }
@@ -240,21 +253,22 @@ fn bcm_workload_dispatch(
     unsafe { crate::kernel::workload::workload_graph::workload_dispatch(handle, opcode, arg, data) }
 }
 
-/// Platform-specific per-module cleanup for BCM2712.
+/// Platform-specific per-module cleanup for BCM2712: the header's pins the
+/// module held are let go.
 ///
-/// **Intentional no-op.** BCM platform resources (NIC rings, PCIe
-/// BARs, DMA arena allocations, MSI vectors) do **not** record their
-/// owning module index — the `nic_ring`, `pcie`, and
-/// `cross_domain_*` tables allocate by sequence, not by owner. A
-/// single faulted module cannot release just its slice of these
-/// resources because the kernel doesn't know which slice is its.
-/// BCM-side resource reclaim relies on the kernel-wide reset that
-/// `prepare_graph` performs on every reconfigure
-/// (`channel::reset_all` + `provider::reset_handle_tracking` +
-/// `buffer_pool::reset_all`). A meaningful per-module release would
-/// require an owner field in each of those tables, which they do not
-/// carry: the body is empty by design.
-fn bcm_release_module_handles(_module_idx: crate::kernel::exec::scheduler::ModuleId) {}
+/// The other platform resources (NIC rings, PCIe BARs, DMA arena
+/// allocations, MSI vectors) do **not** record their owning module index —
+/// the `nic_ring`, `pcie`, and `cross_domain_*` tables allocate by sequence,
+/// not by owner. A single faulted module cannot release just its slice of
+/// these resources because the kernel doesn't know which slice is its.
+/// Their reclaim relies on the kernel-wide reset that `prepare_graph`
+/// performs on every reconfigure (`channel::reset_all` +
+/// `provider::reset_handle_tracking` + `buffer_pool::reset_all`). A
+/// meaningful per-module release would require an owner field in each of
+/// those tables, which they do not carry.
+fn bcm_release_module_handles(module_idx: crate::kernel::exec::scheduler::ModuleId) {
+    super::rp1::HEADER.release_owned_by(module_idx);
+}
 /// No runtime parameter store on bcm2712: a module gets its compiled params
 /// in place, its provisioned params written out from the node's record
 /// (`kernel::boot::provision::runtime_params`).

@@ -13,6 +13,7 @@
 //! up X Y          and up
 //! click X Y       move, down and up at (X, Y)
 //! wheel DX DY     the wheel turns DX, DY detents at the pointer
+//! motion DX DY    a captured pointer moves by (DX, DY)
 //! key NAME        a key goes down and up; NAME is one character or
 //!                 backspace, tab, enter, escape, space, delete, insert,
 //!                 home, end, pageup, pagedown, left, up, right, down, f1..f24
@@ -21,12 +22,17 @@
 //!                 that commits it as text
 //! resize W H      the display now presents W x H
 //! ```
+//!
+//! A click on a node that captures the pointer captures it, as in a window:
+//! its position is nothing to the application until `key escape` lets it go.
 
 use std::time::{Duration, Instant};
 
 use fluxor_abi::contracts::input::pointer;
-use fluxor_host_lane::input_queue::{RecordQueue, Wheel};
+use fluxor_host_lane::input_queue::RecordQueue;
+use fluxor_host_lane::key_table;
 
+use crate::capture::{CaptureNode, Mouse};
 use crate::window_input::{self, key_codes, KeyInput, TextInput};
 
 /// One step of a script.
@@ -40,6 +46,11 @@ pub enum Step {
         y: i16,
     },
     Wheel {
+        dx: i32,
+        dy: i32,
+    },
+    /// Relative motion.
+    Motion {
         dx: i32,
         dy: i32,
     },
@@ -140,12 +151,14 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
                     steps.push(Step::Pointer { kind, x, y });
                 }
             }
-            "wheel" => {
+            "wheel" | "motion" => {
                 let v = nums(2)?;
                 let d = |x: i64| i32::try_from(x).map_err(|_| at(format!("{x} is too far")));
-                steps.push(Step::Wheel {
-                    dx: d(v[0])?,
-                    dy: d(v[1])?,
+                let (dx, dy) = (d(v[0])?, d(v[1])?);
+                steps.push(if verb == "wheel" {
+                    Step::Wheel { dx, dy }
+                } else {
+                    Step::Motion { dx, dy }
                 });
             }
             "key" => {
@@ -193,8 +206,10 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
     Ok(steps)
 }
 
-/// Where the queues a script's steps go to.
+/// Where the records of a script's steps go, and the nodes that capture the
+/// pointer as the script plays.
 pub struct Sinks<'a> {
+    pub captures: &'a [CaptureNode],
     pub pointer: &'a mut RecordQueue,
     pub keys: &'a mut RecordQueue,
     pub text: &'a mut RecordQueue,
@@ -207,8 +222,7 @@ pub struct Player {
     next: usize,
     /// The end of the sleep in progress.
     until: Option<Instant>,
-    buttons: u8,
-    cursor: (i16, i16),
+    mouse: Mouse,
     text: TextInput,
 }
 
@@ -218,8 +232,7 @@ impl Player {
             steps,
             next: 0,
             until: None,
-            buttons: 0,
-            cursor: (0, 0),
+            mouse: Mouse::default(),
             text: TextInput::default(),
         }
     }
@@ -253,62 +266,67 @@ impl Player {
                 },
                 Step::Frame(_) => {}
                 Step::Pointer { kind, x, y } => {
-                    self.cursor = (*x, *y);
-                    match *kind {
-                        pointer::KIND_DOWN => self.buttons |= pointer::BTN_PRIMARY,
-                        pointer::KIND_UP => self.buttons &= !pointer::BTN_PRIMARY,
-                        _ => {}
-                    }
-                    if wired.pointer {
-                        sinks.pointer.push(&window_input::pointer_record(
-                            *kind,
-                            0,
-                            self.buttons,
-                            0,
-                            *x,
-                            *y,
-                        ));
+                    let mut unwired = RecordQueue::default();
+                    let out = if wired.pointer {
+                        &mut *sinks.pointer
+                    } else {
+                        &mut unwired
+                    };
+                    if *kind == pointer::KIND_MOVE {
+                        self.mouse.moved((*x, *y), 0, out);
+                    } else {
+                        let down = *kind == pointer::KIND_DOWN;
+                        self.mouse.stands((*x, *y));
+                        if self
+                            .mouse
+                            .button(pointer::BTN_PRIMARY, down, 0, sinks.captures, out)
+                            && wired.pointer
+                        {
+                            self.mouse.capture(0, out);
+                        }
                     }
                 }
                 Step::Wheel { dx, dy } => {
                     if wired.pointer {
-                        let (dx, dy) = window_input::wheel_from_lines(*dx as f32, *dy as f32);
-                        sinks.pointer.push_wheel(&Wheel {
-                            pointer_id: 0,
-                            unit: pointer::WHEEL_DETENTS,
-                            buttons: self.buttons,
-                            modifiers: 0,
-                            x: self.cursor.0,
-                            y: self.cursor.1,
-                            dx,
-                            dy,
-                        });
+                        let by = window_input::wheel_from_lines(*dx as f32, *dy as f32);
+                        self.mouse
+                            .wheel(pointer::WHEEL_DETENTS, by, 0, sinks.pointer);
                     }
+                }
+                Step::Motion { dx, dy } => {
+                    let by = (f64::from(*dx), f64::from(*dy));
+                    self.mouse.motion(by, 1, 0, sinks.pointer);
                 }
                 Step::Key {
                     code,
                     pressed,
                     text,
                 } => {
+                    let let_go = *pressed
+                        && *code == key_codes::ESCAPE
+                        && self.mouse.let_go(0, sinks.pointer);
                     let mut unwired = RecordQueue::default();
                     let keys = if wired.keys {
                         &mut *sinks.keys
                     } else {
                         &mut unwired
                     };
-                    self.text.key(
-                        &KeyInput {
-                            pressed: *pressed,
-                            repeat: false,
-                            modifiers: 0,
-                            key_code: *code,
-                            scan_code: 0,
-                            text: text.as_deref(),
-                        },
-                        wired.text,
-                        keys,
-                        sinks.text,
-                    );
+                    // The Escape that lets the mouse go is the host's.
+                    if !let_go {
+                        self.text.key(
+                            &KeyInput {
+                                pressed: *pressed,
+                                repeat: false,
+                                modifiers: 0,
+                                key_code: *code,
+                                scan_code: key_table::scan_code_of(*code),
+                                text: text.as_deref(),
+                            },
+                            wired.text,
+                            keys,
+                            sinks.text,
+                        );
+                    }
                 }
                 Step::Resize(w, h) => *sinks.extent = Some((*w, *h)),
             }
@@ -408,6 +426,7 @@ mod tests {
                 at,
                 wired,
                 &mut Sinks {
+                    captures: &[],
                     pointer: &mut pointer,
                     keys: &mut keys,
                     text: &mut texts,
@@ -467,5 +486,66 @@ mod tests {
             true
         });
         assert_eq!(commits, 1);
+    }
+
+    #[test]
+    fn a_click_on_a_capturing_node_captures_until_escape() {
+        let steps = parse(
+            "click 4 5\nclick 20 5\nmove 21 6\nmotion 3 -2\ndown 0 0\nkey escape\nup 0 0\nmove 22 7\n",
+        )
+        .unwrap();
+        let mut p = Player::new(steps);
+        let (mut pointer, mut keys, mut texts) = (
+            RecordQueue::default(),
+            RecordQueue::default(),
+            RecordQueue::default(),
+        );
+        let wired = Wired {
+            pointer: true,
+            keys: true,
+            ..Wired::default()
+        };
+        p.play(
+            0,
+            Instant::now(),
+            wired,
+            &mut Sinks {
+                captures: &[CaptureNode {
+                    id: 7,
+                    x: 16 * 64,
+                    y: 0,
+                    w: 16 * 64,
+                    h: 16 * 64,
+                }],
+                pointer: &mut pointer,
+                keys: &mut keys,
+                text: &mut texts,
+                extent: &mut None,
+            },
+        );
+        assert!(p.done());
+        let mut records = Vec::new();
+        pointer.relay(|r| {
+            let e = pointer::decode(r.try_into().unwrap()).unwrap();
+            records.push((e.kind, e.buttons, e.x, e.y));
+            true
+        });
+        assert_eq!(
+            records,
+            [
+                (pointer::KIND_MOVE, 0, 4, 5),
+                (pointer::KIND_DOWN, pointer::BTN_PRIMARY, 4, 5),
+                (pointer::KIND_UP, 0, 4, 5),
+                (pointer::KIND_MOVE, 0, 20, 5),
+                (pointer::KIND_DOWN, pointer::BTN_PRIMARY, 20, 5),
+                (pointer::KIND_UP, 0, 20, 5),
+                (pointer::KIND_CAPTURE_START, 0, 0, 0),
+                (pointer::KIND_MOVE_REL, 0, 3, -2),
+                (pointer::KIND_DOWN, pointer::BTN_PRIMARY, 0, 0),
+                (pointer::KIND_CAPTURE_END, 0, 0, 0),
+                (pointer::KIND_MOVE, 0, 22, 7),
+            ]
+        );
+        assert!(keys.is_empty(), "the Escape that let go is the host's");
     }
 }

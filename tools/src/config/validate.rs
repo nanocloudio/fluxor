@@ -3034,6 +3034,10 @@ pub fn bind_capability_facts(
 /// boundary from that. Exchange requests are whole records each, so their
 /// fan-in stands.
 ///
+/// Fan-in onto an input that declares `one_producer` is refused whatever it
+/// carries: its module tells devices apart by numbers each producer gives
+/// out, and two producers give out the same ones.
+///
 /// FAILS OPEN on a module whose manifest could not be resolved, like
 /// [`validate_port_capabilities`] and for the same reason.
 pub fn validate_port_facts(
@@ -3067,6 +3071,7 @@ pub fn validate_port_facts(
     let number = |v: Option<&Vec<String>>| -> Option<u32> { v?.first()?.parse::<u32>().ok() };
 
     let mut producers_into: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut into_one: HashMap<&str, &str> = HashMap::new();
     for entry in wiring {
         let (Some(from), Some(to)) = (
             entry.get("from").and_then(|v| v.as_str()),
@@ -3074,7 +3079,18 @@ pub fn validate_port_facts(
         ) else {
             continue;
         };
-        let (Some(out_port), Some(in_port)) = (port_of(from), port_of(to)) else {
+        let in_port = port_of(to);
+        if in_port.as_ref().is_some_and(|p| p.one_producer) {
+            if let Some(first) = into_one.insert(to, from) {
+                return Err(Error::Config(format!(
+                    "`{to}` takes one producer (`one_producer`), but `{first}` and `{from}` \
+                     are both wired to it. It tells devices apart by the numbers its producer \
+                     gives them, and two producers give out the same ones. Wire one, or the \
+                     second to an input of its own.",
+                )));
+            }
+        }
+        let (Some(out_port), Some(in_port)) = (port_of(from), in_port) else {
             continue;
         };
         let Some(capability) = surface(&in_port) else {

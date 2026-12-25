@@ -1,11 +1,21 @@
 version = "1.0.0"
 hardware_targets = ["wasm"]
 
-# Browser gamepad input source. Polls navigator.getGamepads() each
-# requestAnimationFrame in the host shim and emits
-# `input::gamepad::MSG_STATE` / `MSG_CONNECTION` records on the
-# output port. W3C-standard mapping is preserved byte-for-byte so
-# the button bits in MSG_STATE match `Gamepad.buttons[i].pressed`.
+# Browser gamepad input source. The host page polls
+# navigator.getGamepads() each requestAnimationFrame while a pad is
+# connected, and this module emits `input::gamepad` records on `events`:
+# a connection when a pad comes or goes, and its state (`MSG_STATE`, with
+# the centre button and the triggers' travel in `MSG_STATE_EXT`) when it
+# changes. A pad at rest sends nothing. When the page is hidden a pad that
+# holds something is reported with nothing held, and as it is again once
+# the page is seen. The W3C-standard mapping is preserved, so the button
+# bits match `Gamepad.buttons[i].pressed`; a pad the browser leaves in its
+# own numbering is put into it where the page's table knows the pad, and
+# reported as `MAPPING_LEGACY` where it does not.
+#
+# `feedback` takes `CMD_RUMBLE` records and plays them on the pad's motors
+# where the browser can. A level held until the next command ends when the
+# page is hidden and when this input closes.
 #
 # Used by the `gamepad` platform stack (stacks/gamepad.toml) to
 # resolve `platform.gamepad: {}` on wasm targets. Consumers (games,
@@ -18,6 +28,14 @@ name = "events"
 direction = "output"
 content_type = "GamepadEvents"
 required = true
+
+[[ports]]
+name = "feedback"
+direction = "input"
+content_type = "GamepadEvents"
+required = false
+# A command names a pad by its slot, which is this module's to give out.
+one_producer = true
 
 # Module-scope observability — exempt.
 [observability]

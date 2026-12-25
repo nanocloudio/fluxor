@@ -678,6 +678,7 @@ mod tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            one_producer: false,
             wake_bytes: None,
             latency_us: None,
         }

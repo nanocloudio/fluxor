@@ -17,10 +17,28 @@
 //   [6..8]  scan_code   u16
 //
 // `key_code` is the W3C `KeyboardEvent.keyCode` (logical key after
-// keymap). `scan_code` is the physical scan code (USB HID usage,
-// or the host input device's own code). The rule of thumb: games and emulators care about
-// scan_code (physical, layout-independent); terminals and text editors
-// care about key_code.
+// keymap). `scan_code` is the key's position: its USB HID usage on the
+// keyboard page (0x07), whatever the host's own codes are, and 0 for a key
+// that has none. Games and emulators act on scan_code (physical,
+// layout-independent); terminals and text editors on key_code. A producer
+// tells keys apart by position too, so left and right Shift are two keys.
+//
+// NOTHING STAYS DOWN. A producer that stops hearing the keyboard (its page
+// or window lost focus, its device went) sends KIND_UP for every key it
+// holds, and a KIND_DOWN without KEY_REPEAT for a key it thinks is held is
+// the truth: the release was missed.
+//
+// LABELS. A producer that knows the keyboard's layout says what each key
+// prints, once when it starts and again when the layout changes:
+//
+//   [0]     msg_type    MSG_LABEL
+//   [1..4]  0
+//   [4..6]  label       u16  the character, a code point; 0 for none
+//   [6..8]  scan_code   u16
+//
+// A label is for showing the key to the user, never for reading what was
+// typed. `decode` answers `None` for it, as for any message it does not
+// name.
 //
 // KEYS AND TEXT, NEVER TWICE. `KEY_TEXT` says this key's effect arrived on
 // `TextEvents` (`input::text`): an insert, a deletion, a paste. While a
@@ -44,6 +62,9 @@ pub const OFF_SCAN_CODE: usize = 6;
 
 /// Key state transition. Producers emit on KeyDown / KeyUp.
 pub const MSG_EVENT: u8 = 0x01;
+
+/// What a key prints. See the module comment.
+pub const MSG_LABEL: u8 = 0x02;
 
 // ── Event kinds (msg.event_kind byte) ────────────────────────────────
 
@@ -118,6 +139,24 @@ pub const fn encode(event: &KeyEvent) -> [u8; EVENT_SIZE] {
         s[0],
         s[1],
     ]
+}
+
+/// Read a `MSG_LABEL`: the key's usage and the character it prints.
+pub const fn decode_label(b: &[u8; EVENT_SIZE]) -> Option<(u16, u16)> {
+    if b[OFF_MSG_TYPE] != MSG_LABEL || b[1] != 0 || b[2] != 0 || b[3] != 0 {
+        return None;
+    }
+    Some((
+        u16::from_le_bytes([b[OFF_SCAN_CODE], b[OFF_SCAN_CODE + 1]]),
+        u16::from_le_bytes([b[OFF_KEY_CODE], b[OFF_KEY_CODE + 1]]),
+    ))
+}
+
+/// The `MSG_LABEL` saying the key at `scan_code` prints `label`.
+pub const fn encode_label(scan_code: u16, label: u16) -> [u8; EVENT_SIZE] {
+    let l = label.to_le_bytes();
+    let s = scan_code.to_le_bytes();
+    [MSG_LABEL, 0, 0, 0, l[0], l[1], s[0], s[1]]
 }
 
 const _: () = assert!(OFF_MSG_TYPE == 0);

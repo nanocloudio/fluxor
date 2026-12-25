@@ -59,13 +59,22 @@ Browser DOM events map onto the per-class input surfaces defined in
 
 | Browser source                    | Fluxor surface                        |
 |-----------------------------------|---------------------------------------|
-| DOM `KeyboardEvent`               | `KeyEvents`                           |
-| `PointerEvent` (mouse / stylus / touch) | `PointerEvents`                 |
-| `Gamepad` API                     | `GamepadEvents`                       |
+| DOM `KeyboardEvent`               | `KeyEvents`: `code` as the key's place, `keyCode` as what it means |
+| `navigator.keyboard.getLayoutMap` | `KeyEvents`: what each key prints     |
+| `PointerEvent` (mouse / stylus / touch) and `WheelEvent` | `PointerEvents` |
+| Pointer Lock                      | `PointerEvents`: relative motion, between a capture start and end |
+| `Gamepad` API                     | `GamepadEvents`; a pad outside the standard layout by the `gamepads.txt` table |
+| `Gamepad.vibrationActuator`       | `GamepadEvents`, taken in: `CMD_RUMBLE` |
 | Web MIDI                          | `MidiEvents`                          |
 | Page virtual button               | button wire (`OctetStream` transitions) |
 | App-semantic overlay control      | action wire (FNV-hashed FMP command)  |
 | Viewport / modality / audio state | `SurfaceTraits`                       |
+
+A page that is hidden gets no keyup and no animation frame, and one that
+loses the focus gets no keyup, so a source lets go of what it holds at that
+moment. A pad is polled, and is reported as it is again when the page is
+seen. [wasm_browser_host.md §4.9 and §4.11](wasm_browser_host.md#49-pointer-wheel-capture-keys-and-device-pixel-ratio)
+say how each source of a page running the kernel does it.
 
 ### Audio routing modes
 

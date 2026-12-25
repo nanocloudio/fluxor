@@ -91,6 +91,16 @@
 //! consumer can stop sending toward a member that cannot hear it rather
 //! than wait out a deadline.
 //!
+//! With `peer_tag: 1` the `session` output also names, for each session,
+//! the peer whose session opened and the peer whose session ended, so a
+//! consumer that keeps what each peer holds can let one peer's go. The end
+//! is written once every record of the session has been delivered or counted
+//! lost, and a newer session that would write into the same place, or is
+//! the same peer's, waits in its setup until it has been: no end is lost,
+//! and none is read after what a later session sent. An open written after
+//! its session has ended would say nothing true, so it is not written; the
+//! end is.
+//!
 //! ## Exchange endpoint
 //!
 //! With `exchange` set, the instance also carries one exchange
@@ -450,6 +460,13 @@ struct Peer {
     /// slot since.
     rx_fp: [u8; PEER_TAG_LEN],
     rx_fp_len: u8,
+    /// `session` output under `peer_tag`: the ordinal of the session last
+    /// opened here, and whether its opening, or its end, is still to be
+    /// written. No session is set up past an end still to be written
+    /// (`end_unreported`), so the peer an owed end names is `rx_fp`.
+    session: u32,
+    up_owed: bool,
+    down_owed: bool,
     /// When its last session ended, by `State::clock`.
     gone_at: u32,
     /// When its last session ended, by the wall clock (`retain_ms`).
@@ -1495,7 +1512,7 @@ unsafe fn bind_link(s: &mut State, l: usize) -> bool {
         }
         p
     } else if let Some(p) = (0..s.n_peers as usize)
-        .find(|&p| !s.peers[p].used && rings_empty(s, p))
+        .find(|&p| !s.peers[p].used && rings_empty(s, p) && !s.peers[p].down_owed)
         .or_else(|| (0..s.n_peers as usize).find(|&p| !s.peers[p].used))
     {
         // A free slot whose last holder's records have all been delivered
@@ -1700,6 +1717,7 @@ unsafe fn end_link(s: &mut State, l: usize, close: bool, why: &[u8]) {
     }
     let p = s.links[l].peer;
     let lk = &mut s.links[l];
+    let was_open = lk.phase == PH_OPEN;
     lk.phase = L_FREE;
     lk.peer = NO_PEER;
     lk.conn = NO_CONN;
@@ -1709,7 +1727,13 @@ unsafe fn end_link(s: &mut State, l: usize, close: bool, why: &[u8]) {
     let sys = &*s.syscalls;
     if p != NO_PEER {
         peer_ended(s, p as usize);
-        s.peers[p as usize].gone_ms = dev_millis(sys) as u32;
+        let named = reports_peers(s);
+        let e = &mut s.peers[p as usize];
+        e.gone_ms = dev_millis(sys) as u32;
+        if was_open && named {
+            e.up_owed = false;
+            e.down_owed = true;
+        }
     }
     // A dialler redials; a listener goes on listening, and on `mux` the
     // transport announces the next session.
@@ -1866,15 +1890,16 @@ unsafe fn refuse(s: &mut State, l: usize, reason: u8, why: &[u8]) {
     end_link(s, l, true, why);
 }
 
-/// Attaching → hello once the identity is bound, every stream is open and
-/// every ring of its peer has drained.
+/// Attaching → hello once the identity is bound, every stream is open,
+/// every ring of its peer has drained and no end stands before it
+/// (`end_unreported`).
 unsafe fn try_hello(s: &mut State, l: usize) {
     let lk = &s.links[l];
     if lk.phase != PH_ATTACHING || !lk.peer_bound || lk.peer == NO_PEER {
         return;
     }
     let p = lk.peer as usize;
-    if !rings_empty(s, p) {
+    if !rings_empty(s, p) || end_unreported(s, p) {
         return;
     }
     // The rings are empty, and only this session fills them from here on.
@@ -1924,6 +1949,11 @@ unsafe fn maybe_open(s: &mut State, l: usize) {
     }
     s.links[l].phase = PH_OPEN;
     s.sessions = s.sessions.wrapping_add(1);
+    if reports_peers(s) {
+        let e = &mut s.peers[p];
+        e.session = s.sessions;
+        e.up_owed = true;
+    }
     log(s, 3, b"[remote_channel] session open");
 }
 
@@ -2788,9 +2818,9 @@ unsafe fn check_net_identity(s: &mut State, l: usize) {
 }
 
 /// Give up on a session that is not becoming a channel session. Once the
-/// peer is bound, waiting on the local consumers to drain old records is
-/// local, not the peer's doing, and restarts the clock; an unbound peer is
-/// given no such grace.
+/// peer is bound, waiting on the local consumers to drain old records, or to
+/// take the end of an older session, is local, not the peer's doing, and
+/// restarts the clock; an unbound peer is given no such grace.
 unsafe fn check_setup_deadline(s: &mut State, l: usize, now: u32) {
     let lk = &s.links[l];
     if lk.phase != PH_ATTACHING && lk.phase != PH_HELLO {
@@ -2799,7 +2829,7 @@ unsafe fn check_setup_deadline(s: &mut State, l: usize, now: u32) {
     if lk.phase == PH_ATTACHING
         && lk.peer_bound
         && lk.peer != NO_PEER
-        && !rings_empty(s, lk.peer as usize)
+        && (!rings_empty(s, lk.peer as usize) || end_unreported(s, lk.peer as usize))
     {
         s.links[l].setup_deadline_ms = later(now, SETUP_TIMEOUT_MS);
         return;
@@ -4497,6 +4527,7 @@ fluxor_rt::module_facts! {
     records: [
         in 0 TRANSPORT_IN_ACCEPTS_RECORD = RX_SCRATCH,
         out 0 TRANSPORT_OUT_MAX_RECORD = TX_BUF,
+        out 9 SESSION_OUT_MAX_RECORD = remote_session::PEER_FRAME_LEN,
     ],
 }
 
@@ -4827,6 +4858,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         send_records(s);
     }
     report_session(s);
+    report_peers(s);
     arm(s, now);
     StepReturn::Continue
 }
@@ -4944,6 +4976,72 @@ unsafe fn report_session(s: &mut State) {
     if (sys.channel_write)(s.session_out, frame.as_ptr(), frame.len()) == frame.len() as i32 {
         s.reported_open = open;
         s.reported_session = session;
+    }
+}
+
+/// Whether the `session` output names each session's peer: `peer_tag`, so
+/// the local side tells peers apart, and an output to say it on.
+fn reports_peers(s: &State) -> bool {
+    s.peer_tag != 0 && s.session_out >= 0
+}
+
+/// Whether the end of an older session must be written before a session of
+/// peer slot `p` is set up: one that held the slot, or one of the same peer
+/// in any slot.
+fn end_unreported(s: &State, p: usize) -> bool {
+    let fp = peer_fp(s, p);
+    (0..s.n_peers as usize).any(|q| s.peers[q].down_owed && (q == p || rx_stamp(s, q) == fp))
+}
+
+/// Whether every record of peer slot `p`'s last session has left its rings
+/// for the local side. A channel with no local output delivers nothing, so
+/// what waits on it is no record the local side will have.
+fn delivered_all(s: &State, p: usize) -> bool {
+    (0..n_channels(s)).all(|i| s.chans[i].output < 0 || s.peers[p].chans[i].ring_used == 0)
+}
+
+/// Write the openings and the ends owed on the `session` output under
+/// `peer_tag`, each kept until the output takes it: an end once its
+/// session's records are delivered, an opening while its session is open.
+unsafe fn report_peers(s: &mut State) {
+    if !reports_peers(s) {
+        return;
+    }
+    let sys = &*s.syscalls;
+    for p in 0..s.n_peers as usize {
+        let e = &s.peers[p];
+        let up = if e.down_owed {
+            if !delivered_all(s, p) {
+                continue;
+            }
+            false
+        } else if e.up_owed {
+            true
+        } else {
+            continue;
+        };
+        let frame = remote_session::encode_peer(&remote_session::Peer {
+            up,
+            fingerprint: rx_stamp(s, p),
+            session: e.session,
+        });
+        if (sys.channel_write)(s.session_out, frame.as_ptr(), frame.len()) != frame.len() as i32 {
+            // Its drain wakes the step that writes the rest.
+            return;
+        }
+        let e = &mut s.peers[p];
+        if up {
+            e.up_owed = false;
+        } else {
+            e.down_owed = false;
+            if s.links[..s.n_links as usize]
+                .iter()
+                .any(|l| l.phase == PH_ATTACHING)
+            {
+                // A session may have waited for this end to be written.
+                dev_wake_self(sys);
+            }
+        }
     }
 }
 

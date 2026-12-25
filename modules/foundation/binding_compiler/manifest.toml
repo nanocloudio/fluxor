@@ -1,0 +1,53 @@
+version = "0.1.0"
+hardware_targets = ["bcm2712", "process"]
+
+# Binding compiler: an application's binding map in (docs/guides/
+# input-maps.md), the image `input_binder` runs out
+# (`abi::contracts::input::binding`). A build-time module, run as the
+# `binding_compiler` stack, the usual provider of the `@binding_compiler`
+# bound name a graph's `map:` builds through.
+#
+# Every name, kind, number and device path is checked, in the map and in
+# the maps it includes; an error is one line on `diagnostics`,
+# `<file>:<line>:<column>: error: <what>`, and no image is written.
+#
+# Params (PIC schema via define_params!):
+#   input     the absolute path of the map
+#   elements  the files that list the input elements of the documents the
+#             application draws, one element a line, `<kind> <id>`: a
+#             comma-separated list, as `${asset:<name>}` gives it. An element
+#             the map's `screen:` declares and none of them has, or has with
+#             another kind, is refused. Without it the names are not checked
+#             against any document
+#   map       the absolute path of a map: `input` is then a file with one
+#             profile for it, `profiles:` and nothing else, and `output`
+#             carries the records `input_binder` takes on its `load` input
+#
+# Ports: `output` carries the image or the records; `diagnostics` one line
+# per error; `exit` the exit code (i32 LE), 0 for a map.
+
+[[resources]]
+requires_contract = "fs"
+access = "read"
+
+[[ports]]
+name = "output"
+direction = "output"
+content_type = "OctetStream"
+
+[[ports]]
+name = "diagnostics"
+index = 1
+direction = "output"
+content_type = "OctetStream"
+required = false
+
+[[ports]]
+name = "exit"
+index = 2
+direction = "output"
+content_type = "OctetStream"
+required = false
+
+[observability]
+exempt = "build-time tool: compiles one map and finishes"

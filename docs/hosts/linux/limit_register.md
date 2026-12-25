@@ -55,6 +55,8 @@ bare integer; a row whose value cannot be evaluated from its own file reads
 | Linux host lane workload grants | `GRANTS_MAX` | src/platform/linux/host_lane.rs | 512 | Policy: grant bytes a host lane tells its provider for one workload lane's owner; an owner whose grants under the committed plan are longer is gated as granted nothing (every new bind of a gated endpoint refused `DENIED`) |
 | Host lane port record | `PORT_RECORD_MAX` | src/platform/linux/host_lane.rs | 16777216 | Policy: the largest record a host-provider module's lane channel may declare (16 MiB); a `channels` entry declaring more is refused when the instance is built |
 | Host lane calls out | `CALLS_IN_FLIGHT` | hosts/linux/lane/src/runtime.rs | 16 | Policy: calls of one contract a host lane holds unanswered or uncollected, over every module; a module has one a contract. A call past it is not started and is refused in the contract's own word for asking again (`RETRY` for `fs`, `BUSY` for the rest); the module keeps its place, and slots go to whoever has asked longest |
+| Gamepad states waiting | `WAITING_MAX` | hosts/linux/evdev/src/gamepad.rs | 64 | Policy: states and records of one pad the Linux gamepad provider holds for a full lane before it reads no more of that pad's events. A newer state takes the place of one that waits unless a press or a release would be lost, so only taps add to it. Past it the kernel keeps the events, and after it has dropped some the pad is asked how it stands |
+| Keyboard records waiting | `WAITING_MAX` | hosts/linux/evdev/src/keyboard.rs | 256 | Policy: key records the Linux keyboard provider holds for a full lane before it reads no more events. Past it the kernel keeps them, and after it has dropped some each keyboard is asked which keys it holds, so none stays down |
 | Host lane records per pass | `RECORD_BURST` | hosts/linux/lane/src/provider.rs | 64 | Policy: records a provider's serve loop takes off one port or lane ring in one pass before going round the others, so one busy ring cannot hold up the rest |
 | Host lane sockets held | `HELD_MAX` | hosts/linux/lane/src/open_set.rs | 1024 | Policy: listening and datagram sockets the runtime holds a descriptor of for its providers at once, over every lane, and never more than half of what its `RLIMIT_NOFILE` allows, so the node keeps descriptors for itself. A service past them is served as any other but ends with its provider, its consumer told |
 | Host lane open items | `ITEMS_MAX` | hosts/linux/lane/src/runtime.rs | 131072 | Sanity bound: items the open sets of one provider's lanes hold together, twice the connections the largest provider serves (`MAX_CONNS_CAP`). A provider that states more is not keeping its word, and its lane is closed |
@@ -100,6 +102,8 @@ DG_ENDPOINT_SLOTS | hosts/linux/net/src/sockets.rs | 255 | *
 INBOX_RECORDS | hosts/linux/net/src/sockets.rs | 32 | *
 GRANTS_MAX | src/platform/linux/host_lane.rs | 512 | *
 PORT_RECORD_MAX | src/platform/linux/host_lane.rs | 16 << 20 | *
+WAITING_MAX | hosts/linux/evdev/src/gamepad.rs | 64 | *
+WAITING_MAX | hosts/linux/evdev/src/keyboard.rs | 256 | *
 RECORD_BURST | hosts/linux/lane/src/provider.rs | 64 | *
 HELD_MAX | hosts/linux/lane/src/open_set.rs | 1024 | *
 ITEMS_MAX | hosts/linux/lane/src/runtime.rs | 1 << 17 | *
@@ -129,4 +133,5 @@ OUT_MAX_RECORD | hosts/linux/net/src/sockets.rs | mirror of the linux_net manife
 IN_ACCEPTS_RECORD | hosts/linux/net/src/sockets.rs | derived: the command scratch `CMD_MAX` plus the frame header, the linux_net manifest's `net_in` `accepts_record`
 MAX | hosts/linux/lane/src/runtime.rs | a time, not a ceiling: the longest wait between two starts of a provider that keeps ending (`Restart`)
 SEND_BLOCK_MAX | hosts/linux/net/src/sockets.rs | bound of the net contract's `u32` stream limits, which read a limit 2^31 or more ahead as none: holds the send block below it whatever `write_buf_kib` says
+BUTTONS | hosts/linux/evdev/src/gamepad.rs | format: the buttons a gamepad record has a bit for, `BTN_CENTRE` the last, not a capacity
 ```

@@ -561,7 +561,7 @@ bindings:
             project.join("target/wasm/graph.wasm.gz")
         );
         let synced = project.join("target/wasm32-unknown-unknown/release");
-        for file in ["host_shims.js", "fluxor-worker.js"] {
+        for file in ["host_shims.js", "fluxor-worker.js", "gamepads.txt"] {
             assert_eq!(
                 fs::read(root.join(file)).unwrap(),
                 fs::read(synced.join(file)).unwrap(),
@@ -675,6 +675,7 @@ bindings:
         )
         .unwrap();
         fs::write(release.join("browser_overlay_runtime.js"), "/* overlay */").unwrap();
+        fs::write(release.join("gamepads.txt"), "# the pinned table\n").unwrap();
         let s = parse(&path).unwrap();
         let root = write_document_root(&s, &path).unwrap();
         assert_eq!(
@@ -684,6 +685,10 @@ bindings:
         assert_eq!(
             fs::read_to_string(root.join("fluxor-worker.js")).unwrap(),
             "// the pinned worker\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("gamepads.txt")).unwrap(),
+            "# the pinned table\n"
         );
         assert_eq!(
             fs::read_to_string(root.join("index.html")).unwrap(),

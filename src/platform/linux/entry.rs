@@ -37,8 +37,8 @@ use crate::platform::linux::hal::start_clock;
 use crate::platform::linux::hal::LINUX_HAL_OPS;
 use crate::platform::linux::owner_log_tee::enable_owner_log_attribution;
 use crate::platform::linux::owner_log_tee::flush_owner_rings;
-use crate::platform::linux::owner_log_tee::install_owner_log_tee;
 use crate::platform::linux::owner_log_tee::register_scheduler_thread;
+use crate::platform::linux::owner_log_tee::{install_owner_log_tee, to_stderr};
 use crate::platform::linux::state_cell::StateCell;
 use crate::platform::linux::stop::finish_stop;
 use crate::platform::linux::stop::install_stop_signals;
@@ -100,7 +100,7 @@ use crate::platform::linux::owner_facts::OwnerFactsWriter;
 /// terminal's modes put back, the reason on stderr, status 1.
 pub(super) fn refuse(why: impl std::fmt::Display) -> ! {
     super::terminal_modes::restore();
-    eprintln!("error: {why}");
+    to_stderr(format_args!("error: {why}"));
     process::exit(1);
 }
 
@@ -117,10 +117,10 @@ pub(super) fn refuse(why: impl std::fmt::Display) -> ! {
 fn end_if_terminated() {
     if let Some(idx) = step_guard::take_terminated() {
         let name = scheduler::module_type_name(idx);
-        eprintln!(
+        to_stderr(format_args!(
             "error: module {idx} ({name}) was terminated by its fault policy; the run cannot \
              finish"
-        );
+        ));
         crate::platform::linux::host_lane::end_run(EXIT_MODULE_TERMINATED);
     }
 }

@@ -128,6 +128,8 @@ self.onmessage = async (e) => {
       // A navigation request is followed where the location is, on the page
       // (`followNavigation`).
       onNavigate: (msg) => postMessage(msg),
+      // The pads and their motors are the page's (`installGamepadPoller`).
+      onGamepadRumble: (msg) => postMessage(msg),
       offscreenSurface: m.canvas,     // OffscreenCanvas the page shows: GPU present or 2D canvas
       fetchUrlOverride: (req) => m.assetUrl || req,
       assetBank: m.assetBank || new Map(),

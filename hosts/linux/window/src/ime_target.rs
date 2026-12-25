@@ -8,15 +8,21 @@
 //! focused the input method stays off, so an application's keys never feed
 //! one.
 //!
+//! The same stream says which nodes capture the pointer when they are
+//! clicked ([`ImeTarget::captures`], [`crate::capture`]).
+//!
 //! Batches stand or fall whole, by the rules every consumer of the tree
 //! applies (`fluxor_sdk::accessibility::TreeCheck`): a rejected batch
 //! changes nothing here, and a stream whose record boundary is lost leaves
-//! the input method off until a batch that opens with `TREE` is applied.
+//! the input method off, and no node capturing, until a batch that opens with
+//! `TREE` is applied.
 
 use std::collections::HashMap;
 
 use fluxor_abi::contracts::accessibility::{self as tree, Bounds, Record, NO_NODE};
 use fluxor_sdk::accessibility::{Entry, Outcome, Step, TreeCheck};
+
+use crate::capture::CaptureNode;
 
 /// The largest tree followed: the `max_nodes` fact of the display's `tree`
 /// input.
@@ -34,14 +40,17 @@ pub struct Area {
     pub secret: bool,
 }
 
+/// What is kept of a node.
+struct Kept {
+    states: u32,
+    bounds: Bounds,
+    host_action: u8,
+}
+
 /// What a batch has changed so far.
 enum Change {
     Tree,
-    Node {
-        id: u32,
-        states: u32,
-        bounds: Bounds,
-    },
+    Node(u32, Kept),
     Focus(u32),
 }
 
@@ -50,8 +59,8 @@ pub struct ImeTarget {
     check: TreeCheck<'static>,
     /// Bytes read and not yet parsed into a whole record.
     carry: Vec<u8>,
-    /// The applied tree's nodes: states and bounds.
-    nodes: HashMap<u32, (u32, Bounds)>,
+    /// The applied tree's nodes.
+    nodes: HashMap<u32, Kept>,
     focus: u32,
     /// The batch arriving.
     staged: Vec<Change>,
@@ -98,7 +107,7 @@ impl ImeTarget {
         if !self.trusted {
             return None;
         }
-        let (states, bounds) = self.nodes.get(&self.focus)?;
+        let Kept { states, bounds, .. } = self.nodes.get(&self.focus)?;
         if states & tree::STATE_EDITABLE == 0 || states & tree::STATE_DISABLED != 0 {
             return None;
         }
@@ -110,6 +119,31 @@ impl ImeTarget {
             h: (bounds.h >> 6).max(1),
             secret: states & tree::STATE_SECRET != 0,
         })
+    }
+
+    /// The nodes that capture the pointer when they are clicked, by id: those
+    /// that ask for it and are not disabled.
+    pub fn captures(&self) -> Vec<CaptureNode> {
+        if !self.trusted {
+            return Vec::new();
+        }
+        let mut nodes: Vec<CaptureNode> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.host_action == tree::HOST_ACTION_POINTER_CAPTURE
+                    && node.states & tree::STATE_DISABLED == 0
+            })
+            .map(|(&id, node)| CaptureNode {
+                id,
+                x: node.bounds.x,
+                y: node.bounds.y,
+                w: node.bounds.w,
+                h: node.bounds.h,
+            })
+            .collect();
+        nodes.sort_unstable_by_key(|n| n.id);
+        nodes
     }
 
     /// Take the next bytes of the tree stream.
@@ -130,8 +164,8 @@ impl ImeTarget {
                     break;
                 }
                 Step::Record { consumed, outcome } => {
-                    // The check keeps ids and parents; the fields the
-                    // input method needs are read from the record again.
+                    // The check keeps ids and parents; the fields the window
+                    // needs are read from the record again.
                     if let tree::Parse::Record { record, .. } = tree::parse(rest) {
                         self.stage(&record);
                     }
@@ -159,11 +193,14 @@ impl ImeTarget {
         }
         match record {
             Record::Tree => self.staged.push(Change::Tree),
-            Record::Node(node) => self.staged.push(Change::Node {
-                id: node.id,
-                states: node.states,
-                bounds: node.bounds,
-            }),
+            Record::Node(node) => self.staged.push(Change::Node(
+                node.id,
+                Kept {
+                    states: node.states,
+                    bounds: node.bounds,
+                    host_action: node.host_action,
+                },
+            )),
             Record::Focus { id } => self.staged.push(Change::Focus(*id)),
             Record::Remove { .. } | Record::Announce { .. } | Record::Apply { .. } => {}
         }
@@ -180,8 +217,8 @@ impl ImeTarget {
         for change in self.staged.drain(..) {
             match change {
                 Change::Tree => self.nodes.clear(),
-                Change::Node { id, states, bounds } => {
-                    self.nodes.insert(id, (states, bounds));
+                Change::Node(id, node) => {
+                    self.nodes.insert(id, node);
                 }
                 Change::Focus(id) => self.focus = id,
             }

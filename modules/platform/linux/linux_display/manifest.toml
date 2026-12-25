@@ -47,11 +47,12 @@ width = 4096
 height = 4096
 
 # The application's accessibility tree
-# (`abi::contracts::accessibility`), followed for one purpose: while the
+# (`abi::contracts::accessibility`), followed for two purposes. While the
 # focused node is editable, the window allows its input method and places
 # it at that node's bounds; otherwise the input method is off, so an
-# application's keys never feed one. With `tree` unwired, text is what key
-# presses type.
+# application's keys never feed one. A click on a node that asks for
+# `HOST_ACTION_POINTER_CAPTURE` captures the mouse. With `tree` unwired, text
+# is what key presses type and the mouse is never captured.
 [[ports]]
 name = "tree"
 direction = "input"
@@ -68,6 +69,9 @@ max_nodes = 1024
 # `pointer`: pointer records (`abi::contracts::input::pointer`) for the
 # mouse (pointer 0) and touch contacts, and `KIND_WHEEL` records: a line
 # scroll in 1/120 detent, a smooth scroll in eighths of a surface pixel.
+# While the mouse is captured its motion is `KIND_MOVE_REL`, between
+# `KIND_CAPTURE_START` and `KIND_CAPTURE_END`; Escape or the window losing the
+# focus lets it go.
 [[ports]]
 name = "pointer"
 direction = "output"
@@ -75,9 +79,12 @@ content_type = "PointerEvents"
 required = false
 
 # `keys`: key records (`abi::contracts::input::key`). `key_code` is the
-# logical key, `scan_code` the evdev code. A key is flagged `KEY_TEXT` only
-# when its text was sent on `text`; every other key is the application's
-# to act on. While an input method composes, keys send no record.
+# logical key, `scan_code` the key's USB HID usage. A key is flagged
+# `KEY_TEXT` only when its text was sent on `text`; every other key is the
+# application's to act on. While an input method composes, a key pressed
+# sends no record. A window that loses the focus sends `KIND_UP` for every key
+# held. It sends no `MSG_LABEL`: the window system does not say what a key
+# prints before it is pressed.
 [[ports]]
 name = "keys"
 direction = "output"
@@ -143,8 +150,8 @@ default = 1
 range = [1, 16]
 
 # Headless mode's input: a script of the pointer, key and text input a
-# window would report (`frame N`, `click X Y`, `type TEXT`, `key NAME`,
-# `resize W H`, …; `hosts/linux/window/src/events.rs`), sent on `pointer`,
+# window would report (`frame N`, `click X Y`, `motion DX DY`, `type TEXT`,
+# `key NAME`, `resize W H`, …; `hosts/linux/window/src/events.rs`), sent on `pointer`,
 # `keys` and `text` as a window's would be. Empty for none.
 [[params]]
 name = "events"

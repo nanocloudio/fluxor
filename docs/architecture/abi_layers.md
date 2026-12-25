@@ -52,7 +52,7 @@ opcodes, arg payloads, and response semantics.
 
 | Contract | Id | Provider | Notes |
 |----------|----|----------|-------|
-| `HAL_GPIO` | `0x0006` | Kernel (RP) | Claim, set direction, drive level, watch edge |
+| `HAL_GPIO` | `0x0006` | Kernel (RP, bcm2712) | Claim, set direction, drive and read level; watch edge on RP alone |
 | `HAL_SPI` | `0x0007` | PIC (`spi_pl022`) | Open with freq/mode/cs, async transfers |
 | `HAL_I2C` | `0x0008` | PIC (`i2c_dw`) | Write / read / write-read with slave addr |
 | `HAL_PIO` | `0x0009` | PIC (`pio_rp`) | Stream alloc, register bridge, cmd transfer |

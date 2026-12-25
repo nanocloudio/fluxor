@@ -1968,7 +1968,7 @@ mod tests {
             header_name(&"n".repeat(31)).is_ok(),
             "31 bytes and the terminator fit"
         );
-        let err = header_name("wasm_browser_touch_gamepad_overlay").expect_err("34 bytes");
+        let err = header_name("wasm_browser_accessibility_mirrored").expect_err("35 bytes");
         assert!(err.to_string().contains("at most 31 bytes"), "{err}");
     }
 

@@ -4,7 +4,7 @@ version.workspace = true
 edition           = "2021"
 license           = "Apache-2.0"
 repository        = "https://github.com/nanocloudio/fluxor"
-description       = "Host provider of a Linux evdev pointer: input_event records from a device node or a FIFO, as pointer records"
+description       = "Host provider of the Linux input devices: pointers, gamepads and keyboards as input records, and the surface's traits"
 
 [lib]
 name = "fluxor_provider_evdev"

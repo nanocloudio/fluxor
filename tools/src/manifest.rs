@@ -1399,6 +1399,12 @@ pub struct PortSpec {
     /// only, naming an output of the same content type; tools-side only,
     /// never serialised.
     pub forwards: Option<String>,
+    /// This input takes one producer (`one_producer`): its module tells
+    /// devices apart by numbers each producer gives out (a pad slot, a
+    /// pointer id), which two producers would both start from 0. The
+    /// composer refuses a second edge into it, whatever its content type.
+    /// Input ports only; tools-side only, never serialised.
+    pub one_producer: bool,
     /// Unread bytes on an edge into this input that wake the module
     /// (`wake_bytes`, at least 1). `None`: the edge's rate class decides —
     /// any write for control and transaction edges, half the ring for
@@ -3679,6 +3685,12 @@ impl Manifest {
                      `datagram_only`, but it is an output: each is a property of an input port"
                 )));
             }
+            if direction == 1 && p.one_producer.is_some() {
+                return Err(Error::Module(format!(
+                    "port '{port_label}' declares `one_producer`, but it is an output: how \
+                     many producers a port takes is a property of an input"
+                )));
+            }
             if direction != 1
                 && (p.send_buffer_param.is_some()
                     || p.send_pool_param.is_some()
@@ -3874,6 +3886,7 @@ impl Manifest {
                 },
                 inline_body_param: p.inline_body_param.clone(),
                 forwards: p.forwards.clone(),
+                one_producer: p.one_producer.unwrap_or(false),
                 wake_bytes: p.wake_bytes,
                 latency_us: p.latency_us,
             });
@@ -5276,6 +5289,7 @@ impl Manifest {
                 record_floor: 0,
                 inline_body_param: None,
                 forwards: None,
+                one_producer: false,
                 wake_bytes: None,
                 latency_us: None,
             });
@@ -6900,6 +6914,8 @@ struct TomlPort {
     inline_body_param: Option<String>,
     /// See [`PortSpec::forwards`]. Input ports only.
     forwards: Option<String>,
+    /// See [`PortSpec::one_producer`]. Input ports only.
+    one_producer: Option<bool>,
     /// See [`PortSpec::wake_bytes`]. Input ports only.
     wake_bytes: Option<u32>,
     /// See [`PortSpec::latency_us`]. Input ports only.
@@ -7445,6 +7461,7 @@ mod tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            one_producer: false,
             wake_bytes: None,
             latency_us: None,
         });
@@ -7475,6 +7492,7 @@ mod tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            one_producer: false,
             wake_bytes: None,
             latency_us: None,
         });
@@ -7524,6 +7542,7 @@ mod tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            one_producer: false,
             wake_bytes: None,
             latency_us: None,
         });
@@ -7668,6 +7687,7 @@ mod tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            one_producer: false,
             wake_bytes: None,
             latency_us: None,
         });

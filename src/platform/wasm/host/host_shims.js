@@ -27,6 +27,7 @@
 //       onCanvasFrame: (w, h) => {},             // optional
 //       onAccessibility: (m) => mirror.handle(m), // required for the mirror
 //       onNavigate: (m) => worker-side relay,      // optional; on the page it follows
+//       onGamepadRumble: (m) => worker-side relay, // optional; on the page it plays
 //       onSoundHeld: (held) => {},               // optional: the browser wants input first
 //       canvasContainer: stage,                   // required for canvas
 //     });
@@ -740,7 +741,8 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   // Each class has a cap. A graph need not hold the module that drains a
   // class, and a queue nothing drains must not grow with every pointer
   // move: past its cap a queue loses its oldest records, on whichever side
-  // it sits.
+  // it sits. The keyboard's queue loses its key labels first, so a label
+  // never costs a key.
   const INPUT_QUEUE_CAPS = {
     keyboard: 1024,
     pointer: 1024,
@@ -758,9 +760,16 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     return win[key] || (win[key] = []);
   }
 
-  // Drop the oldest records of `queue` past `cap`.
-  function capQueue(queue, cap) {
-    if (queue.length > cap) queue.splice(0, queue.length - cap);
+  // Drop the oldest records of a class's queue past its cap.
+  function capQueue(cls, queue) {
+    let over = queue.length - INPUT_QUEUE_CAPS[cls];
+    if (over <= 0) return;
+    if (cls === 'keyboard') {
+      for (let i = 0; i < queue.length && over > 0;) {
+        if (queue[i].msg === KEY_MSG_LABEL) { queue.splice(i, 1); over--; } else i++;
+      }
+    }
+    if (over > 0) queue.splice(0, over);
   }
 
   // The host built in this realm (`buildHostImports`) wakes the modules that
@@ -776,7 +785,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   function pushInput(win, cls, rec) {
     const queue = inputQueueOf(win, cls);
     queue.push(rec);
-    capQueue(queue, INPUT_QUEUE_CAPS[cls]);
+    capQueue(cls, queue);
     noteInput(cls);
   }
 
@@ -800,7 +809,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       if (!recs || !recs.length) continue;
       const queue = inputQueueOf(win, cls);
       for (const rec of recs) queue.push(rec);
-      capQueue(queue, INPUT_QUEUE_CAPS[cls]);
+      capQueue(cls, queue);
       noteInput(cls);
     }
   }
@@ -819,13 +828,27 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   //
   // Polls `navigator.getGamepads()` once per animation frame and pushes
   // `input::gamepad` records into `__fluxor_gamepad_queue` when a pad
-  // changes: on attach a MSG_CONNECTION then a MSG_STATE, on any button
-  // or axis change a MSG_STATE, on detach a MSG_CONNECTION then a
-  // released MSG_STATE (connected = 0, nothing held) so a consumer that
-  // reads only state snapshots lets go of what was held. Browser indices
-  // at or past the contract's MAX_GAMEPADS are not reported. Runs on the
-  // page — a Worker has no Gamepad API — in both main-thread and Worker
-  // mode.
+  // changes: on attach a MSG_CONNECTION, a MSG_STATE and a MSG_STATE_EXT,
+  // each of the two states again when anything in it changes, and on detach
+  // a MSG_CONNECTION and both states released (connected = 0, nothing held)
+  // so a consumer that reads only states lets go of what was held. A pad at
+  // rest sends nothing. Browser indices at or past the contract's
+  // MAX_GAMEPADS are not reported. Runs on the page — a Worker has no
+  // Gamepad API — in both main-thread and Worker mode.
+  //
+  // MSG_STATE_EXT holds the browser's buttons from 16 on, the centre button
+  // the first of them, and how far buttons 6 and 7, the triggers, are
+  // pulled.
+  //
+  // HIDDEN. A hidden page gets no animation frame, so no release would
+  // reach it: when the page is hidden every pad that holds something sends
+  // states with nothing held, and the first frame after it is seen again
+  // sends what is held then.
+  //
+  // MAPPING. A pad the browser gives the standard layout is reported as it
+  // is. One it leaves in the device's own numbering is put into the
+  // standard layout by its row in `gamepads.txt` (below) and reported as
+  // MAPPING_STANDARD; with no row it is reported as it is, MAPPING_LEGACY.
   //
   // SLOTS. The contract has MAX_GAMEPADS slots and two producers fill
   // them: this poller, and the pads a presentation overlay draws on the
@@ -836,10 +859,27 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   // `Gamepad.index` when nobody holds it, else the lowest free one
   // (`'physical:<index>'`), and moves when a drawn pad claims the slot it
   // had.
-  const GAMEPAD_SLOTS = 4;        // input::gamepad::MAX_GAMEPADS
-  const GAMEPAD_BUTTONS = 16;     // MSG_STATE.button_bits width
-  const GAMEPAD_MSG_STATE = 0x01;
-  const GAMEPAD_MSG_CONNECTION = 0x02;
+  //
+  // RUMBLE. `rumble(m)` plays a CMD_RUMBLE on the pad holding its slot,
+  // through `Gamepad.vibrationActuator`; a drawn pad, a pad with no motors
+  // and a browser with no such API ignore it. An effect the browser plays
+  // ends by itself, so a level held until the next command is played again
+  // before it runs out, by a timer that exists only while the level is
+  // held. Motors stop when the page is hidden, when their pad goes, and on
+  // `stopRumble()`, and stay stopped until the next command.
+  const GAMEPAD_SLOTS = 4;                  // gamepad::MAX_GAMEPADS
+  const GAMEPAD_MSG_STATE = 0x01;           // gamepad::MSG_STATE
+  const GAMEPAD_MSG_CONNECTION = 0x02;      // gamepad::MSG_CONNECTION
+  const GAMEPAD_MSG_STATE_EXT = 0x03;       // gamepad::MSG_STATE_EXT
+  const GAMEPAD_MAPPING_STANDARD = 0;       // gamepad::MAPPING_STANDARD
+  const GAMEPAD_MAPPING_LEGACY = 1;         // gamepad::MAPPING_LEGACY
+  const GAMEPAD_BTN_L2 = 6;                 // gamepad::BTN_L2
+  const GAMEPAD_BTN_R2 = 7;                 // gamepad::BTN_R2
+  const GAMEPAD_TRIGGER_MAX = 32767;        // gamepad::TRIGGER_MAX
+  const GAMEPAD_EFFECT_STOP = 0;            // gamepad::EFFECT_STOP
+  const GAMEPAD_EFFECT_DUAL_RUMBLE = 1;     // gamepad::EFFECT_DUAL_RUMBLE
+  const RUMBLE_EFFECT_MS = 5000;  // the longest effect a browser plays
+  const RUMBLE_REARM_MS = 4500;   // a longer level is played again this long after
 
   function gamepadSlots(win) {
     return win.__fluxor_gamepad_slots
@@ -852,112 +892,363 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     if (v > 1) v = 1; else if (v < -1) v = -1;
     return Math.round(v * 32767);
   }
+  function gamepadTrigger(button) {
+    const v = button ? Number(button.value) || 0 : 0;
+    return Math.round(Math.max(0, Math.min(1, v)) * GAMEPAD_TRIGGER_MAX);
+  }
 
   // USB ids from `Gamepad.id`, which carries them as
-  // "… (… Vendor: 045e Product: 028e)" or "045e-028e-…" depending on the
-  // browser; 0/0 when it carries neither.
+  // "… (… Vendor: 045e Product: 028e)" or "45e-28e-…" depending on the
+  // browser, not always with their leading zeros; 0/0 when it carries
+  // neither.
   function gamepadUsbIds(id) {
     const s = String(id || '');
-    const m = /Vendor:\s*([0-9a-f]{4})\s+Product:\s*([0-9a-f]{4})/i.exec(s)
-      || /^([0-9a-f]{4})-([0-9a-f]{4})-/i.exec(s);
+    const m = /Vendor:\s*([0-9a-f]{1,4})\s+Product:\s*([0-9a-f]{1,4})\b/i.exec(s)
+      || /^([0-9a-f]{1,4})-([0-9a-f]{1,4})-/i.exec(s);
     return m
       ? { vendorId: parseInt(m[1], 16), productId: parseInt(m[2], 16) }
       : { vendorId: 0, productId: 0 };
   }
 
+  // What a pad in the standard layout holds, as both states carry it.
   function gamepadSnapshot(g) {
-    let bits = 0;
+    let low = 0, high = 0;
     const buttons = g.buttons || [];
-    for (let i = 0; i < GAMEPAD_BUTTONS && i < buttons.length; i++) {
+    for (let i = 0; i < 32 && i < buttons.length; i++) {
       const b = buttons[i];
-      if (b && (b.pressed || b.value > 0.5)) bits |= 1 << i;
+      if (!b || !(b.pressed || b.value > 0.5)) continue;
+      if (i < 16) low |= 1 << i; else high |= 1 << (i - 16);
     }
     const axes = g.axes || [];
     return {
-      buttonBits: bits,
+      buttonBits: low,
       axisLx: gamepadAxis(axes[0]), axisLy: gamepadAxis(axes[1]),
       axisRx: gamepadAxis(axes[2]), axisRy: gamepadAxis(axes[3]),
+      buttonBitsExt: high,
+      l2: gamepadTrigger(buttons[GAMEPAD_BTN_L2]), r2: gamepadTrigger(buttons[GAMEPAD_BTN_R2]),
+    };
+  }
+  const GAMEPAD_RELEASED = gamepadSnapshot({});
+  const GAMEPAD_STATE_FIELDS = ['buttonBits', 'axisLx', 'axisLy', 'axisRx', 'axisRy'];
+  const GAMEPAD_EXT_FIELDS = ['buttonBitsExt', 'l2', 'r2'];
+
+  // ── Pads in their own numbering (gamepads.txt) ──
+  //
+  // `gamepads.txt`, served beside this file, says for a pad which of the
+  // device's buttons, axes and hats is each part of the standard pad; its
+  // header is the format. Its numbers are the ones the operating system's
+  // driver gives the pad, so it is read only where the browser takes its
+  // numbers from there too (`numberedByDriver`).
+  //
+  // THE BROWSER'S NUMBERS are the table's but for the hats. A browser has
+  // no hats: it lists the driver's axes in ascending order of their codes,
+  // and a hat is two axes there, x then y, whose codes follow those of the
+  // sticks, triggers and pedals. So the table's axis n is the browser's
+  // axis n, and with H hats, hat h is the two axes at
+  // `axes.length - 2 * (H - h)`. H is taken from the row, as the highest
+  // hat it uses and one more. A hat's x is -1 left and 1 right, its y -1 up
+  // and 1 down.
+  //
+  // WHICH ROW. A browser tells a pad's vendor and product and not its
+  // version, on which the table may have several rows. Of those the pad has
+  // the parts for, a version with its top bit set comes first: it says the
+  // pad has a driver of its own, which numbers it otherwise than the
+  // general one does. Then the first in the table's order. A row may name a
+  // part or two the browser does not list (a key beside the pad's buttons),
+  // which then read as not pressed; a row that names more is for another
+  // device.
+  const PAD_TABLE_FILE = 'gamepads.txt';
+  const PAD_BUTTONS = 17;           // parts of a row that are buttons, 0..=16
+  const PAD_PARTS = 21;             // and after them the four stick axes
+  const PAD_PARTS_MISSING_MAX = 2;
+  const PAD_VERSION_OWN_DRIVER = 0x8000;
+  // Where this file was served from: the table is beside it.
+  const HOST_SCRIPT_URL = (typeof document !== 'undefined' && document.currentScript
+    && document.currentScript.src) || '';
+
+  // Whether this browser takes a pad's numbers from the operating system's
+  // driver, and that system is the table's. Android's does not, though it
+  // may name the same system.
+  function numberedByDriver(nav) {
+    const brand = nav.userAgentData && nav.userAgentData.platform;
+    if (brand) return ['Linux', 'Chrome OS', 'Chromium OS'].includes(brand);
+    return String(nav.platform || '').startsWith('Linux') && !/Android/.test(nav.userAgent || '');
+  }
+
+  // One part of a row: `{ button }`, `{ axis, half, reversed }`, `{ hat, dir }`,
+  // null for a part the pad does not have; undefined for text that is none.
+  function padPart(text) {
+    if (text === '') return null;
+    let m = /^\d+$/.exec(text);
+    if (m) return { button: Number(text) };
+    m = /^a(\d+)(~?)$/.exec(text);
+    if (m) return { axis: Number(m[1]), half: false, reversed: m[2] !== '' };
+    m = /^([+-])a(\d+)$/.exec(text);
+    if (m) return { axis: Number(m[2]), half: true, reversed: m[1] === '-' };
+    m = /^h(\d+)\.([1248])$/.exec(text);
+    if (m) return { hat: Number(m[1]), dir: Number(m[2]) };
+    return undefined;
+  }
+
+  // The table as a map from `vendor << 16 | product` to its rows in order.
+  function parsePadTable(text) {
+    const table = new Map();
+    for (const line of String(text).split('\n')) {
+      const m = /^([0-9a-f]{4}) ([0-9a-f]{4}) ([0-9a-f]{4}) (\S+)/.exec(line);
+      if (!m) continue;
+      const parts = m[4].split(',').map(padPart);
+      if (parts.length !== PAD_PARTS || parts.includes(undefined)) continue;
+      // A stick is a whole axis.
+      if (parts.slice(PAD_BUTTONS).some((p) => p && (p.axis === undefined || p.half))) continue;
+      const hats = parts.reduce((n, p) => (p && p.hat !== undefined ? Math.max(n, p.hat + 1) : n), 0);
+      const key = parseInt(m[1], 16) * 0x10000 + parseInt(m[2], 16);
+      if (!table.has(key)) table.set(key, []);
+      table.get(key).push({ version: parseInt(m[3], 16), parts, hats });
+    }
+    return table;
+  }
+
+  // The row for a pad, or null.
+  function padRow(table, ids, g) {
+    const buttons = (g.buttons || []).length;
+    const axes = (g.axes || []).length;
+    const fits = (row) => {
+      const plain = axes - 2 * row.hats;
+      return row.parts.filter((p) => p && (p.button !== undefined ? p.button >= buttons
+        : (p.axis !== undefined ? p.axis >= plain : plain < 0))).length <= PAD_PARTS_MISSING_MAX;
+    };
+    const rows = (table.get(ids.vendorId * 0x10000 + ids.productId) || []).filter(fits);
+    return rows.find((row) => row.version & PAD_VERSION_OWN_DRIVER) || rows[0] || null;
+  }
+
+  // The function that reads a pad by `row`, as the buttons and axes of a
+  // standard one.
+  function padRemapper(row) {
+    // A trigger that is a whole axis rests at one end of it, but a browser
+    // reads 0 for an axis until it first moves: such an axis is at rest
+    // until it has read something else.
+    const moved = new Set();
+    return (g) => {
+      const axes = g.axes || [];
+      const buttons = g.buttons || [];
+      const at = (n) => Number(axes[n]) || 0;
+      const push = (p) => (p.reversed ? -at(p.axis) : at(p.axis));
+      const pulled = (value) => ({ pressed: value > 0.5, value });
+      const button = (p) => {
+        if (!p) return pulled(0);
+        if (p.button !== undefined) return buttons[p.button] || pulled(0);
+        if (p.hat !== undefined) {
+          const x = axes.length - 2 * (row.hats - p.hat);
+          const along = p.dir === 1 || p.dir === 4 ? at(x + 1) : at(x);
+          return pulled((p.dir === 1 || p.dir === 8 ? -along : along) > 0.5 ? 1 : 0);
+        }
+        const v = push(p);
+        if (p.half) return pulled(Math.max(0, v));
+        if (v !== 0) moved.add(p.axis);
+        return pulled(moved.has(p.axis) ? (v + 1) / 2 : 0);
+      };
+      return {
+        buttons: row.parts.slice(0, PAD_BUTTONS).map(button),
+        axes: row.parts.slice(PAD_BUTTONS).map((p) => (p ? push(p) : 0)),
+      };
     };
   }
 
+  // The poller of this realm (a page runs one), which a rumble command
+  // reaches when the kernel steps on the page.
+  let pagePads = null;
+
   // `opts.noAutoWire` leaves the animation-frame loop off so a caller can
-  // drive `poll()` itself. Returns `{ poll, stop }`; `poll()` answers the
-  // number of records it pushed.
+  // drive `poll()` itself. A page that hands its queues to a Worker installs
+  // this before it starts to, so what a hidden page lets go of is in the
+  // last batch. Returns `{ poll, rumble, stopRumble, stop }`; `poll()`
+  // answers the number of records it pushed.
   function installGamepadPoller(win, opts) {
     opts = opts || {};
     const nav = win.navigator;
     const slots = gamepadSlots(win);
-    const held = new Map(); // browser index → { slot, tag, state }
+    // browser index → { id, slot, tag, read, mapping, vendorId, productId, state }
+    const held = new Map();
+    let hidden = false;
 
-    function connection(slot, connected, st) {
+    function connection(slot, connected, ent) {
       return { kind: GAMEPAD_MSG_CONNECTION, gamepadId: slot, connected,
-               mapping: st.mapping, vendorId: st.vendorId, productId: st.productId };
+               mapping: ent.mapping, vendorId: ent.vendorId, productId: ent.productId };
     }
     function state(slot, connected, st) {
       return { kind: GAMEPAD_MSG_STATE, gamepadId: slot, connected, buttonBits: st.buttonBits,
                axisLx: st.axisLx, axisLy: st.axisLy, axisRx: st.axisRx, axisRy: st.axisRy };
     }
-    const RELEASED = { buttonBits: 0, axisLx: 0, axisLy: 0, axisRx: 0, axisRy: 0 };
+    function ext(slot, connected, st) {
+      return { kind: GAMEPAD_MSG_STATE_EXT, gamepadId: slot, connected,
+               buttonBitsExt: st.buttonBitsExt, l2: st.l2, r2: st.r2 };
+    }
+    const differs = (a, b, fields) => fields.some((f) => a[f] !== b[f]);
+    // The records that take a pad from what it last said to `now`.
+    function changes(ent, now) {
+      const recs = [];
+      if (differs(ent.state, now, GAMEPAD_STATE_FIELDS)) recs.push(state(ent.slot, 1, now));
+      if (differs(ent.state, now, GAMEPAD_EXT_FIELDS)) recs.push(ext(ent.slot, 1, now));
+      ent.state = now;
+      return recs;
+    }
+    // Push `{ slot, recs }` in slot order; the number of records pushed.
+    function pushAll(out) {
+      let pushed = 0;
+      for (const o of out.sort((a, b) => a.slot - b.slot)) {
+        for (const rec of o.recs) { pushInput(win, 'gamepad', rec); pushed++; }
+      }
+      return pushed;
+    }
 
-    function poll() {
+    // The connected pads the contract has slots for, by browser index.
+    function connectedPads() {
       let pads = null;
       // getGamepads throws where a permissions policy blocks the API.
       try { pads = nav && nav.getGamepads ? nav.getGamepads() : null; } catch (e) { pads = null; }
       const present = new Map();
-      if (pads) {
-        for (let i = 0; i < pads.length; i++) {
-          const g = pads[i];
-          if (g && g.connected && g.index >= 0 && g.index < GAMEPAD_SLOTS) present.set(g.index, g);
-        }
+      for (const g of Array.from(pads || [])) {
+        if (g && g.connected && g.index >= 0 && g.index < GAMEPAD_SLOTS) present.set(g.index, g);
       }
-      const out = []; // { slot, recs }, pushed in slot order
+      return present;
+    }
 
-      // Pads that went away, and pads whose slot a drawn pad now holds:
-      // the drawn pad answers there, so nothing more is said on it.
+    // The table is fetched once, when the first pad that may need it
+    // connects. One that cannot be had is an empty one.
+    let padTable = null;
+    let padTableAsked = false;
+    function askPadTable() {
+      if (padTableAsked) return;
+      padTableAsked = true;
+      const settle = (table) => { padTable = table; wake(); };
+      let answer;
+      try {
+        answer = Promise.resolve(win.fetch(HOST_SCRIPT_URL.replace(/[^/]*$/, PAD_TABLE_FILE)));
+      } catch (_) { answer = Promise.reject(new Error('no fetch')); }
+      answer.then((r) => (r.ok ? r.text() : '')).then(parsePadTable).then(settle, () => settle(new Map()));
+    }
+    // How a pad is read, `{ mapping, read }`; null while the table that says
+    // is on its way, and the pad is not reported until it is here.
+    function readerOf(g, ids) {
+      const read = (pad) => pad;
+      if (g.mapping === 'standard') return { mapping: GAMEPAD_MAPPING_STANDARD, read };
+      if ((ids.vendorId || ids.productId) && numberedByDriver(nav)) {
+        if (!padTable) { askPadTable(); return null; }
+        const row = padRow(padTable, ids, g);
+        if (row) return { mapping: GAMEPAD_MAPPING_STANDARD, read: padRemapper(row) };
+      }
+      return { mapping: GAMEPAD_MAPPING_LEGACY, read };
+    }
+
+    function poll() {
+      if (hidden) return 0;
+      const present = connectedPads();
+      const out = []; // { slot, recs }
+
+      // Pads that went away or gave their index to another, and pads whose
+      // slot a drawn pad now holds. The drawn pad answers there, in states
+      // that say nothing of the centre button and the triggers, so those
+      // are let go.
       for (const [index, ent] of held) {
         const owned = slots[ent.slot] === ent.tag;
-        if (present.has(index) && owned) continue;
+        const g = present.get(index);
+        if (g && g.id === ent.id && owned) continue;
         held.delete(index);
-        if (!owned) continue;
+        stopMotor(ent.slot);
+        if (!owned) {
+          if (differs(ent.state, GAMEPAD_RELEASED, GAMEPAD_EXT_FIELDS)) {
+            out.push({ slot: ent.slot, recs: [ext(ent.slot, 1, GAMEPAD_RELEASED)] });
+          }
+          continue;
+        }
         slots[ent.slot] = null;
-        out.push({ slot: ent.slot,
-                   recs: [connection(ent.slot, 0, ent.state), state(ent.slot, 0, RELEASED)] });
+        out.push({ slot: ent.slot, recs: [connection(ent.slot, 0, ent),
+          state(ent.slot, 0, GAMEPAD_RELEASED), ext(ent.slot, 0, GAMEPAD_RELEASED)] });
       }
 
       for (const index of Array.from(present.keys()).sort((a, b) => a - b)) {
         const g = present.get(index);
         let ent = held.get(index);
-        const now = gamepadSnapshot(g);
         if (!ent) {
+          const ids = gamepadUsbIds(g.id);
+          const reader = readerOf(g, ids);
+          if (!reader) continue;
           const slot = slots[index] === null ? index : slots.indexOf(null);
           if (slot < 0) continue; // every slot is held
-          const ids = gamepadUsbIds(g.id);
-          now.mapping = g.mapping === 'standard' ? 0 : 1; // MAPPING_STANDARD : MAPPING_LEGACY
-          now.vendorId = ids.vendorId;
-          now.productId = ids.productId;
-          ent = { slot, tag: 'physical:' + index, state: now };
+          ent = Object.assign({ id: g.id, slot, tag: 'physical:' + index }, ids, reader);
+          ent.state = gamepadSnapshot(ent.read(g));
           slots[slot] = ent.tag;
           held.set(index, ent);
-          out.push({ slot, recs: [connection(slot, 1, now), state(slot, 1, now)] });
+          out.push({ slot, recs: [connection(slot, 1, ent), state(slot, 1, ent.state), ext(slot, 1, ent.state)] });
           continue;
         }
-        const was = ent.state;
-        now.mapping = was.mapping;
-        now.vendorId = was.vendorId;
-        now.productId = was.productId;
-        if (now.buttonBits === was.buttonBits
-          && now.axisLx === was.axisLx && now.axisLy === was.axisLy
-          && now.axisRx === was.axisRx && now.axisRy === was.axisRy) continue;
-        ent.state = now;
-        out.push({ slot: ent.slot, recs: [state(ent.slot, 1, now)] });
+        const recs = changes(ent, gamepadSnapshot(ent.read(g)));
+        if (recs.length) out.push({ slot: ent.slot, recs });
       }
+      return pushAll(out);
+    }
 
-      out.sort((a, b) => a.slot - b.slot);
-      let pushed = 0;
-      for (const o of out) {
-        for (const rec of o.recs) { pushInput(win, 'gamepad', rec); pushed++; }
+    // ── Rumble ──
+    const motors = new Map(); // slot → { actuator, strong, weak, left, timer }
+
+    function stopMotor(slot) {
+      const motor = motors.get(slot);
+      if (!motor) return;
+      forgetMotor(slot, motor);
+      const a = motor.actuator;
+      try {
+        Promise.resolve(typeof a.reset === 'function' ? a.reset()
+          : a.playEffect('dual-rumble', { duration: 0, strongMagnitude: 0, weakMagnitude: 0 }))
+          .catch(() => {});
+      } catch (_) { /* the pad has gone, and its motors with it */ }
+    }
+    function forgetMotor(slot, motor) {
+      if (motor.timer) win.clearTimeout(motor.timer);
+      motor.timer = 0;
+      if (motors.get(slot) === motor) motors.delete(slot);
+    }
+    function stopRumble() { for (const slot of Array.from(motors.keys())) stopMotor(slot); }
+    // Play the next stretch of a level, and come back for the one after
+    // while there is one.
+    function play(slot, motor) {
+      const duration = Math.min(motor.left, RUMBLE_EFFECT_MS);
+      motor.timer = 0;
+      if (motor.left > duration) {
+        motor.timer = win.setTimeout(() => {
+          motor.left -= RUMBLE_REARM_MS;
+          play(slot, motor);
+        }, RUMBLE_REARM_MS);
       }
-      return pushed;
+      // An actuator that refuses the effect is not asked again.
+      const refused = () => forgetMotor(slot, motor);
+      try {
+        Promise.resolve(motor.actuator.playEffect('dual-rumble', {
+          startDelay: 0, duration,
+          strongMagnitude: motor.strong / 255, weakMagnitude: motor.weak / 255,
+        })).catch(refused);
+      } catch (_) { refused(); }
+    }
+    // `m` is `{ gamepadId, effectKind, durationMs, strong, weak }`, a
+    // CMD_RUMBLE by field.
+    function rumble(m) {
+      const slot = m.gamepadId;
+      if (m.effectKind !== GAMEPAD_EFFECT_STOP && m.effectKind !== GAMEPAD_EFFECT_DUAL_RUMBLE) return;
+      if (hidden || m.effectKind === GAMEPAD_EFFECT_STOP || !(m.strong || m.weak)) {
+        stopMotor(slot);
+        return;
+      }
+      let actuator = null;
+      for (const [index, ent] of held) {
+        if (ent.slot !== slot || slots[slot] !== ent.tag) continue;
+        const g = connectedPads().get(index);
+        actuator = (g && g.vibrationActuator) || null;
+      }
+      if (!actuator || typeof actuator.playEffect !== 'function') return;
+      const was = motors.get(slot);
+      if (was) forgetMotor(slot, was);
+      const motor = { actuator, strong: m.strong, weak: m.weak, left: m.durationMs || Infinity, timer: 0 };
+      motors.set(slot, motor);
+      play(slot, motor);
     }
 
     // The loop runs only while a pad is connected, or one still held has
@@ -965,16 +1256,11 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     // A pad arriving is announced by `gamepadconnected`.
     let running = false;
     let handle = 0;
-    const anyConnected = () => {
-      const pads = nav.getGamepads();
-      if (pads) for (const g of pads) if (g && g.connected) return true;
-      return false;
-    };
     const frame = () => {
       handle = 0;
       if (!running) return;
       poll();
-      if (held.size || anyConnected()) handle = win.requestAnimationFrame(frame);
+      if (held.size || connectedPads().size) handle = win.requestAnimationFrame(frame);
     };
     const wake = () => {
       if (running && !handle) handle = win.requestAnimationFrame(frame);
@@ -982,8 +1268,19 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     if (!opts.noAutoWire && nav && nav.getGamepads && typeof win.requestAnimationFrame === 'function') {
       running = true;
       if (typeof win.addEventListener === 'function') win.addEventListener('gamepadconnected', wake);
-      if (anyConnected()) wake();
+      if (connectedPads().size) wake();
     }
+    const stopVisibility = watchVisibility(win, (v) => {
+      if ((v === VIS_HIDDEN) === hidden) return;
+      hidden = v === VIS_HIDDEN;
+      if (!hidden) { wake(); return; }
+      stopRumble();
+      const out = [];
+      for (const ent of held.values()) {
+        if (slots[ent.slot] === ent.tag) out.push({ slot: ent.slot, recs: changes(ent, GAMEPAD_RELEASED) });
+      }
+      pushAll(out);
+    });
     function stop() {
       if (running && typeof win.removeEventListener === 'function') {
         win.removeEventListener('gamepadconnected', wake);
@@ -991,8 +1288,13 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       running = false;
       if (handle && typeof win.cancelAnimationFrame === 'function') win.cancelAnimationFrame(handle);
       handle = 0;
+      stopVisibility();
+      stopRumble();
+      if (pagePads === poller) pagePads = null;
     }
-    return { poll, stop };
+    const poller = { poll, rumble, stopRumble, stop };
+    pagePads = poller;
+    return poller;
   }
 
   // ── Surface geometry ──────────────────────────────────────────────
@@ -1040,8 +1342,26 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
 
   // ── Keyboard producer (wasm_browser_keyboard) ──
   //
-  // Key records for `__fluxor_keyboard_queue`:
-  //   { kind, modifiers, flags, keyCode, scanCode }
+  // Records for `__fluxor_keyboard_queue`:
+  //   a key    { kind, modifiers, flags, keyCode, scanCode }
+  //   a label  { msg: KEY_MSG_LABEL, label, scanCode }
+  //
+  // WHICH KEY. `scanCode` is the key's place on the keyboard, whatever the
+  // layout: the USB HID usage of `KeyboardEvent.code` (`keyUsage`), 0 for a
+  // code that has none. A held key is known by its `code`, so the left and
+  // the right Shift are two keys; an event with no `code` (some on-screen
+  // keyboards send none) is known by its `keyCode`.
+  //
+  // RELEASES. A key goes up when its keyup comes, and every held key goes
+  // up when the page loses the keyboard: on the window's blur, and when the
+  // page is hidden, since no keyup reaches it from then on. A keydown that
+  // is no repeat, for a key still thought held, says its keyup was missed:
+  // the release goes out first and then the press.
+  //
+  // LABELS. What the user's layout prints on each writing key, one record a
+  // key when the producer starts and again when the layout changes, from
+  // `navigator.keyboard.getLayoutMap`. A browser without it, or one that
+  // refuses it, sends none.
   //
   // KEYS AND TEXT, NEVER TWICE. A key whose effect arrived on `TextEvents`
   // (an insert, a deletion, a paste the mirror's text field translated)
@@ -1062,6 +1382,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   // reach the application as plain keys and come back as an echoed
   // selection. A mirrored range stops the same keys, and any mirror
   // element stops Tab, which the application handles.
+  const KEY_MSG_LABEL = 0x02;     // key::MSG_LABEL
   const KEY_KIND_DOWN = 1;        // key::KIND_DOWN
   const KEY_KIND_UP = 2;          // key::KIND_UP
   const KEY_FLAG_TEXT = 0x02;     // key::KEY_TEXT
@@ -1071,6 +1392,51 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   const KEYS_PAGE_DEFAULT = [13, 16, 32, 37, 38, 39, 40];
   const KEYS_CARET_AND_FOCUS = [9, 33, 34, 35, 36, 37, 38, 39, 40];
   const MIRROR_ATTR = 'data-fluxor-mirror'; // 'node' | 'edit' | 'range'
+
+  // The USB HID usage (page 0x07, Keyboard/Keypad) of every
+  // `KeyboardEvent.code` that has one, as runs of consecutive usages: the
+  // first usage and the codes from there on. The names W3C lists for keys
+  // off that page (media and browser keys, Fn) are in no run. The last runs
+  // are second names some browsers give a key above them.
+  const KEY_USAGE_RUNS = [
+    [0x04, 'KeyA KeyB KeyC KeyD KeyE KeyF KeyG KeyH KeyI KeyJ KeyK KeyL KeyM'],
+    [0x11, 'KeyN KeyO KeyP KeyQ KeyR KeyS KeyT KeyU KeyV KeyW KeyX KeyY KeyZ'],
+    [0x1E, 'Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9 Digit0'],
+    [0x28, 'Enter Escape Backspace Tab Space Minus Equal BracketLeft BracketRight Backslash'],
+    [0x33, 'Semicolon Quote Backquote Comma Period Slash CapsLock'],
+    [0x3A, 'F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12'],
+    [0x46, 'PrintScreen ScrollLock Pause Insert Home PageUp Delete End PageDown'],
+    [0x4F, 'ArrowRight ArrowLeft ArrowDown ArrowUp NumLock'],
+    [0x54, 'NumpadDivide NumpadMultiply NumpadSubtract NumpadAdd NumpadEnter'],
+    [0x59, 'Numpad1 Numpad2 Numpad3 Numpad4 Numpad5 Numpad6 Numpad7 Numpad8 Numpad9 Numpad0'],
+    [0x63, 'NumpadDecimal IntlBackslash ContextMenu Power NumpadEqual'],
+    [0x68, 'F13 F14 F15 F16 F17 F18 F19 F20 F21 F22 F23 F24'],
+    [0x74, 'Open Help'],
+    [0x77, 'Select'],
+    [0x79, 'Again Undo Cut Copy Paste Find AudioVolumeMute AudioVolumeUp AudioVolumeDown'],
+    [0x85, 'NumpadComma'],
+    [0x87, 'IntlRo KanaMode IntlYen Convert NonConvert'],
+    [0x90, 'Lang1 Lang2 Lang3 Lang4 Lang5'],
+    [0x9B, 'Abort'],
+    [0xA3, 'Props'],
+    [0xB6, 'NumpadParenLeft NumpadParenRight'],
+    [0xBB, 'NumpadBackspace'],
+    [0xCC, 'NumpadHash'],
+    [0xD0, 'NumpadMemoryStore NumpadMemoryRecall NumpadMemoryClear NumpadMemoryAdd NumpadMemorySubtract'],
+    [0xD8, 'NumpadClear NumpadClearEntry'],
+    [0xE0, 'ControlLeft ShiftLeft AltLeft MetaLeft ControlRight ShiftRight AltRight MetaRight'],
+    [0x55, 'NumpadStar'],
+    [0x7F, 'VolumeMute VolumeUp VolumeDown'],
+    [0x92, 'Katakana Hiragana'],
+    [0xE3, 'OSLeft'],
+    [0xE7, 'OSRight'],
+  ];
+  const KEY_USAGES = new Map();
+  for (const [first, codes] of KEY_USAGE_RUNS) {
+    codes.split(' ').forEach((code, i) => KEY_USAGES.set(code, first + i));
+  }
+  // The usage of a `KeyboardEvent.code`, 0 for one with none.
+  function keyUsage(code) { return KEY_USAGES.get(code) || 0; }
 
   // What kind of mirror element `target` is or sits in; null outside the
   // mirror.
@@ -1091,9 +1457,12 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   // `opts.onKey(keyCode, down)` sees every record as it is queued.
   // `opts.defer`
   // replaces the one-task post, for a caller that drives tasks itself.
-  // Returns `{ key, noteText, stop }`: `key(code, down)` queues a key that
-  // has no DOM event (an on-screen control); `noteText()` is the mirror
-  // saying it translated the `beforeinput` of the key in flight.
+  // Returns `{ key, noteText, stop }`: `key(keyCode, down)` queues a key
+  // that has no DOM event (an on-screen control), held and let go by the
+  // same rules; `noteText()` is the mirror saying it translated the
+  // `beforeinput` of the key in flight. A page that hands its queues to a
+  // Worker installs this before it starts to, so the releases of a page
+  // being hidden are in the last batch.
   function installKeyboard(win, opts) {
     opts = opts || {};
     const target = opts.target || win;
@@ -1108,26 +1477,57 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     }
     if (!defer) defer = (task) => win.setTimeout(task, 0);
 
-    const held = new Set();
+    const held = new Map(); // `keyId` → { keyCode, scanCode }
+    const pending = [];     // records waiting for their task, in order
     let inFlight = null; // the keydown record whose task may still raise a beforeinput
 
     function emit(rec) {
+      if (inFlight === rec) inFlight = null;
       pushInput(win, 'keyboard', rec);
       if (onKey) onKey(rec.keyCode, rec.kind === KEY_KIND_DOWN);
     }
-    function post(rec) {
-      defer(() => {
-        if (inFlight === rec) inFlight = null;
-        emit(rec);
-      });
+    // Emit what is pending up to and with `rec`, all of it with no `rec`.
+    function flush(rec) {
+      for (const r of pending.splice(0, rec ? pending.indexOf(rec) + 1 : pending.length)) emit(r);
     }
-    function record(kind, code, modifiers) {
-      return { kind, modifiers, flags: 0, keyCode: code & 0x7fff, scanCode: 0 };
+    function post(rec) {
+      pending.push(rec);
+      defer(() => flush(rec));
+    }
+    function record(kind, key, modifiers) {
+      return { kind, modifiers, flags: 0, keyCode: key.keyCode & 0x7fff, scanCode: key.scanCode };
+    }
+    // What a held key is known by: its `code`, else its `keyCode`.
+    function keyId(e, keyCode) {
+      return e.code && e.code !== 'Unidentified' ? e.code : keyCode;
+    }
+    // A press and a release by the held keys' rules, each record through
+    // `send`. A press answers its record.
+    function press(id, key, modifiers, send) {
+      const was = held.get(id);
+      if (was) send(record(KEY_KIND_UP, was, modifiers));
+      held.set(id, key);
+      const rec = record(KEY_KIND_DOWN, key, modifiers);
+      send(rec);
+      return rec;
+    }
+    function release(id, modifiers, send) {
+      const was = held.get(id);
+      if (!was) return;
+      held.delete(id);
+      send(record(KEY_KIND_UP, was, modifiers));
+    }
+    // The keyboard has left the page: every held key goes up, at once, since
+    // a hidden page runs no more tasks for a while.
+    function releaseAll() {
+      flush(null);
+      for (const id of Array.from(held.keys())) release(id, 0, emit);
     }
 
     function onDown(e) {
-      const code = e.keyCode || e.which;
-      if (!code) return;
+      const code = e.keyCode || e.which || 0;
+      const scanCode = keyUsage(e.code);
+      if (!code && !scanCode) return;
       if (e.isComposing || code === KEYCODE_IME) return;
       const kind = mirrorKindOf(e.target);
       let stop;
@@ -1139,30 +1539,80 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         stop = KEYS_PAGE_DEFAULT.includes(code) || (kind === 'node' && code === KEYCODE_TAB);
       }
       if (stop) e.preventDefault();
-      if (held.has(code)) return;
-      held.add(code);
-      const rec = record(KEY_KIND_DOWN, code, keyModifiers(e));
-      inFlight = rec;
-      post(rec);
+      const id = keyId(e, code);
+      if (e.repeat && held.has(id)) return;
+      const rec = press(id, { keyCode: code, scanCode }, keyModifiers(e), post);
+      if (pending.includes(rec)) inFlight = rec;
     }
     function onUp(e) {
-      const code = e.keyCode || e.which;
-      if (!code || !held.has(code)) return;
-      held.delete(code);
-      post(record(KEY_KIND_UP, code, keyModifiers(e)));
+      release(keyId(e, e.keyCode || e.which || 0), keyModifiers(e), post);
     }
+
+    // One label record a writing key, from the layout in use. A key the
+    // layout before had a label for and this one has none for is said to
+    // have none.
+    const layoutKeys = win.navigator && win.navigator.keyboard;
+    const labelled = new Set(); // scan codes whose label was sent
+    let stopped = false;
+    function sendLabels() {
+      let map;
+      // It throws or refuses where the page may not ask.
+      try { map = Promise.resolve(layoutKeys.getLayoutMap()); } catch (_) { return; }
+      map.then((layout) => {
+        if (stopped || !layout) return;
+        const now = new Map();
+        for (const [code, legend] of layout) {
+          const scanCode = keyUsage(code);
+          const label = keyLabel(legend);
+          if (scanCode && label) now.set(scanCode, label);
+        }
+        for (const scanCode of labelled) if (!now.has(scanCode)) now.set(scanCode, 0);
+        labelled.clear();
+        for (const [scanCode, label] of now) {
+          if (label) labelled.add(scanCode);
+          pushInput(win, 'keyboard', { msg: KEY_MSG_LABEL, label, scanCode });
+        }
+      }, () => {});
+    }
+    const labels = layoutKeys && typeof layoutKeys.getLayoutMap === 'function';
+    const layoutEvents = labels && typeof layoutKeys.addEventListener === 'function';
 
     target.addEventListener('keydown', onDown);
     target.addEventListener('keyup', onUp);
+    const windowEvents = typeof win.addEventListener === 'function';
+    if (windowEvents) win.addEventListener('blur', releaseAll);
+    const stopVisibility = watchVisibility(win, (v) => { if (v === VIS_HIDDEN) releaseAll(); });
+    if (labels) sendLabels();
+    if (layoutEvents) layoutKeys.addEventListener('layoutchange', sendLabels);
     return {
-      key(code, down) { emit(record(down ? KEY_KIND_DOWN : KEY_KIND_UP, code, 0)); },
+      key(keyCode, down) {
+        const send = pending.length ? post : emit; // behind the keys before it
+        if (down) press(keyCode, { keyCode, scanCode: 0 }, 0, send);
+        else release(keyCode, 0, send);
+      },
       noteText() { if (inFlight) inFlight.flags |= KEY_FLAG_TEXT; },
       stop() {
+        stopped = true;
         target.removeEventListener('keydown', onDown);
         target.removeEventListener('keyup', onUp);
+        if (windowEvents) win.removeEventListener('blur', releaseAll);
+        stopVisibility();
+        if (layoutEvents && typeof layoutKeys.removeEventListener === 'function') {
+          layoutKeys.removeEventListener('layoutchange', sendLabels);
+        }
         if (channel) { channel.port1.onmessage = null; channel.port1.close(); channel.port2.close(); }
       },
     };
+  }
+
+  // The code point a label record carries for a key's legend: one letter in
+  // upper case, as it is printed on the key. 0 for a legend that is not one
+  // code point a record can hold.
+  function keyLabel(legend) {
+    let s = String(legend || '');
+    if (s.length === 1 && s.toUpperCase().length === 1) s = s.toUpperCase();
+    const c = s.charCodeAt(0);
+    return s.length === 1 && !(c >= 0xD800 && c <= 0xDFFF) ? c : 0;
   }
 
   // ── Wheel producer (wasm_browser_pointer) ─────────────────────────
@@ -1186,7 +1636,15 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   // never clamped. A wheel event with Ctrl held is the browser's zoom (and
   // a trackpad pinch): it is neither forwarded nor stopped, and reaches
   // the application as a change of device pixel ratio.
+  const POINTER_KIND_DOWN = 1;        // pointer::KIND_DOWN
+  const POINTER_KIND_UP = 2;          // pointer::KIND_UP
+  const POINTER_KIND_MOVE = 3;        // pointer::KIND_MOVE
+  const POINTER_KIND_CANCEL = 4;      // pointer::KIND_CANCEL
+  const POINTER_KIND_MOVE_REL = 7;    // pointer::KIND_MOVE_REL
   const POINTER_KIND_WHEEL = 8;       // pointer::KIND_WHEEL
+  const POINTER_KIND_CAPTURE_START = 9; // pointer::KIND_CAPTURE_START
+  const POINTER_KIND_CAPTURE_END = 10; // pointer::KIND_CAPTURE_END
+  const POINTER_PRESSURE_MAX = 1023;  // pointer::PRESSURE_MAX
   const WHEEL_PIXELS = 0;             // pointer::WHEEL_PIXELS
   const WHEEL_DETENTS = 1;            // pointer::WHEEL_DETENTS
   const WHEEL_UNITS_PER_PIXEL = 8;    // pointer::WHEEL_UNITS_PER_PIXEL
@@ -1276,6 +1734,161 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     };
   }
 
+  // ── Pointer producer (wasm_browser_pointer, wasm_browser_button) ──
+  //
+  // W3C pointer events on a display surface, as records for
+  // `__fluxor_pointer_queue`:
+  //   { pointerId, kind, buttons, modifiers, pressure, x, y }
+  // positioned by `surfacePoint`, with the wheel's beside them
+  // (`installWheel`). The same presses go to `__fluxor_button_queue` as the
+  // canonical BUTTON capability: one byte an edge, 0x01 pressed and 0x00
+  // released, one pair however many fingers are down.
+  //
+  // CAPTURE. A browser captures the pointer only from inside the user's own
+  // gesture, and by then the graph has not heard of the press. So the page
+  // decides: a press that begins and ends in one node the application
+  // published with a host action (`opts.hostActionAt`, the mirror's) runs
+  // that action before its event returns. A double click on the surface
+  // captures too. While the pointer is captured motion goes out as
+  // KIND_MOVE_REL with the event's own deltas and no KIND_MOVE does; the
+  // browser lets it go on Escape, or when the page loses the focus.
+  // KIND_CAPTURE_START and KIND_CAPTURE_END go into the queue when the
+  // browser says the pointer was captured and let go, which is after the
+  // press that asked for it: that press is reported whole before the start.
+  //
+  // `opts.hostActionAt(x, y)` answers the node with a host action at a
+  // surface pixel, `{ id, action }`, or null. Returns `{ stop }`.
+  function installPointer(win, el, opts) {
+    opts = opts || {};
+    const doc = win.document;
+    const hostActionAt = opts.hostActionAt || (() => null);
+    // Whether the pointer is captured on this surface: by the element
+    // itself, or by its canvas.
+    const captured = () => !!doc.pointerLockElement && el.contains(doc.pointerLockElement);
+    const offered = new Map(); // pointer id → the node its press began in
+    let wasCaptured = captured();
+    let mouse = 1;             // the pointer the capture records name
+    let buttons = 0;           // held, as the last event said
+
+    function push(kind, pointerId, fields) {
+      pushInput(win, 'pointer', Object.assign({
+        pointerId: pointerId & 0xFF, kind, buttons: 0, modifiers: 0, pressure: 0, x: 0, y: 0,
+      }, fields));
+    }
+    function pushEvent(e, kind) {
+      const at = surfacePoint(el, e.clientX, e.clientY);
+      const pressure = e.pressure || (kind === POINTER_KIND_DOWN ? 0.5 : 0);
+      push(kind, e.pointerId, {
+        buttons: e.buttons & 0xFF, modifiers: keyModifiers(e),
+        pressure: Math.round(pressure * POINTER_PRESSURE_MAX), x: at.x, y: at.y,
+      });
+      return at;
+    }
+    function note(e) {
+      buttons = e.buttons & 0xFF;
+      if (e.pointerType === 'mouse') mouse = e.pointerId;
+    }
+    let pressed = false;
+    function setButton(down) {
+      if (down === pressed) return;
+      pressed = down;
+      pushInput(win, 'button', down ? 0x01 : 0x00);
+    }
+
+    function onDown(e) {
+      note(e);
+      const at = pushEvent(e, POINTER_KIND_DOWN);
+      setButton(true);
+      if (captured()) return;
+      try { el.setPointerCapture(e.pointerId); } catch (_) { /* the pointer has gone, or none is real */ }
+      // The primary button's press alone runs a host action.
+      const node = e.button ? null : hostActionAt(at.x, at.y);
+      if (node) offered.set(e.pointerId, node);
+    }
+    function onUp(e) {
+      note(e);
+      const at = pushEvent(e, POINTER_KIND_UP);
+      setButton(false);
+      const began = offered.get(e.pointerId);
+      offered.delete(e.pointerId);
+      if (captured()) return;
+      // Nothing holds a pointer that went down while it was captured.
+      try { el.releasePointerCapture(e.pointerId); } catch (_) { /* not held */ }
+      const node = began && hostActionAt(at.x, at.y);
+      if (node && node.id === began.id && node.action === began.action) runHostAction(node.action, el);
+    }
+    function onMove(e) {
+      note(e);
+      if (captured()) {
+        const step = (v) => Math.max(-32767, Math.min(32767, v | 0));
+        const x = step(e.movementX);
+        const y = step(e.movementY);
+        if (x || y) push(POINTER_KIND_MOVE_REL, e.pointerId, { buttons, x, y });
+        return;
+      }
+      if (e.buttons || e.pressure > 0) pushEvent(e, POINTER_KIND_MOVE);
+    }
+    function onCancel(e) {
+      note(e);
+      offered.delete(e.pointerId);
+      pushEvent(e, POINTER_KIND_CANCEL);
+      setButton(false);
+    }
+    function onDoubleClick() {
+      if (!captured()) requestCapture(el);
+    }
+    // A right click reaches the graph as BTN_SECONDARY, not the browser's
+    // menu.
+    function onContextMenu(e) { e.preventDefault(); }
+    function onCaptureChange() {
+      const now = captured();
+      if (now === wasCaptured) return;
+      wasCaptured = now;
+      if (now) {
+        push(POINTER_KIND_CAPTURE_START, mouse, { buttons });
+        return;
+      }
+      // Nothing is held from here on, on either queue.
+      buttons = 0;
+      push(POINTER_KIND_CAPTURE_END, mouse, {});
+      setButton(false);
+    }
+
+    const on = [
+      [el, 'dblclick', onDoubleClick], [el, 'pointerdown', onDown], [el, 'pointerup', onUp],
+      [el, 'pointermove', onMove], [el, 'pointercancel', onCancel], [el, 'contextmenu', onContextMenu],
+      [doc, 'pointerlockchange', onCaptureChange],
+    ];
+    for (const [target, type, fn] of on) target.addEventListener(type, fn);
+    const wheel = installWheel(win, el);
+    return {
+      stop() {
+        for (const [target, type, fn] of on) target.removeEventListener(type, fn);
+        wheel.stop();
+      },
+    };
+  }
+
+  // Ask the browser to capture the pointer on `target`. It answers later,
+  // with `pointerlockchange`, or not at all: a browser that has no such
+  // thing, or refuses, leaves the pointer as it is.
+  function requestCapture(target) {
+    if (typeof target.requestPointerLock !== 'function') return;
+    try { Promise.resolve(target.requestPointerLock()).catch(() => {}); } catch (_) { /* refused */ }
+  }
+
+  // What the host does itself for a press in a node that asks for it, by
+  // `accessibility::HOST_ACTION_*`: each a function of the display surface,
+  // called inside the user's gesture.
+  const HOST_ACTION_POINTER_CAPTURE = 1; // accessibility::HOST_ACTION_POINTER_CAPTURE
+  const HOST_ACTIONS = new Map([
+    [HOST_ACTION_POINTER_CAPTURE, (surface) => requestCapture(surfaceGeometry(surface).canvas || surface)],
+  ]);
+  function runHostAction(action, surface) {
+    const run = HOST_ACTIONS.get(action);
+    if (run) run(surface);
+  }
+
   // ── Accessibility mirror (wasm_browser_accessibility) ─────────────
   //
   // An application that draws its own controls into a raster publishes an
@@ -1319,6 +1932,10 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   // What the mirror raises goes to two input queues the module
   // drains: `accessibility_action` ({ msg, id, arg }) and `text`
   // ({ kind, flags, target, a, b, text: Uint8Array of UTF-8 }).
+  //
+  // HOST ACTIONS. A node may name one thing the host does itself when it is
+  // pressed. The mirror knows where such a node is (`hostActionAt`); the
+  // pointer producer, which sees the press, runs it.
 
   // Roles, by wire byte: `vocabulary::ACCESS_ROLES`, each the ARIA role of
   // the same name.
@@ -1366,6 +1983,9 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   const A11Y_OFF_NAME_LEN = 52;             // accessibility::OFF_NAME_LEN
   const A11Y_OFF_VALUE_LEN = 54;            // accessibility::OFF_VALUE_LEN
   const A11Y_OFF_DESC_LEN = 56;             // accessibility::OFF_DESC_LEN
+  const A11Y_OFF_HOST_ACTION = 58;          // accessibility::OFF_HOST_ACTION
+  const A11Y_OFF_NODE_RESERVED = 59;        // accessibility::OFF_NODE_RESERVED
+  const A11Y_HOST_ACTION_COUNT = 2;         // accessibility::HOST_ACTION_COUNT
   const A11Y_LIVE_POLITE = 1;               // accessibility::LIVE_POLITE
   const A11Y_LIVE_ASSERTIVE = 2;            // accessibility::LIVE_ASSERTIVE
   const A11Y_STATE_FOCUSABLE = 1 << 0;      // accessibility::STATE_FOCUSABLE
@@ -1531,7 +2151,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   // (the element pointer positions are measured on). `opts.noteText()` is
   // called when a `beforeinput` was translated, so the keyboard producer
   // flags the key that caused it. `opts.log(text)` takes diagnostics.
-  // Returns `{ open, applyBatch, handle, layout, close, root }`.
+  // Returns `{ open, applyBatch, handle, layout, hostActionAt, close, root }`.
   function createAccessibilityMirror(win, opts) {
     opts = opts || {};
     const doc = win.document;
@@ -1825,6 +2445,38 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       }
     }
 
+    // The node with a host action at surface pixel (x, y), as
+    // `{ id, action }`, or null: of those whose bounds hold the pixel's
+    // centre the one painted last, a parent before its children and siblings
+    // by `order` then id. A disabled node is not there, and one that asks
+    // for nothing covers none.
+    function hostActionAt(x, y) {
+      let top = null;
+      for (const n of nodes.values()) {
+        if (!n.hostAction || has(n, A11Y_STATE_DISABLED)) continue;
+        const dx = x * 64 + 32 - n.x;
+        const dy = y * 64 + 32 - n.y;
+        if (dx < 0 || dy < 0 || dx >= n.w || dy >= n.h) continue;
+        if (!top || paintedAfter(n, top)) top = n;
+      }
+      return top ? { id: top.id, action: top.hostAction } : null;
+    }
+    // A node and its ancestors, from the root down.
+    function lineOf(n) {
+      const line = [];
+      let guard = nodes.size;
+      for (let p = n; p && guard-- > 0; p = nodes.get(p.parent)) line.unshift(p);
+      return line;
+    }
+    function paintedAfter(p, q) {
+      const a = lineOf(p);
+      const b = lineOf(q);
+      let i = 0;
+      while (i < a.length && i < b.length && a[i] === b[i]) i++;
+      if (i === a.length || i === b.length) return a.length > b.length;
+      return ((a[i].order - b[i].order) || (a[i].id - b[i].id)) > 0;
+    }
+
     function drop(n) {
       if (n.el.parentNode) n.el.parentNode.removeChild(n.el);
       if (n.desc) descBox.removeChild(n.desc);
@@ -1881,6 +2533,8 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       const valueLen = u16(A11Y_OFF_VALUE_LEN);
       const descLen = u16(A11Y_OFF_DESC_LEN);
       if (A11Y_NODE_FIXED + nameLen + valueLen + descLen !== len) return null;
+      const hostAction = dv.getUint8(at + A11Y_OFF_HOST_ACTION);
+      if (hostAction >= A11Y_HOST_ACTION_COUNT || dv.getUint8(at + A11Y_OFF_NODE_RESERVED) !== 0) return null;
       const bytes = new Uint8Array(dv.buffer, dv.byteOffset + at + A11Y_NODE_FIXED, len - A11Y_NODE_FIXED);
       const str = (from, n) => decoder.decode(bytes.subarray(from, from + n));
       return {
@@ -1899,6 +2553,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         valueNow: dv.getInt32(at + A11Y_OFF_VALUE_NOW, true),
         selAnchor: dv.getUint32(at + A11Y_OFF_SEL_ANCHOR, true),
         selFocus: dv.getUint32(at + A11Y_OFF_SEL_FOCUS, true),
+        hostAction,
         name: str(0, nameLen),
         value: str(nameLen, valueLen),
         description: str(nameLen + valueLen, descLen),
@@ -1906,7 +2561,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     }
 
     // The records of one checked batch, or null when the bytes are not
-    // whole records (nothing is applied then).
+    // whole records of the contract (nothing is applied then).
     function parseBatch(bytes) {
       const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       const ops = [];
@@ -2311,7 +2966,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     }
 
     return {
-      open, applyBatch, handle, layout, close,
+      open, applyBatch, handle, layout, hostActionAt, close,
       get root() { return root; },
     };
   }
@@ -3404,6 +4059,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     //
     //   wasm_browser_keyboard  ←  __fluxor_keyboard_queue
     //                              { kind, modifiers, flags, keyCode, scanCode }
+    //                              MSG_LABEL { msg: 0x02, label, scanCode }
     //   wasm_browser_pointer   ←  __fluxor_pointer_queue
     //                              { pointerId, kind, buttons, modifiers,
     //                                pressure, x, y } and, on a wheel
@@ -3413,6 +4069,8 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     //                                buttonBits, axisLx, axisLy, axisRx, axisRy }
     //                              MSG_CONNECTION { kind: 0x02, gamepadId, connected,
     //                                mapping, vendorId, productId }
+    //                              MSG_STATE_EXT  { kind: 0x03, gamepadId, connected,
+    //                                buttonBitsExt, l2, r2 }
 
     const keyboardQueue = window.__fluxor_keyboard_queue
       || (window.__fluxor_keyboard_queue = []);
@@ -3421,6 +4079,12 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         if (keyboardQueue.length === 0 || bufLen < 8) return 0;
         const ev = keyboardQueue.shift();
         const view = new DataView(cbuf(), bufPtr, 8);
+        if (ev.msg === KEY_MSG_LABEL) {
+          view.setUint32(0, KEY_MSG_LABEL, true);
+          view.setUint16(4, ev.label & 0xFFFF, true);
+          view.setUint16(6, ev.scanCode & 0xFFFF, true);
+          return 8;
+        }
         view.setUint8(0, 0x01);                  // MSG_EVENT
         view.setUint8(1, ev.kind & 0xFF);        // KIND_DOWN / KIND_UP
         view.setUint8(2, ev.modifiers & 0xFF);
@@ -3473,12 +4137,13 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
 
     const gamepadQueue = window.__fluxor_gamepad_queue
       || (window.__fluxor_gamepad_queue = []);
+    const onGamepadRumble = o.onGamepadRumble || ((m) => { if (pagePads) pagePads.rumble(m); });
     const gamepadShim = {
       host_gamepad_pop: (bufPtr, bufLen) => {
         if (gamepadQueue.length === 0 || bufLen < 16) return 0;
         const ev = gamepadQueue.shift();
         const view = new DataView(cbuf(), bufPtr, 16);
-        view.setUint8(0, ev.kind & 0xFF);        // MSG_STATE | MSG_CONNECTION
+        view.setUint8(0, ev.kind & 0xFF);        // MSG_STATE | MSG_CONNECTION | MSG_STATE_EXT
         view.setUint8(1, 0);
         view.setUint16(2, 0, true);
         view.setUint8(4, ev.gamepadId & 0xFF);
@@ -3491,12 +4156,26 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
           view.setUint32(12, 0, true);
           return 16;
         }
+        if ((ev.kind & 0xFF) === GAMEPAD_MSG_STATE_EXT) {
+          view.setUint16(6, ev.buttonBitsExt & 0xFFFF, true);
+          view.setUint16(8, ev.l2 & 0xFFFF, true);
+          view.setUint16(10, ev.r2 & 0xFFFF, true);
+          view.setUint32(12, 0, true);
+          return 16;
+        }
         view.setUint16(6, ev.buttonBits & 0xFFFF, true);
         view.setInt16(8,  ev.axisLx | 0, true);
         view.setInt16(10, ev.axisLy | 0, true);
         view.setInt16(12, ev.axisRx | 0, true);
         view.setInt16(14, ev.axisRy | 0, true);
         return 16;
+      },
+      // A CMD_RUMBLE the module took from its `feedback` input. The motors
+      // are the page's: `onGamepadRumble({ type: 'gamepad-rumble', … })`
+      // carries it there, a `postMessage` from a Worker, which the page
+      // hands to its poller's `rumble`; on the page the default does.
+      host_gamepad_rumble: (gamepadId, effectKind, durationMs, strong, weak) => {
+        onGamepadRumble({ type: 'gamepad-rumble', gamepadId, effectKind, durationMs, strong, weak });
       },
     };
 
@@ -7075,6 +7754,8 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   window.fluxor.surfacePoint = surfacePoint;
   window.fluxor.noteSurfaceExtent = noteSurfaceExtent;
   window.fluxor.installKeyboard = installKeyboard;
+  window.fluxor.keyUsage = keyUsage;                         // for a producer of its own keys
+  window.fluxor.installPointer = installPointer;             // with the wheel's records
   window.fluxor.installWheel = installWheel;
   window.fluxor.createAccessibilityMirror = createAccessibilityMirror;
   window.fluxor.followNavigation = followNavigation;

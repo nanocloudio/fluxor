@@ -132,7 +132,9 @@ behind, is `INVALID`.
 
 GPIO edge-triggered wakes go through a doorbell: the GPIO contract's
 `WATCH_EDGE` opcode on a claimed pin mints a watch handle that polls
-`POLL_IN` once per edge.
+`POLL_IN` once per edge. RP targets watch edges. On bcm2712 the op answers
+`UNKNOWN_OP`, and a driver reads its pins on a window (`dev_wake_in`)
+instead, as `switch_bank` does when a watch is refused.
 
 ### Doorbells
 
@@ -413,6 +415,7 @@ The kernel does NOT provide:
 | `crates/fluxor-abi/src/contracts/hal/gpio.rs` | `WATCH_EDGE` opcode for edge-triggered event wakes |
 | `src/kernel/module/syscalls.rs` | Event contract dispatch |
 | `src/platform/rp/io.rs` | `poll_gpio_edges()` and the per-pin edge watches (RP) |
+| `src/platform/bcm2712/rp1_gpio.rs` | The GPIO contract on bcm2712, which has no edge watch |
 | `src/arch/aarch64/gic.rs` | `irq_bind`: the `BIND_IRQ` line table (aarch64) |
 | `src/kernel/exec/scheduler/pass.rs` | the pass engine: `pass::run`, `tick_all()`, and which modules a pass steps (`due_now`) |
 

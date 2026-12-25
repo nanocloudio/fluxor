@@ -103,6 +103,12 @@ pub fn line(name: &str, level: Level, args: fmt::Arguments<'_>) -> String {
     format!("{name}: {} {args}\n", level.name())
 }
 
+/// Write `text` and the end of its line to `w` in one `write_all`: how the
+/// runtime writes to the stderr it shares with its providers.
+pub fn write_whole(w: &mut impl Write, text: fmt::Arguments<'_>) -> std::io::Result<()> {
+    w.write_all(format!("{text}\n").as_bytes())
+}
+
 /// Write one line to `w` in one `write_all`.
 pub fn write_line(
     w: &mut impl Write,

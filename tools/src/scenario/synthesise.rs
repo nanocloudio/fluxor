@@ -183,7 +183,7 @@ pub fn write_document_root(scenario: &Scenario, scenario_path: &Path) -> Result<
 /// - `fluxor.wasm` and `fluxor.wasm.gz`: links to the component's bundle
 ///   and its gzipped copy, which the run builds there (the page fetches the
 ///   gzipped one);
-/// - `host_shims.js`, `fluxor-worker.js` ([`HostFiles`]);
+/// - `host_shims.js`, `fluxor-worker.js`, `gamepads.txt` ([`HostFiles`]);
 /// - `scenario.json`, and `fluxor-manifest.json` when there is a `list:`
 ///   binding;
 /// - each `list:` binding's directory, linked at its `path`.
@@ -271,6 +271,7 @@ fn write_root(scenario: &Scenario, scenario_path: &Path, places: &Places) -> Res
                 "fluxor-worker.js",
                 host.read("fluxor-worker.js", scenario_path)?,
             ),
+            ("gamepads.txt", host.read("gamepads.txt", scenario_path)?),
         ];
         // The page fetches the gzipped bundle (`fluxor build` writes it
         // beside the bundle); `runtime.html` inflates it, and falls back to

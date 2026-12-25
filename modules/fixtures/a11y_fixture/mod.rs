@@ -518,6 +518,7 @@ fn plain_node<'a>(
         value_now: 0,
         sel_anchor: 0,
         sel_focus: 0,
+        host_action: tree::HOST_ACTION_NONE,
         name,
         value: "",
         description: "",
@@ -561,6 +562,7 @@ fn stage_tree(s: &mut State, whole: bool) {
         states: editable,
         sel_anchor: u32::from(s.ui.field.anchor),
         sel_focus: u32::from(s.ui.field.focus),
+        host_action: tree::HOST_ACTION_NONE,
         value: s.ui.field.text(),
         ..plain_node(FIELD, ROOT, 0, tree::ROLE_TEXTBOX, &FIELD_RECT, "Message")
     };
@@ -585,6 +587,7 @@ fn stage_tree(s: &mut State, whole: bool) {
         value_now: s.ui.secret.scalars() as i32,
         sel_anchor: u32::from(s.ui.secret.anchor),
         sel_focus: u32::from(s.ui.secret.focus),
+        host_action: tree::HOST_ACTION_NONE,
         ..plain_node(
             SECRET,
             ROOT,

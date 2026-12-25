@@ -92,17 +92,21 @@ wasm component) the root holds:
 | `fluxor.wasm`          | a link to the component's bundle, `target/wasm/<graph>.wasm` |
 | `host_shims.js`        | the kernel's import surface and bindings                   |
 | `fluxor-worker.js`     | the worker-mode script                                     |
+| `gamepads.txt`         | how pads outside the standard layout number their parts; §4.11 |
 | `scenario.json`        | the scenario name, bundle URL, playlist and `presentation:` |
 | `fluxor-manifest.json` | with a `list:` binding: one `{ key, size, mtime, etag }` per listed file |
 | `<path>/`              | each `list:` binding's directory, linked at its `path` (default `/api/list`) |
 
-The shell, the overlay renderer, `host_shims.js` and `fluxor-worker.js`
-are read from `target/wasm32-unknown-unknown/release/` in the scenario's
-project, beside the kernel the bundle is made from. They are runtimes of
+The shell, the overlay renderer, `host_shims.js`, `fluxor-worker.js` and
+`gamepads.txt` are read from
+`target/wasm32-unknown-unknown/release/` in the scenario's project,
+beside the kernel the bundle is made from. They are runtimes of
 the wasm triple, published with `fluxor.wasm` at its epoch together with
 `endpoint_runtime.js` and `browser_surface.css`: `fluxor sync` installs
 the pinned copies there, and in Fluxor `make` builds them there with the
-rest (`make firmware TARGET=wasm` builds the wasm kernel alone). A page outside a scenario loads them from the same path.
+rest (`make firmware TARGET=wasm` builds the wasm kernel alone). A page
+outside a scenario loads them from the same path, and serves
+`gamepads.txt` beside `host_shims.js`: the page fetches it from there.
 
 A manifest key is `<path>/<relpath>` without a leading `/`: the file's URL
 relative to the page, so the kernel fetching a key, and the shell's
@@ -175,24 +179,16 @@ surface traits, and the mirror's text edits and accessibility actions), and
 each is drained by its module's `host_*_pop` import where the kernel steps. In worker mode the page posts every
 non-empty queue to the worker in one `input` message on a ~16 ms timer
 (`postInputBatch` in `host_shims.js`), and the worker appends the records
-to its own queues in the order they were captured.
+to its own queues in the order they were captured. What a hidden page lets
+go of (§4.9, §4.11) goes in a batch posted as it is hidden. A rumble command
+goes the other way, in a `gamepad-rumble` message: a worker has no Gamepad
+API.
 
 A graph need not hold the module that drains a class, so every queue has a
 cap, on the page and in the worker: past it a queue loses its oldest
-records. The kernel-side sources lose nothing they have taken: a record
+records. The keyboard's loses its key labels (§4.9) first, so a label never
+costs a key. The kernel-side sources lose nothing they have taken: a record
 the output channel refuses is held and written first on the next step.
-
-Gamepads have no events for state, so the page polls
-`navigator.getGamepads()` once per animation frame (`installGamepadPoller`)
-and queues `GamepadEvents` records only when a pad changes: a connection
-record then a state snapshot on attach, a state snapshot on any button or
-axis change, and a connection record then a released snapshot on detach.
-Indices past the contract's four slots are not reported. A presentation
-overlay may also draw pads on the page; one slot table,
-`__fluxor_gamepad_slots`, keeps the two apart. A drawn pad holds the slot
-its shell declares. A pad the browser reports takes the slot of its own
-`Gamepad.index` when nobody holds it, else the lowest free slot, and moves
-when a drawn pad claims the one it had.
 
 ---
 
@@ -235,6 +231,8 @@ host_stream_time(out) -> i32
 host_keyboard_pop(buf, len) -> i32         // KeyEvents records
 host_pointer_pop(buf, len) -> i32          // PointerEvents records
 host_gamepad_pop(buf, len) -> i32          // GamepadEvents records
+host_gamepad_rumble(gamepad_id: u32, effect_kind: u32, duration_ms: u32,
+                    strong: u32, weak: u32) // one CMD_RUMBLE, for the page; §4.11
 host_button_pop(buf, len) -> i32           // debounced button bytes
 host_action_pop(buf, len) -> i32           // FNV-hashed action records
 host_surface_traits_pop(buf, len) -> i32   // SurfaceTraits records
@@ -346,18 +344,13 @@ Input sources (one per class, per [input_capability_surface.md](input_capability
 
 | Module | Output port → content type | Notes |
 |--------|----------------------------|-------|
-| `wasm_browser_keyboard` | `events` → `KeyEvents` | DOM `KeyboardEvent` → 8-byte key records; §4.9 |
-| `wasm_browser_pointer`  | `events` → `PointerEvents` | mouse / touch / stylus, unified, and the wheel; §4.9 |
-| `wasm_browser_gamepad`  | `events` → `GamepadEvents` | Gamepad API state snapshots |
+| `wasm_browser_keyboard` | `events` → `KeyEvents` | DOM `KeyboardEvent` → 8-byte key records, and what each key prints; §4.9 |
+| `wasm_browser_pointer`  | `events` → `PointerEvents` | mouse / touch / stylus, unified, the wheel, and pointer capture; §4.9 |
+| `wasm_browser_gamepad`  | `events` → `GamepadEvents`; optional `feedback` in (`GamepadEvents`) | Gamepad API state, and rumble back to the pad; §4.11 |
 | `wasm_browser_button`   | `raw` → `OctetStream` | debounced tap transitions on the player surface |
 | `wasm_browser_action`   | `commands` → `FmpMessage` | overlay controls → FNV-hashed semantic commands |
 | `wasm_browser_surface_traits` | `events` → `SurfaceTraits` | viewport / device-pixel-ratio / modality / audio-config authority; §4.9 |
 | `wasm_browser_accessibility` | `tree` in (`AccessibilityTree`), `actions` out (`AccessibilityActions`), `text` out (`TextEvents`) | the DOM mirror of a drawn UI and its text field; §4.8 |
-
-One further module sits alongside the sources rather than in the
-output-port table: `touch_gamepad_overlay` is a
-transformer that consumes `PointerEvents` on its input port `events_in`
-and emits `GamepadEvents` on its output port `events_out`.
 
 Media, transport, and diagnostics:
 
@@ -680,7 +673,8 @@ the tree into the page and reports back what was done to it.
 checks every batch before the page is touched: a node whose parent is
 not in the tree, a cycle, more nodes than the port's `max_nodes` fact
 (1,024), a string past its limit, text that is not UTF-8, an unknown
-role or a secret carrying a value rejects the whole batch. The page
+role or host action, or a secret carrying a value rejects the whole
+batch. The page
 keeps the tree it showed, the reason is logged, and the module sends
 `RESYNC` on `actions`; it then ignores batches until one opens with
 `TREE`. It sends `RESYNC` at its start too. A checked batch is applied
@@ -717,6 +711,21 @@ leaves the surface.
 "press") is `ACTIVATE`; a value set on a native range is `SET_VALUE`,
 and the element waits for the application's echo. Keys are never
 actions: every key reaches the application as a key record.
+
+**Host actions.** A node may name in `host_action` one thing the host
+does itself when the node is pressed, for what a browser allows only
+inside the user's own gesture: by the time the application had seen the
+press and answered, the gesture would be over. The page looks for the
+node under the pointer when the primary button goes down and again when it
+comes up, and runs the action before that event returns when both are the
+same node. It looks only among the nodes that ask for an action and are
+not disabled (`hostActionAt`), and takes the one painted last. A node that
+asks for nothing covers none, so an application that draws something over
+such a node takes the node away or disables it. The press reaches the
+application as usual, beside the action. `HOST_ACTIONS` in `host_shims.js`
+is the one table from a `HOST_ACTION_*` to its function;
+`HOST_ACTION_POINTER_CAPTURE` captures the pointer (§4.9). A press from
+assistive technology is `ACTIVATE` alone.
 
 **Text.** A mirror text field is controlled: the application owns its
 value and selection, and the element changes only by echo of the tree,
@@ -769,7 +778,7 @@ where the DOM is. The worker posts `{ type: 'a11y', open }` once and
 text edits return through the `accessibility_action` and `text` input
 queues.
 
-### 4.9 Pointer, wheel, keys and device pixel ratio
+### 4.9 Pointer, wheel, capture, keys and device pixel ratio
 
 Two pixel spaces are in play. *Logical pixels* are the viewport's (CSS
 pixels); size classes key on them. *Surface pixels* are the pixels of
@@ -802,13 +811,42 @@ clamped. A wheel event with Ctrl held is the browser's zoom and a
 trackpad's pinch: it is neither forwarded nor stopped, and reaches the
 application as a ratio change.
 
+**Capture.** Pointer capture hides the cursor and holds it on the surface,
+and motion then arrives as `KIND_MOVE_REL`, the pointer event's own
+deltas, with no `KIND_MOVE` (`installPointer`). A press on a node whose
+host action asks for it captures (§4.8), and so does a double click
+anywhere on a display surface. The browser says later whether it did, so
+`KIND_CAPTURE_START` follows the whole press that asked, and
+`KIND_CAPTURE_END` comes when the browser lets the pointer go: on Escape,
+or when the page loses the focus. No button is held after it. A browser
+that has no pointer capture, or refuses it, sends neither.
+
 **Keys.** The keyboard producer (`installKeyboard`) posts each key
 record one task after its keydown. The browser raises the `beforeinput`
 a key causes inside the keydown's own task, so by then the mirror has
 said whether its text field translated it; such a key carries
 `KEY_TEXT`, and the application does not apply it a second time. A
 keydown an input method owns produces no key record. A held key is
-reported once. Outside the mirror the page stops Enter, Shift, Space
+reported once.
+
+- `scan_code` is the key's place on the keyboard, whatever the layout: the
+  USB HID usage (page `0x07`) of `KeyboardEvent.code`, 0 for a code that
+  has none (`keyUsage`). Held keys are told apart by `code`, so the left
+  and the right Shift are two keys; an event with no `code`, as some
+  on-screen keyboards send, goes by its `keyCode`.
+- No key stays down. Every held key goes up when the window loses the
+  focus and when the page is hidden, since no keyup reaches the page from
+  then on. A keydown that is no repeat, for a key still held, says its
+  keyup was missed: the release goes out first, then the press. Some
+  systems send no keyup for a key let go while Meta is held, and this puts
+  it right at the next press.
+- Where the browser has `navigator.keyboard.getLayoutMap`, one `MSG_LABEL`
+  per writing key says what the user's layout prints on it, when the
+  producer starts and on `layoutchange`: one character, a letter in upper
+  case. A key whose legend is not one 16-bit code point has none. A
+  browser that lacks the API or refuses it sends no labels.
+
+Outside the mirror the page stops Enter, Shift, Space
 and the arrows from scrolling or activating page chrome; in a mirror
 text field those must type, so there the caret and focus keys are
 stopped instead (arrows, Home, End, PageUp, PageDown, Tab, Ctrl/Meta+A)
@@ -837,6 +875,77 @@ user activation (`navigator.userActivation.isActive`): the pointer or key
 event that caused the request reached the kernel moments before, and the
 browser keeps its activation for a few seconds. Without one, where the
 browser would block the tab, the URL opens in this tab.
+
+### 4.11 `wasm_browser_gamepad` — pads, their layout and their motors
+
+Source: `modules/platform/wasm/wasm_browser_gamepad/mod.rs`; the page half
+is `installGamepadPoller` in `host_shims.js`.
+
+A browser raises no event for a pad's state, so while a pad is connected
+the page polls `navigator.getGamepads()` once per animation frame, and
+queues `GamepadEvents` records only when something changed. A pad at rest
+sends nothing. With no pad, no animation frame wakes the page.
+
+| When | Records |
+|------|---------|
+| a pad connects | `MSG_CONNECTION`, `MSG_STATE`, `MSG_STATE_EXT` |
+| a button of the first 16 or a stick changes | `MSG_STATE` |
+| the centre button (button 16) or how far a trigger is pulled changes | `MSG_STATE_EXT` |
+| a pad goes | `MSG_CONNECTION`, then both states with nothing held |
+| the page is hidden | for each pad that holds something, its states with nothing held |
+| the page is seen again | what is held then, if anything |
+
+A hidden page gets no animation frame, so no release would reach it: it
+lets go of everything as it is hidden. The connection record carries the
+USB vendor and product ids where `Gamepad.id` tells them, in either of the
+two forms browsers write it, and 0 where it does not.
+
+**Slots.** Indices past the contract's four slots are not reported. A
+presentation overlay may also draw pads on the page; one slot table,
+`__fluxor_gamepad_slots`, keeps the two apart. A drawn pad holds the slot
+its shell declares. A pad the browser reports takes the slot of its own
+`Gamepad.index` when nobody holds it, else the lowest free slot, and moves
+when a drawn pad claims the one it had.
+
+**Layout.** A browser puts the pads it knows into the W3C standard layout
+(`Gamepad.mapping` is `standard`) and leaves the rest in the device's own
+numbering. The page puts one of those into the standard layout itself, and
+reports it as `MAPPING_STANDARD`, when `gamepads.txt` has a row for it; one
+with no row is reported as it is, as `MAPPING_LEGACY`. The file is fetched
+once, when the first such pad connects, and the pad is reported when the
+answer is in; a fetch that fails is a table with no rows. The table is an
+altered extract of the community database its header names. Its numbers are
+the ones the operating system's driver gives a pad, so the page reads it
+only on a system where the browser takes its numbers from there too
+(`numberedByDriver`).
+
+- **The browser's numbers.** Buttons and axes are the table's numbers. A
+  browser has no hats: it lists the driver's axes in ascending order of
+  their codes, and a hat is two axes there, x then y, whose codes come
+  after those of the sticks, triggers and pedals. With `H` hats, hat `h` is
+  the two axes at `axes.length - 2 × (H - h)`, x −1 left and 1 right, y −1
+  up and 1 down. `H` is one more than the highest hat the row uses.
+- **Which row.** Vendor and product choose it. No browser tells a pad's
+  version, on which the table may have several rows: of those whose parts
+  the pad has, one whose version has its top bit set comes first (a pad
+  with a driver of its own, which numbers it its own way), then the first
+  in the file. A row may name two parts the browser does not list, which
+  read as not pressed; one that names more is for another device.
+- **Triggers on a whole axis.** A browser reads 0 for an axis until it
+  first moves, and such a trigger rests at −1, so it is at rest until it
+  has read something else.
+
+**Rumble.** `feedback`, when wired, takes `CMD_RUMBLE`. The module hands
+each command to the page (`host_gamepad_rumble`; from a worker in a
+`gamepad-rumble` message), which plays it as a `dual-rumble` effect on
+the `vibrationActuator` of the pad holding that slot. A drawn pad, a pad
+with no motors and a browser with no such API ignore it. An effect the
+browser plays lasts five seconds at most, so a longer one, and a level
+with no duration, which holds until the next command, is played again
+before it runs out. The timer for that exists only while a level is held.
+Motors stop on `EFFECT_STOP` or a command with both levels at 0, when the
+page is hidden, when the pad goes, when `feedback` closes, and when the
+Fluxor kernel stops; they stay stopped until the next command.
 
 ---
 

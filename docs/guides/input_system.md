@@ -6,6 +6,15 @@ actions without embedding board-specific behaviour in application modules.
 Source: `crates/fluxor-abi/src/contracts/input/`, `modules/foundation/gesture/`,
 `modules/drivers/button/`.
 
+## Two layers
+
+- **Controls.** An application that is played or steered names its controls
+  and ships a map of what they are bound to; `input_binder` turns every
+  keyboard, pad, pointer, switch panel and drawn control into them.
+  [input-maps.md](input-maps.md) is that layer's guide.
+- **Commands.** A few buttons that ask a module for something, `next` or
+  `toggle`, need no map: the rest of this page.
+
 ## System model
 
 ```text
@@ -77,6 +86,7 @@ difference.
 
 ## Related documentation
 
+- [input-maps.md](input-maps.md) — an application's controls and what binds them
 - [input_gestures.md](input_gestures.md) — the gesture layer in detail
 - [../architecture/events.md](../architecture/events.md) — event architecture
 - [../architecture/input_capability_surface.md](../architecture/input_capability_surface.md) — the input capability surface

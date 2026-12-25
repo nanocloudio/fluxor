@@ -180,9 +180,9 @@ see [module_isolation.md](module_isolation.md).
 ### GPIO
 
 Digital pin I/O. Modules acquire pins by number, configure direction and
-pull, and set/get level. Edge detection is bound to event objects (see
-[events.md](events.md)) so that modules can wake on a transition without
-polling.
+pull, and set/get level. On RP targets edge detection is bound to event
+objects (see [events.md](events.md)) so that modules can wake on a
+transition without polling; on bcm2712 a module reads its pins on a window.
 
 ```rust
 // Acquire a pin as an input with pull-up
@@ -194,7 +194,8 @@ let level = (sys.provider_call)(handle, gpio::GET_LEVEL, null_mut(), 0, null_mut
 ```
 
 The HAL on each target is responsible for the actual MMIO writes that
-configure the pad and the SIO. The opcode and the calling convention are
+configure the pad and the pin's registered I/O (RP's SIO, bcm2712's RP1
+SYS_RIO). The opcode and the calling convention are
 identical across all targets.
 
 ### SPI

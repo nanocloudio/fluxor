@@ -22,7 +22,7 @@ hardware_targets = ["linux"]
 
 # A host provider serves it, out of the runtime's process: the build realises
 # an instance as `fluxor-provider-evdev` (which also
-# serves `linux_pointer`), each port one lane channel, the params below the
+# serves the pointer, the gamepads and the keyboards), each port one lane channel, the params below the
 # provider's argument. A record the lane refuses is offered again: none is
 # lost and its epoch moves only once it is taken.
 [host_provider]

@@ -200,6 +200,8 @@ namespace does not give: an unprivileged rig exercises everything but them.
 | the host's frame driver | `linux_eth` | `fluxor-provider-eth` |
 | the host's display window | `linux_display` | `fluxor-provider-window` |
 | the host's pointer reader | `linux_pointer` (evdev) | `fluxor-provider-evdev` |
+| the host's gamepads | `linux_input_gamepad` (evdev) | `fluxor-provider-evdev` |
+| the host's keyboards | `linux_input_keyboard` (evdev) | `fluxor-provider-evdev` |
 | the host's surface-traits authority | `linux_surface_traits` | `fluxor-provider-evdev` |
 | the host's audio provider | `linux_audio` | `fluxor-provider-playback` |
 | the host's GPU provider | `linux_gpu` (`hosts/linux/gpu/`, wgpu on Vulkan) | `fluxor-provider-gpu` |

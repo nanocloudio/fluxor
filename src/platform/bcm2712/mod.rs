@@ -1,8 +1,8 @@
 //! BCM2712 (Raspberry Pi 5): Cortex-A76 cores booted bare metal at EL1.
 //!
-//! The VideoCore property-mailbox message format is compiled on every
-//! build, so a host test drives it; everything that touches the machine is
-//! `chip-bcm2712`-gated.
+//! The VideoCore property-mailbox message format and the header pins' `gpio`
+//! contract are compiled on every build, so host tests drive them; everything
+//! that touches the machine is `chip-bcm2712`-gated.
 
 /// The boot core's identity map and the translation the secondaries share.
 #[cfg(feature = "chip-bcm2712")]
@@ -29,9 +29,12 @@ pub mod pcie;
 /// PCIe BAR/window alias tables.
 #[cfg(feature = "chip-bcm2712")]
 pub mod pcie_aliases;
-/// The RP1 south bridge behind PCIe: GPIO, SPI and I2C register bridges.
+/// The RP1 south bridge behind PCIe: its probe, its registers and the active
+/// cooler's PWM.
 #[cfg(feature = "chip-bcm2712")]
 mod rp1;
+/// RP1's header pins as the `gpio` contract.
+pub mod rp1_gpio;
 /// The console UART.
 #[cfg(feature = "chip-bcm2712")]
 mod uart;

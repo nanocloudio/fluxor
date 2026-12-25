@@ -19,19 +19,9 @@
 use fluxor_abi::contracts::input::pointer;
 use fluxor_host_lane::input_queue::{RecordQueue, Wheel, QUEUE_RECORDS};
 
-/// Linux `struct input_event` on a 64-bit host: a 16-byte time, then type
-/// (`u16`), code (`u16`) and value (`i32`).
-pub const EVENT_SIZE: usize = 24;
-const OFF_TYPE: usize = 16;
-const OFF_CODE: usize = 18;
-const OFF_VALUE: usize = 20;
+use crate::event::Event;
+pub use crate::event::{EVENT_SIZE, EV_ABS, EV_KEY, EV_REL, EV_SYN, SYN_REPORT};
 
-pub const EV_SYN: u16 = 0x00;
-pub const EV_KEY: u16 = 0x01;
-pub const EV_REL: u16 = 0x02;
-pub const EV_ABS: u16 = 0x03;
-
-pub const SYN_REPORT: u16 = 0x00;
 pub const REL_X: u16 = 0x00;
 pub const REL_Y: u16 = 0x01;
 pub const REL_HWHEEL: u16 = 0x06;
@@ -133,15 +123,9 @@ impl EvdevPointer {
             if out.len() + REPORT_RECORDS > QUEUE_RECORDS {
                 break;
             }
-            let kind = u16::from_le_bytes([event[OFF_TYPE], event[OFF_TYPE + 1]]);
-            let code = u16::from_le_bytes([event[OFF_CODE], event[OFF_CODE + 1]]);
-            let value = i32::from_le_bytes([
-                event[OFF_VALUE],
-                event[OFF_VALUE + 1],
-                event[OFF_VALUE + 2],
-                event[OFF_VALUE + 3],
-            ]);
-            self.event(kind, code, value, out);
+            if let Some(Event { kind, code, value }) = Event::read(event) {
+                self.event(kind, code, value, out);
+            }
             used += EVENT_SIZE;
         }
         used

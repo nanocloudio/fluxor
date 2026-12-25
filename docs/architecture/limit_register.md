@@ -570,6 +570,28 @@ cannot be evaluated from its own file reads `—` and says why.
 | Rescue ingress hosts | `RT_HOSTS` | modules/foundation/rescue_tunnel/tunnel.rs | 16 | Policy: ingress hosts a receiver holds replay windows for at once; one more takes the window idle longest (`RT_WINDOW_IDLE_S`) |
 | Rescue bind retry | `BIND_RETRY_MS` | modules/foundation/rescue_tunnel/mod.rs | 250 | Policy: milliseconds after an unanswered datagram bind before it is sent again (`ip` not yet up, or the answer lost); the module sleeps until then. |
 | Rescue anchors | `ANCHORS` | modules/foundation/rescue_tunnel/mod.rs | 16 | Policy: anchors a rescue tunnel endpoint serves at once (their ids, addresses and ports); a sixteenth-plus registration is refused |
+| Seats | `MAX_SEATS` | crates/fluxor-abi/src/contracts/input/control.rs | 8 | Policy: the people one input graph tells apart, `0..8`. A control record names its seat in a byte, and a map, a command or an agent naming one past this is refused. A seat costs the binder one value for every control of the map, so it is the figure that multiplies everything else |
+| Switches in a bank | `MAX_PINS` | crates/fluxor-abi/src/contracts/input/switches.rs | 32 | Format: a bank's state is one bit a pin in a 32-bit word; a panel with more pins is several banks |
+| Banks of switches | `MAX_BANKS` | crates/fluxor-abi/src/contracts/input/switches.rs | 8 | Policy: the banks one input graph tells apart, each a `switch_bank` of its own; a bank past them is a record of no bank, ignored |
+| Sets in a binding map | `MAX_SETS` | crates/fluxor-abi/src/contracts/input/binding.rs | 32 | Format: which sets are on is one bit each of a 32-bit word a seat; a map with more does not compile |
+| Profiles in a binding map | `MAX_PROFILES` | crates/fluxor-abi/src/contracts/input/binding.rs | 254 | Format: a profile is one byte, whose two largest values are the map's own bindings and a loaded profile's |
+| Nodes in a binding | `MAX_BINDING_NODES` | crates/fluxor-abi/src/contracts/input/binding.rs | 16 | Policy: the paths, the combinations and the changes one binding is made of, evaluated on a stack of as many values whenever one of its inputs moves; a longer one does not compile |
+| Remote peers | `PEERS` | modules/foundation/input_binder/device.rs | 8 | Policy: the devices behind one `remote` input the binder tells apart, so that one leaving lets go of what it held and of nothing else; past it a peer's records are ignored and the graph's log says so once |
+| Pads remembered | `AWAY` | modules/foundation/input_binder/device.rs | 8 | Policy: pads that went away whose seats are kept for them when they come back; the one gone longest is forgotten first |
+| Curves in a loaded profile | `LOADED_CURVES` | modules/foundation/input_binder/engine.rs | 4 | Policy: the response curves a profile loaded while the graph runs may bring, 66 bytes each in the module heap; a profile with more is refused whole |
+| Binding map files | `MAX_FILES` | modules/foundation/binding_compiler/compile.rs | 32 | Policy: the files one map is made of, its includes and the documents' element lists together; one more does not compile |
+| Binding map controls | `MAX_CONTROLS` | modules/foundation/binding_compiler/compile.rs | 2048 | Policy: a row of the compiler's working table. The image is at most 65,535 bytes, a blob param's ceiling, which a map this size fills first |
+| Binding map screen elements | `MAX_SCREEN` | modules/foundation/binding_compiler/compile.rs | 2048 | Policy: a row of the compiler's working table, under the same ceiling of the image |
+| Binding map entries | `MAX_ITEMS` | modules/foundation/binding_compiler/compile.rs | 8192 | Policy: what sets and profiles say of their controls, over the whole map, before `include_set` and the profiles are worked out |
+| Binding map bindings | `MAX_BINDINGS` | modules/foundation/binding_compiler/compile.rs | 6144 | Policy: a row of the compiler's working table, past what the image holds at 12 bytes a binding |
+| Binding map nodes | `MAX_NODES` | modules/foundation/binding_compiler/compile.rs | 6144 | Policy: a row of the compiler's working table, past what the image holds at 12 bytes a node |
+| Binding map curves | `MAX_CURVES` | modules/foundation/binding_compiler/compile.rs | 256 | Policy: the different curves one map draws from, 66 bytes each in the image; the same exponent twice is one curve |
+| Binding map set links | `MAX_LINKS` | modules/foundation/binding_compiler/compile.rs | 64 | Policy: the `include_set` lines of one map |
+| Binding map seat rows | `MAX_SEAT_ROWS` | modules/foundation/binding_compiler/compile.rs | 64 | Policy: the devices a map with fixed seats gives one to |
+| Binding map nesting | `DEPTH` | modules/foundation/binding_compiler/yaml.rs | 16 | Policy: how deep a map's values nest; the deepest a map says anything with is about eight. A deeper file is refused at the line that passes it, not read on the stack |
+| Binding map file size | `FILE_MAX` | modules/foundation/binding_compiler/mod.rs | 1048576 | Sanity bound: the longest file the compiler reads. A map is text a person wrote |
+| Binding map values | `YAML_NODES` | modules/foundation/binding_compiler/mod.rs | 65536 | Policy: the values of all of a map's files together, in the compiler's heap |
+| Binding map diagnostics | `DIAG_BYTES` | modules/foundation/binding_compiler/mod.rs | 16384 | Policy: the text of the errors one compile reports; past it the rest are left out and the compile still fails |
 
 ## Machine-checked block
 
@@ -1091,6 +1113,28 @@ MAX_ADMITTED_ENDPOINTS | crates/fluxor-abi/src/contracts/net/net_proto.rs | 8 | 
 OWED_MAX | crates/fluxor-contracts/src/host_lane/note.rs | 32 | *
 KEPT_MAX | crates/fluxor-contracts/src/host_lane/note.rs | 32 | *
 ROOM | crates/fluxor-contracts/src/host_lane/note.rs | 16 << 10 | *
+MAX_SEATS | crates/fluxor-abi/src/contracts/input/control.rs | 8 | *
+MAX_PINS | crates/fluxor-abi/src/contracts/input/switches.rs | 32 | *
+MAX_BANKS | crates/fluxor-abi/src/contracts/input/switches.rs | 8 | *
+MAX_SETS | crates/fluxor-abi/src/contracts/input/binding.rs | 32 | *
+MAX_PROFILES | crates/fluxor-abi/src/contracts/input/binding.rs | 254 | *
+MAX_BINDING_NODES | crates/fluxor-abi/src/contracts/input/binding.rs | 16 | *
+PEERS | modules/foundation/input_binder/device.rs | 8 | *
+AWAY | modules/foundation/input_binder/device.rs | 8 | *
+LOADED_CURVES | modules/foundation/input_binder/engine.rs | 4 | *
+MAX_FILES | modules/foundation/binding_compiler/compile.rs | 32 | *
+MAX_CONTROLS | modules/foundation/binding_compiler/compile.rs | 2048 | *
+MAX_SCREEN | modules/foundation/binding_compiler/compile.rs | 2048 | *
+MAX_ITEMS | modules/foundation/binding_compiler/compile.rs | 8192 | *
+MAX_BINDINGS | modules/foundation/binding_compiler/compile.rs | 6144 | *
+MAX_NODES | modules/foundation/binding_compiler/compile.rs | 6144 | *
+MAX_CURVES | modules/foundation/binding_compiler/compile.rs | 256 | *
+MAX_LINKS | modules/foundation/binding_compiler/compile.rs | 64 | *
+MAX_SEAT_ROWS | modules/foundation/binding_compiler/compile.rs | 64 | *
+DEPTH | modules/foundation/binding_compiler/yaml.rs | 16 | *
+FILE_MAX | modules/foundation/binding_compiler/mod.rs | 1024 * 1024 | *
+YAML_NODES | modules/foundation/binding_compiler/mod.rs | 64 * 1024 | *
+DIAG_BYTES | modules/foundation/binding_compiler/mod.rs | 16 * 1024 | *
 ```
 
 The coverage report (`fluxor ci`'s `limit-register` phase) scans every file
@@ -1324,4 +1368,18 @@ CONT_IN_PAYLOAD_MAX | modules/foundation/quic/continuity.rs | derived: the longe
 FRAME_MAX | modules/foundation/rescue_tunnel/mod.rs | format: one whole Ethernet frame as the tunnel carries it (1500 of payload and its headers), the wire bound, not a policy
 CONT_REDELIVER_WIRE_MAX | modules/foundation/tls/continuity.rs | derived: CONT_REDELIVER_MAX's entries as the CT_TLS record carries them, each sealed and bound to its record
 MAX | crates/fluxor-contracts/src/host_lane/note.rs | derived: the longest note, its head and both of an item's parts
+KIND_COUNT | crates/fluxor-abi/src/contracts/input/control.rs | protocol: how many kinds of control are allocated, not a capacity
+EVENT_SIZE | crates/fluxor-abi/src/contracts/input/control.rs | format: the 16-byte control and screen record
+VALUE_MAX | crates/fluxor-abi/src/contracts/input/control.rs | format: the largest value a control's field carries
+EVENT_SIZE | crates/fluxor-abi/src/contracts/input/switches.rs | format: the 8-byte switch record
+MAP_MAX | crates/fluxor-abi/src/contracts/input/binding.rs | derived: a blob param's ceiling, the longest map image
+COMMAND_MAX | crates/fluxor-abi/src/contracts/input/binding.rs | format: the longest command's payload
+CURVE_POINTS | crates/fluxor-abi/src/contracts/input/binding.rs | format: the points of one curve row
+PADS | modules/foundation/input_binder/device.rs | mirror: the pads of one gamepad stream (`gamepad::MAX_GAMEPADS`)
+LANES | modules/foundation/input_binder/engine.rs | derived: a bit a pad or a seat, `control::MAX_SEATS`
+RECORD_MAX | modules/foundation/input_binder/mod.rs | format: the longest record a port carries, a tagged remote one
+INPUTS | modules/foundation/input_binder/mod.rs | derived: the module's input ports
+ELEMENTS_MAX | modules/foundation/binding_compiler/mod.rs | format: the text of the `elements` param, which `MAX_FILES` paths share
+OUT_BYTES | modules/foundation/binding_compiler/mod.rs | derived: a profile's records for the longest image
+MAX_PATH | modules/foundation/binding_compiler/mod.rs | format: the longest path the fs contract opens
 ```

@@ -5282,6 +5282,7 @@ access = "read"
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            one_producer: false,
             wake_bytes: None,
             latency_us: None,
         }
@@ -5981,6 +5982,7 @@ mod rate_class_resolution_tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            one_producer: false,
             wake_bytes: None,
             latency_us: None,
         }
@@ -7409,6 +7411,7 @@ mod port_capability_tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            one_producer: false,
             wake_bytes: None,
             latency_us: None,
         }
@@ -8153,6 +8156,50 @@ mod port_fact_tests {
                 "{e}"
             );
         }
+    }
+
+    /// A port that takes one producer refuses a second, and the same content
+    /// type into a port without the rule takes as many as are wired.
+    #[test]
+    fn a_second_producer_is_refused_where_the_port_takes_one() {
+        let source = "[[ports]]\nname = \"p\"\ndirection = \"output\"\ncontent_type = \"KeyEvents\"\n";
+        let sink = |rule: &str| {
+            manifest(&format!(
+                "[[ports]]\nname = \"p\"\ndirection = \"input\"\ncontent_type = \"KeyEvents\"\n{rule}"
+            ))
+        };
+        let both = json!([{"from": "a.p", "to": "rx.p"}, {"from": "b.p", "to": "rx.p"}]);
+        let check = |rule: &str, wiring: Value| {
+            let (cfg, m) = graph(
+                &[
+                    ("a", manifest(source)),
+                    ("b", manifest(source)),
+                    ("rx", sink(rule)),
+                ],
+                wiring,
+            );
+            validate_port_facts(&cfg, &m, &no_bound_params).map_err(|e| e.to_string())
+        };
+        let e = check("one_producer = true\n", both.clone()).unwrap_err();
+        assert!(
+            e.contains("`rx.p` takes one producer") && e.contains("`a.p` and `b.p`"),
+            "{e}"
+        );
+        check(
+            "one_producer = true\n",
+            json!([{"from": "a.p", "to": "rx.p"}]),
+        )
+        .unwrap();
+        check("", both).unwrap();
+        // An output does not take producers.
+        let e = Manifest::from_toml_str_for_target(
+            "version = \"1.0.0\"\n[[ports]]\nname = \"p\"\ndirection = \"output\"\n\
+             content_type = \"KeyEvents\"\none_producer = true\n",
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("`one_producer`") && e.contains("output"), "{e}");
     }
 
     /// A fact bound to a param takes each instance's value: the graph's, or
@@ -9170,6 +9217,7 @@ mod framed_edge_tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            one_producer: false,
             wake_bytes: None,
             latency_us: None,
         }
@@ -10500,6 +10548,7 @@ mod record_limit_tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            one_producer: false,
             wake_bytes: None,
             latency_us: None,
         }
@@ -10736,6 +10785,7 @@ mod edge_bound_tests {
             record_floor: 0,
             inline_body_param: None,
             forwards: None,
+            one_producer: false,
             wake_bytes: None,
             latency_us: None,
         }
