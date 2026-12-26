@@ -5,14 +5,21 @@ hardware_targets = ["wasm"]
 # step (via the host shim's `host_fetch_open` import), then drains
 # the response body as it arrives and emits the bytes on the
 # `bytes` output port. At the end of the body the module ends the
-# stream (`channel::SET_HUP`) so downstream consumers (e.g.
-# `media_loader.rom`) can finalise; a request that cannot be made or
+# stream (`channel::SET_HUP`) so downstream consumers can
+# finalise; a request that cannot be made or
 # fails ends it in error (`channel::SET_ERR`). Either way the module
 # finishes.
 #
+# `progress`, when wired, says how far the body has come: a
+# `TransferProgress` record (`abi::contracts::transfer`) when the server has
+# answered, before the first byte, one for about each 1/256 of the body (or
+# each 64 KiB of one whose size is not known) while its reader keeps up, and
+# one at the end. The record names the body's size when the server gives it:
+# a response that is compressed on the way has none.
+#
 # Used in the WASM browser-host deployment as the analogue of
 # `host_asset_source` on a process host: a way to bind external static
-# assets (ROMs, snapshots, image data) into a graph without baking
+# assets (documents, fonts, image data) into a graph without baking
 # them into the bundle.
 
 [[ports]]
@@ -20,6 +27,13 @@ name = "bytes"
 direction = "output"
 content_type = "OctetStream"
 required = true
+
+[[ports]]
+name = "progress"
+index = 1
+direction = "output"
+content_type = "TransferProgress"
+required = false
 
 # Module-scope observability — exempt.
 [observability]

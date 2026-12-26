@@ -573,3 +573,18 @@ pub fn format_record(args: &Args, epoch: u32) -> [u8; surface_traits::EVENT_SIZE
         visibility: surface_traits::VIS_FOCUSED,
     })
 }
+
+/// The record that states whether the stream is heard: a `SurfaceTraits`
+/// CONDITIONS record, `heard` while an output device is open and nothing
+/// where one should be is `AUDIO_INTERRUPTED`.
+pub fn sound_record(heard: bool, epoch: u32) -> [u8; surface_traits::EVENT_SIZE] {
+    surface_traits::encode_conditions(&surface_traits::Conditions {
+        audio_state: if heard {
+            surface_traits::AUDIO_RUNNING
+        } else {
+            surface_traits::AUDIO_INTERRUPTED
+        },
+        epoch,
+        ..surface_traits::Conditions::default()
+    })
+}

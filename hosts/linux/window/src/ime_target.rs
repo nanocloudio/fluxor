@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use fluxor_abi::contracts::accessibility::{self as tree, Bounds, Record, NO_NODE};
 use fluxor_sdk::accessibility::{Entry, Outcome, Step, TreeCheck};
 
-use crate::capture::CaptureNode;
+use crate::capture::{self, ActionNode};
 
 /// The largest tree followed: the `max_nodes` fact of the display's `tree`
 /// input.
@@ -121,21 +121,23 @@ impl ImeTarget {
         })
     }
 
-    /// The nodes that capture the pointer when they are clicked, by id: those
-    /// that ask for it and are not disabled.
-    pub fn captures(&self) -> Vec<CaptureNode> {
+    /// The nodes whose host action a window carries out when they are clicked,
+    /// by id: those that name one of [`capture::OFFERED`] and are not
+    /// disabled.
+    pub fn actions(&self) -> Vec<ActionNode> {
         if !self.trusted {
             return Vec::new();
         }
-        let mut nodes: Vec<CaptureNode> = self
+        let mut nodes: Vec<ActionNode> = self
             .nodes
             .iter()
             .filter(|(_, node)| {
-                node.host_action == tree::HOST_ACTION_POINTER_CAPTURE
+                tree::host_action_bit(node.host_action) & capture::OFFERED != 0
                     && node.states & tree::STATE_DISABLED == 0
             })
-            .map(|(&id, node)| CaptureNode {
+            .map(|(&id, node)| ActionNode {
                 id,
+                action: node.host_action,
                 x: node.bounds.x,
                 y: node.bounds.y,
                 w: node.bounds.w,

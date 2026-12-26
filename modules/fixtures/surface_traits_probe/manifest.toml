@@ -2,7 +2,7 @@ version = "1.0.0"
 hardware_targets = ["rp2350", "bcm2712", "process", "wasm"]
 
 # A consumer of the Surface Traits surface for a test or a demo: reads
-# `input::surface_traits::MSG_TRAITS` records on `events` and logs the
+# `input::surface_traits` records on `events` and logs the
 # fields the contract's decoder reads, five lines a record:
 #
 #   [surface_traits] epoch=<n> w=<viewport width>
@@ -10,6 +10,7 @@ hardware_targets = ["rp2350", "bcm2712", "process", "wasm"]
 #   [surface_traits]   sizeW=<size class> sizeH=<size class>
 #   [surface_traits]   modalities=<bits> displays=<count>
 #   [surface_traits] record epoch=<n> <w>x<h> audio=<ch>ch@<rate> dpr_eighths=<n> modalities=<bits>
+#   [surface_traits] conditions epoch=<n> audio=<state> offered=<bits> held=<bits> insets=<l>,<t>,<r>,<b>
 #
 # A record the contract refuses is logged as
 # `[surface_traits] record refused; <n> refused so far`.

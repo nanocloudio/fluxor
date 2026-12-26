@@ -61,6 +61,7 @@ pub mod vocabulary;
 //   - VideoEncoded — encoded video access units (H.264/H.265/AV1/...)
 //   - VideoDraw    — retained/replayable draw lists (UI, browser, dashboards)
 //   - VideoRaster  — pixel frames
+//   - VideoPlacement — the layers a drawn picture is shown over
 //   - VideoScanout — present-ready output to a paced display sink
 //   - MediaMuxed   — deliberate combined AV/timing/container streams
 //
@@ -149,10 +150,11 @@ pub const CONTENT_TYPES: &[&str] = &[
     // `observe` collector; logs ride `log_ring` separately. See
     // `standards/observability.md`.
     "Telemetry",
-    // Runtime environment-plane descriptor — fixed 24-byte `MSG_TRAITS`
-    // record per `crates/fluxor-abi/src/contracts/input/surface_traits.rs`. The
-    // host platform adapter publishes viewport / orientation / size-class
-    // / input-modality / audio-config snapshots on this content type; a
+    // Runtime environment-plane descriptor — fixed 24-byte records per
+    // `crates/fluxor-abi/src/contracts/input/surface_traits.rs`. The host
+    // platform adapter publishes viewport / orientation / size-class /
+    // input-modality / audio-config snapshots (`MSG_TRAITS`), and what it
+    // has done to the surface (`MSG_CONDITIONS`), on this content type; a
     // module that wants to adapt to its surface wires an input port to
     // it. A module that ignores the stream keeps its static-config
     // behaviour, so the surface is purely additive.
@@ -273,6 +275,15 @@ pub const CONTENT_TYPES: &[&str] = &[
     // pin changes: fixed 8-byte records per
     // `crates/fluxor-abi/src/contracts/input/switches.rs`.
     "SwitchEvents",
+    // Where a drawn picture leaves room for the surfaces it is shown over —
+    // each raster input's rectangle, corners and part shown, one set of
+    // records ahead of each frame: fixed 48-byte records per
+    // `crates/fluxor-abi/src/contracts/video_placement.rs`.
+    "VideoPlacement",
+    // How much of a body has arrived, and how much there is where its source
+    // said — beside the bytes, for what draws the progress: fixed 24-byte
+    // records per `crates/fluxor-abi/src/contracts/transfer.rs`.
+    "TransferProgress",
 ];
 
 /// The `LEN`-byte records of `bytes`, in order: an exact-size iterator whose
@@ -462,6 +473,10 @@ pub const CONTENT_RATE_CLASS: &[RateClass] = &[
     Control, // BindingFacts
     Control, // InputJournal
     Control, // SwitchEvents
+    // A few records a drawn frame, and none while the picture stands.
+    Control, // VideoPlacement
+    // A few records a second while a body arrives.
+    Control, // TransferProgress
 ];
 
 const _: () = assert!(CONTENT_RATE_CLASS.len() == CONTENT_TYPES.len());
@@ -568,6 +583,8 @@ pub const CONTENT_FRAMING: &[Framing] = &[
     Streamed, // BindingFacts
     Streamed, // InputJournal
     Streamed, // SwitchEvents
+    Streamed, // VideoPlacement
+    Streamed, // TransferProgress
 ];
 
 const _: () = assert!(CONTENT_FRAMING.len() == CONTENT_TYPES.len());

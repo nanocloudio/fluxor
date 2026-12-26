@@ -55,6 +55,7 @@ pub(crate) use fluxor_tools::observability;
 // `mod` it twice.
 pub(crate) use fluxor_tools::power_report;
 pub(crate) use fluxor_tools::presentation_shell;
+pub(crate) use fluxor_tools::static_page;
 // `ci.rs` runs the placement lint as `crate::presentation_resolver`; re-export
 // the lib's copy for the bin (same pattern as observability/presentation_shell).
 pub(crate) use fluxor_tools::presentation_resolver;

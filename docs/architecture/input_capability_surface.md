@@ -346,9 +346,12 @@ control: it has a seat, a value and a release.
 
 ### `SurfaceTraits` — `crates/fluxor-abi/src/contracts/input/surface_traits.rs`
 
-Fixed 24-byte environment-plane record: viewport geometry, derived
-orientation and size class, present input modalities, audio output
-config, and the device pixel ratio. Published by the host platform
+Fixed 24-byte environment-plane records, of two kinds. `MSG_TRAITS` says
+what the surface is: viewport geometry, derived orientation and size class,
+present input modalities, audio output config, and the device pixel ratio.
+`MSG_CONDITIONS` says what the host has done to it and can do for it. Each is
+a snapshot, sent when something of its own changes and counted by one
+`epoch`; a consumer that wants one kind passes over the other. Published by the host platform
 authority (`wasm_browser_surface_traits`, the host's surface-traits authority,
 `panel_surface_traits` on bare metal); a module that wants to adapt to
 its surface wires an input port to it. Modules that ignore it keep
@@ -370,6 +373,30 @@ change of ratio moves the record's `epoch` like a resize.
 
 Byte 23 is zero; `surface_traits::decode` refuses a record where it is
 not, and a consumer reads the record's fields through it.
+
+A conditions record (`surface_traits::decode_conditions`) carries:
+
+| Field | Meaning |
+|---|---|
+| `audio_state` | `AUDIO_LOCKED` while the host holds the graph's sound back until the user presses something, `AUDIO_RUNNING`, `AUDIO_INTERRUPTED` while something else has the output; 0 when the authority says nothing of sound |
+| `inset_left_px`, `inset_top_px`, `inset_right_px`, `inset_bottom_px` | how far in from each edge the screen's own shape or the system's bars may cover the picture, in logical pixels; an application keeps its controls and text inside |
+| `offered`, `held` | the host actions the host can carry out here, and those in force, a bit each (`accessibility::host_action_bit`) |
+
+A consumer that has had none takes every field as 0, and an authority with
+nothing to say never sends one:
+
+| Authority | Conditions |
+|---|---|
+| `wasm_browser_surface_traits` | all of it |
+| the host's surface-traits authority | the host actions its display carries out and the state of its sound, as the display's and the audio sink's own `traits` ports state them |
+| `panel_surface_traits` | its `inset_*` params, for a panel whose shape covers part of its picture |
+
+A **host action** is something only the host can do, and on some hosts only
+inside the user's own gesture: capture the pointer, show the display alone,
+keep the screen on, turn it (`accessibility::HOST_ACTION_*`). An application
+names one on the node that asks for it, and the host runs it as the node is
+pressed. It offers the user a control only for an action that is `offered`,
+and draws it as on for one that is `held`.
 
 ---
 

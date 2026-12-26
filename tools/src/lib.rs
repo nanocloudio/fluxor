@@ -117,6 +117,9 @@ pub mod signing;
 // and `store_sync` (the one-path materialiser + `workspace publish`).
 // Lib-only; the bin reaches them via `fluxor_tools::…`.
 pub mod stack_depth;
+// The page an application shows before its graph draws and after it stops:
+// one HTML file and what it shows, folded into one document.
+pub mod static_page;
 pub mod store_maint;
 pub mod store_pins;
 pub mod store_publish;

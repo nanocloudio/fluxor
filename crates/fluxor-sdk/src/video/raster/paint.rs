@@ -34,8 +34,8 @@
 //! operation the limits admit always has its memory.
 
 use super::band::{
-    sampled, sampled_pair, solid, solid_alpha, solid_pair, solid_pair_alpha, Band, BAND_BPP,
-    GROUP_BPP,
+    cleared, sampled, sampled_pair, solid, solid_alpha, solid_pair, solid_pair_alpha, Band,
+    BAND_BPP, GROUP_BPP,
 };
 use super::coverage::{
     isqrt, join, shadow, shadow_at, ArcBand, Reach, Shape, NEAR_PIXELS, PIXEL, WHOLE,
@@ -69,11 +69,30 @@ use fluxor_abi::contracts::video_draw::{
 use fluxor_abi::contracts::video_draw::{
     CORNER_HORIZONTAL, CORNER_VERTICAL, CORNER_VERTICAL_FIRST, OP_BORDER_SIDES,
 };
+use fluxor_abi::contracts::video_placement::Layer;
 
 pub use super::shade::{conical_t, linear_t, sweep_t};
 
 /// The current colour at FRAME and at every BAND.
 pub const INITIAL_COLOUR: Colour = [0, 0, 0, 255];
+
+/// The radius, whole pixels, that cuts a layer's corner under a hole's of
+/// `r` fx: the largest that leaves whole every pixel the hole uncovers in
+/// part. The hole's arc leaves the straight edge by one pixel at `√(2r)`
+/// pixels (`d² / 2r = 1`) from where it began, and the first pixels it
+/// uncovers lie there; the layer's own arc must begin past them, a pixel
+/// more for the arc's own edge. At the diagonal the corner then reaches
+/// `(√2 − 1)(√(2r) + 1) − √2` pixels past the hole, two for a radius of 24.
+fn under_corner(r: i32) -> i32 {
+    let r = r.max(0);
+    // √(2r) in fx: √(2 × 64 × r).
+    let back = isqrt(128 * r as u64) as i32 + PIXEL as i32;
+    (r - back).max(0) >> 6
+}
+
+/// A SURFACE that no layer of the display can stand for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unplaced;
 
 /// An open group: what LAYER_END needs beyond the state it restores.
 #[derive(Clone, Copy)]
@@ -252,6 +271,8 @@ enum Source<'r, const OPS: u64> {
     },
     /// A pixmap or surface sampled through the inverse of the matrix.
     Sampled(Sampler<'r, OPS>),
+    /// Nothing, through the state's alpha: what is there is taken away.
+    Hole(u32),
 }
 
 /// A PIXMAP or SURFACE under a general matrix: each pixel's centre taken
@@ -459,6 +480,7 @@ impl<const OPS: u64> Source<'_, OPS> {
                 alpha, state_alpha, ..
             } => *alpha == 0 || *state_alpha == 0,
             Source::Sampled(s) => s.state_alpha == 0,
+            Source::Hole(state_alpha) => *state_alpha == 0,
         }
     }
 
@@ -493,6 +515,7 @@ impl<const OPS: u64> Source<'_, OPS> {
                 }
             }
             Source::Sampled(s) => sampled(px, s.at(x, y), cov),
+            Source::Hole(state_alpha) => cleared(px, div255(state_alpha * cov)),
             Source::Paint { .. } => {}
         }
     }
@@ -566,6 +589,12 @@ impl<'a> Iterator for PixelsMut<'a> {
 #[inline]
 fn fill_run(run: &mut [u8], colour: Colour, bpp: usize) {
     if bpp != BAND_BPP {
+        if colour[3] == 255 {
+            for px in run.chunks_exact_mut(GROUP_BPP) {
+                px.copy_from_slice(&colour);
+            }
+            return;
+        }
         for px in pixels_mut(run, bpp) {
             solid_alpha(px, colour, u32::from(colour[3]));
         }
@@ -1880,7 +1909,9 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                 src,
                 dst,
             } => {
-                if let Some(texels) = surfaces.surface(*input) {
+                if surfaces.placed() {
+                    self.hole(target, dst);
+                } else if let Some(texels) = surfaces.surface(*input) {
                     self.sample(target, &texels, *filter, *src, dst);
                 }
             }
@@ -3200,6 +3231,148 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
         }
     }
 
+    /// The device rectangle `[x, y, w, h]`, fx, `dst` maps to under a
+    /// translation or a scale-only matrix (`b = c = 0`, `a, d > 0`): exact
+    /// under a translation, its corners through the matrix under a scale.
+    /// `None` when it is empty.
+    fn device_rect(&self, dst: &Rect) -> Option<[i64; 4]> {
+        let m = &self.matrix;
+        let [x, y, w, h] = if m.is_translation() {
+            [
+                i64::from(dst.x) + i64::from(m.tx),
+                i64::from(dst.y) + i64::from(m.ty),
+                i64::from(dst.w),
+                i64::from(dst.h),
+            ]
+        } else {
+            let place = Place::of(m);
+            let corners = Self::corners(dst);
+            let (p0, p1) = (place.point(corners[0]), place.point(corners[2]));
+            [
+                i64::from(p0[0]),
+                i64::from(p0[1]),
+                i64::from(p1[0]) - i64::from(p0[0]),
+                i64::from(p1[1]) - i64::from(p0[1]),
+            ]
+        };
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        Some([x, y, w, h])
+    }
+
+    /// Where the display puts the layer of a SURFACE into `dst`: the device
+    /// rectangle, fx. `None` where no layer can stand for it: inside a
+    /// group, whose pixels are not on the picture yet, under a rotation, a
+    /// skew or a mirroring, or with an empty `dst`.
+    fn layer_rect(&self, dst: &Rect) -> Option<[i64; 4]> {
+        let m = &self.matrix;
+        if self.groups != 0 || m.b != 0 || m.c != 0 || m.a <= 0 || m.d <= 0 {
+            return None;
+        }
+        self.device_rect(dst)
+    }
+
+    /// A SURFACE whose input the display shows on a layer under the
+    /// picture: `dst` is cleared from the band through the clip and the
+    /// state's alpha, with the coverage its pixels would have been drawn
+    /// with. Nothing is cleared where no layer can stand (`layer_rect`).
+    fn hole(&self, band: &mut Band<'_>, dst: &Rect) {
+        let Some([x, y, w, h]) = self.layer_rect(dst) else {
+            return;
+        };
+        let shape = Shape::edges(x, y, x + w, y + h).clipped(&self.clip);
+        if !band.premultiplied() || shape.is_empty() {
+            return;
+        }
+        let (first, end) = shape.rows();
+        let (first, end) = Self::rows(band, first, end);
+        let source = Source::Hole(u32::from(self.alpha));
+        let mut reaches = Reaches::of(&shape);
+        let mut clips = self.clip_rows(true);
+        for py in first..end {
+            self.shape_row(band, py, reaches.at(py), clips.row(py), &source, |px| {
+                shape.at(px, py)
+            });
+        }
+    }
+
+    /// The layer a SURFACE of `src` into `dst` shows its input on, over a
+    /// `width × height` picture: `Ok(None)` when none of it shows, and
+    /// `Err` where no layer can stand for it (`layer_rect`).
+    ///
+    /// `show` is what the clip rectangle and the rounded clips leave of
+    /// `dst`, out to whole pixels, so it reaches under every pixel the
+    /// hole's edge partly uncovers. A rounded clip whose corner is a corner
+    /// of `show` cuts the layer there by a smaller radius ([`under_corner`]),
+    /// for the same reason. A clip path cuts the hole alone.
+    pub(super) fn layer(
+        &self,
+        input: u8,
+        filter: u8,
+        src: &PRect,
+        dst: &Rect,
+        (width, height): (u16, u16),
+    ) -> Result<Option<Layer>, Unplaced> {
+        if dst.w <= 0 || dst.h <= 0 || src.w == 0 || src.h == 0 || self.alpha == 0 {
+            return Ok(None);
+        }
+        let Some([x, y, w, h]) = self.layer_rect(dst) else {
+            return Err(Unplaced);
+        };
+        let mut shape = Shape::edges(x, y, x + w, y + h).clipped(&self.clip);
+        let rounded = &self.clips[..self.rounded.min(self.clips.len())];
+        for clip in rounded {
+            shape = shape.clipped(clip);
+        }
+        if shape.is_empty() {
+            return Ok(None);
+        }
+        let floor = |v: i32| i64::from(v) >> 6;
+        let ceil = |v: i32| (i64::from(v) + PIXEL - 1) >> 6;
+        let x0 = floor(shape.x0).max(0);
+        let y0 = floor(shape.y0).max(0);
+        let x1 = ceil(shape.x1).min(i64::from(width));
+        let y1 = ceil(shape.y1).min(i64::from(height));
+        if x0 >= x1 || y0 >= y1 {
+            return Ok(None);
+        }
+        let mut radii = [0u16; 4];
+        for clip in rounded {
+            // The clip's own corner is the layer's where both edges meet.
+            let left = clip.x0 == shape.x0;
+            let top = clip.y0 == shape.y0;
+            let right = clip.x1 == shape.x1;
+            let bottom = clip.y1 == shape.y1;
+            let ours = [left && top, right && top, right && bottom, left && bottom];
+            for ((r, clip), ours) in radii.iter_mut().zip(clip.radii).zip(ours) {
+                let whole = under_corner(clip[0].min(clip[1]));
+                if ours && whole > i32::from(*r) {
+                    *r = whole.min(i32::from(u16::MAX)) as u16;
+                }
+            }
+        }
+        let fx = |v: i64| clamp_fx(v);
+        Ok(Some(Layer {
+            input,
+            filter,
+            show: PRect {
+                x: x0 as u16,
+                y: y0 as u16,
+                w: (x1 - x0) as u16,
+                h: (y1 - y0) as u16,
+            },
+            radii,
+            dst: Rect {
+                x: fx(x),
+                y: fx(y),
+                w: fx(w).max(1),
+                h: fx(h).max(1),
+            },
+            src: *src,
+        }))
+    }
+
     /// Scale `src` of `texels` into `dst`.
     ///
     /// For destination pixel `px`, centre `x_c = 64 px + 32`, the source
@@ -3281,30 +3454,74 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             self.path(band, &p);
             return;
         }
-        // The device rectangle `dst` maps to: exact under a translation,
-        // its corners through the matrix under a scale.
-        let (dx0, dy0, dw, dh) = if m.is_translation() {
-            (
-                i64::from(dst.x) + i64::from(m.tx),
-                i64::from(dst.y) + i64::from(m.ty),
-                i64::from(dst.w),
-                i64::from(dst.h),
-            )
-        } else {
-            let place = Place::of(&m);
-            let corners = Self::corners(dst);
-            let (p0, p1) = (place.point(corners[0]), place.point(corners[2]));
-            (
-                i64::from(p0[0]),
-                i64::from(p0[1]),
-                i64::from(p1[0]) - i64::from(p0[0]),
-                i64::from(p1[1]) - i64::from(p0[1]),
-            )
+        let Some([dx0, dy0, dw, dh]) = self.device_rect(dst) else {
+            return;
         };
-        if dw <= 0 || dh <= 0 {
+        let shape = Shape::edges(dx0, dy0, dx0 + dw, dy0 + dh).clipped(&self.clip);
+        self.scale(
+            band,
+            texels,
+            filter,
+            [sx0, sy0],
+            [sw, sh, dx0, dy0, dw, dh],
+            &shape,
+            state_alpha,
+        );
+    }
+
+    /// Draw one layer of a picture shown over placed surfaces into `band`,
+    /// as the display that holds `texels`, the layer's input, does
+    /// (`video_placement`): `layer.src` scaled onto `layer.dst` by the
+    /// PIXMAP rule, over every pixel of `layer.show` whole. A pixel `dst`
+    /// covers in part takes the picture's edge, and the corners of `show`
+    /// are cut by `layer.radii` as a rounded clip cuts them. The paint state
+    /// is lost.
+    pub fn draw_layer(&mut self, band: &mut Band<'_>, layer: &Layer, texels: &Texels<'_>) {
+        let (src, dst, show) = (&layer.src, &layer.dst, &layer.show);
+        let sx0 = u32::from(src.x);
+        let sy0 = u32::from(src.y);
+        let sx1 = (sx0 + u32::from(src.w)).min(u32::from(texels.width()));
+        let sy1 = (sy0 + u32::from(src.h)).min(u32::from(texels.height()));
+        if sx0 >= sx1 || sy0 >= sy1 || dst.w <= 0 || dst.h <= 0 {
             return;
         }
-        let shape = Shape::edges(dx0, dy0, dx0 + dw, dy0 + dh).clipped(&self.clip);
+        self.begin(*show);
+        let shape = self.clip;
+        if let Some(slot) = self.clips.first_mut() {
+            let corner = |r: u16| [i32::from(r) << 6; 2];
+            let [tl, tr, br, bl] = layer.radii;
+            *slot = shape.with_radii(&Radii([corner(tl), corner(tr), corner(br), corner(bl)]));
+            self.rounded = 1;
+        }
+        let place = [
+            i64::from(sx1 - sx0),
+            i64::from(sy1 - sy0),
+            i64::from(dst.x),
+            i64::from(dst.y),
+            i64::from(dst.w),
+            i64::from(dst.h),
+        ];
+        self.scale(band, texels, layer.filter, [sx0, sy0], place, &shape, 255);
+    }
+
+    /// The PIXMAP rule under a translation or a scale: `src` at `[sx0,
+    /// sy0]` of extent `sw × sh` mapped onto the device rectangle `dx0, dy0,
+    /// dw, dh` (fx), through the coverage of `shape`, already inside the
+    /// clip rectangle, and the clip.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one mapping: the texels, where they go and what of them shows"
+    )]
+    fn scale(
+        &self,
+        band: &mut Band<'_>,
+        texels: &Texels<'_>,
+        filter: u8,
+        [sx0, sy0]: [u32; 2],
+        [sw, sh, dx0, dy0, dw, dh]: [i64; 6],
+        shape: &Shape,
+        state_alpha: u32,
+    ) {
         if shape.is_empty() {
             return;
         }
@@ -3319,7 +3536,7 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                     band,
                     texels,
                     (first, end),
-                    &shape,
+                    shape,
                     [sx0, sy0],
                     [sw, sh, dx0, dy0, dw, dh],
                     (kx, ky),
@@ -3329,7 +3546,7 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             }
         }
         let bpp = band.bpp();
-        let mut reaches = Reaches::of(&shape);
+        let mut reaches = Reaches::of(shape);
         let mut clips = self.clip_rows(true);
         for py in first..end {
             let reach = reaches.at(py);

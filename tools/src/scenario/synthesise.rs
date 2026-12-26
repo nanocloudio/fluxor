@@ -77,8 +77,16 @@ pub fn synthesised_host_target(scenario_path: &Path) -> Result<String> {
     Ok(crate::target::build_host()?.name.to_string())
 }
 
-/// Marker in `runtime.html` where the overlay `<script>` is injected.
+/// Where `runtime.html` takes the scripts it is served with, each inlined at
+/// its marker, in the order they load.
+const SURFACE_MARKER: &str = "<!--FLUXOR_SURFACE_RUNTIME-->";
 const OVERLAY_MARKER: &str = "<!--FLUXOR_OVERLAY_RUNTIME-->";
+/// Where it takes the application's static page (`crate::static_page`).
+const STATIC_PAGE_MARKER: &str = "<!--FLUXOR_STATIC_PAGE-->";
+const INLINED: [(&str, &str); 2] = [
+    (SURFACE_MARKER, "surface_runtime.js"),
+    (OVERLAY_MARKER, "browser_overlay_runtime.js"),
+];
 
 /// The browser host files a document root serves, read from beside the
 /// wasm kernel in the scenario's project
@@ -111,13 +119,17 @@ impl HostFiles {
         })
     }
 
-    /// The runtime shell, with the overlay renderer inlined at its marker
-    /// (a no-op when the marker is absent), so the page stays one document.
-    fn runtime_html(&self, scenario_path: &Path) -> Result<String> {
-        let overlay = self.read("browser_overlay_runtime.js", scenario_path)?;
-        Ok(self
-            .read("runtime.html", scenario_path)?
-            .replace(OVERLAY_MARKER, &format!("<script>\n{overlay}\n</script>")))
+    /// The runtime shell with each of [`INLINED`] and the application's
+    /// static page, if it has one, at its marker, so the page stays one
+    /// document.
+    fn runtime_html(&self, scenario_path: &Path, static_page: Option<&str>) -> Result<String> {
+        let mut page = self.read("runtime.html", scenario_path)?;
+        for (marker, file) in INLINED {
+            let script = self.read(file, scenario_path)?;
+            page = page.replace(marker, &format!("<script>\n{script}\n</script>"));
+        }
+        let frame = static_page.map_or(String::new(), crate::static_page::frame);
+        Ok(page.replace(STATIC_PAGE_MARKER, &frame))
     }
 }
 
@@ -171,7 +183,11 @@ pub fn write_page_root(graph: &Path, project_root: &Path, dir: &Path) -> Result<
 /// Write the document root a run of the scenario serves ([`write_root`]),
 /// under its project's `target/scenarios/<name>/`.
 pub fn write_document_root(scenario: &Scenario, scenario_path: &Path) -> Result<PathBuf> {
-    write_root(scenario, scenario_path, &Places::of_run(scenario, scenario_path))
+    write_root(
+        scenario,
+        scenario_path,
+        &Places::of_run(scenario, scenario_path),
+    )
 }
 
 /// Write the scenario's document root, `<work>/root`, afresh, and
@@ -277,6 +293,10 @@ fn write_root(scenario: &Scenario, scenario_path: &Path, places: &Places) -> Res
         // beside the bundle); `runtime.html` inflates it, and falls back to
         // `fluxor.wasm` where the browser cannot.
         let bundle_url = format!("{}/fluxor.wasm.gz", prefix.trim_end_matches('/'));
+        let (mut presentation, graph_dir) = match serve {
+            Some(s) => component_presentation(scenario, scenario_path, &s.serve)?,
+            None => (default_presentation(), base.to_path_buf()),
+        };
         if let Some(serve) = serve {
             let comp = scenario.components.get(&serve.serve).ok_or_else(|| {
                 Error::Config(format!(
@@ -288,7 +308,13 @@ fn write_root(scenario: &Scenario, scenario_path: &Path, places: &Places) -> Res
             match &comp.host_page {
                 Some(page) => link(&absolute_or_join(base, page), &dir.join("index.html"))
                     .map_err(|e| at(format!("cannot link {}", page.display()), e))?,
-                None => files.push(("index.html", host.runtime_html(scenario_path)?)),
+                None => {
+                    let page = crate::static_page::of(&presentation, &graph_dir).map_err(|e| {
+                        Error::Config(format!("scenario {}: {e}", scenario_path.display()))
+                    })?;
+                    let shell = host.runtime_html(scenario_path, page.as_deref())?;
+                    files.push(("index.html", shell));
+                }
             }
             let bundle = places.bundles.join(bundle_file(&serve.serve, comp)?);
             link(&bundle, &dir.join("fluxor.wasm"))
@@ -297,14 +323,13 @@ fn write_root(scenario: &Scenario, scenario_path: &Path, places: &Places) -> Res
             link(&gzipped, &dir.join("fluxor.wasm.gz"))
                 .map_err(|e| at(format!("cannot link {}", gzipped.display()), e))?;
         }
+        // The page itself is in `index.html`.
+        if let Some(presentation) = presentation.as_object_mut() {
+            presentation.remove("static_page");
+        }
         files.push((
             "scenario.json",
-            build_scenario_json(
-                scenario,
-                scenario_path,
-                serve.map(|s| s.serve.as_str()),
-                &bundle_url,
-            )?,
+            build_scenario_json(scenario, presentation, &bundle_url)?,
         ));
         if let Some(m) = &manifest {
             files.push(("fluxor-manifest.json", m.clone()));
@@ -466,20 +491,17 @@ fn fluxor_manifest_entries(
 ///   "scenario": "image_viewer",
 ///   "bundle":   "/fluxor.wasm.gz",
 ///   "playlist": { "source": "/api/list", "filter": "image" },
-///   "presentation": { ... }   // verbatim from the wasm component graph
+///   "presentation": { ... }   // from the wasm component graph
 /// }
 /// ```
 ///
 /// The `playlist` field names the first `list:` binding's `path` (the
 /// gallery); the shell reads its entries from `fluxor-manifest.json`, the
-/// keys under that path. The `presentation` field is
-/// pulled verbatim from the active wasm component's graph YAML if
-/// the component declares one; otherwise we synthesise a sensible
-/// default based on which display/audio modules the graph wires.
+/// keys under that path. `presentation` is the component's
+/// ([`component_presentation`]).
 fn build_scenario_json(
     scenario: &Scenario,
-    scenario_path: &Path,
-    serve_component: Option<&str>,
+    presentation: serde_json::Value,
     bundle_route_url: &str,
 ) -> Result<String> {
     let mut obj = serde_json::Map::new();
@@ -507,16 +529,6 @@ fn build_scenario_json(
         obj.insert("playlist".into(), serde_json::Value::Object(pl));
     }
 
-    // presentation: verbatim from the component's graph YAML, or a
-    // synthesised default. We read the graph file to find the
-    // `presentation:` block.
-    let presentation = serve_component
-        .and_then(|c| {
-            read_component_presentation(scenario, scenario_path, c)
-                .ok()
-                .flatten()
-        })
-        .unwrap_or_else(default_presentation);
     obj.insert("presentation".into(), presentation);
 
     serde_json::to_string_pretty(&serde_json::Value::Object(obj))
@@ -546,14 +558,14 @@ fn playlist_filter_for_formats(formats: &[String]) -> &'static str {
     }
 }
 
-/// Read the named component's graph YAML and extract its top-level
-/// `presentation:` block, if any. Returns the block as a JSON Value
-/// so it can be embedded verbatim in `scenario.json`.
-fn read_component_presentation(
+/// The `presentation:` block of the named component's graph as its file
+/// writes it, what it leaves out of the default's keys filled in, and the
+/// directory the files it names lie in.
+fn component_presentation(
     scenario: &Scenario,
     scenario_path: &Path,
     comp_name: &str,
-) -> Result<Option<serde_json::Value>> {
+) -> Result<(serde_json::Value, PathBuf)> {
     let comp = scenario
         .components
         .get(comp_name)
@@ -562,18 +574,29 @@ fn read_component_presentation(
         .parent()
         .ok_or_else(|| Error::Config("scenario path has no parent dir".into()))?;
     let Some(graph_path) = &comp.graph else {
-        return Ok(None);
+        return Ok((default_presentation(), base.to_path_buf()));
     };
     let resolved = base.join(graph_path);
     let text = fs::read_to_string(&resolved)
         .map_err(|e| Error::Config(format!("read {}: {}", resolved.display(), e)))?;
     let value: serde_json::Value = serde_yaml::from_str(&text)
         .map_err(|e| Error::Config(format!("parse {}: {}", resolved.display(), e)))?;
-    Ok(value.get("presentation").cloned())
+    let mut presentation = default_presentation();
+    match (presentation.as_object_mut(), value.get("presentation")) {
+        (Some(p), Some(serde_json::Value::Object(said))) => {
+            p.extend(said.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        (_, Some(said)) => presentation = said.clone(),
+        (_, None) => {}
+    }
+    Ok((
+        presentation,
+        resolved.parent().unwrap_or(base).to_path_buf(),
+    ))
 }
 
-/// Default presentation for wasm graphs that don't declare one
-/// explicitly. Picks a single display surface — the safe choice for
+/// What a wasm graph's `presentation:` holds where the graph does not say.
+/// Picks a single display surface — the safe choice for
 /// the image-viewer-style canonical, and a placeholder for graphs
 /// that wire `wasm_browser_audio` but never set up a player UI.
 fn default_presentation() -> serde_json::Value {

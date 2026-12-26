@@ -72,6 +72,9 @@ pub(super) fn glyph_coverage(format: u8, row: &[u8], x: usize) -> u32 {
 pub enum TexelFormat {
     /// Bytes red, green, blue, alpha, not premultiplied.
     Rgba8,
+    /// The same with the fourth byte unused: opaque, as a display shows a
+    /// picture it has nothing behind.
+    Rgbx8,
     /// A little-endian `u16`, opaque.
     Rgb565,
 }
@@ -91,7 +94,7 @@ impl<'a> Texels<'a> {
     /// empty.
     pub fn new(data: &'a [u8], width: u16, height: u16, format: TexelFormat) -> Option<Self> {
         let bpp = match format {
-            TexelFormat::Rgba8 => 4,
+            TexelFormat::Rgba8 | TexelFormat::Rgbx8 => 4,
             TexelFormat::Rgb565 => 2,
         };
         let len = usize::from(width)
@@ -138,7 +141,7 @@ impl<'a> Texels<'a> {
 
     /// Whether every texel is opaque by its format.
     pub fn opaque(&self) -> bool {
-        self.format == TexelFormat::Rgb565
+        self.format != TexelFormat::Rgba8
     }
 
     /// Texel `(x, y)`, premultiplied: `[r, g, b, a]`. Outside the extent it
@@ -155,6 +158,10 @@ impl<'a> Texels<'a> {
                     let [r, g, b] = from_rgb565(u16::from_le_bytes([p[0], p[1]]));
                     [u32::from(r), u32::from(g), u32::from(b), 255]
                 }
+                None => [0; 4],
+            },
+            TexelFormat::Rgbx8 => match self.data.get(i * 4..i * 4 + 4) {
+                Some(p) => [u32::from(p[0]), u32::from(p[1]), u32::from(p[2]), 255],
                 None => [0; 4],
             },
             TexelFormat::Rgba8 => match self.data.get(i * 4..i * 4 + 4) {
@@ -221,6 +228,14 @@ pub trait Surfaces {
     /// The latest committed frame of raster input `input`; `None` before it
     /// has committed one.
     fn surface(&self, input: u8) -> Option<Texels<'_>>;
+
+    /// Whether the display shows the raster inputs itself, each on a layer
+    /// under the picture. A SURFACE record then draws no pixels: it clears
+    /// its box from a premultiplied band, and `replay::placements` says
+    /// where each input goes.
+    fn placed(&self) -> bool {
+        false
+    }
 }
 
 /// A consumer with no raster inputs.

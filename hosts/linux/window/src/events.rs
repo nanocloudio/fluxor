@@ -23,16 +23,19 @@
 //! resize W H      the display now presents W x H
 //! ```
 //!
-//! A click on a node that captures the pointer captures it, as in a window:
+//! A click on a node with a host action a window carries out does what it
+//! does in a window. One that shows the window fullscreen changes only what
+//! the display reports; one that captures the pointer captures it:
 //! its position is nothing to the application until `key escape` lets it go.
 
 use std::time::{Duration, Instant};
 
+use fluxor_abi::contracts::accessibility as tree;
 use fluxor_abi::contracts::input::pointer;
 use fluxor_host_lane::input_queue::RecordQueue;
 use fluxor_host_lane::key_table;
 
-use crate::capture::{CaptureNode, Mouse};
+use crate::capture::{self, ActionNode, Mouse};
 use crate::window_input::{self, key_codes, KeyInput, TextInput};
 
 /// One step of a script.
@@ -206,10 +209,10 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
     Ok(steps)
 }
 
-/// Where the records of a script's steps go, and the nodes that capture the
-/// pointer as the script plays.
+/// Where the records of a script's steps go, and the nodes with a host action
+/// as the script plays.
 pub struct Sinks<'a> {
-    pub captures: &'a [CaptureNode],
+    pub actions: &'a [ActionNode],
     pub pointer: &'a mut RecordQueue,
     pub keys: &'a mut RecordQueue,
     pub text: &'a mut RecordQueue,
@@ -223,6 +226,8 @@ pub struct Player {
     /// The end of the sleep in progress.
     until: Option<Instant>,
     mouse: Mouse,
+    /// Shown fullscreen, had there been a window.
+    fullscreen: bool,
     text: TextInput,
 }
 
@@ -233,8 +238,14 @@ impl Player {
             next: 0,
             until: None,
             mouse: Mouse::default(),
+            fullscreen: false,
             text: TextInput::default(),
         }
+    }
+
+    /// The host actions in force, a bit each.
+    pub fn held(&self) -> u8 {
+        capture::held(self.mouse.is_captured(), self.fullscreen)
     }
 
     /// Whether every step has been played.
@@ -277,12 +288,15 @@ impl Player {
                     } else {
                         let down = *kind == pointer::KIND_DOWN;
                         self.mouse.stands((*x, *y));
-                        if self
-                            .mouse
-                            .button(pointer::BTN_PRIMARY, down, 0, sinks.captures, out)
-                            && wired.pointer
-                        {
-                            self.mouse.capture(0, out);
+                        let bit = pointer::BTN_PRIMARY;
+                        match self.mouse.button(bit, down, 0, sinks.actions, out) {
+                            Some(tree::HOST_ACTION_POINTER_CAPTURE) if wired.pointer => {
+                                self.mouse.capture(0, out);
+                            }
+                            Some(tree::HOST_ACTION_FULLSCREEN) => {
+                                self.fullscreen = !self.fullscreen;
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -426,7 +440,7 @@ mod tests {
                 at,
                 wired,
                 &mut Sinks {
-                    captures: &[],
+                    actions: &[],
                     pointer: &mut pointer,
                     keys: &mut keys,
                     text: &mut texts,
@@ -510,8 +524,9 @@ mod tests {
             Instant::now(),
             wired,
             &mut Sinks {
-                captures: &[CaptureNode {
+                actions: &[ActionNode {
                     id: 7,
+                    action: tree::HOST_ACTION_POINTER_CAPTURE,
                     x: 16 * 64,
                     y: 0,
                     w: 16 * 64,

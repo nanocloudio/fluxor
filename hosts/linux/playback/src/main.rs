@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,6 +24,8 @@ struct Device {
     played: Arc<AtomicU64>,
     /// The most samples queued ahead of the device: a quarter second.
     cap: usize,
+    /// The device has gone: unplugged, or taken away.
+    gone: Arc<AtomicBool>,
     // The stream must outlive its callback; held, never read.
     _stream: cpal::Stream,
 }
@@ -45,6 +47,8 @@ impl Device {
         let (q, p) = (Arc::clone(&queue), Arc::clone(&played));
         let per_frame = u64::from(channels.max(1));
         let underruns = AtomicU64::new(0);
+        let gone = Arc::new(AtomicBool::new(false));
+        let went = Arc::clone(&gone);
         let stream = device
             .build_output_stream(
                 &config,
@@ -74,7 +78,12 @@ impl Device {
                         }
                     }
                 },
-                |e| fluxor_host_lane::error!("stream error: {e}"),
+                move |e| {
+                    if matches!(e, cpal::StreamError::DeviceNotAvailable) {
+                        went.store(true, Ordering::Relaxed);
+                    }
+                    fluxor_host_lane::error!("stream error: {e}");
+                },
                 None,
             )
             .map_err(|e| format!("the output stream: {e}"))?;
@@ -85,8 +94,14 @@ impl Device {
             queue,
             played,
             cap,
+            gone,
             _stream: stream,
         })
+    }
+
+    /// Whether what it is given is heard.
+    fn plays(&self) -> bool {
+        !self.gone.load(Ordering::Relaxed)
     }
 
     fn queued(&self) -> usize {
@@ -114,8 +129,10 @@ struct Sink {
     failed: bool,
     /// The format record is owed on `traits`.
     format_owed: bool,
-    /// The epoch of the format record `traits` states: one more each time
-    /// the sink retunes.
+    /// Whether a device plays the stream, as `traits` last stated it; `None`
+    /// before it has, and in the modes that play it to no device.
+    heard: Option<bool>,
+    /// The epoch of the last record sent on `traits`.
     traits_epoch: u32,
     /// The `audio` stream, record by record: format records apart from
     /// the samples, which it carries at the sink's rate.
@@ -182,17 +199,27 @@ impl Sink {
         true
     }
 
-    /// State the format record on `traits` when it is owed. `false` while
-    /// the ring holds it back.
+    /// State the format record on `traits` when it is owed, then whether the
+    /// stream is heard when that has changed. `false` while the ring holds
+    /// one back.
     fn state_format(&mut self, out: &mut Outbox<'_>) -> bool {
+        let epoch = self.traits_epoch.wrapping_add(1);
         if self.format_owed {
-            match out.send(
-                ch::TRAITS,
-                &sink::format_record(&self.args, self.traits_epoch),
-            ) {
+            match out.send(ch::TRAITS, &sink::format_record(&self.args, epoch)) {
                 Err(Push::Full) => return false,
                 _ => self.format_owed = false,
             }
+            self.traits_epoch = epoch;
+        }
+        let heard = (self.args.traits && self.args.mode == Mode::Playback)
+            .then_some(self.device.as_ref().is_some_and(Device::plays));
+        if heard != self.heard {
+            let epoch = self.traits_epoch.wrapping_add(1);
+            match out.send(ch::TRAITS, &sink::sound_record(heard == Some(true), epoch)) {
+                Err(Push::Full) => return false,
+                _ => self.heard = heard,
+            }
+            self.traits_epoch = epoch;
         }
         true
     }
@@ -278,7 +305,6 @@ impl Sink {
         self.args.sample_rate = rate;
         self.intake.retuned(rate);
         if self.args.traits {
-            self.traits_epoch += 1;
             self.format_owed = true;
         }
     }
@@ -461,7 +487,8 @@ fn main() {
     };
     let mut s = Sink {
         format_owed: args.traits,
-        traits_epoch: 1,
+        heard: None,
+        traits_epoch: 0,
         intake: Intake::new(&args),
         args,
         origin_us,

@@ -11811,6 +11811,11 @@ mod boot_composition_tests {
                 entry("KeyEvents:bytes:8", NO_PORT, 1),
                 entry("TextEvents:bytes:1036", NO_PORT, 2),
                 entry("SurfaceTraits:bytes:24", NO_PORT, 3),
+                entry("VideoPlacement:bytes:48", 2, NO_PORT),
+                entry("VideoRaster:bytes:262144", 3, NO_PORT),
+                entry("VideoRaster:bytes:262144", 4, NO_PORT),
+                entry("VideoRaster:bytes:262144", 5, NO_PORT),
+                entry("VideoRaster:bytes:262144", 6, NO_PORT),
             ]
         );
         let edges: Vec<_> = g.edges().collect();

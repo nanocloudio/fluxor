@@ -147,8 +147,31 @@ pub const HOST_ACTION_NONE: u8 = 0;
 /// Capture the pointer on the surface: motion then arrives relative, until
 /// the user lets it go (`input::pointer`, CAPTURE).
 pub const HOST_ACTION_POINTER_CAPTURE: u8 = 1;
+/// Show the surface alone on the whole screen; when it is, go back.
+pub const HOST_ACTION_FULLSCREEN: u8 = 2;
+/// Keep the screen from dimming or locking while the surface is seen; when
+/// it is kept, let it.
+pub const HOST_ACTION_WAKE_LOCK: u8 = 3;
+/// Hold the screen in landscape however the device is turned; when it is
+/// held so, let it turn. A host that turns only a surface shown alone shows
+/// it so first.
+pub const HOST_ACTION_LANDSCAPE: u8 = 4;
+/// The same, in portrait.
+pub const HOST_ACTION_PORTRAIT: u8 = 5;
 /// Number of allocated host actions.
-pub const HOST_ACTION_COUNT: u8 = 2;
+pub const HOST_ACTION_COUNT: u8 = 6;
+
+/// The bit that stands for host action `action` in a set of them; 0 for
+/// `HOST_ACTION_NONE` and for a value that names none.
+pub const fn host_action_bit(action: u8) -> u8 {
+    if action != HOST_ACTION_NONE && action < HOST_ACTION_COUNT {
+        1 << action
+    } else {
+        0
+    }
+}
+/// Every host action's bit.
+pub const HOST_ACTIONS_ALL: u8 = ((1u16 << HOST_ACTION_COUNT) - 2) as u8;
 
 /// Live-region politeness (`live`, and an ANNOUNCE's `politeness`).
 pub const LIVE_OFF: u8 = 0;

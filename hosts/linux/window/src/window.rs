@@ -9,10 +9,11 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
+use fluxor_abi::contracts::accessibility as tree;
 use fluxor_abi::contracts::input::{key, pointer};
 use fluxor_host_lane::input_queue::RecordQueue;
 use fluxor_host_lane::key_table;
-use fluxor_provider_window::capture::{CaptureNode, Mouse};
+use fluxor_provider_window::capture::{self, ActionNode, Mouse};
 use fluxor_provider_window::display::Wired;
 use fluxor_provider_window::display_surface::Picture;
 use fluxor_provider_window::ime_target::Area;
@@ -30,7 +31,7 @@ use winit::keyboard::{Key, KeyLocation, NamedKey};
 use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::platform::wayland::EventLoopBuilderExtWayland;
 use winit::platform::x11::EventLoopBuilderExtX11;
-use winit::window::{CursorGrabMode, ImePurpose, Window, WindowAttributes, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, ImePurpose, Window, WindowAttributes, WindowId};
 
 /// The picture to show, as the serve loop last presented it.
 #[derive(Default)]
@@ -49,6 +50,8 @@ pub struct Input {
     pub text: RecordQueue,
     /// The surface extent the window now shows, not yet sent up.
     pub extent: Option<(u32, u32)>,
+    /// The host actions now in force (`capture::held`), not yet sent up.
+    pub held: Option<u8>,
 }
 
 /// Where the input method should stand, as the serve loop last decided.
@@ -63,8 +66,9 @@ struct Shared {
     frame: Mutex<Frame>,
     input: Mutex<Input>,
     ime: Mutex<ImeRequest>,
-    /// The nodes that capture the pointer, read when a button goes down or up.
-    captures: Mutex<Vec<CaptureNode>>,
+    /// The nodes with a host action, read when a button or a touch goes down
+    /// or up.
+    actions: Mutex<Vec<ActionNode>>,
     /// Readable while the window thread has queued something for the serve
     /// loop.
     ready: OwnedFd,
@@ -114,7 +118,7 @@ impl WindowBackend {
             frame: Mutex::default(),
             input: Mutex::default(),
             ime: Mutex::default(),
-            captures: Mutex::default(),
+            actions: Mutex::default(),
             ready,
         });
         let for_thread = Arc::clone(&shared);
@@ -147,6 +151,8 @@ impl WindowBackend {
                     surface: None,
                     shared: for_thread,
                     mouse: Mouse::default(),
+                    touched: Vec::new(),
+                    held: 0,
                     modifiers: 0,
                     text: TextInput::default(),
                 };
@@ -192,10 +198,10 @@ impl WindowBackend {
         self.wake();
     }
 
-    /// `nodes` are the nodes that capture the pointer from here on.
-    pub fn set_captures(&self, nodes: Vec<CaptureNode>) {
-        if let Ok(mut captures) = self.shared.captures.lock() {
-            *captures = nodes;
+    /// `nodes` are the nodes with a host action from here on.
+    pub fn set_actions(&self, nodes: Vec<ActionNode>) {
+        if let Ok(mut actions) = self.shared.actions.lock() {
+            *actions = nodes;
         }
     }
 
@@ -226,6 +232,10 @@ struct WindowApp {
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     shared: Arc<Shared>,
     mouse: Mouse,
+    /// The touches that began in a node with a host action, and its id.
+    touched: Vec<(u8, u32)>,
+    /// The host actions in force, as last sent up.
+    held: u8,
     modifiers: u8,
     text: TextInput,
 }
@@ -417,16 +427,11 @@ impl ApplicationHandler<()> for WindowApp {
             WindowEvent::MouseInput { state, button, .. } => {
                 let bit = button_bit(button);
                 let down = state == ElementState::Pressed;
-                let nodes = self
-                    .shared
-                    .captures
-                    .lock()
-                    .map(|nodes| nodes.clone())
-                    .unwrap_or_default();
+                let nodes = self.actions();
                 let asked = self
                     .mouse(|mouse, modifiers, out| mouse.button(bit, down, modifiers, &nodes, out));
-                if asked == Some(true) {
-                    self.capture();
+                if let Some(action) = asked.flatten() {
+                    self.act(action);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -453,6 +458,7 @@ impl ApplicationHandler<()> for WindowApp {
                     TouchPhase::Cancelled => (pointer::KIND_CANCEL, 0),
                 };
                 self.pointer(kind, id, buttons, at);
+                self.touch(touch.phase, id, at);
             }
             WindowEvent::KeyboardInput {
                 event,
@@ -533,6 +539,9 @@ impl ApplicationHandler<()> for WindowApp {
             }
             WindowEvent::Resized(size) => {
                 self.extent(size.width / self.scale, size.height / self.scale);
+                // Shown fullscreen, or no more: by its action or by the
+                // window system.
+                self.note_held();
             }
             _ => {}
         }
@@ -582,6 +591,70 @@ impl WindowApp {
         }
         window.set_cursor_visible(false);
         self.mouse(Mouse::capture);
+        self.note_held();
+    }
+
+    /// The nodes with a host action now.
+    fn actions(&self) -> Vec<ActionNode> {
+        self.shared
+            .actions
+            .lock()
+            .map(|nodes| nodes.clone())
+            .unwrap_or_default()
+    }
+
+    /// Carry out the host action of a node just pressed.
+    fn act(&mut self, action: u8) {
+        match action {
+            tree::HOST_ACTION_POINTER_CAPTURE => self.capture(),
+            tree::HOST_ACTION_FULLSCREEN => {
+                if let Some(window) = self.window.as_ref() {
+                    let shown = window.fullscreen().is_some();
+                    window.set_fullscreen((!shown).then_some(Fullscreen::Borderless(None)));
+                }
+                self.note_held();
+            }
+            _ => {}
+        }
+    }
+
+    /// A touch that begins and ends in one node with a host action runs it;
+    /// there is no mouse to capture in a touch.
+    fn touch(&mut self, phase: TouchPhase, id: u8, at: (i16, i16)) {
+        if phase == TouchPhase::Moved {
+            return;
+        }
+        let began = self
+            .touched
+            .iter()
+            .position(|&(touch, _)| touch == id)
+            .map(|i| self.touched.swap_remove(i).1);
+        if phase == TouchPhase::Cancelled {
+            return;
+        }
+        let nodes = self.actions();
+        let Some(node) = nodes.iter().find(|n| n.contains(at)) else {
+            return;
+        };
+        if phase == TouchPhase::Started {
+            self.touched.push((id, node.id));
+        } else if began == Some(node.id) && node.action != tree::HOST_ACTION_POINTER_CAPTURE {
+            self.act(node.action);
+        }
+    }
+
+    /// Say which host actions are in force, when that has changed.
+    fn note_held(&mut self) {
+        let shown = self
+            .window
+            .as_ref()
+            .is_some_and(|w| w.fullscreen().is_some());
+        let held = capture::held(self.mouse.is_captured(), shown);
+        if held != self.held {
+            self.held = held;
+            self.shared.lock_input().held = Some(held);
+            self.shared.signal();
+        }
     }
 
     /// Let a captured mouse go. Whether it was captured.
@@ -594,6 +667,7 @@ impl WindowApp {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
             window.set_cursor_visible(true);
         }
+        self.note_held();
         true
     }
 

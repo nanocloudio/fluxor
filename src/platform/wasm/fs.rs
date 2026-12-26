@@ -2,7 +2,7 @@
 //!
 //! The wasm-target equivalent of `fat32` over NVMe (bare metal) and
 //! the host filesystem (a process host). Any module that already speaks
-//! the FS contract — `media_loader` opening ROM/snapshot, `foundation/http`
+//! the FS contract — a loader opening an asset, `foundation/http`
 //! serving routes via HANDLER_FS_FILE — works on wasm without channel
 //! plumbing for asset ingest, because the kernel routes
 //! `provider_call(-1, FS_OPEN, …)` to the FS provider registered here.

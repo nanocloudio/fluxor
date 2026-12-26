@@ -12,6 +12,11 @@
 //! - audio channels and rate: the last record on `audio` (the audio sink's
 //!   `traits`); none until one arrives.
 //!
+//! And one CONDITIONS record, after the first of those and whenever a field
+//! of its own changes, of what its inputs say in theirs: the host actions
+//! and insets from the display, the state of the sound from the audio sink.
+//! None goes out while neither has said anything.
+//!
 //! The first record waits for the first record of each wired input, at
 //! most [`FIRST_WAIT`], so a consumer's first view of the surface carries
 //! the display's extent and the audio format when they are wired. A record
@@ -95,16 +100,18 @@ struct Records {
 }
 
 impl Records {
-    /// Take `piece`; the last whole record it completes that the contract
-    /// reads, if any.
-    fn feed(&mut self, piece: &[u8]) -> Option<st::Traits> {
+    /// Take `piece`; the last whole record of each kind it completes that the
+    /// contract reads, if any.
+    fn feed(&mut self, piece: &[u8]) -> (Option<st::Traits>, Option<st::Conditions>) {
         self.buf.extend_from_slice(piece);
-        let mut last = None;
+        let mut last = (None, None);
         let whole = self.buf.len() / st::EVENT_SIZE * st::EVENT_SIZE;
         for rec in self.buf[..whole].chunks_exact(st::EVENT_SIZE) {
             let rec: &[u8; st::EVENT_SIZE] = rec.try_into().unwrap_or(&[0; st::EVENT_SIZE]);
             if let Some(t) = st::decode(rec) {
-                last = Some(t);
+                last.0 = Some(t);
+            } else if let Some(c) = st::decode_conditions(rec) {
+                last.1 = Some(c);
             }
         }
         self.buf.drain(..whole);
@@ -123,6 +130,10 @@ pub struct Authority {
     prev_w_class: u8,
     prev_h_class: u8,
     last: Option<(u16, u16, u16, u8, u32)>,
+    /// What the inputs say in their CONDITIONS, put together, and as last
+    /// taken; the epoch in either is 0.
+    conditions: st::Conditions,
+    last_conditions: st::Conditions,
     epoch: u32,
     display_in: Records,
     audio_in: Records,
@@ -151,6 +162,8 @@ impl Authority {
             prev_w_class: SIZE_REGULAR,
             prev_h_class: SIZE_REGULAR,
             last: None,
+            conditions: st::Conditions::default(),
+            last_conditions: st::Conditions::default(),
             epoch: 0,
             display_in: Records::default(),
             audio_in: Records::default(),
@@ -178,9 +191,18 @@ impl Authority {
         self.pads = pads;
     }
 
-    /// Bytes from the display's `traits`: its last viewport is the extent.
+    /// Bytes from the display's `traits`: its last viewport is the extent,
+    /// and its last host actions and insets are the surface's.
     pub fn display(&mut self, piece: &[u8]) {
-        if let Some(t) = self.display_in.feed(piece) {
+        let (traits, conditions) = self.display_in.feed(piece);
+        if let Some(c) = conditions {
+            self.conditions = st::Conditions {
+                audio_state: self.conditions.audio_state,
+                epoch: 0,
+                ..c
+            };
+        }
+        if let Some(t) = traits {
             self.awaiting_display = false;
             if t.viewport_w_px > 0 && t.viewport_h_px > 0 {
                 self.width = t.viewport_w_px;
@@ -189,9 +211,14 @@ impl Authority {
         }
     }
 
-    /// Bytes from the audio sink's `traits`: its last format is reported.
+    /// Bytes from the audio sink's `traits`: its last format is reported,
+    /// and the state of its sound.
     pub fn audio(&mut self, piece: &[u8]) {
-        if let Some(t) = self.audio_in.feed(piece) {
+        let (traits, conditions) = self.audio_in.feed(piece);
+        if let Some(c) = conditions {
+            self.conditions.audio_state = c.audio_state;
+        }
+        if let Some(t) = traits {
             self.awaiting_audio = false;
             self.audio = (u32::from(t.audio_channels) << 24) | (t.audio_rate_hz & 0x00FF_FFFF);
         }
@@ -207,11 +234,20 @@ impl Authority {
         )
     }
 
-    /// The record owed, if a field changed since the last one taken (or
-    /// none has been): computed without committing anything.
+    /// The record owed, if a field changed since the last one of its kind
+    /// taken (or no TRAITS record has been): computed without committing
+    /// anything. TRAITS goes first.
     pub fn owed(&self) -> Option<[u8; st::EVENT_SIZE]> {
-        if self.waiting() || self.last == Some(self.key()) {
+        if self.waiting() {
             return None;
+        }
+        if self.last == Some(self.key()) {
+            return (self.conditions != self.last_conditions).then(|| {
+                st::encode_conditions(&st::Conditions {
+                    epoch: self.epoch.wrapping_add(1),
+                    ..self.conditions
+                })
+            });
         }
         let (w, h) = (self.width, self.height);
         Some(st::encode(&st::Traits {
@@ -238,9 +274,13 @@ impl Authority {
 
     /// The record [`Authority::owed`] gave was taken: it is the baseline.
     pub fn taken(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.last == Some(self.key()) {
+            self.last_conditions = self.conditions;
+            return;
+        }
         self.prev_w_class = size_class_for(self.width, self.prev_w_class);
         self.prev_h_class = size_class_for(self.height, self.prev_h_class);
         self.last = Some(self.key());
-        self.epoch = self.epoch.wrapping_add(1);
     }
 }

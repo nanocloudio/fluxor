@@ -8,7 +8,9 @@ hardware_targets = ["bcm2712", "rp2350"]
 # panel surface — viewport (width/height), derived orientation + size class, the
 # wired input modalities (a MODALITY_* bitmask), gamepad count, and the device
 # pixel ratio (`dpr_eighths`) — so an app adapts to a buttoned
-# speaker/instrument panel the same way it adapts to a browser window. Orientation/size-class use the contract's own helpers (no
+# speaker/instrument panel the same way it adapts to a browser window. A panel
+# whose shape covers part of its picture declares `inset_*`, and one
+# `MSG_CONDITIONS` record carries them after the first. Orientation/size-class use the contract's own helpers (no
 # threshold duplication). A consumer wired to `events` reacts to the record; an
 # unwired graph is unaffected.
 
@@ -21,7 +23,8 @@ buffer_size = 64
 max_record = 24
 
 # PIC module: the param schema (width / height / modalities / gamepad_count /
-# display_count / audio_channels / audio_rate / dpr_eighths) is embedded via
+# display_count / audio_channels / audio_rate / dpr_eighths / inset_left /
+# inset_top / inset_right / inset_bottom) is embedded via
 # `define_params!` in mod.rs, not declared here. Boards set the values in their
 # graph YAML. `modalities` is the input::surface_traits MODALITY_* bitmask
 # (default 0x21 = key | physical_buttons); `display_count = 0` declares a

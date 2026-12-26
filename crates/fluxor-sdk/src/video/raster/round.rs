@@ -8,6 +8,15 @@ pub fn div255(x: u32) -> u32 {
     (x + 127) / 255
 }
 
+/// A premultiplied channel `p` (at most `a`) divided by its alpha `a`,
+/// rounded to nearest: `(p × 255 + a / 2) / a`. Premultiplying the answer
+/// again, `div255(c × a)`, gives `p` back exactly. 0 for an alpha of 0.
+#[inline]
+pub fn unpremultiplied(p: u8, a: u8) -> u8 {
+    let (p, a) = (u32::from(p), u32::from(a));
+    (p * 255 + a / 2).checked_div(a).unwrap_or(0).min(255) as u8
+}
+
 /// `div255` of two values at once, one in each half of a word: each half
 /// of `x` is up to `255 × 255`, and each half of the answer is its
 /// `div255`. `(t + (t >> 8)) >> 8` with `t = x + 128` is `x / 255` rounded

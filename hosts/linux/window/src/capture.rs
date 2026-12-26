@@ -1,17 +1,19 @@
 //! The mouse of a host window, and its capture.
 //!
-//! A node of the application's accessibility tree can ask the host to
-//! capture the pointer (`accessibility::HOST_ACTION_POINTER_CAPTURE`). A
-//! press of the primary button inside such a node, released inside it too,
-//! captures the mouse: it has no position from then on, and its motion goes
+//! A node of the application's accessibility tree can ask the host to do
+//! something itself (`accessibility::HOST_ACTION_*`): of those, a window
+//! captures the pointer and shows itself fullscreen ([`OFFERED`]). A press of
+//! the primary button inside such a node, released inside it too, runs its
+//! action. A captured mouse has no position from then on, and its motion goes
 //! out relative (`KIND_MOVE_REL`) between `KIND_CAPTURE_START` and
 //! `KIND_CAPTURE_END`. Escape, or the window losing the focus, lets it go.
 //!
 //! [`Mouse`] is what both the window and the headless script put their mouse
-//! through, so a script's click captures as a window's does. It holds no
-//! window: the caller asks its window system for the grab when
-//! [`Mouse::button`] says so, and tells the mouse once it has it.
+//! through, so a script's click does as a window's does. It holds no window:
+//! the caller carries out the action [`Mouse::button`] answers, and tells the
+//! mouse once the window system has given it the grab.
 
+use fluxor_abi::contracts::accessibility as tree;
 use fluxor_abi::contracts::input::pointer;
 use fluxor_host_lane::input_queue::{RecordQueue, Wheel};
 
@@ -20,20 +22,34 @@ use crate::window_input::pointer_record;
 /// The mouse's pointer id. Touch contacts follow it.
 pub const MOUSE: u8 = 0;
 
-/// A node that captures the pointer: a rectangle in 1/64 surface pixel, as
-/// the tree has it.
+/// The host actions a window carries out, a bit each
+/// (`accessibility::host_action_bit`).
+pub const OFFERED: u8 = tree::host_action_bit(tree::HOST_ACTION_POINTER_CAPTURE)
+    | tree::host_action_bit(tree::HOST_ACTION_FULLSCREEN);
+
+/// The bits of [`OFFERED`] in force: a mouse `captured`, a window shown
+/// `fullscreen`.
+pub fn held(captured: bool, fullscreen: bool) -> u8 {
+    let bit = |on: bool, action: u8| if on { tree::host_action_bit(action) } else { 0 };
+    bit(captured, tree::HOST_ACTION_POINTER_CAPTURE) | bit(fullscreen, tree::HOST_ACTION_FULLSCREEN)
+}
+
+/// A node with a host action: a rectangle in 1/64 surface pixel, as the tree
+/// has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CaptureNode {
+pub struct ActionNode {
     pub id: u32,
+    /// `accessibility::HOST_ACTION_*`, one of [`OFFERED`].
+    pub action: u8,
     pub x: i32,
     pub y: i32,
     pub w: i32,
     pub h: i32,
 }
 
-impl CaptureNode {
+impl ActionNode {
     /// Whether the surface pixel at `at` is inside the node: its centre is.
-    fn contains(&self, at: (i16, i16)) -> bool {
+    pub fn contains(&self, at: (i16, i16)) -> bool {
         let inside = |p: i16, start: i32, len: i32| {
             let centre = i64::from(p) * 64 + 32;
             let start = i64::from(start);
@@ -51,7 +67,7 @@ pub struct Mouse {
     /// The buttons held.
     buttons: u8,
     captured: bool,
-    /// The capturing node the primary button went down in.
+    /// The node with a host action the primary button went down in.
     pressed: Option<u32>,
     /// Captured motion not yet sent: the part of a surface pixel left over.
     rest: (f64, f64),
@@ -87,8 +103,8 @@ impl Mouse {
     }
 
     /// The button `bit` went down or up; 0 is a button the record has no bit
-    /// for, and is left out. `nodes` are the nodes that capture. True when the
-    /// click just completed asks for the capture.
+    /// for, and is left out. `nodes` are the nodes with a host action. The
+    /// action of the one just clicked, if one was.
     ///
     /// The release of a button not held here is left out: it was pressed
     /// elsewhere, or the capture's end already said that nothing is held.
@@ -97,11 +113,11 @@ impl Mouse {
         bit: u8,
         down: bool,
         modifiers: u8,
-        nodes: &[CaptureNode],
+        nodes: &[ActionNode],
         out: &mut RecordQueue,
-    ) -> bool {
+    ) -> Option<u8> {
         if bit == 0 || (!down && self.buttons & bit == 0) {
-            return false;
+            return None;
         }
         if down {
             self.buttons |= bit;
@@ -115,16 +131,17 @@ impl Mouse {
         };
         self.send(kind, modifiers, out);
         if self.captured || bit != pointer::BTN_PRIMARY {
-            return false;
+            return None;
         }
         if down {
             self.pressed = nodes.iter().find(|n| n.contains(self.at)).map(|n| n.id);
-            return false;
+            return None;
         }
         let pressed = self.pressed.take();
         nodes
             .iter()
-            .any(|n| Some(n.id) == pressed && n.contains(self.at))
+            .find(|n| Some(n.id) == pressed && n.contains(self.at))
+            .map(|n| n.action)
     }
 
     /// The wheel turned by `(dx, dy)` of `unit`.

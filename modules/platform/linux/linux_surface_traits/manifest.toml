@@ -2,9 +2,11 @@ version = "1.0.0"
 hardware_targets = ["linux"]
 # Linux Surface Traits authority: the Linux implementation of the runtime
 # environment plane, publishing the same wire shape as the bare-metal panel
-# and browser authorities. Writes 24-byte
-# `input::surface_traits::MSG_TRAITS` records on `events`: a baseline at
-# startup, then one per change. The viewport is the extent the display
+# and browser authorities. Writes 24-byte `input::surface_traits` records on
+# `events`: a MSG_TRAITS baseline at startup, then one per change, and
+# MSG_CONDITIONS beside it: the host actions the display carries out and
+# those in force, as its `traits` states them, and the state of the sound, as
+# the audio sink's does. The viewport is the extent the display
 # presents, as its `traits` record states it on `display` (a window's live
 # size, a file display's surface), else the configured width and height;
 # orientation and size class derive from it. Input modalities and the

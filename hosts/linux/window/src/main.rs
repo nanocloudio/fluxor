@@ -4,11 +4,14 @@
 //! `pixels` records arrive whole and are composed into the retained
 //! picture; a frame's regions are shown together at its last one. A record
 //! the raster contract refuses is counted and skipped, and the picture
-//! stays as last presented. Each presented frame goes where `mode` says: a
+//! stays as last presented. With `placement` wired the picture lies over
+//! those on the `layer<N>` ports, and what is presented is all of them
+//! together, again whenever one has a new frame. Each presented frame goes where `mode` says: a
 //! window, a PPM file named by `path` (`%04d` the frame number), or
 //! nowhere; headless, to a PPM file when `path` names one. The extent
 //! presented goes up on `traits` once at the start and whenever a window's
-//! (or the headless script's) changes.
+//! (or the headless script's) changes; so do the host actions a window (or
+//! the script) carries out, and those in force.
 //!
 //! Headless, the `events` script stands in for the window as the input
 //! source: its pointer, key and text records are the ones a window would
@@ -18,7 +21,8 @@
 //! records go up as the window reports them, positions in surface pixels;
 //! a refused record waits in its queue. The `tree` stream places the
 //! window's input method at the focused editable node, or turns it off, and
-//! says which nodes capture the mouse when they are clicked.
+//! says which nodes have a host action the window carries out when they are
+//! pressed.
 
 #![allow(
     unsafe_code,
@@ -28,31 +32,39 @@
 
 mod window;
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::time::Duration;
 
 use fluxor_host_lane::input_queue::RecordQueue;
 use fluxor_host_lane::provider::{self, Call, Handler, Identity, Outbox, Poll, Provider, Wake};
 use fluxor_host_lane::ring::Push;
-use fluxor_provider_window::capture::CaptureNode;
-use fluxor_provider_window::display::{self, ch, Args, Mode};
+use fluxor_provider_window::capture::ActionNode;
+use fluxor_provider_window::display::{self, ch, Args, Mode, LAYERS};
 use fluxor_provider_window::display_surface::{Picture, RasterSink};
 use fluxor_provider_window::ime_target::{Area, ImeTarget};
+use fluxor_provider_window::stage::Stage;
 
 use window::WindowBackend;
 
 struct Display {
     args: Args,
     sink: RasterSink,
+    /// The pictures under it and how they lie, with `placement` wired, and
+    /// the raster streams of the layers.
+    stage: Option<Stage>,
+    layers: [RasterSink; LAYERS],
+    /// The inputs a set has named that no layer is for, as last reported.
+    unknown: u16,
     frame_counter: u32,
     /// A file that could not be written stops the file mode.
     failed: bool,
     /// The accessibility tree followed for the input method and the nodes
-    /// that capture the mouse, when `tree` is wired, and what was last handed
-    /// to the window of each.
+    /// with a host action, when `tree` is wired, and what was last handed to
+    /// the window of each.
     ime: Option<ImeTarget>,
     ime_area: Option<Area>,
-    captures: Vec<CaptureNode>,
+    actions: Vec<ActionNode>,
     window: Option<WindowBackend>,
     /// Headless mode's input script, being played.
     script: Option<fluxor_provider_window::events::Player>,
@@ -60,12 +72,59 @@ struct Display {
     pointer: RecordQueue,
     keys: RecordQueue,
     text: RecordQueue,
-    /// The extent to state on `traits`, not yet sent.
+    /// The extent and the host actions in force to state on `traits`, not
+    /// yet sent, and the epoch of the last record sent.
     extent: Option<(u32, u32)>,
-    extent_epoch: u32,
+    held: Option<u8>,
+    /// The headless script's host actions in force, as last stated.
+    script_held: u8,
+    epoch: u32,
 }
 
 impl Display {
+    /// State on `traits` what is owed there, the extent first. Whether a
+    /// record went out.
+    fn state_traits(&mut self, out: &mut Outbox<'_>) -> bool {
+        if !self.args.wired.traits {
+            (self.extent, self.held) = (None, None);
+            return false;
+        }
+        let mut moved = false;
+        while self.extent.is_some() || self.held.is_some() {
+            let epoch = self.epoch.wrapping_add(1);
+            let record = match (self.extent, self.held) {
+                (Some((w, h)), _) => display::extent_record(w, h, epoch),
+                (None, held) => display::actions_record(held.unwrap_or(0), epoch),
+            };
+            if matches!(out.send(ch::TRAITS, &record), Err(Push::Full)) {
+                break;
+            }
+            if self.extent.take().is_none() {
+                self.held = None;
+            }
+            self.epoch = epoch;
+            moved = true;
+        }
+        moved
+    }
+
+    /// Present every picture of `stage` together.
+    fn present_stage(&mut self, stage: &Stage) {
+        let unknown = stage.unknown & !self.unknown;
+        if unknown != 0 {
+            fluxor_host_lane::warn!(
+                "raster input {} is placed under the picture and does not show: this display \
+                 has layer0 to layer{}",
+                unknown.trailing_zeros(),
+                LAYERS - 1
+            );
+            self.unknown = stage.unknown;
+        }
+        if let Some(picture) = stage.picture() {
+            self.present(picture);
+        }
+    }
+
     fn present(&mut self, picture: Picture<'_>) {
         match self.args.mode {
             Mode::File | Mode::Headless => {
@@ -87,6 +146,13 @@ impl Display {
             }
         }
         self.frame_counter = self.frame_counter.wrapping_add(1);
+    }
+}
+
+/// Say that a `what` was refused, `refused` of them so far, at each doubling.
+fn warn_refused(what: &str, why: &str, refused: u32) {
+    if refused.is_power_of_two() {
+        fluxor_host_lane::warn!("{what} refused{why}; {refused} refused so far");
     }
 }
 
@@ -114,21 +180,65 @@ impl Handler for Display {
         match i {
             ch::PIXELS => {
                 // The sink is lent out of the state while it calls back into
-                // it to present.
+                // it to present, and so is the stage.
                 let mut sink = std::mem::replace(&mut self.sink, RasterSink::new(0, 0));
+                let stage = RefCell::new(self.stage.take());
                 sink.feed(
                     rec,
-                    |picture| self.present(picture),
+                    |picture| match stage.borrow_mut().as_mut() {
+                        Some(stage) => {
+                            if stage.frame(picture) {
+                                self.present_stage(stage);
+                            }
+                        }
+                        None => self.present(picture),
+                    },
                     |fault, refused| {
-                        if refused.is_power_of_two() {
-                            fluxor_host_lane::warn!(
-                                "raster record refused ({fault:?}); \
-                                 {refused} refused so far"
-                            );
+                        warn_refused("raster record", &format!(" ({fault:?})"), refused);
+                        if let Some(stage) = stage.borrow_mut().as_mut() {
+                            stage.lost();
                         }
                     },
                 );
+                self.stage = stage.into_inner();
                 self.sink = sink;
+            }
+            ch::PLACEMENT => {
+                let Some(mut stage) = self.stage.take() else {
+                    return;
+                };
+                let refused = stage.refused;
+                if stage.placement(rec) {
+                    self.present_stage(&stage);
+                }
+                if stage.refused != refused {
+                    warn_refused("set of layers", "", stage.refused);
+                }
+                self.stage = Some(stage);
+            }
+            _ if (ch::LAYER0..ch::LAYER0 + LAYERS).contains(&i) => {
+                let at = i - ch::LAYER0;
+                let Some(mut stage) = self.stage.take() else {
+                    return;
+                };
+                let mut sink = std::mem::replace(&mut self.layers[at], RasterSink::new(0, 0));
+                sink.feed(
+                    rec,
+                    |picture| {
+                        if stage.layer(at, picture) {
+                            self.present_stage(&stage);
+                        }
+                    },
+                    |fault, refused| {
+                        warn_refused(
+                            "raster record",
+                            &format!(" on layer{at} ({fault:?})"),
+                            refused,
+                        );
+                    },
+                );
+                self.layers[at] = sink;
+                self.stage = Some(stage);
             }
             ch::TREE => {
                 let Some(ime) = self.ime.as_mut() else {
@@ -142,12 +252,12 @@ impl Handler for Display {
                         w.set_ime(area);
                     }
                 }
-                let captures = ime.captures();
-                if captures != self.captures {
+                let actions = ime.actions();
+                if actions != self.actions {
                     if let Some(w) = self.window.as_ref() {
-                        w.set_captures(captures.clone());
+                        w.set_actions(actions.clone());
                     }
-                    self.captures = captures;
+                    self.actions = actions;
                 }
             }
             _ => {}
@@ -174,13 +284,17 @@ impl Handler for Display {
                 std::time::Instant::now(),
                 self.args.wired,
                 &mut fluxor_provider_window::events::Sinks {
-                    captures: &self.captures,
+                    actions: &self.actions,
                     pointer: &mut self.pointer,
                     keys: &mut self.keys,
                     text: &mut self.text,
                     extent: &mut self.extent,
                 },
             );
+            if script.held() != self.script_held {
+                self.script_held = script.held();
+                self.held = Some(self.script_held);
+            }
         }
         if let Some(w) = self.window.as_ref() {
             w.take(|input| {
@@ -198,27 +312,16 @@ impl Handler for Display {
                 if let Some(e) = input.extent.take() {
                     self.extent = Some(e);
                 }
+                if let Some(held) = input.held.take() {
+                    self.held = Some(held);
+                }
             });
         }
-        if let Some((w, h)) = self.extent {
-            if !self.args.wired.traits {
-                self.extent = None;
-            } else {
-                let epoch = self.extent_epoch.wrapping_add(1);
-                match out.send(ch::TRAITS, &display::extent_record(w, h, epoch)) {
-                    Err(Push::Full) => {}
-                    _ => {
-                        self.extent = None;
-                        self.extent_epoch = epoch;
-                        moved = true;
-                    }
-                }
-            }
-        }
+        moved |= self.state_traits(out);
         let drained = relay(&mut self.pointer, ch::POINTER, out)
             & relay(&mut self.keys, ch::KEYS, out)
             & relay(&mut self.text, ch::TEXT, out);
-        if !drained || self.extent.is_some() {
+        if !drained || self.extent.is_some() || self.held.is_some() {
             Poll::Holding
         } else if moved {
             Poll::Busy
@@ -271,19 +374,28 @@ fn main() {
         );
     }
     let mut d = Display {
-        sink: RasterSink::new(display::MAX_EXTENT, display::MAX_EXTENT),
+        sink: if args.wired.placement {
+            RasterSink::over(display::MAX_EXTENT, display::MAX_EXTENT)
+        } else {
+            RasterSink::new(display::MAX_EXTENT, display::MAX_EXTENT)
+        },
+        stage: args.wired.placement.then(Stage::default),
+        layers: std::array::from_fn(|_| RasterSink::new(display::MAX_EXTENT, display::MAX_EXTENT)),
+        unknown: 0,
         frame_counter: 0,
         failed: false,
         ime: args.wired.tree.then(ImeTarget::new),
         ime_area: None,
-        captures: Vec::new(),
+        actions: Vec::new(),
         window,
         script,
         pointer: RecordQueue::default(),
         keys: RecordQueue::default(),
         text: RecordQueue::default(),
         extent: Some((args.width, args.height)),
-        extent_epoch: 0,
+        held: matches!(args.mode, Mode::Window | Mode::Headless).then_some(0),
+        script_held: 0,
+        epoch: 0,
         args,
     };
     let ports = display::ports();

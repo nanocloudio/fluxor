@@ -1,5 +1,5 @@
 //! wasm_browser_surface_traits: the browser's environment plane, as
-//! `input::surface_traits::MSG_TRAITS` records (content type
+//! `input::surface_traits` records (content type
 //! `SurfaceTraits`).
 //!
 //! The page listens to DOM `resize`, `visualViewport`,
@@ -37,7 +37,7 @@ fluxor_rt::module_facts! { state: State }
 
 /// A record the contract allows on the edge.
 fn admit(record: &[u8; surface_traits::EVENT_SIZE]) -> bool {
-    surface_traits::decode(record).is_some()
+    surface_traits::is_record(record)
 }
 
 /// # Safety

@@ -2,9 +2,10 @@
 //! once per band.
 
 use super::band::Band;
-use super::paint::Painter;
+use super::paint::{Painter, Unplaced};
 use super::source::{Resources, Surfaces};
-use fluxor_abi::contracts::video_draw::{parse_for, PRect, Parse, Record, KIND_BAND};
+use fluxor_abi::contracts::video_draw::{parse_for, PRect, Parse, Record, Rect, KIND_BAND};
+use fluxor_abi::contracts::video_placement::{Layer, LAYERS_MAX};
 
 /// The part of `a` inside `b`; `None` when they do not meet.
 pub fn intersect(a: PRect, b: PRect) -> Option<PRect> {
@@ -395,27 +396,25 @@ fn begin<const OPS: u64>(painter: &mut Painter<'_, OPS>, clip: PRect, region: PR
     intersect(clip, region).is_some()
 }
 
-/// The pixels of `frame` that SURFACE records naming an input in `inputs`
-/// (bit `i` for input `i`) can paint: the box around every such record's
-/// destination, inside its clip rectangle and the `width × height`
-/// surface. `None` when no record names one, or none reaches the surface.
-/// This is what a consumer repaints when one of those inputs commits a
-/// frame.
-pub fn surface_reach<const OPS: u64>(
+/// Walk `frame` once for its SURFACE records: `f` is called at each with
+/// the painter in the state it is drawn in, and the record's input, filter,
+/// `src` and `dst`. A BAND's records are placed inside its rows, or, with
+/// `whole`, as they are in the whole frame.
+fn each_surface<const OPS: u64, F>(
     frame: &[u8],
     painter: &mut Painter<'_, OPS>,
-    inputs: u32,
-    width: u16,
-    height: u16,
-) -> Option<PRect> {
-    let surface = PRect {
+    whole: bool,
+    mut f: F,
+) where
+    F: FnMut(&Painter<'_, OPS>, u8, u8, &PRect, &Rect),
+{
+    const NONE: PRect = PRect {
         x: 0,
         y: 0,
-        w: width,
-        h: height,
+        w: 0,
+        h: 0,
     };
     let mut damage = None;
-    let mut found: Option<(u32, u32, u32, u32)> = None;
     let mut at = 0usize;
     while let Some(rest) = frame.get(at..) {
         let Parse::Record { record, consumed } = parse_for::<OPS>(rest, usize::MAX) else {
@@ -435,49 +434,137 @@ pub fn surface_reach<const OPS: u64>(
                         w: d.w,
                         h: rows,
                     };
-                    painter.begin(intersect(d, rows).unwrap_or(PRect {
-                        x: 0,
-                        y: 0,
-                        w: 0,
-                        h: 0,
-                    }));
+                    painter.begin(if whole {
+                        d
+                    } else {
+                        intersect(d, rows).unwrap_or(NONE)
+                    });
                 }
             }
             Record::Commit { .. } => break,
-            Record::Surface { input, dst, .. }
-                if input < 32 && inputs & (1 << input) != 0 && dst.w > 0 && dst.h > 0 =>
-            {
-                let shape = painter.placed(&dst);
-                if shape.is_empty() {
-                    continue;
-                }
-                let (c0, c1) = shape.columns();
-                let (r0, r1) = shape.rows();
-                let x0 = c0.max(0) as u32;
-                let y0 = r0.max(0) as u32;
-                let x1 = (c1.max(0) as u32).min(u32::from(width));
-                let y1 = (r1.max(0) as u32).min(u32::from(height));
-                if x0 >= x1 || y0 >= y1 {
-                    continue;
-                }
-                found = Some(match found {
-                    Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
-                    None => (x0, y0, x1, y1),
-                });
-            }
+            Record::Surface {
+                input,
+                filter,
+                src,
+                dst,
+            } => f(painter, input, filter, &src, &dst),
             _ => {
                 painter.state(&record);
             }
         }
     }
+}
+
+/// The pixels of `frame` that SURFACE records naming an input in `inputs`
+/// (bit `i` for input `i`) can paint: the box around every such record's
+/// destination, inside its clip rectangle and the `width × height`
+/// surface. `None` when no record names one, or none reaches the surface.
+/// This is what a consumer repaints when one of those inputs commits a
+/// frame.
+pub fn surface_reach<const OPS: u64>(
+    frame: &[u8],
+    painter: &mut Painter<'_, OPS>,
+    inputs: u32,
+    width: u16,
+    height: u16,
+) -> Option<PRect> {
+    let mut found: Option<(u32, u32, u32, u32)> = None;
+    each_surface(frame, painter, false, |painter, input, _, _, dst| {
+        if input >= 32 || inputs & (1 << input) == 0 || dst.w <= 0 || dst.h <= 0 {
+            return;
+        }
+        let shape = painter.placed(dst);
+        if shape.is_empty() {
+            return;
+        }
+        let (c0, c1) = shape.columns();
+        let (r0, r1) = shape.rows();
+        let x0 = c0.max(0) as u32;
+        let y0 = r0.max(0) as u32;
+        let x1 = (c1.max(0) as u32).min(u32::from(width));
+        let y1 = (r1.max(0) as u32).min(u32::from(height));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        found = Some(match found {
+            Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
+            None => (x0, y0, x1, y1),
+        });
+    });
     let (x0, y0, x1, y1) = found?;
-    intersect(
-        surface,
-        PRect {
-            x: x0 as u16,
-            y: y0 as u16,
-            w: (x1 - x0) as u16,
-            h: (y1 - y0) as u16,
-        },
-    )
+    Some(PRect {
+        x: x0 as u16,
+        y: y0 as u16,
+        w: (x1 - x0) as u16,
+        h: (y1 - y0) as u16,
+    })
+}
+
+/// The layers of a frame whose SURFACE records a display shows itself
+/// (`Surfaces::placed`), bottom to top, as `video_placement` sends them.
+#[derive(Clone, Copy)]
+pub struct Layers {
+    layers: [Layer; LAYERS_MAX],
+    len: usize,
+    /// The inputs a SURFACE named where no layer can stand for it: inside a
+    /// group, or under a rotation, a skew or a mirroring. Bit `i` for input
+    /// `i`. Such a record leaves no hole and no layer.
+    pub unplaced: u32,
+}
+
+impl Layers {
+    /// No layer.
+    pub const NONE: Layers = Layers {
+        layers: [Layer::NONE; LAYERS_MAX],
+        len: 0,
+        unplaced: 0,
+    };
+
+    /// The layers, bottom to top.
+    pub fn as_slice(&self) -> &[Layer] {
+        self.layers.get(..self.len).unwrap_or(&[])
+    }
+
+    /// Put `layer` on top; an input already on a layer moves to it, since a
+    /// display shows each input once.
+    fn put(&mut self, layer: Layer) {
+        let mut kept = 0usize;
+        for i in 0..self.len {
+            let Some(held) = self.layers.get(i).copied() else {
+                break;
+            };
+            if held.input != layer.input {
+                if let Some(slot) = self.layers.get_mut(kept) {
+                    *slot = held;
+                }
+                kept += 1;
+            }
+        }
+        if let Some(slot) = self.layers.get_mut(kept) {
+            *slot = layer;
+            kept += 1;
+        }
+        self.len = kept;
+    }
+}
+
+/// The layers `frame` is shown over, on a `width × height` picture.
+pub fn layers<const OPS: u64>(
+    frame: &[u8],
+    painter: &mut Painter<'_, OPS>,
+    width: u16,
+    height: u16,
+) -> Layers {
+    let mut found = Layers::NONE;
+    each_surface(frame, painter, true, |painter, input, filter, src, dst| {
+        if usize::from(input) >= LAYERS_MAX {
+            return;
+        }
+        match painter.layer(input, filter, src, dst, (width, height)) {
+            Ok(Some(layer)) => found.put(layer),
+            Ok(None) => {}
+            Err(Unplaced) => found.unplaced |= 1 << input,
+        }
+    });
+    found
 }

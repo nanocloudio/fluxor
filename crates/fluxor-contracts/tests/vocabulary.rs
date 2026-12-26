@@ -40,12 +40,14 @@ fn the_drawn_ui_content_types_hold_their_bytes() {
         ("BindingFacts", 0x2E),
         ("InputJournal", 0x2F),
         ("SwitchEvents", 0x30),
+        ("VideoPlacement", 0x31),
+        ("TransferProgress", 0x32),
     ] {
         assert_eq!(position(name), byte, "{name}");
         assert_eq!(CONTENT_RATE_CLASS[byte], RateClass::Control, "{name}");
         assert_eq!(CONTENT_FRAMING[byte], Framing::Streamed, "{name}");
     }
-    assert_eq!(CONTENT_TYPES.len(), 0x31);
+    assert_eq!(CONTENT_TYPES.len(), 0x33);
     assert_eq!(CONTENT_FRAMING[position("VideoDraw")], Framing::Streamed);
     assert_eq!(CONTENT_FRAMING[position("VideoRaster")], Framing::Streamed);
 }
@@ -68,6 +70,8 @@ fn record_stream_surfaces_are_port_scoped() {
     // Fixed records from one producer: no surface capability.
     assert_eq!(surface_capability("AccessibilityActions"), None);
     assert_eq!(surface_capability("VideoScanoutOutcome"), None);
+    assert_eq!(surface_capability("VideoPlacement"), None);
+    assert_eq!(surface_capability("TransferProgress"), None);
     // The text surface carries no facts; the contract fixes its limit.
     assert!(facts_for("input.text").is_none());
 }

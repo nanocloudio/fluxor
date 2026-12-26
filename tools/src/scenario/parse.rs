@@ -157,31 +157,12 @@ pub fn synthesize_from_graph(graph_path: &Path) -> Result<Option<Scenario>> {
         ))
     })?;
 
-    // Path resolution for an inline scenario uses the graph YAML's
-    // parent as the base (companions: paths are relative to it, same
-    // as a standalone `kind: scenario` file). The `main` component's graph
-    // is therefore just the graph file's basename — joining it with
-    // the same parent yields the original path back. Storing the full
-    // path here would double-prepend the parent dir during validation
-    // / merge (`base.join(component.graph)`).
-    let main_graph_rel = graph_path
-        .file_name()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| graph_path.to_path_buf());
-    let mut components = BTreeMap::new();
-    components.insert(
-        "main".to_string(),
-        ComponentSpec {
-            graph: Some(main_graph_rel),
-            scenario: None,
-            runtime_override: block.runtime_override.clone(),
-            host_page: None,
-            duration: None,
-            port: block.port,
-        },
-    );
+    let mut components = BTreeMap::from([(
+        MAIN.to_string(),
+        main_component(graph_path, block.runtime_override, block.port),
+    )]);
     for (name, path) in block.companions {
-        if name == "main" {
+        if name == MAIN {
             return Err(Error::Config(format!(
                 "graph {}: companion name `main` is reserved (it refers to the host graph itself)",
                 graph_path.display()
@@ -207,5 +188,60 @@ pub fn synthesize_from_graph(graph_path: &Path) -> Result<Option<Scenario>> {
         host: block.host,
         bindings: block.bindings,
         sequential: block.sequential,
+    }))
+}
+
+/// The component a graph run as a scenario is itself.
+const MAIN: &str = "main";
+
+/// The component of the graph file itself. A scenario synthesised from a
+/// graph resolves paths against the file's parent, as `companions:` and a
+/// standalone scenario's components do, so the graph is its basename.
+fn main_component(
+    graph_path: &Path,
+    runtime_override: Option<String>,
+    port: Option<u16>,
+) -> ComponentSpec {
+    ComponentSpec {
+        graph: Some(
+            graph_path
+                .file_name()
+                .map_or_else(|| graph_path.to_path_buf(), PathBuf::from),
+        ),
+        scenario: None,
+        runtime_override,
+        host_page: None,
+        duration: None,
+        port,
+    }
+}
+
+/// The scenario a wasm graph with no `scenario:` block runs as: its page, at
+/// the root of a host on a port nothing is using, named for the graph's file.
+/// `Ok(None)` for a graph that carries a block, or builds for anything else.
+pub fn page_from_graph(graph_path: &Path) -> Result<Option<Scenario>> {
+    if sniff_graph_target(graph_path).as_deref() != Some("wasm")
+        || synthesize_from_graph(graph_path)?.is_some()
+    {
+        return Ok(None);
+    }
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|l| l.local_addr())
+        .map_err(|e| Error::Config(format!("no free port for the page: {e}")))?
+        .port();
+    let name = graph_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("page");
+    Ok(Some(Scenario {
+        kind: "scenario".to_string(),
+        name: name.to_string(),
+        components: BTreeMap::from([(MAIN.to_string(), main_component(graph_path, None, None))]),
+        host: Some(HostSpec { port }),
+        bindings: vec![Binding::Serve(ServeBinding {
+            serve: MAIN.to_string(),
+            prefix: default_prefix(),
+        })],
+        sequential: false,
     }))
 }

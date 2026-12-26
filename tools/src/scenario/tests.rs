@@ -551,7 +551,17 @@ bindings:
         assert_eq!(root, project.join("target/scenarios/viewer/root"));
         let index = fs::read_to_string(root.join("index.html")).unwrap();
         assert!(!index.contains(OVERLAY_MARKER), "overlay not inlined");
+        assert!(
+            !index.contains(SURFACE_MARKER),
+            "surface runtime not inlined"
+        );
         assert!(index.contains("window.FluxorOverlay"));
+        let surface = index.find("root.FluxorSurface = api").unwrap();
+        let overlay = index.find("root.FluxorOverlay = api").unwrap();
+        assert!(
+            surface < overlay,
+            "the overlay needs the surface runtime first"
+        );
         assert_eq!(
             fs::read_link(root.join("fluxor.wasm")).unwrap(),
             project.join("target/wasm/graph.wasm")
@@ -647,6 +657,75 @@ bindings:
         assert!(e.contains("inline `scenario:` block"), "{e}");
     }
 
+    /// A wasm graph that says nothing about where it is served is a scenario
+    /// of its page alone, at the root of a free port; one that says, and a
+    /// graph for anything but a browser, is not.
+    #[test]
+    fn a_wasm_graph_with_no_scenario_runs_as_its_page() {
+        let (project, _) = make_temp_tree("bare_page", "");
+        let graph = project.path().join("viewer/graph.yaml");
+        assert!(synthesize_from_graph(&graph).unwrap().is_none());
+        let page = page_from_graph(&graph).unwrap().unwrap();
+        validate(&page, &graph).unwrap();
+        assert_eq!(page.name, "graph");
+        let port = page.host.as_ref().unwrap().port;
+        assert!(port != 0 && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+        let root = write_document_root(&page, &graph).unwrap();
+        for file in [
+            "index.html",
+            "host_shims.js",
+            "fluxor-worker.js",
+            "scenario.json",
+        ] {
+            assert!(root.join(file).is_file(), "{file}");
+        }
+        assert_eq!(
+            fs::read_link(root.join("fluxor.wasm")).unwrap().file_name(),
+            Some("graph.wasm".as_ref())
+        );
+
+        for other in [
+            "target: pi5\nmodules: []\nwiring: []\n",
+            "modules: []\nwiring: []\n",
+            "target: wasm\nscenario:\n  name: said\n  host: { port: 9876 }\n  bindings:\n    \
+             - serve: main\nmodules: []\nwiring: []\n",
+        ] {
+            fs::write(&graph, other).unwrap();
+            assert!(page_from_graph(&graph).unwrap().is_none(), "{other}");
+        }
+    }
+
+    /// A graph that says one thing of its page has the default for the rest:
+    /// the page has a display to draw on whatever else is declared.
+    #[test]
+    fn a_presentation_that_names_no_surface_has_the_default_one() {
+        let (project, _) = make_temp_tree("bare_presentation", "");
+        let graph = project.path().join("viewer/graph.yaml");
+        let presentation = |block: &str| {
+            fs::write(
+                &graph,
+                format!("target: wasm\n{block}modules: []\nwiring: []\n"),
+            )
+            .unwrap();
+            let page = page_from_graph(&graph).unwrap().unwrap();
+            let root = write_document_root(&page, &graph).unwrap();
+            let json: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(root.join("scenario.json")).unwrap())
+                    .unwrap();
+            json["presentation"].clone()
+        };
+        let default = presentation("");
+        assert_eq!(default["surfaces"][0]["role"], "display");
+        let themed = presentation("presentation:\n  theme: { bg: \"#102030\" }\n");
+        assert_eq!(themed["surfaces"], default["surfaces"]);
+        assert_eq!(themed["theme"]["bg"], "#102030");
+        let named = presentation(
+            "presentation:\n  surfaces:\n    - { id: mine, role: display, module: out }\n",
+        );
+        assert_eq!(named["surfaces"][0]["id"], "mine");
+        assert_eq!(named["surfaces"].as_array().unwrap().len(), 1);
+    }
+
     /// The page is served with the host files installed beside the wasm
     /// kernel in the scenario's project, the pinned ones in a consumer, not
     /// a copy the CLI carries; without them the root is refused, naming the
@@ -671,9 +750,10 @@ bindings:
         fs::write(release.join("fluxor-worker.js"), "// the pinned worker\n").unwrap();
         fs::write(
             release.join("runtime.html"),
-            format!("<html>{OVERLAY_MARKER}</html>"),
+            format!("<html>{SURFACE_MARKER}{OVERLAY_MARKER}</html>"),
         )
         .unwrap();
+        fs::write(release.join("surface_runtime.js"), "/* surface */").unwrap();
         fs::write(release.join("browser_overlay_runtime.js"), "/* overlay */").unwrap();
         fs::write(release.join("gamepads.txt"), "# the pinned table\n").unwrap();
         let s = parse(&path).unwrap();
@@ -692,7 +772,7 @@ bindings:
         );
         assert_eq!(
             fs::read_to_string(root.join("index.html")).unwrap(),
-            "<html><script>\n/* overlay */\n</script></html>"
+            "<html><script>\n/* surface */\n</script><script>\n/* overlay */\n</script></html>"
         );
 
         fs::remove_file(release.join("host_shims.js")).unwrap();

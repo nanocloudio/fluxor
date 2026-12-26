@@ -1,13 +1,13 @@
-// Fluxor emulation Worker — runs the wasm kernel (kernel_init + the kernel_step
-// pump) OFF the main thread, so a CPU-bound core (e.g. a console emulator at >95%
-// CPU) no longer monopolises the page: audio scheduling, GPU promise completion,
-// presentation and input all stay live on the main thread.
+// Fluxor kernel Worker — runs the wasm kernel (kernel_init + the kernel_step
+// pump) OFF the main thread, so a graph that keeps a CPU busy does not
+// monopolise the page: audio scheduling, GPU promise completion, presentation
+// and input all stay live on the main thread.
 //
 // The kernel's host imports run synchronously inside kernel_step, so they run
 // HERE, in the Worker. That works because:
 //   - WebGPU (compute + present) and the 2D canvas sink run in a Worker, drawing
-//     into an OffscreenCanvas transferred from the page (host_shims
-//     `offscreenSurface`).
+//     into the OffscreenCanvas of each display surface, transferred from the
+//     page (host_shims `displays`, or `offscreenSurface` for one).
 //   - the accessibility mirror is DOM, so it stays on the page: checked tree
 //     batches are posted to it, and its actions and text edits come back with
 //     the rest of the input.
@@ -17,7 +17,7 @@
 //     audio-clock report.
 //   - input + logs cross via postMessage.
 //
-// host_shims.js is reused unchanged except for the `offscreenSurface` and `audioOut`
+// host_shims.js is reused unchanged except for the canvas and `audioOut`
 // opts — the few
 // `window.`/`document.` references it makes are satisfied by the shims set up below
 // (self.window = self + a minimal document stub) before it is imported.
@@ -26,7 +26,7 @@
 self.window = self; // window.fluxor / window.__fluxor_*_queue / window.location -> self.*
 const _noop = () => {};
 // Minimal document: host_shims only creates throwaway <canvas> elements (the real
-// present surface is the transferred OffscreenCanvas via offscreenSurface) and
+// present surfaces are the transferred OffscreenCanvases) and
 // (un)registers audio-unlock listeners (a no-op here; the page unlocks audio).
 self.document = {
   createElement: (tag) => {
@@ -119,8 +119,12 @@ self.onmessage = async (e) => {
     const imports = self.fluxor.buildHostImports({
       getKernel: () => kernel,
       onLog: (level, msg) => postMessage({ type: 'log', level, msg }),
-      onPanic: (msg) => postMessage({ type: 'panic', msg }),
-      onCanvasFrame: (w, h) => postMessage({ type: 'canvas-frame', w, h }),
+      // The trap that ends the kernel follows, and says it has stopped; this
+      // says why, first.
+      onPanic: (msg) => { postMessage({ type: 'panic', msg }); postMessage({ type: 'stopped', reason: msg }); },
+      onCanvasFrame: (w, h, surface) => postMessage({ type: 'canvas-frame', w, h, surface }),
+      // Where the surfaces under that frame show: the page moves them.
+      onCanvasLayers: (msg) => postMessage({ type: 'canvas-layers', ...msg }),
       // The accessibility mirror is DOM, so it is on the page: what the
       // module says to it (`{ type: 'a11y', open }`, `{ type: 'a11y', bytes }`,
       // each batch already checked) crosses here.
@@ -130,7 +134,11 @@ self.onmessage = async (e) => {
       onNavigate: (msg) => postMessage(msg),
       // The pads and their motors are the page's (`installGamepadPoller`).
       onGamepadRumble: (msg) => postMessage(msg),
-      offscreenSurface: m.canvas,     // OffscreenCanvas the page shows: GPU present or 2D canvas
+      // The OffscreenCanvas each display surface shows, for a GPU present or
+      // a 2D canvas: `[{ id, canvas }]` bottom to top, or the one of a page
+      // with a single display.
+      displays: m.displays,
+      offscreenSurface: m.canvas,
       fetchUrlOverride: (req) => m.assetUrl || req,
       assetBank: m.assetBank || new Map(),
       manifestUrl: m.manifestUrl,
@@ -180,6 +188,7 @@ self.onmessage = async (e) => {
     runPump();
   } catch (err) {
     postMessage({ type: 'panic', msg: '[worker] boot failed: ' + (err && err.message || err) });
+    postMessage({ type: 'stopped', reason: String(err && err.message || err) });
   }
 };
 
@@ -193,7 +202,12 @@ function runPump() {
     step: kernel.exports.kernel_step,
     budgetMs: 4, // as on the page: the Worker's own animation frames wait for a burst
     stepMax: 256,
-    onTrap: (err) => postMessage({ type: 'panic', msg: '[worker] kernel_step trapped: ' + (err && err.message || err) }),
+    onTrap: (err) => {
+      postMessage({ type: 'panic', msg: '[worker] kernel_step trapped: ' + (err && err.message || err) });
+      postMessage({ type: 'stopped', reason: String(err && err.message || err) });
+    },
+    ended: () => kernel.exports.kernel_ended() !== 0,
+    onEnd: () => postMessage({ type: 'stopped', reason: 'the program ended' }),
     onPerf: (p) => postMessage({ type: 'perf', ticksPerSec: p.ticksPerSec, bursts: p.bursts, budgetBound: p.budgetBound, sleeps: p.sleeps, budgetMs: 4, stepMax: 256 }),
   });
   pump.start();

@@ -14,18 +14,20 @@
 //! stream is then scanned forward for the next header of the surface in
 //! use (any header, before a surface was admitted).
 //!
-//! Pixels are held as `0x00RRGGBB`, the form a host window presents. An
-//! RGBA8 region's alpha is not kept: a display sink has nothing behind its
-//! picture.
+//! Pixels are held as `0x00RRGGBB`, the form a host window presents. A
+//! picture that lies over others (`RasterSink::over`) has its alpha in the
+//! top byte; any other display sink has nothing behind its picture, and
+//! keeps none.
 
 use fluxor_abi::contracts::video_raster::{self, Fault, Frames, Header};
+use fluxor_sdk::video::raster::round::from_rgb565;
 
 /// Bytes of a header that name its surface: the magic, the surface's extent
 /// and the format. A resynchronising scan looks for these.
 const SURFACE_KEY: usize = video_raster::OFF_FLAGS;
 
 /// A presented picture: `width` x `height` pixels of `0x00RRGGBB`, rows top
-/// to bottom.
+/// to bottom, the top byte the alpha of a picture that lies over others.
 #[derive(Clone, Copy)]
 pub struct Picture<'a> {
     pub width: u16,
@@ -66,14 +68,12 @@ impl Plane {
     }
 }
 
-/// `0x00RRGGBB` for a little-endian RGB565 pixel, low bits replicated.
+/// `0x00RRGGBB` for a little-endian RGB565 pixel, widened as the rasteriser
+/// widens one it samples (`round::from_rgb565`): a picture on a layer has the
+/// colours it has drawn into the one above.
 pub fn rgb565_to_xrgb(lo: u8, hi: u8) -> u32 {
-    let v = u16::from_le_bytes([lo, hi]) as u32;
-    let (r5, g6, b5) = ((v >> 11) & 0x1F, (v >> 5) & 0x3F, v & 0x1F);
-    let r = (r5 << 3) | (r5 >> 2);
-    let g = (g6 << 2) | (g6 >> 4);
-    let b = (b5 << 3) | (b5 >> 2);
-    (r << 16) | (g << 8) | b
+    let [r, g, b] = from_rgb565(u16::from_le_bytes([lo, hi]));
+    u32::from_be_bytes([0, r, g, b])
 }
 
 /// How many bytes to drop from the front of a refused header so that what
@@ -93,6 +93,8 @@ fn resync_shift(carry: &[u8], want: &[u8]) -> usize {
 /// A `VideoRaster` consumer with frame memory.
 pub struct RasterSink {
     frames: Frames,
+    /// The alpha of its picture is kept.
+    alpha: bool,
     /// Header bytes read so far.
     carry: [u8; video_raster::HEADER],
     carry_len: usize,
@@ -123,6 +125,7 @@ impl RasterSink {
     pub fn new(max_w: u16, max_h: u16) -> Self {
         Self {
             frames: Frames::new(max_w, max_h),
+            alpha: false,
             carry: [0; video_raster::HEADER],
             carry_len: 0,
             region: None,
@@ -136,6 +139,14 @@ impl RasterSink {
             in_sync: true,
             presented: 0,
             refused: 0,
+        }
+    }
+
+    /// [`RasterSink::new`], for a picture that lies over others.
+    pub fn over(max_w: u16, max_h: u16) -> Self {
+        Self {
+            alpha: true,
+            ..Self::new(max_w, max_h)
         }
     }
 
@@ -287,10 +298,13 @@ impl RasterSink {
                 break;
             }
             self.part_len = 0;
+            let alpha = if self.alpha { self.part[3] } else { 0 };
             let pixel = if region.format == video_raster::FORMAT_RGB565 {
                 rgb565_to_xrgb(self.part[0], self.part[1])
+                    | if self.alpha { 0xFF00_0000 } else { 0 }
             } else {
-                (u32::from(self.part[0]) << 16)
+                (u32::from(alpha) << 24)
+                    | (u32::from(self.part[0]) << 16)
                     | (u32::from(self.part[1]) << 8)
                     | u32::from(self.part[2])
             };

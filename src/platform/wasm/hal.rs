@@ -108,8 +108,8 @@ fn wasm_init_providers() {
     // Namespace/index provider — directory enumeration (LIST / STAT /
     // LOOKUP) over the same key space the object provider writes (OPFS
     // `objStore`) plus a fetched manifest of shipped content. Lets
-    // `requires_contract = "storage.namespace"` consumers (truffle's
-    // scanner) walk a tree the browser has no POSIX `readdir` for.
+    // `requires_contract = "storage.namespace"` consumers walk a
+    // tree the browser has no POSIX `readdir` for.
     super::namespace::register();
     // Audio-clock StreamTime authority — answers `provider_query(-1, STREAM_TIME)`
     // from the browser AudioWorklet's played-frame clock, so an app's producer and

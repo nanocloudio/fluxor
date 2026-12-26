@@ -63,6 +63,40 @@
       touch-action: none;
     }
     .surface[data-role="display"] canvas { display: block; max-width: 100%; height: auto; touch-action: none; }
+    /* Several display surfaces are one display: they lie over each other in
+       a holder of its size, the last on top, and `createDisplayStack`
+       (host_shims.js) moves the ones that show through a hole in a picture
+       above them. What no surface covers is black. */
+    [data-display-stack]:not(.surface) {
+      position: relative;
+      isolation: isolate;
+      overflow: hidden;
+      min-height: 200px;
+      width: 100%;
+      background: #000;
+    }
+    [data-display-stack]:not(.surface) > .surface[data-role="display"] {
+      margin: 0; border: none; border-radius: 0; min-height: 0;
+      background: transparent;
+    }
+    /* A host action shows the display alone, as large as the screen lets
+       the picture be. */
+    [data-display-stack]:fullscreen, .surface[data-role="display"]:fullscreen {
+      width: 100vw; height: 100dvh;
+      border: none; border-radius: 0; margin: 0;
+    }
+    [data-display-stack]:fullscreen .surface canvas,
+    .surface[data-role="display"]:fullscreen canvas {
+      max-width: 100%; max-height: 100dvh; width: auto; height: auto;
+    }
+    /* The application's own page, before its graph draws and after it
+       stops. It covers everything but the debug log. */
+    #static-page {
+      position: fixed; inset: 0; z-index: 15;
+      width: 100%; height: 100%; border: 0;
+      background: var(--bg);
+    }
+    #static-page[hidden] { display: none; }
     /* Over the display while the browser holds the page's sound back. The
        input that starts the sound may land on it, so it takes none. */
     .sound-note {
@@ -372,8 +406,8 @@
     }
 
     /* ── Content-fullbleed ────────────────────────────────────────────
-       A content-primary app (single display surface, no player-mode
-       control shell) IS the whole UI — the canvas fills the viewport,
+       A content-primary app (a display, no player-mode control shell)
+       IS the whole UI — the canvas fills the viewport,
        the page chrome (title/caption/status) is hidden, and the debug
        log demotes to a small floating dev toggle. The Fluxor UI is
        full-screen; the debug affordance no longer costs screen space. */
@@ -415,6 +449,10 @@
       display: flex; align-items: center; justify-content: center;
       background: var(--bg-canvas);
     }
+    body.content-fullbleed [data-display-stack]:not(.surface) { height: 100%; }
+    body.content-fullbleed [data-display-stack]:not(.surface) > .surface[data-role="display"] {
+      background: transparent;
+    }
     body.content-fullbleed .surface[data-role="display"] canvas {
       max-width: 100%; max-height: 100dvh; width: auto; height: auto;
     }
@@ -435,6 +473,8 @@
   <h1 id="scenarioTitle">Fluxor — WASM</h1>
   <p class="small" id="scenarioCaption">Loading scenario…</p>
   <div id="status">idle</div>
+
+  <!--FLUXOR_STATIC_PAGE-->
 
   <!-- The generic shell composes the surface DOM from the
        `presentation:` block of the running scenario's wasm component
@@ -527,7 +567,7 @@
       if (cls) span.className = cls;
       span.textContent = text + '\n';
       logEl.appendChild(span);
-      // Bound DOM growth — a long-running emulator would otherwise leak
+      // Bound DOM growth — a long-running graph would otherwise leak
       // unbounded log nodes.
       while (logEl.childNodes.length > LOG_MAX_LINES) {
         logEl.removeChild(logEl.firstChild);
@@ -589,12 +629,14 @@
 
     // Say over the display `surfaceEl` that the browser is holding the page's
     // sound back, for as long as it does: a page that plays on in silence
-    // looks like one without sound.
+    // looks like one without sound. A surface whose application says it
+    // itself, from the conditions its surface reports, turns this off
+    // (`sound_note: false`).
     let soundNote = null;
     function soundHeld(held, surfaceEl) {
       if (soundNote) soundNote.remove();
       soundNote = null;
-      if (!held) return;
+      if (!held || surfaceEl.dataset.soundNote === 'false') return;
       soundNote = document.createElement('div');
       soundNote.className = 'sound-note';
       soundNote.setAttribute('role', 'status');
@@ -785,9 +827,12 @@
     // clicks and emits FMP commands. Called for any surface that the wasm
     // graph can consume input from — display, player. A press in a node the
     // application published with a host action runs it: the mirror over
-    // this surface says where such a node is.
-    function installPointerListeners(el) {
+    // this surface says where such a node is. The surface's entry may turn
+    // off what a double click and a tap do besides.
+    function installPointerListeners(el, spec) {
       window.fluxor.installPointer(window, el, {
+        doubleClickCapture: spec.double_click_capture !== false,
+        tapButton: spec.tap_button !== false,
         hostActionAt: (x, y) => (mirror && (el.contains(mirrorSurface) || mirrorSurface.contains(el))
           ? mirror.hostActionAt(x, y) : null),
       });
@@ -810,9 +855,10 @@
             </div>
           </div>
           <div class="player-bar"><div class="fill" data-fill></div></div>`;
-      } else if (spec.role === 'display') {
+      } else if (spec.role === 'display' && spec.tap_button !== false) {
         el.title = 'click = next, right-click = previous';
       }
+      if (spec.sound_note === false) el.dataset.soundNote = 'false';
       // Interactive surfaces forward DOM events to the wasm graph
       // via two queues:
       //   __fluxor_pointer_queue → `wasm_browser_pointer` (W3C
@@ -828,10 +874,17 @@
       // The JS shell stays a dumb pipe — graphs pick which driver
       // they consume.
       if (spec.role === 'display' || spec.role === 'player') {
-        installPointerListeners(el);
+        installPointerListeners(el, spec);
       }
       return el;
     }
+
+    // The page's display surfaces, bottom to top: `[{ id, el, input }]`.
+    // More than one are laid over each other in one holder (`stack`), and
+    // the last is the display every other part of the page means: its
+    // pointers, its mirror, its traits.
+    let displays = [];
+    let stack = null;
 
     function composeDom(scenario) {
       titleEl.textContent = `Fluxor — ${scenario.scenario}`;
@@ -839,12 +892,96 @@
         `WASM kernel running ${scenario.scenario}. Playlist driven by ${scenario.playlist?.source || '(none)'}.`;
       surfacesEl.replaceChildren();
       const byRole = new Map();
+      const layered = scenario.presentation.surfaces.filter((s) => s.role === 'display').length > 1;
+      const holder = layered ? document.createElement('div') : null;
       for (const spec of scenario.presentation.surfaces) {
         const el = buildSurface(spec);
-        surfacesEl.appendChild(el);
+        const display = spec.role === 'display';
+        if (display) displays.push({ id: spec.id, el, input: spec.surface_input });
+        if (display && holder) {
+          if (!holder.parentNode) surfacesEl.appendChild(holder);
+          holder.appendChild(el);
+        } else {
+          surfacesEl.appendChild(el);
+        }
         byRole.set(spec.role, el);
       }
+      if (holder) stack = window.fluxor.createDisplayStack(window, holder, displays);
       return byRole;
+    }
+
+    // ---------------------------------------------------------------
+    // The application's own page
+    //
+    // `presentation.static_page` is a page of the application's own, shown
+    // until its graph draws and again once the graph has stopped. It is in
+    // this document as a sandboxed frame that runs no script; the host fills
+    // in the facts it marks, and says which state it is in, and the page's
+    // style does the rest:
+    //
+    //   <html data-fluxor-state>   loading, starting or stopped, with
+    //                              `--fluxor-loaded` the part downloaded, 0-1
+    //   data-fluxor="loaded"       bytes of the bundle downloaded
+    //   data-fluxor="total"        bytes there are, where the server says
+    //   data-fluxor="progress"     a <progress>, moved
+    //   data-fluxor="reason"       why the graph stopped
+    // ---------------------------------------------------------------
+    const staticPage = document.getElementById('static-page');
+    const facts = { state: 'loading', loaded: 0, total: null, reason: '' };
+    let stopped = false; // the graph has: the first reason is the one shown
+
+    const bytesText = (n) => {
+      const [unit, size] = n < 1e6 ? ['kilobyte', 1e3] : ['megabyte', 1e6];
+      return new Intl.NumberFormat(undefined, {
+        style: 'unit', unit, maximumFractionDigits: n < 1e6 ? 0 : 1,
+      }).format(n / size);
+    };
+    function fillStaticPage(changed) {
+      Object.assign(facts, changed);
+      const doc = staticPage && staticPage.contentDocument;
+      if (!doc || !doc.documentElement) return;
+      const page = doc.documentElement;
+      page.setAttribute('data-fluxor-state', facts.state);
+      page.style.setProperty('--fluxor-loaded', facts.total ? String(Math.min(1, facts.loaded / facts.total)) : '0');
+      const text = {
+        loaded: bytesText(facts.loaded),
+        total: facts.total === null ? '' : bytesText(facts.total),
+        reason: facts.reason,
+      };
+      for (const el of doc.querySelectorAll('[data-fluxor]')) {
+        const fact = el.getAttribute('data-fluxor');
+        if (fact === 'progress') {
+          // With no value it says only that something is going on.
+          if (facts.total) { el.max = facts.total; el.value = facts.loaded; } else el.removeAttribute('value');
+        } else if (Object.prototype.hasOwnProperty.call(text, fact) && el.textContent !== text[fact]) {
+          el.textContent = text[fact];
+        }
+      }
+    }
+    if (staticPage) {
+      staticPage.addEventListener('load', () => fillStaticPage({}));
+      fillStaticPage({}); // it may have loaded before this script did
+    }
+
+    // A frame of `surface` is on the page: the graph draws, so the static
+    // page goes. A surface that shows only in a hole above it shows nothing
+    // yet.
+    function graphDraws(surface) {
+      if (!staticPage || staticPage.hidden || stopped) return;
+      const at = displays.find((d) => d.id === surface);
+      if (at && at.input !== undefined && at !== displays[displays.length - 1]) return;
+      staticPage.hidden = true;
+    }
+    // The graph has stopped, or will not start, and why.
+    function graphStopped(reason) {
+      append(`[shell] stopped: ${reason}`, 'err');
+      if (stopped) return;
+      stopped = true;
+      setStatus(`stopped: ${reason}`);
+      if (!staticPage) return;
+      fillStaticPage({ state: 'stopped', reason });
+      staticPage.hidden = false;
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     }
 
     // ---------------------------------------------------------------
@@ -899,7 +1036,7 @@
     let mainPump = null;       // the main-thread step pump (teardown stops it)
     let stopVisibility = null; // removes the page-visibility report (teardown)
     let pumpWakeInstalled = false;
-    let workerRef = null;      // emulation Worker (?worker=1 mode), if any
+    let workerRef = null;      // the kernel's Worker (?worker=1 mode), if any
     let currentAssetUrl = null;
 
     // Asset bank: bundle-level (one Map<name, Uint8Array> shared across
@@ -920,7 +1057,20 @@
       const get = async (u) => {
         const resp = await fetch(u);
         if (!resp.ok) throw new Error(`bundle fetch ${resp.status}`);
-        return new Uint8Array(await resp.arrayBuffer());
+        if (!staticPage || !resp.body) return new Uint8Array(await resp.arrayBuffer());
+        // Read as it comes, for the page to say how far it is.
+        const total = window.fluxor.bodyLength(resp);
+        const parts = [];
+        let loaded = 0;
+        fillStaticPage({ loaded, total });
+        for (const reader = resp.body.getReader(); ;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          parts.push(value);
+          loaded += value.length;
+          fillStaticPage({ loaded });
+        }
+        return new Uint8Array(await new Blob(parts).arrayBuffer());
       };
       const bytes = await get(url);
       if (bytes.length < 2 || bytes[0] !== 0x1f || bytes[1] !== 0x8b) return bytes;
@@ -936,6 +1086,7 @@
       if (bundleModule) return;
       setStatus(`fetching ${scenario.bundle}`);
       const bundleBytes = await fetchBundle(scenario.bundle);
+      fillStaticPage({ state: 'starting' });
       bundleModule = await WebAssembly.compile(bundleBytes);
       // Extract the asset bank, if any. customSections returns an
       // array of ArrayBuffers; we take the first (the appender only
@@ -974,10 +1125,14 @@
     // shims. This is the real fix for a CPU-bound core: the page stays responsive.
     async function bootKernelInWorker(displayEl, assetUrl) {
       await window.__fluxorShimReady; // need window.fluxor.createAudioScheduler
-      const canvas = document.createElement('canvas');
-      canvas.style.maxWidth = '100%'; canvas.style.height = 'auto'; canvas.style.imageRendering = 'pixelated';
-      displayEl.replaceChildren(canvas);
-      const offscreen = canvas.transferControlToOffscreen();
+      const canvases = new Map(); // surface id → the canvas the page shows
+      const transferred = displayPlaces(displayEl).map(({ id, container, input }) => {
+        const canvas = document.createElement('canvas');
+        canvas.style.maxWidth = '100%'; canvas.style.height = 'auto'; canvas.style.imageRendering = 'pixelated';
+        container.replaceChildren(canvas);
+        canvases.set(id, canvas);
+        return { id, input, canvas: canvas.transferControlToOffscreen() };
+      });
       // The SAME adaptive scheduler host_shims uses in-process — no drift, no naive
       // reimplementation. The Worker forwards PCM here; the page owns the AudioContext.
       // The sound's audibility crosses to the Worker, whose kernel runs an
@@ -999,15 +1154,16 @@
         switch (m.type) {
           case 'log': append(`[wasm] ${m.msg}`, m.level >= 3 ? 'err' : ''); if (m.level >= 2) console.log('[wasm] ' + m.msg); break;
           case 'panic': append(`[wasm PANIC] ${m.msg}`, 'err'); stopRumble(); break;
+          case 'stopped': stopRumble(); graphStopped(m.reason); break;
           case 'perf': console.log(`[perf] ${m.ticksPerSec} ticks/s, ${m.bursts} bursts, ${m.budgetBound} budget-bound, ${m.sleeps} idle sleeps (${m.budgetMs}ms/${m.stepMax}) [worker]`); break;
           case 'audio-wire': audio.wire(); startLeadReports(); break;
           case 'canvas-frame':
             // The transferred canvas keeps the attributes it left with: the
             // page learns the raster's extent from the frame the Worker shows.
-            window.fluxor.noteSurfaceExtent(canvas, m.w, m.h);
-            setStatus(`rendered ${m.w}×${m.h}`);
-            layoutMirror();
+            window.fluxor.noteSurfaceExtent(canvases.get(m.surface), m.w, m.h);
+            canvasFrame(m.w, m.h, m.surface);
             break;
+          case 'canvas-layers': if (stack) stack.place(m); break;
           case 'a11y': accessibilityMessage(m, displayEl); break;
           case 'gamepad-rumble': if (window.__fluxor_gamepads) window.__fluxor_gamepads.rumble(m); break;
           case 'navigate': window.fluxor.followNavigation(m, { log: (level, msg) => append(`[wasm] ${msg}`, level >= 3 ? 'err' : '') }); break;
@@ -1020,11 +1176,11 @@
         type: 'boot',
         module: bundleModule,
         assetBank: bundleAssetBank,
-        canvas: offscreen,
+        displays: transferred,
         shimsUrl: window.__fluxorBase + 'host_shims.js',
         manifestUrl: window.__fluxorBase + 'fluxor-manifest.json',
         assetUrl,
-      }, [offscreen]);
+      }, transferred.map((d) => d.canvas));
       // Push the LIVE audio-clock lead to the Worker on a timer, not only after each
       // audio frame. wasm_browser_audio (in the Worker) paces on host_audio_lead_us;
       // if audio pauses (a scene transition), no PCM frame arrives, so a per-frame-only
@@ -1078,7 +1234,24 @@
           startLeadReports();
         }
       });
-      append('[shell] emulation running in Worker (off main thread)', 'info');
+      append('[shell] kernel running in a Worker (off the main thread)', 'info');
+    }
+
+    // Where each display surface's canvas goes, bottom to top, as the host
+    // takes it; `displayEl` alone on a page whose picture goes elsewhere.
+    function displayPlaces(displayEl) {
+      return displays.length && !playerStage
+        ? displays.map((d) => ({ id: d.id, container: d.el, input: d.input }))
+        : [{ id: '', container: displayEl }];
+    }
+
+    // A frame is on the page, on the display surface `surface`.
+    function canvasFrame(w, h, surface) {
+      setStatus(`rendered ${w}×${h}`);
+      if (stack) stack.frame(surface, w, h);
+      const top = displays[displays.length - 1];
+      if (!stack || !top || surface === top.id) layoutMirror();
+      graphDraws(surface);
     }
 
     async function bootKernel(scenario, surfacesByRole, assetUrl) {
@@ -1104,7 +1277,7 @@
       // falls back to the generic display/player surface.
       const displayEl = playerStage || surfacesByRole.get('display') || surfacesByRole.get('player') || document.body;
 
-      // ?worker=1 — run the whole emulation kernel in a Web Worker (off the main
+      // ?worker=1 — run the whole kernel in a Web Worker (off the main
       // thread). The real fix for a CPU-bound core: the page no longer freezes
       // behind a long synchronous step burst. Opt-in for now; the main-thread path
       // below is the unchanged fallback.
@@ -1128,12 +1301,14 @@
         onPanic: (msg) => {
           append(`[wasm PANIC] ${msg}`, 'err');
           teardownKernel();
+          graphStopped(msg);
         },
-        onCanvasFrame: (w, h) => { setStatus(`rendered ${w}×${h}`); layoutMirror(); },
+        onCanvasFrame: canvasFrame,
+        onCanvasLayers: (m) => { if (stack) stack.place(m); },
         onAccessibility: (m) => accessibilityMessage(m, displayEl),
         onNavigate: (m) => window.fluxor.followNavigation(m, { log: (level, msg) => append(`[wasm] ${msg}`, level >= 3 ? 'err' : '') }),
         onSoundHeld: (held) => soundHeld(held, displayEl),
-        canvasContainer: displayEl,
+        displays: displayPlaces(displayEl),
         fetchUrlOverride: (req) => currentAssetUrl || req,
         assetBank: bundleAssetBank,
         manifestUrl: window.__fluxorBase + 'fluxor-manifest.json',
@@ -1185,7 +1360,10 @@
         onTrap: (err) => {
           append(`[wasm] kernel_step trapped after ${ticked} ticks: ${err.message || err}`, 'err');
           stepRunning = false;
+          graphStopped(err.message || String(err));
         },
+        ended: () => kernel.exports.kernel_ended() !== 0,
+        onEnd: () => { stepRunning = false; graphStopped('the program ended'); },
         // console (visible in devtools while profiling), not just the DOM overlay.
         onPerf: (p) => console.log(`[perf] ${p.ticksPerSec} ticks/s, ${p.bursts} bursts, ${p.budgetBound} budget-bound, ${p.sleeps} idle sleeps (4ms/64)`),
       });
@@ -1218,13 +1396,13 @@
     function wireDisplayNavigation(el, scenario, surfacesByRole, _playlist) {
       if (!el) return;
       bootKernel(scenario, surfacesByRole, null).catch(err =>
-        append(`[boot] ${err.message}`, 'err'));
+        graphStopped(err.message));
     }
 
     function wirePlayerNavigation(el, scenario, surfacesByRole, _playlist) {
       if (!el) return;
       bootKernel(scenario, surfacesByRole, null).catch(err =>
-        append(`[boot] ${err.message}`, 'err'));
+        graphStopped(err.message));
     }
 
     // ---------------------------------------------------------------
@@ -1352,14 +1530,12 @@
         // route input. Returns the stage the canvas mounts into; null
         // leaves the generic surface flow untouched.
         playerStage = setupPlayerMode(scenario);
-        // Content-fullbleed: a content-primary app (one display surface, no
-        // player-mode control shell) IS the whole UI — go full-viewport and
+        // Content-fullbleed: a content-primary app (a display, no player-mode
+        // control shell) IS the whole UI — go full-viewport and
         // hide page chrome, so the canvas gets the screen and the debug log
         // is a small dev toggle rather than a permanent strip.
         if (!playerStage) {
-          const disp = (scenario.presentation?.surfaces || [])
-            .filter((s) => s.role === 'display');
-          if (disp.length === 1) {
+          if (displays.length > 0) {
             document.body.classList.add('content-fullbleed');
             // CSS can't stop everything: iOS pinch fires gesture*
             // events regardless of user-scalable, double-tap zoom and
@@ -1376,12 +1552,10 @@
         }
         mountOverlayIfPresent(scenario, surfacesByRole);
         // Surface Traits authority: publish the
-        // environment plane regardless of whether the overlay mounted — a
-        // chrome-less player still adapts. Harmless if no module drains the
+        // environment plane, overlay or none: a chrome-less player still
+        // adapts. Harmless if no module drains the
         // queue. Only the `wasm_browser_surface_traits` module consumes it.
-        if (window.FluxorOverlay && window.FluxorOverlay.installSurfaceTraits) {
-          window.__fluxor_surface_traits = window.FluxorOverlay.installSurfaceTraits(window);
-        }
+        window.__fluxor_surface_traits = window.FluxorSurface.installSurfaceTraits(window);
         // Gamepad API producer: while a pad is connected, one poll per
         // animation frame into
         // `__fluxor_gamepad_queue`, drained by `wasm_browser_gamepad` wherever
@@ -1402,15 +1576,17 @@
           wirePlayerNavigation(player, scenario, surfacesByRole, playlistUrls);
         } else {
           // Headless wasm — boot once with no asset.
-          bootKernel(scenario, surfacesByRole, null).catch(err =>
-            append(`[boot] ${err.message}`, 'err'));
+          // It draws nothing: the static page goes once it runs.
+          bootKernel(scenario, surfacesByRole, null).then(() => graphDraws(null), (err) =>
+            graphStopped(err.message));
         }
       } catch (err) {
-        append(`[shell] ${err.message}`, 'err');
+        graphStopped(err.message);
         setStatus('shell failed — see log');
       }
     })();
   </script>
+  <!--FLUXOR_SURFACE_RUNTIME-->
   <!--FLUXOR_OVERLAY_RUNTIME-->
 </body>
 </html>

@@ -13,6 +13,11 @@ hardware_targets = ["wasm"]
 # refuses an instance that names no extent. A frame's regions are shown
 # together at its last one. A damage frame changes only its regions,
 # and the rest of the canvas keeps its picture.
+#
+# `surface` names the page's display surface the picture goes on, by its
+# `presentation.surfaces` id; a page with one display needs none. A surface
+# over another keeps the alpha of an RGBA8 picture, and the ones below show
+# through it. The lowest, or the only one, is opaque.
 
 # The capabilities of a paced raster present surface, as the host display provider's
 # declares them: the `display` platform stack resolves a wasm variant, and
@@ -32,6 +37,16 @@ required = true
 [ports.facts]
 formats = ["rgb565", "rgba8"]
 regions = ["damage", "bands"]
+
+# Where the surfaces under this one show (`abi::contracts::video_placement`),
+# from the rasteriser that draws `pixels`: one set of records ahead of each
+# frame, applied as the frame is shown. Unwired, every surface fills the
+# display.
+[[ports]]
+name = "placement"
+direction = "input"
+content_type = "VideoPlacement"
+required = false
 
 # Module-scope observability — exempt.
 [observability]

@@ -17,8 +17,13 @@
 // Consumers read the same wire shape regardless of which authority is on
 // the other end — the capability-surface model.
 //
-// Record (fixed 24 bytes, little-endian, 4-byte aligned for cheap channel
-// reads):
+// Two kinds of record share the channel, both 24 bytes, little-endian and
+// 4-byte aligned, so a consumer strides the channel without parsing, and
+// each a snapshot: the last of a kind is the state in force, whatever
+// arrived of the other kind since. A consumer that wants one kind passes
+// over the other.
+//
+// TRAITS, what the surface is:
 //
 //   [0]       msg_type        MSG_TRAITS
 //   [1]       orientation     ORIENT_*
@@ -41,6 +46,39 @@
 //                             8 = 1x, 12 = 1.5x, 18 = 2.25x; 0 = unreported
 //   [23]      visibility      VIS_*: focused, visible or hidden
 //
+// CONDITIONS, what the host has done to it and can do for it:
+//
+//   [0]       msg_type        MSG_CONDITIONS
+//   [1]       audio_state     AUDIO_*
+//   [2]       offered         u8  host actions the host can carry out here,
+//                             a bit each (`accessibility::host_action_bit`)
+//   [3]       held            u8  those in force now
+//   [4..6]    inset_left_px   u16  logical pixels
+//   [6..8]    inset_top_px    u16
+//   [8..10]   inset_right_px  u16
+//   [10..12]  inset_bottom_px u16
+//   [12..16]  0
+//   [16..20]  epoch           u32  the same count as TRAITS
+//   [20..24]  0
+//
+// An authority with nothing to say in CONDITIONS never sends one, and a
+// consumer that has had none takes every field as 0.
+//
+// INSETS. How far in from each edge of the viewport the screen's own shape
+// or the system's bars may cover what is drawn: a camera cut-out, rounded
+// corners, a home indicator. The surface still reaches the edges; a
+// consumer keeps its controls and text inside.
+//
+// AUDIO. A host may hold a graph's sound back until the user presses
+// something (`AUDIO_LOCKED`), and may take the output away and give it back
+// (`AUDIO_INTERRUPTED`: a call, another application). Neither stops the
+// graph; a consumer says so on screen while it lasts.
+//
+// HOST ACTIONS. What a node of the accessibility tree may ask of the host
+// (`accessibility::HOST_ACTION_*`). A consumer offers the user no control
+// for one that is not in `offered`, and draws a control for one in `held`
+// as on.
+//
 // TWO PIXEL SPACES. Logical pixels are `viewport_w_px` / `viewport_h_px`
 // (CSS pixels in a browser); size classes and layout key on these. Surface
 // pixels are the pixels of the raster presented on the surface; pointer
@@ -57,7 +95,9 @@
 // it on its own (`docs/architecture/power.md` §13); a consumer reads it to
 // redraw once from its current state when the surface is seen again.
 
-/// Total record size in bytes. Fixed-width so consumers can stride
+use crate::contracts::accessibility::HOST_ACTIONS_ALL;
+
+/// Bytes a record of either kind takes. Fixed-width so consumers can stride
 /// channel reads without parsing.
 pub const EVENT_SIZE: usize = 24;
 
@@ -78,12 +118,25 @@ pub const OFF_DISPLAY_COUNT: usize = 21;
 pub const OFF_DPR_EIGHTHS: usize = 22;
 pub const OFF_VISIBILITY: usize = 23;
 
+/// Byte offsets of a CONDITIONS record's own fields; `OFF_MSG_TYPE` and
+/// `OFF_EPOCH` are the same in both kinds.
+pub const OFF_AUDIO_STATE: usize = 1;
+pub const OFF_OFFERED: usize = 2;
+pub const OFF_HELD: usize = 3;
+pub const OFF_INSET_LEFT_PX: usize = 4;
+pub const OFF_INSET_TOP_PX: usize = 6;
+pub const OFF_INSET_RIGHT_PX: usize = 8;
+pub const OFF_INSET_BOTTOM_PX: usize = 10;
+
 // ── Downstream: authority → consumer ─────────────────────────────────
 
 /// Surface-state snapshot. The authority emits one record at startup
 /// (so a freshly-wired consumer has a baseline) and one per coalesced
 /// change thereafter, each with a fresh `epoch`.
 pub const MSG_TRAITS: u8 = 0x01;
+/// Snapshot of what the host has done to the surface and can do for it. The
+/// authority emits one after the first TRAITS record, and one per change.
+pub const MSG_CONDITIONS: u8 = 0x02;
 
 // ── Orientation (record.orientation) ─────────────────────────────────
 
@@ -155,6 +208,17 @@ pub const VIS_VISIBLE: u8 = 1;
 /// Not seen: a background tab, a minimised window, a locked screen, a
 /// panel with its backlight off.
 pub const VIS_HIDDEN: u8 = 2;
+
+// ── Sound (conditions.audio_state) ───────────────────────────────────
+
+/// The authority reports nothing about sound, or the graph plays none.
+pub const AUDIO_UNREPORTED: u8 = 0;
+/// The host holds the graph's sound back until the user presses something.
+pub const AUDIO_LOCKED: u8 = 1;
+/// Sound is heard.
+pub const AUDIO_RUNNING: u8 = 2;
+/// The host has taken the output away, for as long as something else has it.
+pub const AUDIO_INTERRUPTED: u8 = 3;
 
 // ── Size-class thresholds (px) with hysteresis ───────────────────────
 // Single source of truth for every authority. The browser shim mirrors
@@ -309,6 +373,99 @@ pub const fn encode(traits: &Traits) -> [u8; EVENT_SIZE] {
         traits.visibility,
     ]
 }
+
+/// One CONDITIONS record, by field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Conditions {
+    /// One of `AUDIO_*`.
+    pub audio_state: u8,
+    /// Host actions the host can carry out here, a bit each.
+    pub offered: u8,
+    /// Host actions in force, a bit each; within `offered`.
+    pub held: u8,
+    pub inset_left_px: u16,
+    pub inset_top_px: u16,
+    pub inset_right_px: u16,
+    pub inset_bottom_px: u16,
+    pub epoch: u32,
+}
+
+/// Read a CONDITIONS record. `None` for another message type, an audio state
+/// no `AUDIO_*` names, a bit no host action has, or a reserved byte that is
+/// not 0.
+pub const fn decode_conditions(b: &[u8; EVENT_SIZE]) -> Option<Conditions> {
+    if b[OFF_MSG_TYPE] != MSG_CONDITIONS
+        || b[OFF_AUDIO_STATE] > AUDIO_INTERRUPTED
+        || b[OFF_OFFERED] & !HOST_ACTIONS_ALL != 0
+        || b[OFF_HELD] & !b[OFF_OFFERED] != 0
+        || b[12] | b[13] | b[14] | b[15] != 0
+        || b[20] | b[21] | b[22] | b[23] != 0
+    {
+        return None;
+    }
+    Some(Conditions {
+        audio_state: b[OFF_AUDIO_STATE],
+        offered: b[OFF_OFFERED],
+        held: b[OFF_HELD],
+        inset_left_px: u16::from_le_bytes([b[OFF_INSET_LEFT_PX], b[OFF_INSET_LEFT_PX + 1]]),
+        inset_top_px: u16::from_le_bytes([b[OFF_INSET_TOP_PX], b[OFF_INSET_TOP_PX + 1]]),
+        inset_right_px: u16::from_le_bytes([b[OFF_INSET_RIGHT_PX], b[OFF_INSET_RIGHT_PX + 1]]),
+        inset_bottom_px: u16::from_le_bytes([b[OFF_INSET_BOTTOM_PX], b[OFF_INSET_BOTTOM_PX + 1]]),
+        epoch: u32::from_le_bytes([
+            b[OFF_EPOCH],
+            b[OFF_EPOCH + 1],
+            b[OFF_EPOCH + 2],
+            b[OFF_EPOCH + 3],
+        ]),
+    })
+}
+
+/// The record for `conditions`.
+pub const fn encode_conditions(conditions: &Conditions) -> [u8; EVENT_SIZE] {
+    let l = conditions.inset_left_px.to_le_bytes();
+    let t = conditions.inset_top_px.to_le_bytes();
+    let r = conditions.inset_right_px.to_le_bytes();
+    let b = conditions.inset_bottom_px.to_le_bytes();
+    let e = conditions.epoch.to_le_bytes();
+    [
+        MSG_CONDITIONS,
+        conditions.audio_state,
+        conditions.offered,
+        conditions.held,
+        l[0],
+        l[1],
+        t[0],
+        t[1],
+        r[0],
+        r[1],
+        b[0],
+        b[1],
+        0,
+        0,
+        0,
+        0,
+        e[0],
+        e[1],
+        e[2],
+        e[3],
+        0,
+        0,
+        0,
+        0,
+    ]
+}
+
+/// Whether `b` is a record an authority may send: either kind, whole and
+/// valid.
+pub const fn is_record(b: &[u8; EVENT_SIZE]) -> bool {
+    decode(b).is_some() || decode_conditions(b).is_some()
+}
+
+const _: () = assert!(OFF_HELD + 1 == OFF_INSET_LEFT_PX);
+const _: () = assert!(OFF_INSET_LEFT_PX + 2 == OFF_INSET_TOP_PX);
+const _: () = assert!(OFF_INSET_TOP_PX + 2 == OFF_INSET_RIGHT_PX);
+const _: () = assert!(OFF_INSET_RIGHT_PX + 2 == OFF_INSET_BOTTOM_PX);
+const _: () = assert!(OFF_INSET_BOTTOM_PX + 2 == 12);
 
 const _: () = assert!(OFF_MSG_TYPE == 0);
 const _: () = assert!(OFF_MSG_TYPE + 1 == OFF_ORIENTATION);

@@ -16,6 +16,11 @@ hardware_targets = ["wasm"]
 # sink's configuration starts at generation 0 and advances whenever its
 # endpoint is lost or replaced (the page device ending); a frame for another
 # generation or extent is answered stale, with the current ones.
+#
+# `surface` names the page's display surface the canvas goes on, by its
+# `presentation.surfaces` id; a page with one display needs none. A surface
+# over another is blended by its frames' alpha, premultiplied; the lowest,
+# or the only one, is opaque.
 
 capabilities = ["video.scanout", "display.scanout"]
 

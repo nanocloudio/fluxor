@@ -11,11 +11,10 @@
 // Ownership boundary: this file is GENERIC. It knows control
 // *kinds* (button/dpad/stick/slider/scrubber/toggle/menu/select/
 // checkbox/keyboard/status) and how to draw + normalize them. It does
-// NOT know what any control *means* — no Spectrum keys, no "tap = next
-// track", no ROM logic. Meaning lives in mapper modules / app profiles;
+// NOT know what any control *means* — no application's keys, no "tap =
+// next track". Meaning lives in mapper modules / app profiles;
 // "which controls" lives in the descriptor the activity authors;
-// "show these now" is the `ShellSelection` the launcher (Truffle)
-// publishes.
+// "show these now" is the `ShellSelection` a launcher publishes.
 //
 // Security: CSP-compatible — no eval, no inline handlers, all
 // text via `textContent`. Untrusted labels/options are rendered as text
@@ -28,6 +27,12 @@
 
 (function (root) {
   'use strict';
+
+  // The surface's own functions: the page loads `surface_runtime.js` first.
+  const surface = (typeof module !== 'undefined' && module.exports)
+    ? require('./surface_runtime.js') : root.FluxorSurface;
+  if (!surface) throw new Error('browser_overlay_runtime.js: load surface_runtime.js first');
+  const { sizeClassFor, fnv1a32 } = surface;
 
   // ── Canonical gamepad bit indices (standard mapping) ──────
   const GAMEPAD_BIT = {
@@ -81,20 +86,6 @@
   function cap(s) {
     s = String(s == null ? '' : s);
     return s.length > LABEL_MAX ? s.slice(0, LABEL_MAX) : s;
-  }
-
-  // FNV-1a 32-bit — byte-identical to the kernel's
-  // `abi::wire::fnv1a32` / `runtime.rs::fnv1a` (offset 0x811c9dc5,
-  // prime 0x01000193). `Math.imul` does the 32-bit wrapping multiply
-  // that a plain `*` would lose precision on. Action ids are ASCII, so
-  // `charCodeAt` equals the UTF-8 byte the kernel hashes.
-  function fnv1a32(str) {
-    let h = 0x811c9dc5 | 0;
-    for (let i = 0; i < str.length; i++) {
-      h ^= str.charCodeAt(i) & 0xff;
-      h = Math.imul(h, 0x01000193);
-    }
-    return h >>> 0;
   }
 
   function setBit(bits, name) {
@@ -667,7 +658,7 @@
     // `lists:` is a name→feed declaration the host resolves to a bounded
     // snapshot) with an inline `spec.options` fallback. Picking a row
     // emits the selection `action` with `{ item_id }`; the app decides
-    // what that means (catalog launch, ROM select, save-state slot, …).
+    // what that means (launch an entry, load a file, …).
     // Feed-driven: when the status plane (`applyStatus`) pushes a fresh
     // row array on `spec.status_field`, the list re-renders, so a
     // coordinator can stream live catalog updates in. All label text is
@@ -955,52 +946,8 @@
     '.fx-list-badge{font-size:0.72em;opacity:0.6;align-self:flex-end;}',
   ].join('');
 
-  // ── Surface Traits publisher ──────────────────────────
+  // ── Placement ─────────────────────────────────────────
   //
-  // The browser is the trait *authority*: it owns viewport geometry,
-  // orientation, the coarse size class, which input modalities are
-  // present, and the audio config — and it is the only place that learns
-  // when any of these change. This publisher lifts that state out of the
-  // overlay's private CSS-reflow path and pushes it onto the kernel-bound
-  // `__fluxor_surface_traits_queue`, where the `wasm_browser_surface_traits`
-  // module drains it onto a `SurfaceTraits` channel. Runs independently
-  // of whether the overlay is mounted — a chrome-less player still needs
-  // traits.
-  //
-  // Coalescing: any number of raw events collapse into at most one record
-  // per animation frame, and a record is only enqueued when the derived
-  // traits actually changed (epoch bumps per change). Size classes carry
-  // hysteresis so a viewport hovering on a breakpoint does not thrash.
-  // Thresholds MUST match input::surface_traits.rs.
-
-  const ST = {
-    ORIENT_PORTRAIT: 0, ORIENT_LANDSCAPE: 1,
-    SIZE_COMPACT: 0, SIZE_REGULAR: 1, SIZE_EXPANDED: 2,
-    COMPACT_ENTER_PX: 580, REGULAR_ENTER_PX: 600,
-    EXPANDED_LEAVE_PX: 880, EXPANDED_ENTER_PX: 900,
-    MOD_KEY: 0x0001, MOD_POINTER_FINE: 0x0002, MOD_POINTER_COARSE: 0x0004,
-    MOD_TOUCH: 0x0008, MOD_GAMEPAD: 0x0010, MOD_PHYSICAL_BUTTONS: 0x0020,
-  };
-
-  // Mirror of input::surface_traits::size_class_for — same hysteresis.
-  function sizeClassFor(px, prev) {
-    if (prev === ST.SIZE_EXPANDED) {
-      if (px < ST.EXPANDED_LEAVE_PX) {
-        return (px < ST.COMPACT_ENTER_PX) ? ST.SIZE_COMPACT : ST.SIZE_REGULAR;
-      }
-      return ST.SIZE_EXPANDED;
-    }
-    if (prev === ST.SIZE_COMPACT) {
-      if (px >= ST.EXPANDED_ENTER_PX) return ST.SIZE_EXPANDED;
-      if (px >= ST.REGULAR_ENTER_PX) return ST.SIZE_REGULAR;
-      return ST.SIZE_COMPACT;
-    }
-    // SIZE_REGULAR / cold start.
-    if (px >= ST.EXPANDED_ENTER_PX) return ST.SIZE_EXPANDED;
-    if (px < ST.COMPACT_ENTER_PX) return ST.SIZE_COMPACT;
-    return ST.SIZE_REGULAR;
-  }
-
   // Modality name → bit (mirror input::surface_traits MODALITY_*).
   const MODALITY_BIT = {
     key: 1, pointer_fine: 2, pointer_coarse: 4, touch: 8, gamepad: 16, physical_buttons: 32,
@@ -1053,233 +1000,6 @@
     return layout;
   }
 
-  function installSurfaceTraits(win, opts) {
-    opts = opts || {};
-    const w = win || (typeof window !== 'undefined' ? window : {});
-    const queue = w.__fluxor_surface_traits_queue
-      || (w.__fluxor_surface_traits_queue = []);
-    // Previous size classes feed hysteresis; start neutral (regular).
-    let prevW = ST.SIZE_REGULAR;
-    let prevH = ST.SIZE_REGULAR;
-    let lastKey = null;     // change-detection key (excludes epoch)
-    let epoch = 0;
-    let scheduled = false;
-
-    // The width the display surface actually RENDERS at — the display
-    // container's content box, not the window. Page chrome (body margins,
-    // the .surface border) makes the container narrower than the window;
-    // reporting window.innerWidth here would have the app compose a frame
-    // wider than the box it displays in, forcing the browser to resample
-    // every pixel down by a non-integer factor (heavy blur — the exact
-    // artifact device-pixel supersampling exists to remove). The canvas
-    // keeps its aspect (`height: auto`), so an exact width ⇒ an exact
-    // height ⇒ raster px map 1:1 onto device px. Falls back to the window
-    // when no display surface is mounted (headless / terminal scenarios).
-    function displayEl() {
-      const d = w.document;
-      if (!d) return null;
-      const canvas = d.querySelector(
-        '.surface[data-role="display"] canvas, .stage canvas');
-      return canvas
-        ? canvas.parentElement
-        : d.querySelector('.surface[data-role="display"]');
-    }
-    function displayBoxWidth() {
-      try {
-        const el = displayEl();
-        if (el && el.clientWidth > 0) return el.clientWidth | 0;
-      } catch (_) { /* fall through */ }
-      return 0;
-    }
-    // The height actually AVAILABLE to the display box: the visual
-    // viewport (which tracks a mobile browser's collapsing URL bar —
-    // `innerHeight` does not) minus the box's offset from the top of the
-    // document. Reporting the raw window height makes the app compose a
-    // frame that necessarily overflows the fold by the page-header height,
-    // so its bottom rows sit off-screen (and on touch devices the page
-    // scroll needed to reach them fights the app's own scrolling).
-    function displayBoxHeight() {
-      try {
-        const el = displayEl();
-        if (!el) return 0;
-        const rect = el.getBoundingClientRect();
-        const docTop = rect.top + (w.scrollY || 0);
-        const vvh = (w.visualViewport && w.visualViewport.height)
-          || w.innerHeight || 0;
-        const avail = Math.floor(vvh - docTop);
-        return avail > 0 ? avail : 0;
-      } catch (_) { /* fall through */ }
-      return 0;
-    }
-
-    function probe() {
-      // Test override: opts.viewport = { width, height, coarse, fine,
-      // touch, gamepads, audioChannels, audioRateHz, physicalButtons }.
-      const v = opts.viewport;
-      const vw = v ? (v.width | 0) : (displayBoxWidth() || (w.innerWidth | 0));
-      const vh = v ? (v.height | 0) : (displayBoxHeight() || (w.innerHeight | 0));
-      const mq = (q) => !!(w.matchMedia && w.matchMedia(q).matches);
-      const coarse = v ? !!v.coarse : mq('(pointer: coarse)');
-      const fine = v ? !!v.fine : mq('(pointer: fine)');
-      const touch = v ? !!v.touch
-        : (('ontouchstart' in w) || ((w.navigator && w.navigator.maxTouchPoints | 0) > 0));
-      let pads = 0;
-      if (v && typeof v.gamepads === 'number') {
-        pads = v.gamepads | 0;
-      } else if (w.navigator && w.navigator.getGamepads) {
-        try {
-          for (const g of w.navigator.getGamepads()) if (g && g.connected) pads++;
-        } catch (_) { pads = 0; }
-      }
-      const audioCh = v ? (v.audioChannels | 0)
-        : ((w.__fluxor_audio_traits && w.__fluxor_audio_traits.channels) | 0);
-      const audioHz = v ? (v.audioRateHz >>> 0)
-        : ((w.__fluxor_audio_traits && w.__fluxor_audio_traits.rateHz) >>> 0);
-      const physBtns = v ? !!v.physicalButtons : false;
-      // Device pixel ratio: how many surface pixels a producer renders per
-      // logical pixel for its raster to be presented 1:1. The viewport stays
-      // in logical (CSS) pixels, so size class and layout are unaffected;
-      // only the raster's resolution follows it.
-      const dpr = v
-        ? (v.dpr || 1)
-        : ((typeof w.devicePixelRatio === 'number' && w.devicePixelRatio > 0) ? w.devicePixelRatio : 1);
-      // Visibility: 0 focused, 1 visible, 2 hidden (`fluxor.pageVisibility`).
-      const vis = (v && typeof v.visibility === 'number') ? (v.visibility | 0)
-        : ((w.fluxor && typeof w.fluxor.pageVisibility === 'function') ? w.fluxor.pageVisibility(w) : 0);
-      return { vw, vh, coarse, fine, touch, pads, audioCh, audioHz, physBtns, dpr, vis };
-    }
-
-    function recompute() {
-      const p = probe();
-      const orientation = (p.vw >= p.vh) ? ST.ORIENT_LANDSCAPE : ST.ORIENT_PORTRAIT;
-      const scW = sizeClassFor(p.vw, prevW);
-      const scH = sizeClassFor(p.vh, prevH);
-      prevW = scW;
-      prevH = scH;
-      let modalities = ST.MOD_KEY; // a browser surface always has a keyboard path
-      if (p.fine) modalities |= ST.MOD_POINTER_FINE;
-      if (p.coarse) modalities |= ST.MOD_POINTER_COARSE;
-      if (p.touch) modalities |= ST.MOD_TOUCH;
-      if (p.pads > 0) modalities |= ST.MOD_GAMEPAD;
-      if (p.physBtns) modalities |= ST.MOD_PHYSICAL_BUTTONS;
-
-      // `dpr_eighths`: the nearest eighth, halves up, within 1..=255. A
-      // reported ratio is never 0, which means unreported: a page zoomed
-      // far out still reports its smallest step.
-      const dpr8 = Math.max(1, Math.min(255, Math.floor((p.dpr || 1) * 8 + 0.5)));
-      const key = [orientation, scW, scH, p.vw, p.vh, modalities, p.pads,
-        p.audioCh, p.audioHz, dpr8, p.vis].join(',');
-      if (key === lastKey) return false;
-      lastKey = key;
-      epoch = (epoch + 1) >>> 0;
-      queue.push({
-        orientation, sizeClassW: scW, sizeClassH: scH,
-        viewportW: p.vw, viewportH: p.vh, modalities,
-        gamepadCount: p.pads, audioChannels: p.audioCh,
-        audioRateHz: p.audioHz, displayCount: 1, epoch, dpr8, visibility: p.vis,
-      });
-      // The publisher is installed for every runtime, but only the
-      // `wasm_browser_surface_traits` module drains the queue. A scenario
-      // without that module never consumes, so an actively-resizing window
-      // would grow the queue unbounded. Records are last-write-wins snapshots,
-      // so cap the backlog and drop the oldest — a late-wired consumer still
-      // gets the most recent state, and an unwired one stays bounded.
-      const QUEUE_CAP = 64;
-      while (queue.length > QUEUE_CAP) queue.shift();
-      if (w.fluxor && typeof w.fluxor.noteInput === 'function') w.fluxor.noteInput('surface_traits');
-      return true;
-    }
-
-    // Coalesce a burst of raw events into one recompute per frame.
-    function schedule() {
-      if (scheduled) return;
-      scheduled = true;
-      const raf = w.requestAnimationFrame
-        ? (cb) => w.requestAnimationFrame(cb)
-        : (cb) => setTimeout(cb, 16);
-      raf(() => { scheduled = false; recompute(); });
-    }
-
-    let stop = () => {};
-    if (!opts.noAutoWire && w.addEventListener) {
-      const onChange = () => schedule();
-      const listeners = [['resize', w]];
-      w.addEventListener('resize', onChange);
-      if (w.visualViewport && w.visualViewport.addEventListener) {
-        w.visualViewport.addEventListener('resize', onChange);
-        listeners.push(['resize', w.visualViewport]);
-      }
-      for (const evt of ['gamepadconnected', 'gamepaddisconnected', 'orientationchange']) {
-        w.addEventListener(evt, onChange);
-        listeners.push([evt, w]);
-      }
-      // A change of visibility is published at once: a hidden page runs no
-      // animation frame to coalesce it in.
-      const onVisibility = () => { recompute(); };
-      for (const evt of ['focus', 'blur']) {
-        w.addEventListener(evt, onVisibility);
-        listeners.push([evt, w, onVisibility]);
-      }
-      if (w.document && w.document.addEventListener) {
-        w.document.addEventListener('visibilitychange', onVisibility);
-        listeners.push(['visibilitychange', w.document, onVisibility]);
-      }
-      // A window moved to a screen of another density, or a page zoom,
-      // changes the device pixel ratio without a `resize`. A media query
-      // for the ratio in force stops matching when it changes; it names one
-      // ratio, so it is armed again for the new one each time it fires.
-      let dprQuery = null;
-      const onDpr = () => { armDpr(); schedule(); };
-      const disarmDpr = () => {
-        if (dprQuery && dprQuery.removeEventListener) dprQuery.removeEventListener('change', onDpr);
-        dprQuery = null;
-      };
-      function armDpr() {
-        disarmDpr();
-        if (!w.matchMedia || !(w.devicePixelRatio > 0)) return;
-        const query = w.matchMedia('(resolution: ' + w.devicePixelRatio + 'dppx)');
-        if (!query || !query.addEventListener) return;
-        query.addEventListener('change', onDpr);
-        dprQuery = query;
-      }
-      armDpr();
-      stop = () => {
-        for (const [evt, tgt, fn] of listeners) tgt.removeEventListener(evt, fn || onChange);
-        disarmDpr();
-      };
-    }
-
-    // Startup baseline so a freshly-wired consumer has a record immediately.
-    recompute();
-    return { recompute, schedule, stop, _sizeClassFor: sizeClassFor };
-  }
-
-  // Map a page-space pointer position into SURFACE pixels: the pixels of the
-  // raster a module renders + hit-tests in. When a canvas is mounted (any
-  // raster-rendering module, e.g. content_controls), that is the canvas's own
-  // rect + raster width/height, so a 240×80 content panel yields panel-local
-  // coords and a 960×540 display yields 960×540. A canvas-less surface uses
-  // the element rect + a 960×540 fallback. This is the mapping for a page
-  // that carries this file without host_shims.js; the full-wasm host maps
-  // with `fluxor.surfacePoint` there, which also knows the extent of a
-  // canvas a Worker presents into.
-  function surfaceLocalCoords(el, clientX, clientY) {
-    const isCanvas = el && el.tagName && el.tagName.toUpperCase() === 'CANVAS';
-    const canvas = isCanvas
-      ? el
-      : (el && el.querySelector ? el.querySelector('canvas') : null);
-    const target = canvas || el;
-    const rect = target.getBoundingClientRect();
-    const logicalW = (canvas && canvas.width) || 960;
-    const logicalH = (canvas && canvas.height) || 540;
-    const scaleX = logicalW / (rect.width || logicalW);
-    const scaleY = logicalH / (rect.height || logicalH);
-    return {
-      x: Math.round((clientX - rect.left) * scaleX),
-      y: Math.round((clientY - rect.top) * scaleY),
-    };
-  }
-
   // Make `node` a direction pad: `onDir(dir, down)` as each of 'up', 'down',
   // 'left' and 'right' is pressed and let go. Where the finger is on the pad
   // says which are held, so a corner holds two and a slide turns without
@@ -1300,7 +1020,7 @@
     const hold = (next) => {
       const was = held;
       held = next;
-      // Releases first: no game sees a direction and its opposite at once.
+      // Releases first: nothing sees a direction and its opposite at once.
       for (const dir of DIRS) if (was[dir] && !next[dir]) onDir(dir, false);
       for (const dir of DIRS) if (!was[dir] && next[dir]) onDir(dir, true);
     };
@@ -1330,7 +1050,7 @@
     return release;
   }
 
-  const api = { mount, makeSinks, makeHostSinks, bindDpad, installSurfaceTraits, surfaceLocalCoords, sizeClassFor, GAMEPAD_BIT, parseControl, fnv1a32, _css: OVERLAY_CSS };
+  const api = { mount, makeSinks, makeHostSinks, bindDpad, GAMEPAD_BIT, parseControl, _css: OVERLAY_CSS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.FluxorOverlay = api;
 })(typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : this));

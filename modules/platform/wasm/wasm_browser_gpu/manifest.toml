@@ -7,7 +7,10 @@ hardware_targets = ["wasm"]
 #
 # Command format: binary-encoded FRAME_BEGIN, SET_UNIFORMS,
 # UPLOAD_VERTICES, DRAW, FRAME_END opcodes. Params: `width`, `height`
-# (default 800 x 600).
+# (default 800 x 600), and `surface`: the page's display surface the canvas
+# goes on, by its `presentation.surfaces` id. A page with one display needs
+# none. A surface over another is blended by the picture's alpha,
+# premultiplied; the lowest, or the only one, is opaque.
 
 capabilities = ["gpu.render", "display.scanout"]
 

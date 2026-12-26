@@ -38,6 +38,10 @@ use fluxor_rt::*;
 use fluxor_sdk::video::scanout::Sink;
 
 extern "C" {
+    /// Which of the page's display surfaces this sink presents on, by its
+    /// `presentation.surfaces` id; a length of 0 names none and takes the
+    /// lowest. Answers 0, or `NOT_FOUND` when the page has no such surface.
+    fn host_display_surface(ptr: *const u8, len: usize) -> i32;
     /// Present one checked frame record on a `width` × `height` canvas.
     /// Answers a `DISPOSITION_*`: presented, dropped or refused; or
     /// [`HELD`] for a frame that waits for its refresh.
@@ -55,6 +59,9 @@ const HELD: i32 = 0;
 /// How many frames may wait at once.
 const WAITING_MAX: usize = 4;
 
+/// The longest `presentation.surfaces` id.
+const SURFACE_MAX: usize = 32;
+
 /// Log level of a warning (`LOG_WRITE`).
 const WARN: u8 = 2;
 
@@ -65,6 +72,9 @@ struct State {
     out_chan: i32,
     width: u16,
     height: u16,
+    /// The page's name for the surface it presents on.
+    surface: [u8; SURFACE_MAX],
+    surface_len: u8,
     /// The configuration frames must target: the canvas extent, the one
     /// mode this sink has, and its generation.
     sink: Sink,
@@ -83,7 +93,7 @@ struct State {
 
 mod params_def {
     use super::p_u16;
-    use super::State;
+    use super::{State, SURFACE_MAX};
 
     fluxor_rt::define_params! {
         State;
@@ -93,6 +103,13 @@ mod params_def {
 
         2, height, u16, 0
             => |s, d, len| { s.height = p_u16(d, len, 0, 0); };
+
+        3, surface, str, 0, max SURFACE_MAX
+            => |s, d, len| {
+                let n = len.min(SURFACE_MAX);
+                for i in 0..n { s.surface[i] = *d.add(i); }
+                s.surface_len = n as u8;
+            };
     }
 }
 
@@ -136,6 +153,8 @@ pub unsafe extern "C" fn module_new(
                 out_chan,
                 width: 0,
                 height: 0,
+                surface: [0; SURFACE_MAX],
+                surface_len: 0,
                 sink: Sink::new(0, 0, TRANSFER_DEVICE_COPY, host_present_epoch()),
                 frame: [0; FRAME_LEN],
                 frame_got: 0,
@@ -157,6 +176,10 @@ pub unsafe extern "C" fn module_new(
         if s.width == 0 || s.height == 0 {
             warn(&*s.syscalls, b"[present] `width` and `height` are required");
             return abi::registry::answer::INVALID;
+        }
+        if host_display_surface(s.surface.as_ptr(), s.surface_len as usize) < 0 {
+            warn(&*s.syscalls, b"[present] the page shows no such `surface`");
+            return abi::registry::answer::NOT_FOUND;
         }
         s.sink = Sink::new(
             s.width as u32,

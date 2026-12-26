@@ -4,9 +4,11 @@
 //! A group's target (LAYER_BEGIN … LAYER_END) is a band too, of four bytes a
 //! pixel: premultiplied red, green, blue and alpha. Every pixel rule below
 //! takes either, by the pixel's width: three bytes composite onto an opaque
-//! destination (D1), four onto a premultiplied one (the GROUPS rule).
+//! destination (D1), four onto a premultiplied one (the GROUPS rule). A
+//! picture shown over layers (`Surfaces::placed`) is drawn into a band of
+//! four bytes a pixel too, transparent where nothing is drawn.
 
-use super::round::{div255, div255_pair, to_rgb565, to_rgb565_dithered};
+use super::round::{div255, div255_pair, to_rgb565, to_rgb565_dithered, unpremultiplied};
 use fluxor_abi::contracts::video_draw::{Colour, PRect};
 
 /// Bytes an output band pixel takes.
@@ -220,14 +222,27 @@ impl<'a> Band<'a> {
         Some(self.width as usize * 2)
     }
 
-    /// Row `py` as RGBA8, alpha 255, into the front of `out`; `None` for a
-    /// group target.
+    /// Row `py` as RGBA8 into the front of `out`: alpha 255 from an opaque
+    /// band; from a premultiplied one its alpha, with each channel divided
+    /// by it (`round::unpremultiplied`), which is what a `VideoRaster`
+    /// stream carries.
     pub fn row_rgba8(&self, py: i32, out: &mut [u8]) -> Option<usize> {
-        if self.bpp != BAND_BPP {
-            return None;
-        }
         let row = self.row(py)?;
         let out = out.get_mut(..self.width as usize * 4)?;
+        if self.bpp == GROUP_BPP {
+            for (src, dst) in row.chunks_exact(GROUP_BPP).zip(out.chunks_exact_mut(4)) {
+                let a = src[3];
+                if a == 0 || a == 255 {
+                    dst.copy_from_slice(src);
+                } else {
+                    dst[0] = unpremultiplied(src[0], a);
+                    dst[1] = unpremultiplied(src[1], a);
+                    dst[2] = unpremultiplied(src[2], a);
+                    dst[3] = a;
+                }
+            }
+            return Some(out.len());
+        }
         for (src, dst) in row.chunks_exact(BAND_BPP).zip(out.chunks_exact_mut(4)) {
             dst[0] = src[0];
             dst[1] = src[1];
@@ -346,6 +361,17 @@ pub(super) fn sampled(px: &mut [u8], sample: [u32; 4], coverage: u32) {
     }
     if px.len() == GROUP_BPP {
         px[3] = (a + div255(u32::from(px[3]) * na)).min(255) as u8;
+    }
+}
+
+/// Take `a` (`0..=255`) of the pixel at the front of `px` away, on a
+/// premultiplied target: every channel and the alpha become `div255(dst
+/// (255 − a))`, so what lies under the picture shows through by `a`.
+#[inline(always)]
+pub(super) fn cleared(px: &mut [u8], a: u32) {
+    let na = 255u32.saturating_sub(a);
+    for v in px.iter_mut() {
+        *v = div255(u32::from(*v) * na) as u8;
     }
 }
 

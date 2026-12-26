@@ -344,6 +344,10 @@ A graph's build steps run at one of two times, by where they stand
 | `build:` on a blob param | when the package is emitted or published | the bytes, as `{ hex: … }` in its `graph.yaml` |
 | `assets:` with `build:` | at each launch | the stack it builds through, pinned |
 
+A page of the application's own (`presentation.static_page`) is carried the
+same way as the first: its HTML, stylesheets and pictures folded into one
+document, as `{ hex: … }` in the package's `graph.yaml`.
+
 Use `build:` on a blob param for bytes fixed when the package is made. Use
 `assets:` for a file the module opens, and for anything built from a param
 the launch gives.
@@ -423,7 +427,9 @@ one `fluxor run <graph>` reads
 package carries no file beside the graph, so the block holds `name`,
 `bindings` with one `serve: main` at `/`, and `host` with its `port`;
 anything else is refused when the package is emitted. The page's `assets:`
-are files its params name: one a build step makes is refused.
+are files its params name: one a build step makes is refused. A page may show
+one of its own while its bundle downloads and after its graph stops
+([wasm_browser_host.md](../architecture/wasm_browser_host.md#the-static-page)).
 
 **What serves it.** The stack the emitting project binds as `@file_server`
 ([stacks.md](../architecture/stacks.md#bound-names)), run by this machine's

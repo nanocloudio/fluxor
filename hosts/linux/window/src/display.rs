@@ -2,6 +2,7 @@
 //! records it states of itself.
 
 use fluxor_abi::contracts::input::{key, pointer, surface_traits, text};
+use fluxor_abi::contracts::video_placement;
 
 /// The lane channels, in table order: each carries one port of the
 /// display's (`modules/platform/linux/linux_display/manifest.toml`'s
@@ -19,7 +20,15 @@ pub mod ch {
     pub const TEXT: usize = 4;
     /// `traits` out: the extent presented.
     pub const TRAITS: usize = 5;
+    /// `placement` in: where the layers lie under `pixels`.
+    pub const PLACEMENT: usize = 6;
+    /// `layer0` in, and the layers after it.
+    pub const LAYER0: usize = 7;
 }
+
+/// The `layer<N>` ports: the raster inputs of a picture the display can show
+/// under it.
+pub const LAYERS: usize = 4;
 
 /// The most of the `pixels` stream one lane record carries.
 pub const PIXELS_PIECE: usize = 256 * 1024;
@@ -29,14 +38,19 @@ pub const TREE_PIECE: usize = 64 * 1024;
 
 /// The channel table this provider states in its `HELLO`.
 pub fn ports() -> String {
-    format!(
-        "VideoRaster:bytes:{PIXELS_PIECE};AccessibilityTree:bytes:{TREE_PIECE};\
-         PointerEvents:bytes:{};KeyEvents:bytes:{};TextEvents:bytes:{};SurfaceTraits:bytes:{}",
+    let raster = format!("VideoRaster:bytes:{PIXELS_PIECE}");
+    let fixed = format!(
+        "{raster};AccessibilityTree:bytes:{TREE_PIECE};\
+         PointerEvents:bytes:{};KeyEvents:bytes:{};TextEvents:bytes:{};SurfaceTraits:bytes:{};\
+         VideoPlacement:bytes:{}",
         pointer::EVENT_SIZE,
         key::EVENT_SIZE,
         text::MAX_RECORD,
         surface_traits::EVENT_SIZE,
-    )
+        video_placement::RECORD_SIZE,
+    );
+    let layers = vec![raster; LAYERS].join(";");
+    format!("{fixed};{layers}")
 }
 
 /// The largest surface the display takes on either axis: the `width` and
@@ -66,6 +80,9 @@ pub struct Wired {
     pub keys: bool,
     pub text: bool,
     pub traits: bool,
+    pub placement: bool,
+    /// Which `layer<N>` ports.
+    pub layers: [bool; LAYERS],
 }
 
 /// The provider's argument, as the composer writes it from the instance's
@@ -128,7 +145,19 @@ impl Args {
                             "keys" => a.wired.keys = true,
                             "text" => a.wired.text = true,
                             "traits" => a.wired.traits = true,
-                            other => return Err(format!("`wired` names {other:?}, no port")),
+                            "placement" => a.wired.placement = true,
+                            other => {
+                                let layer = other
+                                    .strip_prefix("layer")
+                                    .and_then(|n| n.parse::<usize>().ok())
+                                    .and_then(|n| a.wired.layers.get_mut(n));
+                                match layer {
+                                    Some(wired) => *wired = true,
+                                    None => {
+                                        return Err(format!("`wired` names {other:?}, no port"))
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -147,6 +176,11 @@ impl Args {
         }
         if a.mode == Mode::File && a.path.is_empty() {
             return Err("file mode names no `path`".into());
+        }
+        if a.wired.layers.contains(&true) && !a.wired.placement {
+            return Err(
+                "a `layer` is wired and `placement`, which says where it lies, is not".into(),
+            );
         }
         if a.mode != Mode::Headless && !a.events.is_empty() {
             return Err("`events` is headless mode's input; this mode takes none".into());
@@ -184,5 +218,18 @@ pub fn extent_record(width: u32, height: u32, epoch: u32) -> [u8; surface_traits
         display_count: 1,
         dpr_eighths: surface_traits::DPR_1X,
         visibility: surface_traits::VIS_FOCUSED,
+    })
+}
+
+/// The record that states the host actions the display carries out and those
+/// in force (`capture::held`): a `SurfaceTraits` CONDITIONS record. What the
+/// display does not know (sound) it leaves 0, and no window has a part
+/// covered by the screen's shape.
+pub fn actions_record(held: u8, epoch: u32) -> [u8; surface_traits::EVENT_SIZE] {
+    surface_traits::encode_conditions(&surface_traits::Conditions {
+        offered: crate::capture::OFFERED,
+        held,
+        epoch,
+        ..surface_traits::Conditions::default()
     })
 }

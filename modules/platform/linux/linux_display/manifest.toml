@@ -20,6 +20,11 @@ channels = [
   { output = "keys", entry = "KeyEvents:bytes:8" },
   { output = "text", entry = "TextEvents:bytes:1036" },
   { output = "traits", entry = "SurfaceTraits:bytes:24" },
+  { input = "placement", entry = "VideoPlacement:bytes:48" },
+  { input = "layer0", entry = "VideoRaster:bytes:262144" },
+  { input = "layer1", entry = "VideoRaster:bytes:262144" },
+  { input = "layer2", entry = "VideoRaster:bytes:262144" },
+  { input = "layer3", entry = "VideoRaster:bytes:262144" },
 ]
 args = ["mode", "path", "width", "height", "scale", "events"]
 # A frame is never dropped part-way: a full lane holds the rasteriser.
@@ -50,9 +55,10 @@ height = 4096
 # (`abi::contracts::accessibility`), followed for two purposes. While the
 # focused node is editable, the window allows its input method and places
 # it at that node's bounds; otherwise the input method is off, so an
-# application's keys never feed one. A click on a node that asks for
-# `HOST_ACTION_POINTER_CAPTURE` captures the mouse. With `tree` unwired, text
-# is what key presses type and the mouse is never captured.
+# application's keys never feed one. A click on a node with a host action the
+# window carries out runs it: `HOST_ACTION_POINTER_CAPTURE` captures the
+# mouse, and `HOST_ACTION_FULLSCREEN` shows the window alone or not again.
+# With `tree` unwired, text is what key presses type and no host action runs.
 [[ports]]
 name = "tree"
 direction = "input"
@@ -60,6 +66,63 @@ content_type = "AccessibilityTree"
 required = false
 [ports.facts]
 max_nodes = 1024
+
+# Where the pictures under `pixels` show (`abi::contracts::video_placement`),
+# from the rasteriser that draws it: one set of records ahead of each frame.
+# The display then shows black, each layer the set places, scaled into the
+# hole the picture leaves for it, and the picture over them by its alpha.
+[[ports]]
+name = "placement"
+direction = "input"
+content_type = "VideoPlacement"
+required = false
+
+# The pictures it places: `layer<N>` is the rasteriser's raster input N. Each
+# is a stream of its own, shown as soon as it has a new frame, and none of it
+# passes through the rasteriser. Needs `placement`.
+[[ports]]
+name = "layer0"
+direction = "input"
+content_type = "VideoRaster"
+required = false
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+width = 4096
+height = 4096
+
+[[ports]]
+name = "layer1"
+direction = "input"
+content_type = "VideoRaster"
+required = false
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+width = 4096
+height = 4096
+
+[[ports]]
+name = "layer2"
+direction = "input"
+content_type = "VideoRaster"
+required = false
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+width = 4096
+height = 4096
+
+[[ports]]
+name = "layer3"
+direction = "input"
+content_type = "VideoRaster"
+required = false
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+width = 4096
+height = 4096
 
 # Window mode's input, as the window reports it. Positions and pixel wheel
 # deltas are in surface pixels: the pixels of the raster the window
@@ -104,8 +167,10 @@ required = false
 
 # `traits`: the extent the display presents, as a `SurfaceTraits` record
 # (`abi::contracts::input::surface_traits`) whose viewport is the surface:
-# once at the start and whenever a window's size changes. Wire it to
-# `linux_surface_traits.display` for the surface's authority to report it.
+# once at the start and whenever a window's size changes. In window and
+# headless mode, a CONDITIONS record beside it says which host actions the
+# display carries out and which are in force. Wire it to
+# `linux_surface_traits.display` for the surface's authority to report both.
 [[ports]]
 name = "traits"
 direction = "output"

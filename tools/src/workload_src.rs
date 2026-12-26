@@ -463,11 +463,12 @@ fn includes_stacks(doc: &serde_yaml::Value) -> bool {
 /// The resolve pass: the graph file at `graph_path`, whose text is
 /// `written`, built for `target`, as one that needs nothing of its build
 /// steps, its includes or its pins, and the graph's params. The text as
-/// written when it includes no stack and gives no param its bytes by a
-/// build step or a published output, else the graph with every include
-/// expanded against the graph's own location and `project_root`'s pins, and
-/// the bytes of every such step or output written out (`{hex: …}`, with the
-/// `requires:` its step said), its `params:` kept. The steps run here, so
+/// written when it includes no stack, gives no param its bytes by a build
+/// step or a published output and names no static page, else the graph with
+/// every include expanded against the graph's own location and
+/// `project_root`'s pins, and the bytes of every such step, output and page
+/// written out (`{hex: …}`, with the `requires:` its step said), its
+/// `params:` kept. The steps run here, so
 /// what carries the graph needs nothing of theirs: no source, no stack, no
 /// module, no store. A module's variant is chosen where the graph composes,
 /// from the `requires:` it carries, so it builds to the image its source
@@ -495,7 +496,10 @@ pub(crate) fn resolve_graph(
         !crate::build_step::sites(&doc).is_empty() || !crate::data::blob_values(&doc).is_empty();
     let raw: serde_yaml::Value =
         serde_yaml::from_str(&written).map_err(|e| at(format!("parse graph: {e}")))?;
-    if !includes_stacks(&raw) && !builds {
+    let paged =
+        fluxor_tools::static_page::embed(&mut doc, fluxor_tools::stack::graph_dir(graph_path))
+            .map_err(at)?;
+    if !includes_stacks(&raw) && !builds && !paged {
         return Ok((written, declared));
     }
     if builds {

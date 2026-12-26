@@ -37,6 +37,59 @@ process host, `wasm_browser_canvas`), `draw_raster` stands between the two: the 
 rasteriser as a module, a draw list in and region rasters out. A draw list
 gives the same pixels through either.
 
+### Placed surfaces
+
+By default `draw_raster` carries out `SURFACE` by drawing: each frame of the
+other producer's picture is copied to it, drawn into the bands it touches
+and sent on with the interface over it. That is right for a panel, whose
+driver scans the bands out, and for a small picture. Over a large picture
+that moves it makes the whole screen one canvas, every pixel of which
+passes through the rasteriser at the picture's rate.
+
+A display that can lay one picture over another takes them apart instead.
+Give `draw_raster` `placed: 1`, wire the other producer straight to the
+display, and wire `placement` beside `pixels`:
+
+```text
+application ──VideoDraw──▶ draw_raster ──pixels (RGBA8)──▶ display
+                                       ──placement───────▶ display
+picture     ──VideoRaster or VideoScanout────────────────▶ display (the layer for raster input N)
+```
+
+- `pixels` holds the interface alone: transparent where nothing is drawn,
+  and cleared inside the box of each `SURFACE` record, through its clip and
+  its alpha.
+- `placement` (`VideoPlacement`) carries one set of records ahead of each
+  frame: for every surface shown, the raster input it names, the hole it
+  shows in with its rounded corners, and which part of the picture goes
+  where. An interface that rests sends neither.
+- No picture is wired to `draw_raster`, and it sends no frame when a
+  picture has a new one.
+
+| Display | Layers |
+|---|---|
+| `wasm_browser_canvas` | each surface is a canvas of the page, of any sink (`wasm_browser_present` and `wasm_browser_gpu` among them); the browser puts them together ([wasm_browser_host.md](../architecture/wasm_browser_host.md#display-surfaces)) |
+| the host's display window | `layer0` to `layer3`, the rasteriser's raster inputs 0 to 3 |
+| a panel driver | none: it merges at scan-out, as it draws |
+
+A picture that is scaled is filtered by the display, so its edges and its
+interpolated pixels are the display's own. The interface and the records are
+the same on every one. A `SURFACE` inside a group, or under a rotation, a
+skew or a mirroring, has no hole a display can fill: it is not shown, and is
+logged.
+
+A wide interface wants a deep band: each band replays the frame's records.
+The default build's groups, masks and clip paths hold the band to 7,680
+pixels, five rows at 1290 across; an interface that draws none of them sets
+`layer_depth`, `mask_depth` and `clip_paths` to 0 and takes as deep a band as
+it has memory for.
+
+A layer is less than a drawn `SURFACE` in three ways. A display shows each
+raster input once, where the frame's last `SURFACE` naming it put it. A layer
+is opaque, whatever alpha its picture carries. And the rasteriser never sees
+the picture, so the hole is there before the picture's first frame, and over a
+`src` that lies outside it, and shows black.
+
 ## The ST7701S panel driver
 
 `st7701s` drives an ST7701S RGB-parallel panel from an RP2350.

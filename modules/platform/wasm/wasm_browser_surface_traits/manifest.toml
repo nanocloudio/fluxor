@@ -2,12 +2,18 @@ version = "1.0.0"
 hardware_targets = ["wasm"]
 
 # Browser surface-traits authority. The host runtime publisher
-# (FluxorOverlay.installSurfaceTraits) coalesces resize / visualViewport /
+# (FluxorSurface.installSurfaceTraits) coalesces resize / visualViewport /
 # device-pixel-ratio / pointer-class / gamepad connect-disconnect / audio
 # changes to at most one record per animation frame; this module
 # drains that queue via
-# `host_surface_traits_pop` and emits 24-byte
-# `input::surface_traits::MSG_TRAITS` records on the output port.
+# `host_surface_traits_pop` and emits 24-byte `input::surface_traits`
+# records on the output port: MSG_TRAITS, what the surface is, and
+# MSG_CONDITIONS, what the browser has done to it and can do for it — the
+# safe area's insets (a notch, a home indicator) as they cut into the
+# display's box, the state of the page's sound (held back until the user
+# presses something, running, interrupted), and the host actions this
+# browser can carry out and those in force (fullscreen, wake lock,
+# orientation, pointer capture).
 #
 # It is the browser implementation of the runtime environment plane.
 # A module that wants to adapt to its surface (viewport / orientation /

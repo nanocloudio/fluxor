@@ -1040,17 +1040,19 @@ pub const WASM_HOST_SOURCE: &str = "src/platform/wasm/host";
 
 /// The files a browser page loads beside the wasm kernel: the shell, the
 /// kernel's import surface and its module and surface bindings, the worker,
-/// the table of gamepads in their own numbering, the overlay renderer, and
-/// the endpoint runtime with its stylesheet.
+/// the table of gamepads in their own numbering, the surface traits
+/// authority, the overlay renderer, and the endpoint runtime with its
+/// stylesheet.
 /// `tools/firmware.sh wasm` copies each from [`WASM_HOST_SOURCE`] beside
 /// `fluxor.wasm` in `target/<triple>/release/`; they publish as runtimes of
 /// the same triple, so `fluxor sync` installs them beside the kernel they
 /// were built with, at its epoch.
-pub const WASM_HOST_FILES: [&str; 7] = [
+pub const WASM_HOST_FILES: [&str; 8] = [
     "runtime.html",
     "host_shims.js",
     "fluxor-worker.js",
     "gamepads.txt",
+    "surface_runtime.js",
     "browser_overlay_runtime.js",
     "endpoint_runtime.js",
     "browser_surface.css",

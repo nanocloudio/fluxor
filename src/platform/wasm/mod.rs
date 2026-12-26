@@ -9,6 +9,7 @@
 //! See `docs/architecture/wasm_platform.md` for the platform contract
 //! and the per-host docs for what the shim looks like.
 
+use crate::arch::atomic::{AtomicBool, Ordering};
 use crate::kernel::exec::scheduler;
 use crate::kernel::module::loader::MAX_MODULES_BLOB_SIZE;
 
@@ -255,6 +256,9 @@ pub extern "C" fn kernel_init() -> i32 {
     0
 }
 
+/// The last pass found every module of the graph done.
+static ENDED: AtomicBool = AtomicBool::new(false);
+
 /// The step the host's timer counts a wait in, µs: whole milliseconds, a
 /// part of one dropped.
 const HOST_TIMER_STEP_US: u32 = 1000;
@@ -280,6 +284,10 @@ pub extern "C" fn kernel_step() -> u32 {
     // ring, otherwise the wake time came (or the host called early).
     crate::kernel::power::resumed(0, crate::kernel::power::Woke::Deferred);
     let pass = scheduler::pass::tick_all();
+    ENDED.store(
+        pass.result == scheduler::StepResult::Done,
+        Ordering::Relaxed,
+    );
     crate::kernel::power::stats::flush_records(0);
     if pass.burst || crate::kernel::ipc::event::wake_pending_nonzero() {
         return 0;
@@ -289,6 +297,13 @@ pub extern "C" fn kernel_step() -> u32 {
     crate::kernel::power::sleep(0, &quiet);
     // Rung before it could sleep: the next pass runs at once.
     crate::kernel::power::deferred(0).map_or(0, |d| d.wait_us(&quiet, now, HOST_TIMER_STEP_US))
+}
+
+/// Whether the last `kernel_step` found the graph over: every module of it
+/// done, so no step will do anything again. 1 or 0.
+#[no_mangle]
+pub extern "C" fn kernel_ended() -> u32 {
+    u32::from(ENDED.load(Ordering::Relaxed))
 }
 
 /// The state the last `kernel_step` slept in, as an index of the target's

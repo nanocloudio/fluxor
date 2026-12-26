@@ -17,6 +17,23 @@ host: the smallest useful graph, embedded, its startup log and a smoke check.
 Ctrl+C in the terminal running `fluxor run` stops the runtime. Each run is
 stateless; running the command again starts fresh.
 
+## Running a wasm graph
+
+A graph with `target: wasm` runs in a browser, so `fluxor run` serves its
+page: it builds the bundle, writes the page's files into
+`target/scenarios/<graph>/root`, serves them on a free port of this machine
+and says where. `--open` opens the page.
+
+```sh
+fluxor run graph.yaml --open
+```
+
+What serves it is the stack the project binds as `file_server` under
+`[uses.stacks]` ([project-layout.md](project-layout.md)); a project that
+binds none is told so. A `scenario:` block in the graph chooses the port and
+what else is served beside the page ([wasm_browser_host.md](../architecture/wasm_browser_host.md),
+Serving).
+
 ## Running a published service
 
 A service another project publishes is run by name. The consuming

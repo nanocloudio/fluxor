@@ -70,8 +70,8 @@
   // applyTouchDefaults({ theme, doc }) — ensure the stylesheet is present
   // and (optionally) override theme custom properties on :root. Pages
   // that just want the defaults can ignore this — import alone injects
-  // the sheet. Pages with a distinct palette (e.g. the Spectrum dark
-  // theme) call this with a `theme` map.
+  // the sheet. Pages with a distinct palette (a dark
+  // theme, say) call this with a `theme` map.
   function applyTouchDefaults(opts) {
     opts = opts || {};
     const doc = opts.doc || (typeof document !== 'undefined' ? document : null);
@@ -552,7 +552,8 @@
   //     onInput(record) — record is `{ class:'gamepad'|'key'|'action', … }`,
   //     the same normalized shape `makeSinks` produces for the host.
   //
-  // Requires `browser_overlay_runtime.js` to be loaded first; throws if
+  // Requires `surface_runtime.js` and then `browser_overlay_runtime.js` to be
+  // loaded first; throws if
   // `window.FluxorOverlay` is absent so the misconfiguration is loud.
   function mountOverlay(opts) {
     opts = opts || {};

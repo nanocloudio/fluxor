@@ -16,6 +16,9 @@
 //!   finished row to an output format.
 //! - `Input` holds one raster input a SURFACE record places: the regions
 //!   of a `VideoRaster` stream read into the consumer's two buffers.
+//! - `layers` answers where a display puts the raster inputs it shows
+//!   itself, on layers under the picture (`Surfaces::placed`): the band is
+//!   then premultiplied (`Band::group`), and a SURFACE clears its box.
 //! - `BandCache` keeps finished RGB565 bands of a picture shown for many
 //!   refreshes, encoded as runs and literals, and writes them back byte for
 //!   byte.
@@ -26,8 +29,9 @@
 //!   paints: the chain inverse, each gradient's `t`, the stops and
 //!   patterns.
 //!
-//! Compositing is source-over onto an opaque destination in 8-bit
-//! sRGB-encoded colour with exact integer rounding (`round`). The same
+//! Compositing is source-over onto an opaque destination, or onto a
+//! premultiplied one for a group and for a picture shown over layers, in
+//! 8-bit sRGB-encoded colour with exact integer rounding (`round`). The same
 //! stream gives the same bytes on every target: all arithmetic is integer,
 //! of explicit width, and no input can make it overflow or panic.
 //! Nothing here allocates; every table is the caller's.
@@ -69,7 +73,7 @@ pub use coverage::Shape;
 pub use ingest::{fault_text, Event, Ingest};
 pub use input::Input;
 pub use paint::{Painter, Saved, Short};
-pub use replay::{intersect, replay, surface_reach, Entry, Index};
+pub use replay::{intersect, layers, replay, surface_reach, Entry, Index, Layers};
 pub use resources::{Held, Slot, Store};
 pub use shade::{Inverse, Param, Sample, Shader};
 pub use source::{GlyphPictures, NoSurfaces, Resources, Strike, Surfaces, TexelFormat, Texels};

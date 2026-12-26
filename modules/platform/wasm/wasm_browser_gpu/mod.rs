@@ -144,6 +144,11 @@ const GPU_INIT_PENDING: i32 = 1;
 const GPU_INIT_NOT_STARTED: i32 = 2;
 
 extern "C" {
+    /// Which of the page's display surfaces the picture goes on, by its
+    /// `presentation.surfaces` id; a length of 0 names none and takes the
+    /// lowest. Answers 0, or `NOT_FOUND` when the page has no such surface.
+    fn host_display_surface(ptr: *const u8, len: usize) -> i32;
+
     /// Initialize the GPU backend. Returns 0=ready, 1=pending, <0=error
     fn host_gpu_raster_init() -> i32;
 
@@ -207,6 +212,9 @@ struct State {
     in_chan: i32,
     width: u16,
     height: u16,
+    /// The page's name for the surface the picture goes on.
+    surface: [u8; SURFACE_MAX],
+    surface_len: u8,
     init_status: i32,
     in_frame: bool,
     frames: u32,
@@ -251,11 +259,14 @@ fn frame_is_stale(st: &mut State, frame_ms: u32) -> bool {
     false
 }
 
+/// The longest `presentation.surfaces` id.
+const SURFACE_MAX: usize = 32;
+
 /// The command buffer: 64 KiB, the module's heap arena.
 const CMD_BUF_SIZE: u32 = 64 * 1024;
 
 mod params_def {
-    use super::{p_u16, State};
+    use super::{p_u16, State, SURFACE_MAX};
 
     fluxor_rt::define_params! {
         State;
@@ -265,6 +276,13 @@ mod params_def {
 
         2, height, u16, 600
             => |s, d, len| { s.height = p_u16(d, len, 0, 600); };
+
+        3, surface, str, 0, max SURFACE_MAX
+            => |s, d, len| {
+                let n = len.min(SURFACE_MAX);
+                for i in 0..n { s.surface[i] = *d.add(i); }
+                s.surface_len = n as u8;
+            };
     }
 }
 
@@ -327,12 +345,17 @@ pub unsafe extern "C" fn module_new(
         s.skip_frame = false;
         s.cmd_len = 0;
         s.cmd_offset = 0;
+        s.surface_len = 0;
         let is_tlv =
             !params.is_null() && params_len >= 4 && *params == 0xFE && *params.add(1) == 0x01;
         if is_tlv {
             params_def::parse_tlv(s, params, params_len);
         } else {
             params_def::set_defaults(s);
+        }
+        if host_display_surface(s.surface.as_ptr(), s.surface_len as usize) < 0 {
+            log_msg(&*s.syscalls, b"[gpu] the page shows no such `surface`");
+            return abi::registry::answer::NOT_FOUND;
         }
         s.cmd_buf = ((*s.syscalls).heap_alloc)(CMD_BUF_SIZE);
         if s.cmd_buf.is_null() {

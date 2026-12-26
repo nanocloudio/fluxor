@@ -50,7 +50,7 @@ Source: `src/platform/wasm/host/runtime.html`,
 
 1. fetches `scenario.json`, beside the page, to learn what to render,
    and composes a DOM layout from its `presentation:` block (canvas /
-   player / terminal surfaces);
+   player / terminal surfaces; [Display surfaces](#display-surfaces));
 2. loads `fluxor.wasm` and instantiates it with the import object
    built by `host_shims.js`;
 3. calls `kernel_init()`, then calls `kernel_step()` through the
@@ -62,7 +62,9 @@ Source: `src/platform/wasm/host/runtime.html`,
    `input` message) ends the wait at once. Host completions (a fetch, a
    decode, a GPU map) are read at the next step, within one deadline. A
    shorter sleep yields and steps again: a tick below the browser's
-   timer clamp.
+   timer clamp. The pump ends when the graph does: once every module has
+   finished (`kernel_ended()`), or on a trap or a panic, nothing steps the
+   kernel again and the page says why it stopped.
 
 `host_shims.js` implements every `extern "C"` import the kernel
 declares (the kernel-uniform set plus the browser capability imports
@@ -79,7 +81,8 @@ span through kernel scratch and back, and zero-copy channel lends answer
 ### Serving
 
 `fluxor run` on a scenario with a `host:` block (a `kind: scenario` file,
-or a graph's inline `scenario:` block) writes every file the browser
+or a graph's inline `scenario:` block), or on a wasm graph with no block,
+which it serves at `/` on a free port, writes every file the browser
 fetches into one document root, `target/scenarios/<name>/root` under the
 scenario's project, and runs a graph on the build's process host that
 serves it. Under each
@@ -88,7 +91,7 @@ wasm component) the root holds:
 
 | File                   | Content                                                    |
 |------------------------|------------------------------------------------------------|
-| `index.html`           | `runtime.html` with the overlay renderer inlined, or a link to the component's `host_page` |
+| `index.html`           | `runtime.html` with `surface_runtime.js`, the overlay renderer and the application's static page inlined, or a link to the component's `host_page` |
 | `fluxor.wasm`          | a link to the component's bundle, `target/wasm/<graph>.wasm` |
 | `host_shims.js`        | the kernel's import surface and bindings                   |
 | `fluxor-worker.js`     | the worker-mode script                                     |
@@ -97,8 +100,8 @@ wasm component) the root holds:
 | `fluxor-manifest.json` | with a `list:` binding: one `{ key, size, mtime, etag }` per listed file |
 | `<path>/`              | each `list:` binding's directory, linked at its `path` (default `/api/list`) |
 
-The shell, the overlay renderer, `host_shims.js`, `fluxor-worker.js` and
-`gamepads.txt` are read from
+The shell, `surface_runtime.js`, the overlay renderer, `host_shims.js`,
+`fluxor-worker.js` and `gamepads.txt` are read from
 `target/wasm32-unknown-unknown/release/` in the scenario's project,
 beside the kernel the bundle is made from. They are runtimes of
 the wasm triple, published with `fluxor.wasm` at its epoch together with
@@ -107,6 +110,13 @@ the pinned copies there, and in Fluxor `make` builds them there with the
 rest (`make firmware TARGET=wasm` builds the wasm kernel alone). A page
 outside a scenario loads them from the same path, and serves
 `gamepads.txt` beside `host_shims.js`: the page fetches it from there.
+
+`surface_runtime.js` holds what every page with a display needs: the
+surface-traits authority (`installSurfaceTraits`, §4.9), the mapping from
+the page to a surface's pixels, and the hash an action goes by. The overlay
+renderer (`browser_overlay_runtime.js`) uses it and is needed only by a
+graph with a `presentation.shell`, so a page that loads both loads
+`surface_runtime.js` first.
 
 A manifest key is `<path>/<relpath>` without a leading `/`: the file's URL
 relative to the page, so the kernel fetching a key, and the shell's
@@ -156,6 +166,98 @@ A launch of one writes the same root in its own private directory, serves it
 with the host graph above and prints the address
 ([workload-packages.md](../guides/workload-packages.md#pages)).
 
+### Display surfaces
+
+`presentation.surfaces` lists what the page shows. The entries of role
+`display` are one display, laid over each other in the order they are
+listed, the first at the bottom:
+
+```yaml
+presentation:
+  surfaces:
+    - id: picture              # another producer's canvas
+      role: display
+      module: picture_out
+      surface_input: 0         # it shows where `shell` places raster input 0
+    - id: shell                # over it, transparent where nothing is drawn
+      role: display
+      module: shell_out
+modules:
+  - name: picture_out
+    type: wasm_browser_present
+    surface: picture
+  - name: shell_out
+    type: wasm_browser_canvas
+    surface: shell
+```
+
+- Each canvas sink (`wasm_browser_canvas`, `wasm_browser_present`,
+  `wasm_browser_gpu`) says which surface is its own with its `surface`
+  param, the surface's `id`. A page with one display needs neither.
+- The lowest surface is opaque, and so is one with a `surface_input`. Any
+  other keeps its alpha, so the page shows what is under it; the browser puts
+  the canvases together and no pixel of one passes through another's producer.
+- A surface with a `surface_input` shows only in the hole the picture above
+  it left for that raster input. It is hidden until a frame places it, and
+  again when a frame leaves it out. `draw_raster` with `placed` set draws
+  such a picture and says where the holes are
+  ([displays.md](../guides/displays.md#placed-surfaces)); the shell's
+  canvas sink takes those records on its `placement` port (§4.2), and the
+  page moves, scales and clips the surface's canvas to match
+  (`createDisplayStack` in `host_shims.js`). A surface without one fills
+  the display.
+- The top surface takes the pointer, carries the accessibility mirror, and
+  is the one the surface traits measure. A `fullscreen` host action (§4.8)
+  shows the whole display.
+
+Every entry may turn off what a display surface does besides showing its
+picture. Each is on unless the entry says `false`:
+
+| Key | What it does |
+|---|---|
+| `double_click_capture` | a double click captures the pointer, except on a control with a host action (§4.9) |
+| `tap_button` | a press sends a BUTTON byte each way to `wasm_browser_button` |
+| `sound_note` | a note over the surface while the browser is holding the sound back (§6) |
+
+`fluxor build` refuses a surface whose sink does not name it when there are
+several, a `surface_input` on the top surface or used twice, and an option
+that is not a boolean.
+
+### The static page
+
+`presentation.static_page` names an HTML file beside the graph: the
+application's own page, shown until its graph draws and again once the
+graph has stopped. It is HTML, CSS and pictures and runs no script.
+
+```yaml
+presentation:
+  static_page: page.html
+```
+
+`fluxor run`, and the build of a package, fold the stylesheets, pictures and
+fonts it names into the one document, 4 MiB at most, and refuse a script, an
+event handler attribute, a frame, `@import`, and a file that is not beside
+it: the page is shown whether or not anything can be fetched. A package
+carries the folded page in its graph. The shell shows it in a sandboxed
+frame.
+
+The host fills in the facts the page marks and leaves the rest of it alone.
+Style does the rest:
+
+| In the page | Holds |
+|---|---|
+| `<html data-fluxor-state>` | `loading` while the bundle downloads, `starting` until the first frame, `stopped` |
+| `--fluxor-loaded` on `<html>` | the part of the bundle downloaded, 0 to 1; 0 when the size is not known |
+| `data-fluxor="loaded"` | the bytes downloaded, as text (`2.4 MB`) |
+| `data-fluxor="total"` | the bytes there are; empty when the server gave no size, or compressed the body itself |
+| `data-fluxor="progress"` | a `<progress>`, moved; with no size known it shows that something is going on |
+| `data-fluxor="reason"` | why the graph stopped |
+
+The page goes with the first frame the user can see: one of the top
+surface, or of a surface with no `surface_input`. A graph stops when its
+last module finishes, on a trap or a panic, or when its bundle cannot be
+fetched; the first reason is the one shown.
+
 ### Worker mode
 
 With `#worker` in the page URL (or a `worker` query parameter, where the
@@ -163,8 +265,10 @@ server answers a path with a query), the kernel runs off the main thread:
 `fluxor-worker.js` loads `host_shims.js` inside a Web Worker (with a
 minimal `window` / `document` stub) and runs `kernel_init` plus the
 `kernel_step` pump there. The page keeps the `AudioContext` and input capture;
-the canvas is transferred to the worker as an `OffscreenCanvas`, so
-WebGPU present and the 2D canvas sink (§4.2) paint worker-side. The
+each display surface's canvas is transferred to the worker as an
+`OffscreenCanvas`, so WebGPU present and the 2D canvas sink (§4.2) paint
+worker-side; the worker posts the page where a picture places the surfaces
+under it. The
 accessibility mirror (§4.8) is DOM and stays on the page: the worker
 posts it each checked batch. PCM crosses to the page by
 `postMessage`, and the page pushes the live audio-clock lead back to
@@ -204,11 +308,18 @@ module's host binding, which only that module imports. Adding a
 capability is one module with one extern block plus one binding.
 
 ```text
+// Every canvas sink: the display surface its `surface` param names, asked
+// for before its first frame. 0, or NOT_FOUND for one the page has not.
+host_display_surface(id, id_len) -> i32
+
 // Raster present (wasm_browser_canvas): one region of a frame, as pixels
 // and a rectangle. format 0 = RGB565, 1 = RGBA8; flags 1 = the region opens
 // a frame, 2 = it completes one.
 host_canvas_present(ptr, len, width: u32, height: u32, format: u32,
                     x: u32, y: u32, surface_w: u32, surface_h: u32, flags: u32)
+// The surfaces under the frame in progress, bottom to top: whole
+// VideoPlacement records, which the module has checked.
+host_canvas_layers(records, len)
 
 // GPU-resident present (wasm_browser_present, §4.4): one video_scanout frame
 // record, copied on the page device from the texture its lease names.
@@ -271,6 +382,7 @@ host_http_close(handle) -> i32
 host_fetch_open(url_ptr, url_len) -> i32
 host_fetch_recv(handle, buf, len) -> i32
 host_fetch_size(handle) -> i32             // four-state, see below
+host_fetch_total(handle, out) -> i32       // the same length as a u64: 8 once written
 host_fetch_write(handle, buf, len) -> i32  // stage bytes; published as one file at close
 host_fetch_close(handle) -> i32
 
@@ -349,7 +461,7 @@ Input sources (one per class, per [input_capability_surface.md](input_capability
 | `wasm_browser_gamepad`  | `events` → `GamepadEvents`; optional `feedback` in (`GamepadEvents`) | Gamepad API state, and rumble back to the pad; §4.11 |
 | `wasm_browser_button`   | `raw` → `OctetStream` | debounced tap transitions on the player surface |
 | `wasm_browser_action`   | `commands` → `FmpMessage` | overlay controls → FNV-hashed semantic commands |
-| `wasm_browser_surface_traits` | `events` → `SurfaceTraits` | viewport / device-pixel-ratio / modality / audio-config authority; §4.9 |
+| `wasm_browser_surface_traits` | `events` → `SurfaceTraits` | viewport / device-pixel-ratio / modality / audio-config authority, and the sound, safe area and host actions; §4.9 |
 | `wasm_browser_accessibility` | `tree` in (`AccessibilityTree`), `actions` out (`AccessibilityActions`), `text` out (`TextEvents`) | the DOM mirror of a drawn UI and its text field; §4.8 |
 
 Media, transport, and diagnostics:
@@ -357,14 +469,14 @@ Media, transport, and diagnostics:
 | Module | Ports | Notes |
 |--------|-------|-------|
 | `wasm_browser_audio`    | `audio` in (`AudioSample`) | §4.1 |
-| `wasm_browser_canvas`   | `pixels` in (`VideoRaster`) | §4.2 |
+| `wasm_browser_canvas`   | `pixels` in (`VideoRaster`); optional `placement` in (`VideoPlacement`) | §4.2 |
 | `wasm_browser_image_codec` | `encoded` in (`OctetStream`) → `pixels` out (`VideoRaster`); `request_in` (`ExchangeRequest`) → `response_out` (`ExchangeResponse`) | §4.3 |
-| `wasm_browser_gpu`      | `commands` in (`OctetStream`); params `width`, `height` (default 800 × 600) | §4.4 |
+| `wasm_browser_gpu`      | `commands` in (`OctetStream`); params `width`, `height` (default 800 × 600), `surface` | §4.4 |
 | `wasm_browser_compute`  | `commands` in (`GpuCommand`), `outcomes` out (`GpuOutcome`); optional `scanout` out (`VideoScanout`) and `scanout_outcomes` in (`VideoScanoutOutcome`) | §4.4 |
-| `wasm_browser_present`  | `frames` in (`VideoScanout`), `outcomes` out (`VideoScanoutOutcome`); params `width`, `height` | the GPU-resident display sink; §4.4 |
+| `wasm_browser_present`  | `frames` in (`VideoScanout`), `outcomes` out (`VideoScanoutOutcome`); params `width`, `height`, `surface` | the GPU-resident display sink; §4.4 |
 | `wasm_browser_websocket`| `tx` in / `rx` out (`OctetStream`) | §4.5 |
 | `wasm_browser_ws`       | `open_in` in, `ws_in` in (`WsFrame`), `ws_out` out (`WsFrame`), `event_out` out | §4.5 |
-| `host_browser_fetch`    | `bytes` out (`OctetStream`) | §4.6 |
+| `host_browser_fetch`    | `bytes` out (`OctetStream`); optional `progress` out (`TransferProgress`) | §4.6 |
 | `wasm_browser_http`     | `request_in` in (`ExchangeRequest`), `response_out` out (`ExchangeResponse`) | §4.6 |
 | `wasm_browser_image_decode` | none; provides `image_decode` | decodes a byte range of an object to pixels at the caller's size, through the browser's decoder |
 | `wasm_browser_camera`   | `frames` out (`OctetStream`) | luma frames from `getUserMedia`, for a downstream decoder |
@@ -419,8 +531,9 @@ surface the canvas accepts, which sizes its buffer. The stream states
 its own surface. Every record on `pixels` is the region header of the
 `VideoRaster` contract
 (`crates/fluxor-abi/src/contracts/video_raster.rs`, 20 bytes) and that
-region's pixels, in RGB565 or RGBA8 as the header says (alpha carried
-and ignored); there is no headerless form. The canvas element takes the
+region's pixels, in RGB565 or RGBA8 as the header says; there is no
+headerless form. The alpha is straight. It is used on a surface laid over
+another ([Display surfaces](#display-surfaces)), and ignored on the lowest. The canvas element takes the
 extent of the surface in the stream.
 
 The header has one definition. The module reads and checks it and hands
@@ -438,6 +551,15 @@ it.
   frame it belonged to is abandoned, the canvas keeps what it last
   showed, and the stream is scanned forward for the next header of the
   surface in use.
+
+`surface` names the display surface the canvas is on. The optional
+`placement` port takes the `VideoPlacement` records of a picture with
+surfaces under it (`crates/fluxor-abi/src/contracts/video_placement.rs`):
+one set ahead of each frame on `pixels`, saying where each surface shows.
+The module holds a frame until its set has come, checks the records, and
+hands them over with the frame, so the picture and what is under it move
+together. A set with a record the contract refuses places nothing, and is
+counted with the refused frames.
 
 The port declares the facts `formats = [rgb565, rgba8]` and
 `regions = [damage, bands]`, so a producer that declares what it sends
@@ -596,6 +718,14 @@ stream (HUP); a request that cannot be made or fails (refused, an HTTP
 error, a body cut short) ends it in error after every byte that did
 arrive. The module finishes either way.
 
+The optional `progress` port carries `TransferProgress` records
+(`crates/fluxor-abi/src/contracts/transfer.rs`): the bytes handed on so
+far, and the size of the body when the response gave one. The first goes
+out once the response has answered and the last after the last byte, saying
+whether the body came whole; those between are dropped when the reader has
+no room. A body the browser inflates has no size: the header states the
+bytes sent.
+
 `wasm_browser_http` (`modules/platform/wasm/wasm_browser_http/mod.rs`) is the browser as an
 HTTP exchange provider: a provider of the exchange contract
 ([exchange.md](exchange.md)) speaking its HTTP binding and declaring
@@ -723,9 +853,23 @@ not disabled (`hostActionAt`), and takes the one painted last. A node that
 asks for nothing covers none, so an application that draws something over
 such a node takes the node away or disables it. The press reaches the
 application as usual, beside the action. `HOST_ACTIONS` in `host_shims.js`
-is the one table from a `HOST_ACTION_*` to its function;
-`HOST_ACTION_POINTER_CAPTURE` captures the pointer (§4.9). A press from
-assistive technology is `ACTIVATE` alone.
+is the one table from a `HOST_ACTION_*` to its function:
+
+| Action | The page |
+|---|---|
+| `POINTER_CAPTURE` | captures the pointer (§4.9) |
+| `FULLSCREEN` | shows the whole display alone, with the mirror over it, or leaves |
+| `WAKE_LOCK` | keeps the screen on, or lets it dim. A browser drops the lock with a hidden page; it is taken again when the page is seen |
+| `LANDSCAPE`, `PORTRAIT` | turns the screen that way and holds it, or lets it turn. A phone turns only a page shown alone, so the display goes fullscreen first |
+
+All but the capture are switches: pressed while it is on, it goes off. A
+press from assistive technology, or Enter or Space on the mirrored
+element, runs the action too, beside its `ACTIVATE`. Which actions this
+browser can do and which are in force are on the surface-traits channel
+(`offered` and `held`, §4.9), so an application draws a control only for one
+that will work, and draws it as on when it is. Safari on iPhone has no
+element fullscreen, and neither it nor a desktop browser turns the screen:
+there those bits are clear.
 
 **Text.** A mirror text field is controlled: the application owns its
 value and selection, and the element changes only by echo of the tree,
@@ -800,6 +944,19 @@ page zoom, fires no `resize`, so the publisher also listens on a
 next ratio each time it fires; a ratio change bumps the epoch like a
 resize.
 
+**Conditions.** Beside what the surface is (`MSG_TRAITS`), the same channel
+says what the browser has done to it and can do for it, in a record of its
+own (`MSG_CONDITIONS`), sent when any of it changes:
+
+- the sound: `AUDIO_LOCKED` until a gesture lets it start (§6),
+  `AUDIO_RUNNING`, or `AUDIO_INTERRUPTED` while the system has taken the
+  output away. An application that shows its own note turns the page's off
+  (`sound_note`);
+- the insets: how far in from each edge of the display the screen's shape
+  or the system's bars cover it, in logical pixels, measured from the
+  display's own edges with `env(safe-area-inset-*)`;
+- the host actions `offered` and `held` (§4.8).
+
 **Wheel.** A `wheel` listener on each display surface, not passive so
 it can keep the page from scrolling, queues `KIND_WHEEL` pointer
 records (`installWheel`). CSS-pixel deltas become `WHEEL_PIXELS` in
@@ -815,7 +972,9 @@ application as a ratio change.
 and motion then arrives as `KIND_MOVE_REL`, the pointer event's own
 deltas, with no `KIND_MOVE` (`installPointer`). A press on a node whose
 host action asks for it captures (§4.8), and so does a double click
-anywhere on a display surface. The browser says later whether it did, so
+anywhere else on a display surface, unless its entry turns that off
+(`double_click_capture`): two quick presses on a control with a host action
+are two presses. The browser says later whether it did, so
 `KIND_CAPTURE_START` follows the whole press that asked, and
 `KIND_CAPTURE_END` comes when the browser lets the pointer go: on Escape,
 or when the page loses the focus. No button is held after it. A browser
@@ -1060,8 +1219,10 @@ The shim's policy:
 - While the browser holds the sound back, the page says so over the
   display, since a graph that runs on in silence looks like one without
   sound. The note goes when the context runs, and comes back if the
-  browser stops it again. An embedder's own page learns the same from
-  `onSoundHeld`.
+  browser stops it again. A display surface turns the note off with
+  `sound_note: false`, for an application that says so itself: it learns
+  the same from the surface-traits channel (§4.9). An embedder's own page
+  learns it from `onSoundHeld`.
 - The shim listens for context `statechange` and re-issues `resume()`
   whenever the context reports suspended or interrupted after having
   run, so recovery after an interruption (a WebKit behaviour) does

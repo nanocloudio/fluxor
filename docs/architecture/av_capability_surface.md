@@ -25,6 +25,7 @@ AV pipelines move data on channels typed by `content_type`:
 | `VideoEncoded`  | Encoded video access units          | hardware decode, transcoders, broadcast packagers         |
 | `VideoDraw`     | Retained / replayable draw lists    | UI / layout, dashboards, remote-desktop UI (sources); `st7701s`, `draw_raster` (consumers) |
 | `VideoRaster`   | Raw pixel frames / regions          | image codecs, `draw_raster`, `wasm_browser_display_capture` (sources); the host's display window, `wasm_browser_canvas` (sinks); `st7701s` and `draw_raster` (surfaces a draw list places) |
+| `VideoPlacement` | Where the pictures under another one show | `draw_raster` with `placed` (source); `wasm_browser_canvas`, the host's display window (sinks) |
 | `VideoScanout`  | Present-ready frames to a paced sink| a GPU provider's exported frames → `wasm_browser_present`; compositor → HDMI / DSI sink, page-flip, vsync handoff. The record and its lease: `crates/fluxor-abi/src/contracts/video_scanout.rs`; outcomes return as `VideoScanoutOutcome` |
 | `MediaMuxed`    | Deliberate AV / timing / container  | recording, broadcast packaging, MP4 / TS streams          |
 
@@ -106,7 +107,10 @@ colours are sRGB `[r][g][b][a]`, not premultiplied.
   consumer's raster inputs under or among the drawing: an interface
   over a picture another producer draws. The raster arrives on its own
   edge at its own pace, and a consumer that retains the frame's records
-  redraws them when that picture changes.
+  redraws them when that picture changes. A display that can lay pictures
+  over each other needs no redraw: the rasteriser leaves a hole and says
+  where it is (`VideoPlacement`,
+  [displays.md](../guides/displays.md#placed-surfaces)).
 - **Paths.** A path is a resource: its bounding box, its command count
   and its worst-case flattened segment count, then `MOVE`, `LINE`,
   `QUAD`, `CUBIC` and `CLOSE` commands in `i32` fixed point. It is sent
@@ -197,7 +201,7 @@ gives the same bytes on every target. Its consumers:
 | Module | Draws into | Retains | Takes |
 |---|---|---|---|
 | `st7701s` (`draw`) | the panel, a band of `band_rows` rows at a time, again every refresh | two frames of `frame_bytes`; the frame shown changes whole at a refresh | default variant `panel`: every operation but `layer`, `mask` and `clip_path` (gradients of up to 16 stops); variant `full`: every operation, `layer_depth`, `mask_depth` and `clip_paths` its params (default 1 each), and `filter_reach`, `filter_results` and `filter_bytes` (no filter by default); damage `full`; one surface (`surface0`); paths of up to 1,024 commands and 8,192 segments; `refresh_mhz` and `dither` are its params ([displays.md](../guides/displays.md)) |
-| `draw_raster` (`draw`) | region rasters on `pixels`, a band at a time, when a frame commits or a surface changes | two frames of `frame_bytes`; its consumer holds the pixels | default variant `full`: every operation, gradients of up to 32 stops, `layer_depth`, `mask_depth` and `clip_paths` its params (default 4, 2, 8); variant `panel`: every operation but `layer`, `mask` and `clip_path` (16 stops); damage `full`; up to 15 surfaces (`surfaces`, its param) and resource ids as its `max_resources` param states; paths of up to 4,096 commands and 16,384 segments; `dither` its param for RGB565 output |
+| `draw_raster` (`draw`) | region rasters on `pixels`, a band at a time, when a frame commits or a surface changes | two frames of `frame_bytes`; its consumer holds the pixels | default variant `full`: every operation, gradients of up to 32 stops, `layer_depth`, `mask_depth` and `clip_paths` its params (default 4, 2, 8); variant `panel`: every operation but `layer`, `mask` and `clip_path` (16 stops); damage `full`; up to 15 surfaces (`surfaces`, its param) and resource ids as its `max_resources` param states; paths of up to 4,096 commands and 16,384 segments; `dither` its param for RGB565 output; with `placed` (variant `full`) the surfaces are the display's to show, `pixels` is RGBA8 with a straight alpha, and `placement` says where they go |
 
 A consumer's groups, masks and clip paths draw through buffers of the
 band (a group buffer is four bytes a pixel, a mask or clip-path mask one),
@@ -306,7 +310,7 @@ build-time check on top of it.
 | `wasm_browser_image_codec` | producer | one whole-surface region a decoded picture; as an `exchange` provider, one record a request at natural size |
 | `wasm_browser_display_capture` | producer | one whole-surface region a captured frame |
 | `wasm_browser_canvas` | consumer | both kinds, RGB565 and RGBA8, up to its `width` x `height` |
-| the host's display window | consumer | both kinds, RGB565 and RGBA8, up to 4096 x 4096; file mode writes one PPM a presented frame |
+| the host's display window | consumer | both kinds, RGB565 and RGBA8, up to 4096 x 4096, on `pixels` and on each of `layer0` to `layer3`; file mode writes one PPM a presented frame |
 | `draw_raster` (`surface0` to `surface14`) | consumer | both kinds, held whole for `SURFACE` records; the graph states how many inputs it uses (`surfaces`) and the bytes each holds |
 | `st7701s` (`surface0`) | consumer | both kinds, RGB565 and RGBA8, held whole up to `surface_bytes` for `SURFACE` records; shown scaled to the panel when `draw` is not wired. On an RP target the edge states its rate class (`rate: transaction`) |
 

@@ -29,7 +29,9 @@ required = true
 
 # `traits`: the stream's format, as a `SurfaceTraits` record
 # (`abi::contracts::input::surface_traits`) carrying its channel count and
-# rate, once at the start. Wire it to `linux_surface_traits.audio` for the
+# rate, once at the start and when the sink retunes; and, in playback mode,
+# whether a device plays it, as a CONDITIONS record: running, or interrupted
+# while the device is gone. Wire it to `linux_surface_traits.audio` for the
 # surface's authority to report it.
 [[ports]]
 name = "traits"

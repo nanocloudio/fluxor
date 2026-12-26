@@ -3601,7 +3601,7 @@ unsafe fn tune_stream(fd: i32) {
     // Enable application-friendly TCP keepalive so a silently-dead
     // peer (laptop suspended, NAT timeout without RST) is detected
     // within ~30 s instead of the kernel default ~2 h. Without
-    // this, a paused-emulator/idle stream wouldn't trigger the
+    // this, a paused or idle stream wouldn't trigger the
     // outbound-write cleanup path (no data → no EPIPE) and the
     // slot would stay live until OS keepalive fired.
     let one: i32 = 1;

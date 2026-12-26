@@ -79,7 +79,7 @@ bundle.
 
 These files are part of the wasm runtime set. `make firmware TARGET=wasm`
 copies `runtime.html`, `host_shims.js`, `fluxor-worker.js`,
-`browser_overlay_runtime.js`, `endpoint_runtime.js`,
+`surface_runtime.js`, `browser_overlay_runtime.js`, `endpoint_runtime.js`,
 `browser_surface.css` and `gamepads.txt` beside the kernel, into
 `target/wasm32-unknown-unknown/release/`; `fluxor publish` publishes each
 as a runtime of that triple with `fluxor.wasm`, at its epoch; and
@@ -93,7 +93,7 @@ Fluxor checkout. `example.html` and this README are not shipped.
 browser fetches into one document root and runs a process-host graph that serves
 it through the stack the scenario's project binds as `@file_server`.
 Under each `serve:` binding's `prefix` the root holds `index.html` (the
-shell, with `browser_overlay_runtime.js` inlined), `fluxor.wasm`,
+shell, with `surface_runtime.js` and `browser_overlay_runtime.js` inlined), `fluxor.wasm`,
 `host_shims.js`, `fluxor-worker.js`, `gamepads.txt`, `scenario.json`, and,
 with a `list:` binding, `fluxor-manifest.json` and the listed directory.
 The host files
@@ -150,6 +150,12 @@ per surface; the `host_canvas_present` shim mounts its canvas
 inside the display surface; `host_terminal_emit` writes into the
 terminal surface. Per-role CSS handles spacing, borders,
 and hit regions.
+
+Several `role: display` entries are one display, laid over each other from
+the first up, and `static_page` names a page of the application's own for
+before its graph draws and after it stops: see "Display surfaces" and "The
+static page" in
+[`wasm_browser_host.md`](../../../../docs/architecture/wasm_browser_host.md#display-surfaces).
 
 ## Adding new surface roles
 

@@ -24,6 +24,19 @@ capabilities = ["video.draw", "video.raster"]
 # retained frame, and the surface shown so far is sent black until the
 # stream's first COMMIT.
 #
+# With `placed = 1` the display shows the raster inputs itself, each on a
+# layer under the picture, and none of their pixels comes here. The picture
+# is transparent where nothing is drawn, a SURFACE record clears its box
+# through its clip and alpha, and `placement` (`VideoPlacement`,
+# `abi::contracts::video_placement`) carries one set of records ahead of each
+# frame: which input goes where, how it is cropped and how its corners are
+# cut. `format` must be rgba8, whose alpha is straight. `surfaces` still
+# counts the inputs a SURFACE may name; no `surface<N>` is wired or given
+# bytes. A frame is sent when the draw list changes, never when an input
+# does. A SURFACE inside a group, or under a rotation, a skew or a
+# mirroring, is not shown, and is logged. An input named twice is shown
+# where the later record puts it.
+#
 # A faulted stream is logged with the fault and the byte offset, the frame
 # in progress is discarded, and records are skipped to the next STREAM.
 #
@@ -42,7 +55,7 @@ capabilities = ["video.draw", "video.raster"]
 # widened by `filter_reach` on every side, and the growth, the program and
 # the filter images come from `filter_bytes`. `panel` draws every operation
 # that needs no buffer (up to 16 stops) and has none of those three
-# params; a producer that may send LAYER_BEGIN, a mask or CLIP_PATH is
+# params, nor `placed`; a producer that may send LAYER_BEGIN, a mask or CLIP_PATH is
 # refused by its facts. In both the PAINT slots and the SAVE stack are
 # the instance state's (one slot of `gradient_stops` stops a SAVE level).
 # `basic` draws the operations of the first contract alone: no TRANSFORM,
@@ -71,7 +84,7 @@ capabilities = ["video.draw", "video.raster"]
 # | 1   | width          | u16  | 480     | Widest surface a STREAM may open. |
 # | 2   | height         | u16  | 480     | Tallest surface a STREAM may open. |
 # | 3   | format         | u8   | rgb565  | Output pixels: `rgb565` or `rgba8`. |
-# | 4   | band_bytes     | u32  | 23040   | The band buffer, three bytes a pixel: a band is as many rows as fit (16 at 480 wide). A stream wider than a third of it is refused. |
+# | 4   | band_bytes     | u32  | 23040   | The band buffer, three bytes a pixel, or four with `placed`: a band is as many rows as fit (16 at 480 wide, 12 with `placed`). A stream wider than the pixels it holds is refused. Default build: at most 7,680 pixels while `layer_depth`, `mask_depth` or `clip_paths` is above 0. |
 # | 5   | frame_bytes    | u32  | 8192    | The largest frame retained, FRAME through COMMIT. Two are held. |
 # | 6   | resource_bytes | u32  | 16384   | Bytes of defined resources live at once. |
 # | 7   | record_bytes   | u32  | 2048    | The largest record read: a producer keeps each RES_DATA and GLYPHS record within it. |
@@ -90,6 +103,7 @@ capabilities = ["video.draw", "video.raster"]
 # | 38  | filter_reach   | u16  | 0       | Default build: the farthest a filter program reads, whole pixels, at most 1024 (the `filter_reach` fact). |
 # | 39  | filter_results | u8   | 0       | Default build: result slots a filter program writes, at most 8 (the `filter_results` fact); 0 admits no filter. |
 # | 40  | filter_bytes   | u32  | 0       | Default build: the heap filters take, which the instance names when short: the program (4,096), `filter_results` + 2 images of the band widened by `filter_reach` on every side (four bytes a pixel), and each group, mask and clip-path level's growth to that widened band. |
+# | 41  | placed         | u8   | 0       | Default build: 1: the display shows the raster inputs on layers under the picture, which `placement` places. Needs `format` rgba8. |
 
 [[params]]
 name = "pack0"
@@ -145,7 +159,7 @@ active_when_params = ["pack0", "pack1", "pack2", "pack3", "pack4", "pack5", "pac
 # = 199,680 bytes.
 [[variant]]
 name = "full"
-features = ["transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "border_sides", "palette", "filter_area", "layer", "mask", "clip_path", "filter"]
+features = ["transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "border_sides", "palette", "filter_area", "layer", "mask", "clip_path", "filter", "placed"]
 default = true
 [variant.capacities]
 heap_per_param = { params = [
@@ -413,6 +427,15 @@ buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
 # is wired to an rgb565 instance and refuses an rgba8 one.
 formats = { param = "format" }
 regions = ["damage"]
+
+# With `placed`: the layers under each frame, a set of 48-byte records
+# written just ahead of it, wired to the display that takes `pixels`.
+[[ports]]
+name = "placement"
+index = 1
+direction = "output"
+content_type = "VideoPlacement"
+required = false
 
 [capacities]
 # One block from the heap: the raster input table (144 bytes an input), the

@@ -501,7 +501,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 if st::decode(&rec).is_some() {
                     have = true;
                     s.latest = rec; // keep last (coalesce)
-                } else {
+                } else if st::decode_conditions(&rec).is_none() {
+                    // CONDITIONS places nothing: a layout depends on what
+                    // the surface is.
                     s.refused = s.refused.wrapping_add(1);
                 }
             }

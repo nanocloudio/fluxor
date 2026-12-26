@@ -113,6 +113,27 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if n != surface_traits::EVENT_SIZE as i32 {
             return StepReturn::Continue;
         }
+        if let Some(c) = surface_traits::decode_conditions(&b) {
+            Line::new()
+                .text(b"[surface_traits] conditions epoch=")
+                .num(c.epoch as u64)
+                .text(b" audio=")
+                .num(c.audio_state as u64)
+                .text(b" offered=")
+                .num(c.offered as u64)
+                .text(b" held=")
+                .num(c.held as u64)
+                .text(b" insets=")
+                .num(c.inset_left_px as u64)
+                .text(b",")
+                .num(c.inset_top_px as u64)
+                .text(b",")
+                .num(c.inset_right_px as u64)
+                .text(b",")
+                .num(c.inset_bottom_px as u64)
+                .log(sys);
+            continue;
+        }
         let Some(t) = surface_traits::decode(&b) else {
             s.refused = s.refused.wrapping_add(1);
             Line::new()

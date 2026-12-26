@@ -215,11 +215,17 @@ pub mod contracts {
     pub mod picture_pack;
     /// Measured-quantity surface — the `SensorSample` content type's record.
     pub mod sensor;
+    /// How far a body has come (`TransferProgress`): bytes moved, and the
+    /// size of the whole where its source gave one.
+    pub mod transfer;
     /// The `VideoDraw` record stream: resources, frames, bands, paint state
     /// and drawing operations, and the validator every consumer admits them
     /// through. The rasteriser that draws them (`fluxor_sdk::video::raster`)
     /// is library code, not ABI.
     pub mod video_draw;
+    /// Where a drawn picture leaves room for the surfaces it is shown over
+    /// (`VideoPlacement`): one set of layers a frame.
+    pub mod video_placement;
     /// The region header every `VideoRaster` record carries, and the frame
     /// rules over a sequence of regions.
     pub mod video_raster;

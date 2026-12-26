@@ -24,8 +24,9 @@ presentation code; the provider holds the window system.
 | `headless` | send the input the `events` script plays, and write each frame when `path` names a file |
 
 A window mode with no window system to open one on refuses the instance.
-The optional `traits` output states the extent presented, for
-`linux_surface_traits`.
+The optional `traits` output states the extent presented and, in `window`
+and `headless` mode, the host actions the display carries out and those in
+force, for `linux_surface_traits`.
 
 ## Configuration
 
@@ -82,9 +83,41 @@ display takes surfaces up to 4096 x 4096.
   surface, a broken tiling, a surface past 4096 on an axis) is counted and
   logged, its frame is abandoned, the picture stays as last presented, and
   the stream is scanned forward for the next header of the surface in use.
-- The alpha of an RGBA8 region is not kept: nothing lies behind the picture.
+- The alpha of an RGBA8 region is not kept, unless `placement` is wired:
+  nothing else lies behind the picture.
 
 The PPM is written as P6 binary RGB888.
+
+## Layers
+
+With `placement` wired the picture on `pixels` lies over up to four others,
+one each on `layer0` to `layer3`. `draw_raster` with `placed: 1` draws such a
+picture and sends both ports; `layer<N>` is its raster input N
+([displays.md](../../../../docs/guides/displays.md#placed-surfaces)).
+
+```yaml
+wiring:
+  - from: shell.pixels
+    to:   display.pixels
+  - from: shell.placement
+    to:   display.placement
+  - from: picture.pixels
+    to:   display.layer0
+```
+
+- Each frame shown is black, then each layer the picture's records place,
+  scaled into its hole by the filter they name, then the picture by its own
+  alpha. File and headless mode write the whole of it.
+- A layer is a `VideoRaster` stream like `pixels`, at its own extent and its
+  own pace. A new frame of one is shown at once, over the picture last
+  shown; only the box it shows in is put together again.
+- A frame on `pixels` is shown when its records have arrived, and moves the
+  layers with it.
+- A record that places a raster input above 3 is logged once and shows
+  nothing. A layer wired without `placement` is refused.
+
+The display's own process puts the layers together, in memory; the module
+graph's step carries none of it.
 
 ## Window input
 
@@ -115,6 +148,14 @@ prints before it is pressed.
 Records wait in three bounded queues of 64. A record a full channel
 refuses is offered again on the next step; a queue that is itself full
 drops its oldest record.
+
+### Host actions
+
+With `tree` wired, a click on a node that asks for a host action runs it:
+the primary button pressed and released inside the node's bounds, the node
+not disabled. The display carries out `HOST_ACTION_POINTER_CAPTURE` and
+`HOST_ACTION_FULLSCREEN`, which shows the window alone on its screen, or
+puts it back. `traits` says so (`offered`), and which are in force (`held`).
 
 ### Pointer capture
 

@@ -111,7 +111,9 @@
 // and inside the surface. COMMIT's `revision` matches its FRAME. Before a
 // frame's (or a band's) first operation, damage pixels hold their previous
 // content on a consumer that retains pixels, and opaque black on one that
-// does not.
+// does not. On one whose display shows the raster inputs itself, under the
+// drawn picture (`video_placement`), they are transparent, and a SURFACE
+// clears its box instead of painting it.
 //
 // A stream with `band_rows > 0` is banded: inside a frame every paint-state
 // and drawing record sits in a BAND; bands cover only damage rows, in

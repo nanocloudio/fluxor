@@ -1,4 +1,5 @@
-//! Build-time validator for the `presentation.shell` /
+//! Build-time validator for a graph's `presentation:` block: its display
+//! surfaces, its static page, and the `presentation.shell` /
 //! `presentation.browser_overlay` descriptors.
 //!
 //! Kept as a standalone, dependency-light module (only `serde_json`) so
@@ -8,8 +9,7 @@
 //! crate error type; the `config.rs` pass maps the message into its
 //! `Error::Config` via `.map_err(...)`.
 //!
-//! Absent blocks validate trivially: every scenario without a `shell:`
-//! keeps its prior behaviour. When present, this enforces the
+//! Absent blocks validate trivially. When present, this enforces the
 //! structural, control-kind, and media/parameter cross-reference rules
 //! so a malformed descriptor fails at build time rather than rendering
 //! an empty or write-only control in the browser. The control
@@ -111,8 +111,24 @@ pub const MODALITIES: &[&str] = &[
     "physical_buttons",
 ];
 
-/// Validate `config.presentation.shell` / `.browser_overlay` if present, and
-/// the device pixel ratio a panel authority declares.
+/// What a display surface does besides showing its picture, each on unless
+/// the surface's entry turns it off: `double_click_capture` captures the
+/// pointer on a double click, `tap_button` sends each press to the BUTTON
+/// capability, `sound_note` says over the surface that the browser is
+/// holding the sound back.
+pub const SURFACE_OPTIONS: &[&str] = &["double_click_capture", "tap_button", "sound_note"];
+
+/// Bytes of a display surface's id at most: what a canvas sink's `surface`
+/// param holds (`SURFACE_MAX` in `modules/platform/wasm/wasm_browser_canvas`
+/// and the GPU sinks).
+pub const SURFACE_ID_MAX: usize = 32;
+
+/// Raster inputs a picture may show other surfaces through
+/// (`abi::contracts::video_placement::LAYERS_MAX`).
+pub const SURFACE_INPUTS: u64 = 15;
+
+/// Validate `config.presentation` if present, and the device pixel ratio a
+/// panel authority declares.
 /// `module_names` is the set of declared module instance names, used to
 /// resolve `presentation.surfaces[].module`. Returns the violation
 /// message on failure.
@@ -127,6 +143,10 @@ pub fn validate(config: &Value, module_names: &[String]) -> Result<(), String> {
         Some(p) => p,
         None => return Ok(()),
     };
+    validate_surfaces(config, presentation, module_names)?;
+    if let Some(page) = presentation.get("static_page") {
+        crate::static_page::check(page)?;
+    }
     let shell = match presentation.get("shell") {
         Some(s) => s,
         None => {
@@ -168,29 +188,6 @@ pub fn validate(config: &Value, module_names: &[String]) -> Result<(), String> {
         }
     }
 
-    // Surface ids must be unique, and every `module` a surface names must be
-    // one of the declared module instances.
-    if let Some(surfaces) = presentation.get("surfaces").and_then(|v| v.as_array()) {
-        let mut seen_ids: Vec<&str> = Vec::new();
-        for (i, surf) in surfaces.iter().enumerate() {
-            if let Some(id) = surf.get("id").and_then(|v| v.as_str()) {
-                if seen_ids.contains(&id) {
-                    return Err(format!(
-                        "presentation.surfaces: duplicate surface id `{id}`"
-                    ));
-                }
-                seen_ids.push(id);
-            }
-            if let Some(m) = surf.get("module").and_then(|v| v.as_str()) {
-                if !module_names.iter().any(|n| n == m) {
-                    return Err(format!(
-                        "presentation.surfaces[{i}]: module `{m}` is not declared in `modules:`"
-                    ));
-                }
-            }
-        }
-    }
-
     // Declared list keys + presence of a status feed (free-form feed
     // names resolved at runtime by the activity coordinator).
     let declared_lists: Vec<&str> = shell
@@ -222,6 +219,116 @@ pub fn validate(config: &Value, module_names: &[String]) -> Result<(), String> {
         }
     }
 
+    Ok(())
+}
+
+/// The value of param `key` of the module instance `name`, written beside its
+/// name or under `params:`.
+fn module_param<'a>(config: &'a Value, name: &str, key: &str) -> Option<&'a Value> {
+    let module = config.get("modules")?.as_array()?.iter().find(|m| {
+        m.get("name")
+            .or_else(|| m.get("type"))
+            .and_then(Value::as_str)
+            == Some(name)
+    })?;
+    module
+        .get(key)
+        .or_else(|| module.get("params").and_then(|p| p.get(key)))
+}
+
+/// Hold `presentation.surfaces` to what a page can show. Its entries of role
+/// `display` are one display, laid over each other from the first up. With
+/// more than one, each canvas sink says which is its own by its `surface`
+/// param. One that shows in a hole of the picture above it says which raster
+/// input it is there (`surface_input`).
+fn validate_surfaces(
+    config: &Value,
+    presentation: &Value,
+    module_names: &[String],
+) -> Result<(), String> {
+    let Some(surfaces) = presentation.get("surfaces").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let is_display = |s: &Value| s.get("role").and_then(Value::as_str) == Some("display");
+    let displays = surfaces.iter().filter(|s| is_display(s)).count();
+    let top = surfaces.iter().rposition(is_display);
+    let mut ids: Vec<&str> = Vec::new();
+    let mut inputs: Vec<u64> = Vec::new();
+    for (i, surface) in surfaces.iter().enumerate() {
+        let at = format!("presentation.surfaces[{i}]");
+        let id = surface.get("id").and_then(Value::as_str);
+        if let Some(id) = id {
+            if ids.contains(&id) {
+                return Err(format!(
+                    "presentation.surfaces: duplicate surface id `{id}`"
+                ));
+            }
+            ids.push(id);
+        }
+        let module = surface.get("module").and_then(Value::as_str);
+        if let Some(m) = module {
+            if !module_names.iter().any(|n| n == m) {
+                return Err(format!("{at}: module `{m}` is not declared in `modules:`"));
+            }
+        }
+        for option in SURFACE_OPTIONS {
+            if surface.get(*option).is_some_and(|v| !v.is_boolean()) {
+                return Err(format!("{at}: `{option}` is true or false"));
+            }
+        }
+        if let Some(input) = surface.get("surface_input") {
+            let n = input
+                .as_u64()
+                .filter(|n| *n < SURFACE_INPUTS)
+                .ok_or_else(|| {
+                    format!(
+                        "{at}: `surface_input` is a raster input of the picture above, 0 to {}",
+                        SURFACE_INPUTS - 1
+                    )
+                })?;
+            if !is_display(surface) || top == Some(i) {
+                return Err(format!(
+                    "{at}: `surface_input` is for a display surface with another above it: the \
+                     picture above leaves the hole it shows in"
+                ));
+            }
+            if inputs.contains(&n) {
+                return Err(format!(
+                    "{at}: `surface_input: {n}` is another surface's: each input shows one"
+                ));
+            }
+            inputs.push(n);
+        }
+        if !is_display(surface) {
+            continue;
+        }
+        let named = module.and_then(|m| module_param(config, m, "surface").and_then(Value::as_str));
+        if displays == 1 {
+            if let (Some(named), Some(m)) = (named.filter(|n| Some(*n) != id), module) {
+                return Err(format!(
+                    "{at}: module `{m}` has `surface: {named}`, and this surface's id is {}",
+                    id.map_or("not given".to_string(), |id| format!("`{id}`"))
+                ));
+            }
+            continue;
+        }
+        let Some(id) = id.filter(|id| !id.is_empty() && id.len() <= SURFACE_ID_MAX) else {
+            return Err(format!(
+                "{at}: one of several display surfaces needs an `id`, 1 to {SURFACE_ID_MAX} bytes"
+            ));
+        };
+        let Some(module) = module else {
+            return Err(format!(
+                "{at}: one of several display surfaces names the `module` that presents on it"
+            ));
+        };
+        if named != Some(id) {
+            return Err(format!(
+                "{at}: give module `{module}` `surface: {id}`: with several display surfaces, \
+                 each canvas sink says which is its own"
+            ));
+        }
+    }
     Ok(())
 }
 

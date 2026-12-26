@@ -194,7 +194,7 @@ Source: `crates/fluxor-contracts/src/lib.rs`.
 | 28 | `GamepadEvents` | Packed gamepad event records |
 | 29 | `MidiEvents` | Fixed 4-byte MIDI channel-voice events (`crates/fluxor-abi/src/contracts/input/midi.rs`) |
 | 30 | `Telemetry` | Fixed-layout `TelemetryRecord` (`crates/fluxor-abi/src/contracts/telemetry.rs`) |
-| 31 | `SurfaceTraits` | Fixed 24-byte environment-plane descriptor (`crates/fluxor-abi/src/contracts/input/surface_traits.rs`) |
+| 31 | `SurfaceTraits` | Fixed 24-byte environment-plane records, of two kinds: what the surface is, and what the host has done to it and can do for it (`crates/fluxor-abi/src/contracts/input/surface_traits.rs`) |
 | 32 | `PresentationLayout` | Resolved presentation-layout records (`tools/src/presentation_resolver.rs`) |
 | 33 | `ExchangeRequest` | Exchange records, request direction: request HEAD, BODY, CREDIT, ABORT, DATAGRAM, each naming its exchange by a 14-byte id the requester chooses (`crates/fluxor-abi/src/contracts/exchange.rs`, `exchange.md`) |
 | 34 | `ExchangeResponse` | Exchange records, response direction: response HEAD, BODY, CREDIT, ABORT, DATAGRAM, and LINK for the provider's link to its backend; each echoes its request's id |
@@ -212,6 +212,8 @@ Source: `crates/fluxor-contracts/src/lib.rs`.
 | 46 | `BindingFacts` | What an `input_binder` tells the application, fixed 16-byte records: what is bound to a control and its label, the device last used, the seat of each device (`crates/fluxor-abi/src/contracts/input/binding.rs`) |
 | 47 | `InputJournal` | What an `input_binder` acted on, fixed 32-byte records with the host's clock, which replayed give the same controls |
 | 48 | `SwitchEvents` | A bank of up to 32 debounced pins, fixed 8-byte records sent on change (`crates/fluxor-abi/src/contracts/input/switches.rs`) |
+| 49 | `VideoPlacement` | Where the pictures under a picture show, fixed 48-byte records, one set ahead of each frame of it: the raster input, the hole left for it with its corner radii, and which part of that picture goes where (`crates/fluxor-abi/src/contracts/video_placement.rs`) |
+| 50 | `TransferProgress` | How much of a body has come and how much there is, fixed 24-byte records beside the bytes (`crates/fluxor-abi/src/contracts/transfer.rs`) |
 
 Codec identity is deliberately not part of this table. Encoded surfaces are
 generic (`AudioEncoded` / `VideoEncoded`): a content type names a

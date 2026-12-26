@@ -2246,7 +2246,9 @@ fn release_cli_dir(shim_parent: &Path) {
 /// experiments — which may legitimately name sibling-repo modules — are not
 /// gated on. A repo without git, or without tracked examples, passes
 /// trivially. A graph with `params:` is checked with each param's default,
-/// else its example; a stack document is checked as a stack.
+/// else its example; a stack document is checked as a stack. A file an
+/// example's build step builds from is that step's input, whatever its
+/// language, and no example of its own.
 fn run_examples(project_root: &Path) -> std::result::Result<(), String> {
     // Versioned examples, from BOTH repos: a project may keep its
     // examples in the primary repo or in a separate tracking repo.
@@ -2264,6 +2266,7 @@ fn run_examples(project_root: &Path) -> std::result::Result<(), String> {
                 .collect()
         })
         .unwrap_or_default();
+    let inputs = step_inputs(project_root, &listing);
     let mut failures: Vec<String> = Vec::new();
     let mut checked = 0usize;
     for rel in &listing {
@@ -2278,6 +2281,9 @@ fn run_examples(project_root: &Path) -> std::result::Result<(), String> {
             continue;
         }
         let abs = project_root.join(rel);
+        if inputs.contains(&crate::build_step::absolute(&abs)) {
+            continue;
+        }
         // A graph inside a nested project — a directory under `examples/`
         // with its own `fluxor.toml` or `.fluxor` — resolves against that
         // project's pins, and that project's own CI checks it.
@@ -2316,6 +2322,38 @@ fn run_examples(project_root: &Path) -> std::result::Result<(), String> {
         failures.len(),
         failures.join("\n  ")
     ))
+}
+
+/// The files the inline build steps of the graphs in `listing`, paths under
+/// `project_root`, build from. A `from:` that names an asset or takes a param
+/// names no file of its own.
+fn step_inputs(project_root: &Path, listing: &BTreeSet<String>) -> BTreeSet<PathBuf> {
+    use crate::build_step::{absolute, sites};
+    let mut inputs = BTreeSet::new();
+    for rel in listing {
+        let path = project_root.join(rel);
+        let Some(graph) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_yaml::from_str::<serde_json::Value>(&text).ok())
+        else {
+            continue;
+        };
+        let dir = path.parent().unwrap_or(project_root);
+        for site in sites(&graph) {
+            let from = match site.step(&graph).get("from") {
+                Some(serde_json::Value::Array(items)) => items.clone(),
+                Some(one) => vec![one.clone()],
+                None => Vec::new(),
+            };
+            inputs.extend(
+                from.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter(|f| !f.contains("${"))
+                    .map(|f| absolute(&dir.join(f))),
+            );
+        }
+    }
+    inputs
 }
 
 /// The line that says why `fluxor build --check` failed. The specific
@@ -4010,8 +4048,8 @@ mod tests {
         classify_staleness, cli_dir_for, header_says_alone, host_binary_build_args,
         host_provider_build_args, inline_tests_forbidden_for, live_staleness_scope,
         load_setup_scripts, package_name_of, path_with_first, release_cli_dir, run,
-        run_setup_scripts, shim_dir, with_running_cli, PhaseStatus, RunningCli, SkipSet,
-        HARNESS_TARGET,
+        run_setup_scripts, shim_dir, step_inputs, with_running_cli, PhaseStatus, RunningCli,
+        SkipSet, HARNESS_TARGET,
     };
 
     use crate::store_sync::StalenessScope;
@@ -4032,6 +4070,47 @@ mod tests {
             Some("serde")
         );
         assert_eq!(package_name_of("no-hash"), None);
+    }
+
+    /// What a graph's build steps build from is named relative to the graph,
+    /// one path or a list; an asset is not a file, and a file no step names
+    /// is an example.
+    #[test]
+    fn a_build_steps_source_is_not_an_example() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("examples/demo/maps")).unwrap();
+        for (name, text) in [
+            (
+                "examples/demo/graph.yaml",
+                "target: wasm\nmodules:\n  - name: a\n    type: a\n    map:\n      \
+                 build: \"@compiler\"\n      from: maps/one.yaml\n  - name: b\n    type: b\n    \
+                 maps:\n      build: \"@compiler\"\n      from: [./maps/two.yaml, \"${asset:x}\"]\n",
+            ),
+            ("examples/demo/maps/one.yaml", "controls: {}\n"),
+            ("examples/demo/maps/two.yaml", "controls: {}\n"),
+            ("examples/demo/maps/loose.yaml", "controls: {}\n"),
+            ("examples/demo/broken.yaml", "a: [\n"),
+        ] {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        let listing = [
+            "examples/demo/broken.yaml",
+            "examples/demo/graph.yaml",
+            "examples/demo/maps/loose.yaml",
+            "examples/demo/maps/one.yaml",
+            "examples/demo/maps/two.yaml",
+        ]
+        .map(String::from)
+        .into();
+        let inputs = step_inputs(&root, &listing);
+        assert_eq!(
+            inputs.into_iter().collect::<Vec<_>>(),
+            [
+                root.join("examples/demo/maps/one.yaml"),
+                root.join("examples/demo/maps/two.yaml"),
+            ]
+        );
     }
 
     #[test]

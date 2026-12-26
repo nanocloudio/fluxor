@@ -12,27 +12,41 @@
 //! belonged to is abandoned, the canvas keeps what it last showed, and the
 //! stream is scanned forward for the next header of the surface in use.
 //!
+//! With `placement` wired the picture is drawn over the page's other display
+//! surfaces (`abi::contracts::video_placement`). One set of layers arrives
+//! ahead of each frame; it goes to the host with that frame's last region,
+//! and the host moves the surfaces under this one as it shows the frame.
+//!
 //! The region buffer holds a whole surface of `width` x `height` in the
 //! widest format, in memory the module grows for it at construction.
 //!
 //! Host binding (`wasm_browser_canvas` in `host_shims.js`):
-//! `host_canvas_present(ptr, len, width, height, format, x, y, surface_w,
-//! surface_h, flags)` stages one region of a frame (its pixels at
-//! `ptr[..len]`, `width` x `height` of them in `format`, placed at `x`, `y`
-//! on a `surface_w` x `surface_h` surface) and shows the frame when `flags`
-//! carries `PRESENT_LAST`.
+//! - `host_display_surface(ptr, len)` says which of the page's display
+//!   surfaces the picture goes on, by its `presentation.surfaces` id; a
+//!   length of 0 names none and takes the lowest. It answers 0, or
+//!   `NOT_FOUND` when the page has no such surface.
+//! - `host_canvas_layers(ptr, len)` stages the layers under the frame in
+//!   progress: `len / 48` checked placement records, bottom to top.
+//! - `host_canvas_present(ptr, len, width, height, format, x, y, surface_w,
+//!   surface_h, flags)` stages one region of a frame (its pixels at
+//!   `ptr[..len]`, `width` x `height` of them in `format`, placed at `x`,
+//!   `y` on a `surface_w` x `surface_h` surface) and shows the frame when
+//!   `flags` carries `PRESENT_LAST`.
 
 #![no_std]
 
 use core::ffi::c_void;
 use core::fmt::Write as _;
 
+use abi::contracts::video_placement::{self, Placement, Set};
 use abi::contracts::video_raster::{self, Frames, Header};
 use abi::SyscallTable;
 use fluxor_abi as abi;
 use fluxor_rt::*;
 
 extern "C" {
+    fn host_display_surface(ptr: *const u8, len: usize) -> i32;
+    fn host_canvas_layers(ptr: *const u8, len: usize);
     fn host_canvas_present(
         ptr: *const u8,
         len: usize,
@@ -63,6 +77,9 @@ const _: () = assert!(matches!(
 ));
 const _: () = assert!(video_raster::FORMAT_COUNT == 2);
 
+/// The longest `presentation.surfaces` id.
+const SURFACE_MAX: usize = 32;
+
 /// Bytes of a header that name its surface: the magic, the surface's extent
 /// and the format. A resynchronising scan looks for these.
 const SURFACE_KEY: usize = video_raster::OFF_FLAGS;
@@ -74,6 +91,10 @@ const WARN: u8 = 2;
 struct State {
     syscalls: *const SyscallTable,
     in_chan: i32,
+    /// The page's name for the surface the picture goes on.
+    surface: [u8; SURFACE_MAX],
+    surface_len: u8,
+    layers: Layers,
     /// The largest surface this canvas accepts: its `width` and `height`.
     max_w: u16,
     max_h: u16,
@@ -101,9 +122,118 @@ struct State {
     buf_ptr: *mut u8,
 }
 
+/// The sets of layers on `placement`, one ahead of each frame.
+#[repr(C)]
+struct Layers {
+    /// Negative when it is not wired.
+    chan: i32,
+    /// The record being read, and its bytes so far.
+    record: [u8; video_placement::RECORD_SIZE],
+    got: u8,
+    set: Set,
+    /// A frame was refused, so the count of sets to frames is lost: the next
+    /// frame takes the newest set there is, `newest`.
+    lost: bool,
+    newest: Option<Set>,
+    /// Sets refused.
+    refused: u32,
+}
+
+impl Layers {
+    const UNWIRED: Layers = Layers {
+        chan: -1,
+        record: [0; video_placement::RECORD_SIZE],
+        got: 0,
+        set: Set::EMPTY,
+        lost: false,
+        newest: None,
+        refused: 0,
+    };
+
+    /// Read `placement` to the end of a set: `false` when none has arrived
+    /// whole.
+    fn read_set(&mut self, sys: &SyscallTable) -> bool {
+        loop {
+            let got = self.got as usize;
+            // SAFETY: `record[got..]` is writable for the length passed.
+            let n = unsafe {
+                (sys.channel_read)(
+                    self.chan,
+                    self.record.as_mut_ptr().add(got),
+                    self.record.len() - got,
+                )
+            };
+            if n <= 0 {
+                return false;
+            }
+            self.got += n as u8;
+            if (self.got as usize) < self.record.len() {
+                continue;
+            }
+            self.got = 0;
+            if self.set.take(&self.record) {
+                return true;
+            }
+        }
+    }
+
+    /// While the count is lost, keep only the newest set: the rasteriser
+    /// waits for room for the others.
+    fn catch_up(&mut self, sys: &SyscallTable) {
+        while self.lost && self.chan >= 0 && self.read_set(sys) {
+            self.newest = Some(self.set);
+        }
+    }
+
+    /// The layers under the frame about to be shown, handed to the host. With
+    /// no set for it, the layers stay where they are.
+    fn stage(&mut self, sys: &SyscallTable, surface_w: u16, surface_h: u16) {
+        if self.chan < 0 {
+            return;
+        }
+        self.catch_up(sys);
+        let set = if self.lost {
+            self.newest.take()
+        } else {
+            self.read_set(sys).then_some(self.set)
+        };
+        self.lost = false;
+        let Some(set) = set else { return };
+        if set.spoilt() {
+            if self.refused == 0 || self.refused.is_power_of_two() {
+                warn(
+                    sys,
+                    format_args!(
+                        "[canvas] layers refused; {} sets refused so far",
+                        self.refused + 1
+                    ),
+                );
+            }
+            self.refused = self.refused.wrapping_add(1);
+        }
+        let layers = set.layers();
+        let mut records = [[0u8; video_placement::RECORD_SIZE]; video_placement::LAYERS_MAX];
+        for (i, (record, layer)) in records.iter_mut().zip(layers).enumerate() {
+            *record = video_placement::encode(&Placement {
+                surface_w,
+                surface_h,
+                last: i + 1 == layers.len(),
+                layer: Some(*layer),
+            });
+        }
+        // SAFETY: a host import reading the bytes of the records it is given.
+        unsafe {
+            host_canvas_layers(
+                records.as_ptr().cast(),
+                layers.len() * video_placement::RECORD_SIZE,
+            )
+        };
+    }
+}
+
 mod params_def {
     use super::p_u16;
-    use super::State;
+    use super::{State, SURFACE_MAX};
 
     fluxor_rt::define_params! {
         State;
@@ -113,6 +243,13 @@ mod params_def {
 
         2, height, u16, 0
             => |s, d, len| { s.max_h = p_u16(d, len, 0, 0); };
+
+        3, surface, str, 0, max SURFACE_MAX
+            => |s, d, len| {
+                let n = len.min(SURFACE_MAX);
+                for i in 0..n { s.surface[i] = *d.add(i); }
+                s.surface_len = n as u8;
+            };
     }
 }
 
@@ -194,6 +331,7 @@ impl State {
         // The frame in progress is abandoned: the next admitted region
         // starts one.
         self.frames.abandon();
+        self.layers.lost = true;
         let shift = if self.surface_known {
             resync_shift(&self.carry, &self.surface_key)
         } else {
@@ -234,6 +372,9 @@ pub unsafe extern "C" fn module_new(
             State {
                 syscalls: syscalls as *const SyscallTable,
                 in_chan,
+                surface: [0u8; SURFACE_MAX],
+                surface_len: 0,
+                layers: Layers::UNWIRED,
                 max_w: 0,
                 max_h: 0,
                 frames: Frames::new(0, 0),
@@ -267,6 +408,14 @@ pub unsafe extern "C" fn module_new(
             );
             return abi::registry::answer::INVALID;
         }
+        if host_display_surface(s.surface.as_ptr(), s.surface_len as usize) < 0 {
+            warn(
+                sys,
+                format_args!("[canvas] the page shows no such `surface`"),
+            );
+            return abi::registry::answer::NOT_FOUND;
+        }
+        s.layers.chan = dev_channel_port(sys, 0, 1);
         s.frames = Frames::new(s.max_w, s.max_h);
         let cap = (s.max_w as usize) * (s.max_h as usize) * WIDEST_PIXEL;
         s.buf_ptr = grow(cap);
@@ -294,6 +443,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
     // SAFETY: the syscall table the kernel handed `module_new`.
     let sys = unsafe { &*st.syscalls };
+    st.layers.catch_up(sys);
     loop {
         if !st.in_region {
             let have = st.carry_len as usize;
@@ -349,6 +499,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             continue;
         }
         let r = st.region;
+        if r.is_last() {
+            st.layers.stage(sys, r.surface_w, r.surface_h);
+        }
         // SAFETY: a host import reading the `need` region bytes it is given.
         unsafe {
             host_canvas_present(

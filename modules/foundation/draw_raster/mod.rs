@@ -6,6 +6,12 @@
 //! records and draws them a band at a time into one band buffer, so its
 //! memory is a few kilobytes of records and one band whatever the surface.
 //!
+//! With `placed` set the display shows the raster inputs itself, on layers
+//! under the picture: the picture is transparent where nothing is drawn, a
+//! SURFACE record clears its box, and `placement` tells the display, ahead
+//! of each frame, where every input goes. No input is wired here, and none
+//! of their pixels is drawn, copied or waited for.
+//!
 //! A step reads what the raster inputs hold, then either moves the frame
 //! being sent forward by at most one band, or takes records from `draw`
 //! until a frame commits. Nothing waits: a full output or an empty input
@@ -22,7 +28,8 @@
 //! buffers its `layer_depth`, `mask_depth` and `clip_paths` params take
 //! from the heap, and filter groups once `filter_results` is above 0, the
 //! band then held to the widest stream's rows and every buffer widened by
-//! `filter_reach`, paid from `filter_bytes`; `panel` every operation that
+//! `filter_reach`, paid from `filter_bytes`, and draws over placed
+//! surfaces (`placed`); `panel` every operation that
 //! needs no buffer, with none of those params; `basic` the operations of
 //! the first contract alone.
 
@@ -32,17 +39,19 @@ use core::ffi::c_void;
 
 use abi::contracts::storage::fs;
 use abi::contracts::video_draw as vd;
+#[cfg(feature = "placed")]
+use abi::contracts::video_placement::{self as vp, Placement};
 use abi::contracts::video_raster::{self as vr, FLAG_DAMAGE, FLAG_LAST};
 use abi::SyscallTable;
 use fluxor_abi as abi;
 
 use fluxor_rt::asset::{self, Asset};
 use fluxor_rt::*;
-#[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
-use fluxor_sdk::video::raster::GROUP_BPP;
+#[cfg(feature = "placed")]
+use fluxor_sdk::video::raster::Layers;
 use fluxor_sdk::video::raster::{
     self, Band, Entry, Event, Held, Index, Ingest, Input, Painter, Shape, Short, Slot, Store,
-    Surfaces, Texels, BAND_BPP,
+    Surfaces, Texels, BAND_BPP, GROUP_BPP,
 };
 
 /// The deepest SAVE nesting and the most live rounded clips
@@ -183,12 +192,19 @@ const RESOURCE_BYTES_DEFAULT: u32 = 16_384;
 const RECORD_BYTES_DEFAULT: u32 = 2048;
 const PATH_BYTES_DEFAULT: u32 = 7680;
 
+// A build that draws over placed surfaces has the params of the default
+// build, `placed` among them.
+const _: () = assert!(!cfg!(feature = "placed") || cfg!(feature = "filter"));
+
 /// Nothing of the band has been sent.
 const SEND_NONE: u8 = 0;
 /// The band's header is next.
 const SEND_HEADER: u8 = 1;
 /// Rows of the band are being sent.
 const SEND_ROWS: u8 = 2;
+/// The frame's set of layers goes out ahead of its first band.
+#[cfg(feature = "placed")]
+const SEND_LAYERS: u8 = 3;
 
 /// Where a `pack` param's bytes are.
 /// The param is unset.
@@ -233,6 +249,9 @@ struct Job {
     /// Bytes of the row in the row buffer, and how many are sent.
     row_len: usize,
     row_sent: usize,
+    /// Records of the frame's set of layers sent.
+    #[cfg(feature = "placed")]
+    placed: u8,
 }
 
 #[repr(C)]
@@ -272,6 +291,18 @@ pub struct State {
     filter_rows: u16,
     /// 1: RGB565 output is ordered-dithered (`Band::set_dither`).
     dither: u8,
+    /// 1: the display shows the raster inputs on layers under the picture.
+    /// 0 in a build without `placed`.
+    placed: u8,
+    /// The `placement` output; negative when it is not wired.
+    #[cfg(feature = "placed")]
+    placement: i32,
+    /// The layers under the frame being sent.
+    #[cfg(feature = "placed")]
+    under: Layers,
+    /// The inputs last logged as named where no layer can stand for them.
+    #[cfg(feature = "placed")]
+    unplaced: u32,
     /// The largest surface each raster input holds: `surface_bytes` for
     /// inputs 0 and 1, `surface<N>_bytes` for the rest.
     input_bytes: [u32; INPUTS_MAX],
@@ -391,6 +422,7 @@ mod params_def {
             => |s, d, len| { s.filter_results = p_u8(d, len, 0, 0); };
         40, filter_bytes, u32, 0
             => |s, d, len| { s.filter_bytes = p_u32(d, len, 0, 0); };
+        41, placed, u8, 0, max 1 => |s, d, len| { s.placed = p_u8(d, len, 0, 0); };
     }
     #[cfg(all(
         any(feature = "layer", feature = "mask", feature = "clip_path"),
@@ -427,20 +459,62 @@ unsafe fn keep_pack(s: &mut State, i: usize, d: *const u8, len: usize) {
 fluxor_rt::module_facts! { state: State, arena: ARENA_BASE }
 
 /// The raster inputs, as SURFACE records read them.
-struct Rasters<'a>(&'a [Input]);
+struct Rasters<'a> {
+    inputs: &'a [Input],
+    /// The display shows them itself.
+    placed: bool,
+}
 
 impl Surfaces for Rasters<'_> {
     fn surface(&self, input: u8) -> Option<Texels<'_>> {
-        self.0.get(usize::from(input))?.texels()
+        self.inputs.get(usize::from(input))?.texels()
+    }
+
+    fn placed(&self) -> bool {
+        cfg!(feature = "placed") && self.placed
     }
 }
 
-/// The raster inputs, `surfaces` of them in the heap block.
+/// Whether the display shows the raster inputs itself.
+fn placed(s: &State) -> bool {
+    cfg!(feature = "placed") && s.placed == 1
+}
+
+/// Bytes a pixel of the band takes: four, premultiplied, where the picture
+/// may be transparent.
+fn band_bpp(s: &State) -> usize {
+    if placed(s) {
+        GROUP_BPP
+    } else {
+        BAND_BPP
+    }
+}
+
+/// The band over `region`, in the front of `pixels`.
+fn band_over(pixels: &mut [u8], region: vd::PRect, bpp: usize) -> Option<Band<'_>> {
+    if bpp == GROUP_BPP {
+        Band::group(pixels, region)
+    } else {
+        Band::new(pixels, region)
+    }
+}
+
+/// Raster inputs this instance holds: `surfaces`, or none when the display
+/// shows them.
+fn held_inputs(s: &State) -> usize {
+    if placed(s) {
+        0
+    } else {
+        usize::from(s.surfaces)
+    }
+}
+
+/// The raster inputs held, in the heap block.
 ///
 /// # Safety
 /// `module_new` carved the table and wrote every entry.
 unsafe fn inputs<'a>(s: &State) -> &'a mut [Input] {
-    core::slice::from_raw_parts_mut(s.inputs, usize::from(s.surfaces))
+    core::slice::from_raw_parts_mut(s.inputs, held_inputs(s))
 }
 
 unsafe fn log(sys: &SyscallTable, msg: &[u8]) {
@@ -489,11 +563,11 @@ fn short_text(short: Short) -> &'static [u8] {
     // A chain of comparisons, not a `match`: a table of slices would be
     // addresses in `.rodata`, which no PIC image may hold.
     if short == Short::Layers {
-        b"the group buffers: layer_depth levels of the band (band_bytes / 3 pixels, at most 7680)"
+        b"the group buffers: with layer_depth above 0 the band holds at most 7680 pixels"
     } else if short == Short::Masks {
-        b"the mask buffers: mask_depth levels of the band (band_bytes / 3 pixels, at most 7680)"
+        b"the mask buffers: with mask_depth above 0 the band holds at most 7680 pixels"
     } else if short == Short::ClipPaths {
-        b"the clip-path masks: clip_paths levels of the band (band_bytes / 3 pixels, at most 7680)"
+        b"the clip-path masks: with clip_paths above 0 the band holds at most 7680 pixels"
     } else if short == Short::Paints {
         b"the paint slots: one of gradient_stops stops a SAVE level"
     } else if short == Short::Stack {
@@ -507,10 +581,16 @@ fn short_text(short: Short) -> &'static [u8] {
     }
 }
 
+/// The widest stream drawn: `width`, or as much of it as a band one row
+/// high holds.
+fn widest(s: &State) -> u16 {
+    (s.band_bytes / band_bpp(s) as u32).min(u32::from(s.width)) as u16
+}
+
 /// The limits the stream is held to: the manifest's facts for this build
 /// and the instance's params.
 fn limits(s: &State) -> vd::Limits {
-    let widest = (s.band_bytes / BAND_BPP as u32).min(u32::from(s.width)) as u16;
+    let widest = widest(s);
     // An instance with no filter result slot admits no filter.
     let ops = if s.filter_results == 0 {
         OPS & !vd::OP_FILTER
@@ -586,7 +666,7 @@ unsafe fn carve(s: &mut State, block: *mut u8, bufs: &mut [[*mut u8; 2]; INPUTS_
     let mut c = Carve { block, at: 0 };
     let ids = usize::from(s.max_resources);
     s.inputs = c
-        .take(usize::from(s.surfaces) * core::mem::size_of::<Input>())
+        .take(held_inputs(s) * core::mem::size_of::<Input>())
         .cast();
     s.resources = c.take(ids * core::mem::size_of::<vd::Resource>()).cast();
     s.slots = c.take(ids * core::mem::size_of::<Slot>()).cast();
@@ -600,7 +680,7 @@ unsafe fn carve(s: &mut State, block: *mut u8, bufs: &mut [[*mut u8; 2]; INPUTS_
     s.band = c.take(s.band_bytes as usize);
     s.row = c.take(usize::from(s.width) * 4);
     carve_buffers(s, &mut c);
-    for (i, pair) in bufs.iter_mut().enumerate().take(usize::from(s.surfaces)) {
+    for (i, pair) in bufs.iter_mut().enumerate().take(held_inputs(s)) {
         let cap = s.input_bytes[i] as usize;
         *pair = [c.take(cap), c.take(cap)];
     }
@@ -624,8 +704,8 @@ unsafe fn carve_buffers(s: &mut State, c: &mut Carve) {
 /// The band a filtering instance draws: the widest stream's width, and
 /// the rows of it `band_bytes` holds.
 fn filter_band(s: &State) -> (u16, u16) {
-    let widest = (s.band_bytes / BAND_BPP as u32).min(u32::from(s.width)) as u16;
-    let rows = (s.band_bytes as usize / BAND_BPP)
+    let widest = widest(s);
+    let rows = (s.band_bytes as usize / band_bpp(s))
         .checked_div(usize::from(widest))
         .unwrap_or(0)
         .min(usize::from(u16::MAX)) as u16;
@@ -690,19 +770,18 @@ unsafe fn carve_buffers(_s: &mut State, _c: &mut Carve) {}
 
 /// The painter over the instance's SAVE stack, rounded clips and PAINT
 /// slots, the path cells and (in the default build) the band buffers,
-/// admitted against `limits` for a band of `band_bytes / 3` pixels: or
-/// what it lacks.
+/// admitted against `limits` for a band of `band_bytes`: or what it lacks.
 ///
 /// # Safety
 /// `carve` placed the heap parts; they and the state live, unmoved, as
 /// long as the instance.
 unsafe fn painter(s: &mut State, limits: &vd::Limits) -> Result<Painter<'static, OPS>, Short> {
     let me = s as *mut State;
-    // Every band drawn is `band_bytes / 3` pixels or fewer, whatever its
-    // width: admitted as one row of that many.
+    // Every band drawn is `band_bytes` over the bytes of a pixel or fewer,
+    // whatever its width: admitted as one row of that many.
     // While filters are admitted the band is held to the widest stream's
     // rows (`filter_band`), so its widening is bounded.
-    let band_pixels = (s.band_bytes as usize / BAND_BPP).min(usize::from(u16::MAX)) as u16;
+    let band_pixels = (s.band_bytes as usize / band_bpp(s)).min(usize::from(u16::MAX)) as u16;
     let (w, rows) = if s.filter_rows != 0 {
         filter_band(s)
     } else {
@@ -780,7 +859,7 @@ pub unsafe extern "C" fn module_new(
     s.pixels = out_chan;
     s.fs_handle = -1;
     // A band is at least one row of the widest stream.
-    let widest = (s.band_bytes / BAND_BPP as u32).min(u32::from(s.width)) as u16;
+    let widest = widest(s);
     let refuse: Option<&[u8]> = if s.draw < 0 || s.pixels < 0 {
         Some(b"[draw_raster] refusing to construct: `draw` and `pixels` must be wired")
     } else if s.format >= vr::FORMAT_COUNT {
@@ -806,7 +885,7 @@ pub unsafe extern "C" fn module_new(
     {
         Some(b"[draw_raster] refusing to construct: filter_results is at most 8, and a filter needs a layer_depth")
     } else {
-        None
+        placed_refusal(s, sys)
     };
     if let Some(m) = refuse {
         log(sys, m);
@@ -822,8 +901,22 @@ pub unsafe extern "C" fn module_new(
         return abi::answer::INVALID;
     }
     // Every input below `surfaces` holds a surface; none above it is wired.
+    // With `placed`, no input is held or wired.
     for i in 0..INPUTS_MAX {
-        let below = i < usize::from(s.surfaces);
+        let below = i < held_inputs(s);
+        let wired = dev_channel_port(sys, 0, 1 + i as u8) >= 0;
+        if placed(s) && (wired || s.input_bytes[i] != 0) {
+            Line::new()
+                .put(b"[draw_raster] refusing to construct: surface")
+                .dec(i as u32)
+                .put(if wired {
+                    b" is wired but placed is 1: wire its producer to the display".as_slice()
+                } else {
+                    b"_bytes is set but placed is 1: the display holds the surfaces".as_slice()
+                })
+                .log(sys);
+            return abi::answer::INVALID;
+        }
         if below && s.input_bytes[i] == 0 {
             Line::new()
                 .put(b"[draw_raster] refusing to construct: surface")
@@ -833,7 +926,7 @@ pub unsafe extern "C" fn module_new(
                 .log(sys);
             return abi::answer::INVALID;
         }
-        if !below && dev_channel_port(sys, 0, 1 + i as u8) >= 0 {
+        if !below && wired {
             Line::new()
                 .put(b"[draw_raster] refusing to construct: surface")
                 .dec(i as u32)
@@ -923,7 +1016,7 @@ pub unsafe extern "C" fn module_new(
             return abi::answer::INVALID;
         }
     }
-    for (i, buffers) in bufs.iter().enumerate().take(usize::from(s.surfaces)) {
+    for (i, buffers) in bufs.iter().enumerate().take(held_inputs(s)) {
         let chan = dev_channel_port(sys, 0, 1 + i as u8);
         core::ptr::write(
             s.inputs.add(i),
@@ -1093,6 +1186,90 @@ unsafe fn build(s: &mut State) {
     );
 }
 
+/// Why `placed` and the `placement` port do not go together as the graph
+/// has them, when they do not. Finds the port.
+#[cfg(feature = "placed")]
+unsafe fn placed_refusal(s: &mut State, sys: &SyscallTable) -> Option<&'static [u8]> {
+    s.placement = dev_channel_port(sys, 1, 1);
+    s.under = Layers::NONE;
+    if s.placed > 1 {
+        Some(b"[draw_raster] refusing to construct: placed is 0 or 1")
+    } else if s.placed == 0 {
+        if s.placement >= 0 {
+            Some(b"[draw_raster] refusing to construct: `placement` is wired but placed is 0")
+        } else {
+            None
+        }
+    } else if s.format != vr::FORMAT_RGBA8 {
+        Some(b"[draw_raster] refusing to construct: placed needs format rgba8, whose alpha the display shows its layers through")
+    } else if s.surfaces != 0 && s.placement < 0 {
+        Some(b"[draw_raster] refusing to construct: placed with surfaces needs `placement` wired to the display")
+    } else {
+        None
+    }
+}
+
+#[cfg(not(feature = "placed"))]
+unsafe fn placed_refusal(_s: &mut State, _sys: &SyscallTable) -> Option<&'static [u8]> {
+    None
+}
+
+/// Take the layers under the frame about to be sent: `frame`'s own, or none
+/// for a picture with nothing on it. Its set goes out ahead of its first
+/// band.
+#[cfg(feature = "placed")]
+unsafe fn place(s: &mut State, black: bool) {
+    if s.placement < 0 {
+        return;
+    }
+    let (w, h) = s.job.surface;
+    s.under = match (s.ingest.as_ref(), s.painter.as_mut(), black) {
+        (Some(ingest), Some(painter), false) => {
+            ingest.frame().map_or(Layers::NONE, |(frame, _)| {
+                raster::layers(frame, painter, w, h)
+            })
+        }
+        _ => Layers::NONE,
+    };
+    if s.under.unplaced & !s.unplaced != 0 {
+        let sys = &*s.syscalls;
+        Line::new()
+            .put(b"[draw_raster] surface")
+            .dec(s.under.unplaced.trailing_zeros())
+            .put(b" is not shown: no layer stands inside a group or under a turned matrix")
+            .log(sys);
+    }
+    s.unplaced = s.under.unplaced;
+    s.job.send = SEND_LAYERS;
+}
+
+#[cfg(not(feature = "placed"))]
+unsafe fn place(_s: &mut State, _black: bool) {}
+
+/// Send what is left of the frame's set of layers: whether all of it is
+/// out.
+#[cfg(feature = "placed")]
+unsafe fn send_layers(s: &mut State) -> bool {
+    let sys = &*s.syscalls;
+    let layers = s.under.as_slice();
+    loop {
+        let at = usize::from(s.job.placed);
+        if at >= layers.len().max(1) {
+            return true;
+        }
+        let record = vp::encode(&Placement {
+            surface_w: s.job.surface.0,
+            surface_h: s.job.surface.1,
+            last: at + 1 >= layers.len(),
+            layer: layers.get(at).copied(),
+        });
+        if (sys.channel_write)(s.placement, record.as_ptr(), record.len()) != record.len() as i32 {
+            return false;
+        }
+        s.job.placed += 1;
+    }
+}
+
 /// Begin sending `region` of a `surface`-sized picture.
 fn start(job: &mut Job, surface: (u16, u16), region: vd::PRect, black: bool) {
     *job = Job {
@@ -1110,6 +1287,8 @@ fn start(job: &mut Job, surface: (u16, u16), region: vd::PRect, black: bool) {
         row: 0,
         row_len: 0,
         row_sent: 0,
+        #[cfg(feature = "placed")]
+        placed: 0,
     };
 }
 
@@ -1117,10 +1296,22 @@ fn start(job: &mut Job, surface: (u16, u16), region: vd::PRect, black: bool) {
 /// then draw the next. At most one band is drawn. Whether anything moved.
 unsafe fn run_job(s: &mut State) -> bool {
     let sys = &*s.syscalls;
-    let rasters = Rasters(inputs(s));
+    let bpp = band_bpp(s);
+    let rasters = Rasters {
+        inputs: inputs(s),
+        placed: placed(s),
+    };
     let filter_rows = s.filter_rows;
     let mut moved = false;
     let mut drawn = false;
+    #[cfg(feature = "placed")]
+    if s.job.send == SEND_LAYERS {
+        if !send_layers(s) {
+            return false;
+        }
+        s.job.send = SEND_NONE;
+        moved = true;
+    }
     loop {
         let job = &mut s.job;
         let region_end = u32::from(job.region.y) + u32::from(job.region.h);
@@ -1136,7 +1327,7 @@ unsafe fn run_job(s: &mut State) -> bool {
                     return moved;
                 }
                 let fit = (s.band_bytes as usize)
-                    .checked_div(usize::from(job.region.w) * BAND_BPP)
+                    .checked_div(usize::from(job.region.w) * bpp)
                     .unwrap_or(0);
                 let mut rows = (fit as u32).min(region_end - y);
                 if filter_rows != 0 {
@@ -1154,7 +1345,7 @@ unsafe fn run_job(s: &mut State) -> bool {
                     h: rows as u16,
                 };
                 let pixels = core::slice::from_raw_parts_mut(s.band, s.band_bytes as usize);
-                let Some(mut band) = Band::new(pixels, job.band) else {
+                let Some(mut band) = band_over(pixels, job.band, bpp) else {
                     job.active = false;
                     return true;
                 };
@@ -1215,7 +1406,7 @@ unsafe fn run_job(s: &mut State) -> bool {
                     let pixels = core::slice::from_raw_parts_mut(s.band, s.band_bytes as usize);
                     let out = core::slice::from_raw_parts_mut(s.row, usize::from(s.width) * 4);
                     let py = i32::from(job.band.y) + i32::from(job.row);
-                    let len = Band::new(pixels, job.band).and_then(|mut band| {
+                    let len = band_over(pixels, job.band, bpp).and_then(|mut band| {
                         band.set_dither(s.dither == 1);
                         if s.format == vr::FORMAT_RGBA8 {
                             band.row_rgba8(py, out)
@@ -1291,10 +1482,12 @@ unsafe fn idle(s: &mut State) -> bool {
             Event::Ended => {}
             Event::Faulted { fault, offset } => log_fault(sys, fault, offset),
             Event::Opened => {
-                // The retained frame is gone: what was shown goes black.
+                // The retained frame is gone: what was shown goes black,
+                // or transparent over no layer.
                 if let Some((w, h)) = s.shown.take() {
                     let whole = vd::PRect { x: 0, y: 0, w, h };
                     start(&mut s.job, (w, h), whole, true);
+                    place(s, true);
                     return true;
                 }
             }
@@ -1304,6 +1497,7 @@ unsafe fn idle(s: &mut State) -> bool {
                 let (w, h) = ingest.extent();
                 let whole = vd::PRect { x: 0, y: 0, w, h };
                 start(&mut s.job, (w, h), whole, false);
+                place(s, false);
                 return true;
             }
         }

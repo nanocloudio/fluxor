@@ -22,7 +22,7 @@
 //! page origin (and the in-bundle `asset://` map), which serves shipped,
 //! immutable content. There is no way to `PUT` to an HTTP origin from the
 //! browser, so on its own this layer cannot persist user-generated data
-//! (save-state derivatives, imported ROMs, caches).
+//! (saved states, imported files, caches).
 //!
 //! `host_object_put` is the write layer, backed by **OPFS** (Origin
 //! Private File System) on the host side — see

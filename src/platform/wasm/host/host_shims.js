@@ -24,12 +24,15 @@
 //       getKernel: () => kernel,                  // required
 //       onLog: (level, msg) => console.log(...), // optional
 //       onPanic: (msg) => stopLoop(),            // optional
-//       onCanvasFrame: (w, h) => {},             // optional
+//       onCanvasFrame: (w, h, surface) => {},    // optional
+//       onCanvasLayers: (m) => stack.place(m),   // optional: where surfaces under a frame show
 //       onAccessibility: (m) => mirror.handle(m), // required for the mirror
 //       onNavigate: (m) => worker-side relay,      // optional; on the page it follows
 //       onGamepadRumble: (m) => worker-side relay, // optional; on the page it plays
 //       onSoundHeld: (held) => {},               // optional: the browser wants input first
-//       canvasContainer: stage,                   // required for canvas
+//       canvasContainer: stage,                   // where the canvas goes, on a page with one display
+//       displays: [{ id, container, input }],     // or one for each display surface, bottom to top;
+//                                                 // `input` on one that shows in a picture's hole
 //     });
 //     const { instance } = await WebAssembly.instantiate(bytes, imports);
 //     kernel = instance;
@@ -241,6 +244,8 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   //   o.budgetMs        most time one burst holds the thread
   //   o.stepMax         most steps one burst runs
   //   o.onTrap(err)     a step threw; the pump stops
+  //   o.ended()         optional: whether the graph is over, asked before a sleep
+  //   o.onEnd()         it is; the pump stops
   //   o.onPerf(stats)   every ~2 s: { ticksPerSec, bursts, budgetBound, sleeps }
   const NO_DEADLINE_US = 0xFFFFFFFF;
   // The wake of the pump running in this realm (a Worker or a page runs one).
@@ -282,6 +287,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         post();
         return;
       }
+      if (o.ended && o.ended()) { stopped = true; o.onEnd(); return; }
       sleeping = true;
       diagSleeps++;
       if (sleepUs !== NO_DEADLINE_US) timer = setTimeout(burst, sleepUs / 1000);
@@ -350,7 +356,13 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   // suspends its context, so the audio thread stops too; sound or the page
   // being seen again resumes it. `onHeld(on)` runs when the browser turns out
   // to be holding the page's sound back, which a click, a tap or a key ends,
-  // and when it no longer is.
+  // and when it no longer is. `state()` is the sound's state as the surface's
+  // authority reports it (`surface_traits::AUDIO_*`), and the authority looks
+  // again whenever it changes.
+  const AUDIO_UNREPORTED = 0;   // surface_traits::AUDIO_UNREPORTED
+  const AUDIO_LOCKED = 1;       // surface_traits::AUDIO_LOCKED
+  const AUDIO_RUNNING = 2;      // surface_traits::AUDIO_RUNNING
+  const AUDIO_INTERRUPTED = 3;  // surface_traits::AUDIO_INTERRUPTED
   function createAudioScheduler(onLog, onReady, onAudible, onHeld) {
     onLog = onLog || (() => {});
     // Sample magnitude (of 32768) above which a block is sound, not
@@ -391,6 +403,20 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     // stays as it is.
     const HELD_AFTER_MS = 500;
     let held = false, heldTimer = 0;
+    // A context that is neither running nor held is on its way to one of
+    // the two, or was paused here for its silence: the state stands.
+    let soundState = AUDIO_UNREPORTED;
+    function noteState() {
+      const interrupted = !!audioCtx && audioCtx.state === 'interrupted';
+      const next = !audioCtx || audioCtx.state === 'closed' ? AUDIO_UNREPORTED
+        : audioCtx.state === 'running' ? AUDIO_RUNNING
+        : held ? (interrupted ? AUDIO_INTERRUPTED : AUDIO_LOCKED)
+        : soundState;
+      if (next === soundState) return;
+      soundState = next;
+      window.__fluxor_audio_state = next;
+      noteConditions(window);
+    }
     const waitsForInput = () => wired && !suspendedForSilence
       && !!audioCtx && audioCtx.state !== 'running' && audioCtx.state !== 'closed';
     function noteHeld() {
@@ -402,9 +428,10 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       setHeld(false);
     }
     function setHeld(on) {
-      if (on === held) return;
+      const changed = on !== held;
       held = on;
-      if (onHeld) onHeld(on);
+      noteState();
+      if (changed && onHeld) onHeld(on);
     }
     const readyNow = () => { if (onReady && audioCtx && audioCtx.state === 'running' && workletNode) onReady(); };
     let audioCtx = null;
@@ -632,6 +659,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       wired: () => wired,
       // Whether the sink's sound is audible now.
       audible: () => audible,
+      state: () => soundState,
       // The page became `visibility` (`pageVisibility`): hidden and silent
       // suspends the context; seen again resumes it.
       visibility(v) {
@@ -712,6 +740,17 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     };
   }
 
+  // The size of a response's body in bytes, or null when it is not known. A
+  // body the browser decompresses is longer than the `Content-Length` it
+  // came under, so a response with a content coding has none.
+  function bodyLength(resp) {
+    const coding = resp.headers.get('content-encoding');
+    if (coding && coding !== 'identity') return null;
+    const stated = resp.headers.get('content-length');
+    const length = stated === null || stated === undefined || stated === '' ? NaN : Number(stated);
+    return Number.isSafeInteger(length) && length >= 0 ? length : null;
+  }
+
   // ── Host-extension registry ──
   // The host binding of a module this shim does not carry: a separately
   // served script calls FluxorHostExt.register(name, factory) at load, under
@@ -767,6 +806,14 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     if (cls === 'keyboard') {
       for (let i = 0; i < queue.length && over > 0;) {
         if (queue[i].msg === KEY_MSG_LABEL) { queue.splice(i, 1); over--; } else i++;
+      }
+    }
+    if (cls === 'surface_traits') {
+      // Each kind is a snapshot: the last of one stays however many of the
+      // other came after it.
+      for (let i = 0; i < queue.length && over > 0;) {
+        const { kind } = queue[i];
+        if (queue.some((later, at) => at > i && later.kind === kind)) { queue.splice(i, 1); over--; } else i++;
       }
     }
     if (over > 0) queue.splice(0, over);
@@ -1340,6 +1387,151 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     };
   }
 
+  // ── Display stack ─────────────────────────────────────────────────
+  //
+  // One display made of several surfaces laid over each other. The upper
+  // ones are transparent where nothing is drawn. A picture can also say where
+  // the surfaces under it show (`abi::contracts::video_placement`): the hole
+  // it left for each, in its own pixels. The surface's element is then the
+  // hole's box, cutting a canvas that is moved and scaled so that the right
+  // part of it falls there. No pixel of it is read.
+
+  const PLACE_RECORD_SIZE = 48; // video_placement::RECORD_SIZE
+  const PLACE_OFF_INPUT = 2;    // video_placement::OFF_INPUT
+  const PLACE_OFF_FILTER = 3;   // video_placement::OFF_FILTER
+  const PLACE_OFF_SHOW = 8;     // video_placement::OFF_SHOW
+  const PLACE_OFF_RADII = 16;   // video_placement::OFF_RADII
+  const PLACE_OFF_DST = 24;     // video_placement::OFF_DST
+  const PLACE_OFF_SRC = 40;     // video_placement::OFF_SRC
+  const PLACE_LAYERS_MAX = 15;  // video_placement::LAYERS_MAX
+  const FILTER_NEAREST = 0;     // video_draw::FILTER_NEAREST
+
+  // The layers in `bytes`, whole records a module has checked. `show`,
+  // `radii` and `dst` are in the pixels of the picture they lie under, `src`
+  // in the layer's own.
+  function readLayers(bytes) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const layers = [];
+    for (let at = 0; at + PLACE_RECORD_SIZE <= bytes.byteLength; at += PLACE_RECORD_SIZE) {
+      const words = (off) => [0, 2, 4, 6].map((i) => dv.getUint16(at + off + i, true));
+      const rect = ([x, y, w, h]) => ({ x, y, w, h });
+      layers.push({
+        input: dv.getUint8(at + PLACE_OFF_INPUT),
+        filter: dv.getUint8(at + PLACE_OFF_FILTER),
+        show: rect(words(PLACE_OFF_SHOW)),
+        radii: words(PLACE_OFF_RADII),
+        dst: rect([0, 4, 8, 12].map((i) => dv.getInt32(at + PLACE_OFF_DST + i, true) / 64)),
+        src: rect(words(PLACE_OFF_SRC)),
+      });
+    }
+    return layers;
+  }
+
+  // `holder` is the element whose children the surfaces are, and what a
+  // fullscreen action shows. `surfaces` are bottom to top: `id`, the
+  // element `el`, and for one that shows in a hole of a picture above it,
+  // the raster input `input` that picture knows it by. Such a surface is
+  // hidden until it is placed, and whenever a frame leaves it out.
+  //
+  // Returns `{ frame, place, layout, stop }`: `frame(id, width, height)`
+  // after each frame shown, `place(m)` with what `onCanvasLayers` gave, and
+  // `layout()` when the page has moved.
+  function createDisplayStack(win, holder, surfaces) {
+    holder.setAttribute('data-display-stack', '');
+    const stack = surfaces.map((s, at) => ({
+      id: s.id, el: s.el, input: s.input, at, canvas: null, width: 0, height: 0,
+    }));
+    const byId = (id) => stack.find((s) => s.id === id);
+    const holed = (s) => s.input !== undefined && s.input !== null;
+    const placed = new Map(); // surface id → what it last said lies under it
+    for (const s of stack) {
+      Object.assign(s.el.style, { position: 'absolute', inset: '0', zIndex: String(s.at * (PLACE_LAYERS_MAX + 1)) });
+      if (s.at < stack.length - 1) s.el.style.pointerEvents = 'none';
+      if (holed(s)) s.el.style.visibility = 'hidden';
+    }
+
+    const px = (v) => (Math.round(v * 1000) / 1000) + 'px';
+    function lay(s, over, layer, order) {
+      const { show, src, radii } = layer;
+      const g = surfaceGeometry(over.el);
+      const box = holder.getBoundingClientRect();
+      const m = placed.get(over.id);
+      const kx = g.rect.width / m.width;
+      const ky = g.rect.height / m.height;
+      Object.assign(s.el.style, {
+        visibility: 'visible',
+        zIndex: String((over.at - 1) * (PLACE_LAYERS_MAX + 1) + 1 + order),
+        inset: 'auto', overflow: 'hidden',
+        left: px(g.rect.left - box.left - (holder.clientLeft || 0) + show.x * kx),
+        top: px(g.rect.top - box.top - (holder.clientTop || 0) + show.y * ky),
+        width: px(show.w * kx), height: px(show.h * ky),
+        borderRadius: radii.map((r) => px(r * kx)).join(' ') + ' / ' + radii.map((r) => px(r * ky)).join(' '),
+      });
+      const inner = surfaceGeometry(s.el);
+      if (!inner.canvas) return;
+      // Where `src` falls, from the hole's corner. A pixel of the hole that
+      // `dst` covers in part belongs to the layer whole, so an edge that
+      // stands inside its pixel is moved out to it.
+      const edges = (at, len, from, size) => {
+        const a = at - from, b = a + len;
+        return [a > 0 && a < 1 ? 0 : a, b < size && b > size - 1 ? size : b];
+      };
+      const [x0, x1] = edges(layer.dst.x, layer.dst.w, show.x, show.w);
+      const [y0, y1] = edges(layer.dst.y, layer.dst.h, show.y, show.h);
+      const sx = (x1 - x0) * kx / src.w;
+      const sy = (y1 - y0) * ky / src.h;
+      Object.assign(inner.canvas.style, {
+        position: 'absolute', maxWidth: 'none', maxHeight: 'none',
+        left: px(x0 * kx - src.x * sx), top: px(y0 * ky - src.y * sy),
+        width: px(inner.width * sx), height: px(inner.height * sy),
+        imageRendering: layer.filter === FILTER_NEAREST ? 'pixelated' : 'auto',
+      });
+    }
+    function layout() {
+      for (const s of stack) {
+        if (!holed(s)) continue;
+        // The nearest picture above that has said where its surfaces are.
+        const over = stack.slice(s.at + 1).find((o) => placed.has(o.id));
+        const layers = over ? placed.get(over.id).layers : [];
+        const order = layers.findIndex((l) => l.input === s.input);
+        if (order < 0) s.el.style.visibility = 'hidden';
+        else lay(s, over, layers[order], order);
+      }
+    }
+    // The page may move the picture without a frame to say so.
+    const Observer = win.ResizeObserver;
+    const observer = Observer ? new Observer(layout) : null;
+    if (observer) observer.observe(holder);
+    win.addEventListener('resize', layout);
+
+    return {
+      frame(id, width, height) {
+        const s = byId(id);
+        if (!s) return;
+        const canvas = s.el.querySelector('canvas');
+        if (canvas === s.canvas && width === s.width && height === s.height) return;
+        if (observer && !holed(s) && canvas !== s.canvas) {
+          if (s.canvas) observer.unobserve(s.canvas);
+          if (canvas) observer.observe(canvas);
+        }
+        s.canvas = canvas;
+        s.width = width;
+        s.height = height;
+        layout();
+      },
+      place(m) {
+        const was = placed.get(m.surface);
+        placed.set(m.surface, m);
+        if (!was || JSON.stringify(was) !== JSON.stringify(m)) layout();
+      },
+      layout,
+      stop() {
+        win.removeEventListener('resize', layout);
+        if (observer) observer.disconnect();
+      },
+    };
+  }
+
   // ── Keyboard producer (wasm_browser_keyboard) ──
   //
   // Records for `__fluxor_keyboard_queue`:
@@ -1742,16 +1934,19 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   // positioned by `surfacePoint`, with the wheel's beside them
   // (`installWheel`). The same presses go to `__fluxor_button_queue` as the
   // canonical BUTTON capability: one byte an edge, 0x01 pressed and 0x00
-  // released, one pair however many fingers are down.
+  // released, one pair however many fingers are down. `opts.tapButton` false
+  // sends none.
   //
   // CAPTURE. A browser captures the pointer only from inside the user's own
   // gesture, and by then the graph has not heard of the press. So the page
   // decides: a press that begins and ends in one node the application
   // published with a host action (`opts.hostActionAt`, the mirror's) runs
   // that action before its event returns. A double click on the surface
-  // captures too. While the pointer is captured motion goes out as
-  // KIND_MOVE_REL with the event's own deltas and no KIND_MOVE does; the
-  // browser lets it go on Escape, or when the page loses the focus.
+  // captures too, unless `opts.doubleClickCapture` is false or it was on
+  // such a node, whose two presses have each done what they ask for. While
+  // the pointer is captured motion goes out as KIND_MOVE_REL with the
+  // event's own deltas and no KIND_MOVE does; the browser lets it go on
+  // Escape, or when the page loses the focus.
   // KIND_CAPTURE_START and KIND_CAPTURE_END go into the queue when the
   // browser says the pointer was captured and let go, which is after the
   // press that asked for it: that press is reported whole before the start.
@@ -1790,7 +1985,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     }
     let pressed = false;
     function setButton(down) {
-      if (down === pressed) return;
+      if (opts.tapButton === false || down === pressed) return;
       pressed = down;
       pushInput(win, 'button', down ? 0x01 : 0x00);
     }
@@ -1815,7 +2010,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       // Nothing holds a pointer that went down while it was captured.
       try { el.releasePointerCapture(e.pointerId); } catch (_) { /* not held */ }
       const node = began && hostActionAt(at.x, at.y);
-      if (node && node.id === began.id && node.action === began.action) runHostAction(node.action, el);
+      if (node && node.id === began.id && node.action === began.action) runHostAction(node.action, el, win);
     }
     function onMove(e) {
       note(e);
@@ -1834,8 +2029,9 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       pushEvent(e, POINTER_KIND_CANCEL);
       setButton(false);
     }
-    function onDoubleClick() {
-      if (!captured()) requestCapture(el);
+    function onDoubleClick(e) {
+      const at = surfacePoint(el, e.clientX, e.clientY);
+      if (!captured() && !hostActionAt(at.x, at.y)) requestCapture(el);
     }
     // A right click reaches the graph as BTN_SECONDARY, not the browser's
     // menu.
@@ -1855,10 +2051,11 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     }
 
     const on = [
-      [el, 'dblclick', onDoubleClick], [el, 'pointerdown', onDown], [el, 'pointerup', onUp],
+      [el, 'pointerdown', onDown], [el, 'pointerup', onUp],
       [el, 'pointermove', onMove], [el, 'pointercancel', onCancel], [el, 'contextmenu', onContextMenu],
       [doc, 'pointerlockchange', onCaptureChange],
     ];
+    if (opts.doubleClickCapture !== false) on.push([el, 'dblclick', onDoubleClick]);
     for (const [target, type, fn] of on) target.addEventListener(type, fn);
     const wheel = installWheel(win, el);
     return {
@@ -1877,16 +2074,188 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     try { Promise.resolve(target.requestPointerLock()).catch(() => {}); } catch (_) { /* refused */ }
   }
 
-  // What the host does itself for a press in a node that asks for it, by
-  // `accessibility::HOST_ACTION_*`: each a function of the display surface,
-  // called inside the user's gesture.
+  // ── Host actions ──────────────────────────────────────────────────
+  //
+  // What the host does itself for a press in a node that asks for it
+  // (`accessibility::HOST_ACTION_*`), called inside the user's gesture.
+  // Each but the capture is a switch: pressed again while it is on, it goes
+  // off. The browser answers later, or refuses; what is on is what the page
+  // says is on (`hostActions`), never what was asked for.
+  //
+  // FULLSCREEN. The element shown alone is the one that holds every canvas
+  // of the display (`displayStack`), with the mirror over it.
+  //
+  // WAKE LOCK. A browser drops the lock whenever the page is hidden. It is
+  // taken again each time the page is seen, until the action switches it
+  // off or the browser refuses it.
+  //
+  // ORIENTATION. Phones turn only a page shown fullscreen, so the display
+  // goes fullscreen first, and the browser lets the screen turn again when
+  // it leaves. A browser that has the call and no screen that turns says so
+  // when asked; from then on the action is not offered.
   const HOST_ACTION_POINTER_CAPTURE = 1; // accessibility::HOST_ACTION_POINTER_CAPTURE
+  const HOST_ACTION_FULLSCREEN = 2;      // accessibility::HOST_ACTION_FULLSCREEN
+  const HOST_ACTION_WAKE_LOCK = 3;       // accessibility::HOST_ACTION_WAKE_LOCK
+  const HOST_ACTION_LANDSCAPE = 4;       // accessibility::HOST_ACTION_LANDSCAPE
+  const HOST_ACTION_PORTRAIT = 5;        // accessibility::HOST_ACTION_PORTRAIT
+  const ORIENTATIONS = new Map([
+    [HOST_ACTION_LANDSCAPE, 'landscape'], [HOST_ACTION_PORTRAIT, 'portrait'],
+  ]);
+
+  function displayStack(surface) {
+    return (surface.closest && surface.closest('[data-display-stack]')) || surface;
+  }
+  function fullscreenElement(doc) {
+    return doc.fullscreenElement || doc.webkitFullscreenElement || null;
+  }
+  const fullscreenCall = (el) => el.requestFullscreen || el.webkitRequestFullscreen;
+
+  // The state of a page's host actions: what the browser does not say.
+  const hostActionStates = new WeakMap();
+  function hostActionState(win) {
+    let state = hostActionStates.get(win);
+    if (state) return state;
+    state = {
+      wake: false,       // the screen is to be kept on
+      sentinel: null,    // the browser's lock, while the page is seen
+      turned: 0,         // the orientation action in force, 0 for none
+      refused: new Set(), // actions this browser has said it cannot do
+    };
+    hostActionStates.set(win, state);
+    const doc = win.document;
+    if (doc && doc.addEventListener) {
+      doc.addEventListener('visibilitychange', () => {
+        if (state.wake && doc.visibilityState !== 'hidden') holdAwake(win, state);
+      });
+      for (const type of ['fullscreenchange', 'webkitfullscreenchange']) {
+        doc.addEventListener(type, () => {
+          // Leaving fullscreen lets the screen turn.
+          if (!fullscreenElement(doc)) state.turned = 0;
+          noteConditions(win);
+        });
+      }
+      doc.addEventListener('pointerlockchange', () => noteConditions(win));
+    }
+    return state;
+  }
+  // Something `hostActions` or the sound's state answers has changed: the
+  // surface's authority looks again.
+  function noteConditions(win) {
+    const traits = win.__fluxor_surface_traits;
+    if (traits && traits.recompute) traits.recompute();
+  }
+
+  // The host actions this page can do and those in force, a bit each
+  // (`accessibility::host_action_bit`).
+  function hostActions(win) {
+    const doc = win.document;
+    if (!doc || !doc.documentElement) return { offered: 0, held: 0 };
+    const state = hostActionState(win);
+    const page = doc.documentElement;
+    const nav = win.navigator || {};
+    const screen = win.screen || {};
+    const turns = !!(screen.orientation && typeof screen.orientation.lock === 'function')
+      && !!(win.matchMedia && win.matchMedia('(pointer: coarse)').matches);
+    const can = new Map([
+      [HOST_ACTION_POINTER_CAPTURE, typeof page.requestPointerLock === 'function'],
+      [HOST_ACTION_FULLSCREEN, typeof fullscreenCall(page) === 'function'
+        && !!(doc.fullscreenEnabled || doc.webkitFullscreenEnabled)],
+      [HOST_ACTION_WAKE_LOCK, !!(nav.wakeLock && nav.wakeLock.request)],
+      [HOST_ACTION_LANDSCAPE, turns],
+      [HOST_ACTION_PORTRAIT, turns],
+    ]);
+    const on = new Map([
+      [HOST_ACTION_POINTER_CAPTURE, !!doc.pointerLockElement],
+      [HOST_ACTION_FULLSCREEN, !!fullscreenElement(doc)],
+      [HOST_ACTION_WAKE_LOCK, state.wake],
+      [HOST_ACTION_LANDSCAPE, state.turned === HOST_ACTION_LANDSCAPE],
+      [HOST_ACTION_PORTRAIT, state.turned === HOST_ACTION_PORTRAIT],
+    ]);
+    let offered = 0, held = 0;
+    for (const [action, able] of can) {
+      if (!able || state.refused.has(action)) continue;
+      offered |= 1 << action;
+      if (on.get(action)) held |= 1 << action;
+    }
+    return { offered, held };
+  }
+
+  function enterFullscreen(surface) {
+    const el = displayStack(surface);
+    const call = fullscreenCall(el);
+    if (typeof call !== 'function') return Promise.reject(new Error('no fullscreen'));
+    try { return Promise.resolve(call.call(el, { navigationUI: 'hide' })); }
+    catch (e) { return Promise.reject(e); }
+  }
+  function toggleFullscreen(surface, win) {
+    const doc = win.document;
+    if (!fullscreenElement(doc)) { enterFullscreen(surface).catch(() => {}); return; }
+    const leave = doc.exitFullscreen || doc.webkitExitFullscreen;
+    try { Promise.resolve(leave.call(doc)).catch(() => {}); } catch (_) { /* refused */ }
+  }
+
+  function holdAwake(win, state) {
+    if (state.sentinel) return;
+    let asked;
+    try { asked = win.navigator.wakeLock.request('screen'); } catch (e) { asked = Promise.reject(e); }
+    asked.then((sentinel) => {
+      if (!state.wake || state.sentinel) { sentinel.release().catch(() => {}); return; }
+      state.sentinel = sentinel;
+      sentinel.addEventListener('release', () => {
+        if (state.sentinel === sentinel) state.sentinel = null;
+      });
+    }, () => {
+      // Refused while the page is seen: the screen may dim again.
+      if (win.document.visibilityState === 'hidden') return;
+      state.wake = false;
+      noteConditions(win);
+    });
+  }
+  function toggleWake(_surface, win) {
+    const state = hostActionState(win);
+    if (!(win.navigator && win.navigator.wakeLock)) return;
+    state.wake = !state.wake;
+    if (state.wake) holdAwake(win, state);
+    else if (state.sentinel) {
+      const { sentinel } = state;
+      state.sentinel = null;
+      sentinel.release().catch(() => {});
+    }
+    noteConditions(win);
+  }
+
+  function toggleOrientation(action, surface, win) {
+    const state = hostActionState(win);
+    const orientation = win.screen && win.screen.orientation;
+    if (!orientation || typeof orientation.lock !== 'function') return;
+    if (state.turned === action) {
+      try { orientation.unlock(); } catch (_) { /* nothing was held */ }
+      state.turned = 0;
+      noteConditions(win);
+      return;
+    }
+    const alone = fullscreenElement(win.document)
+      ? Promise.resolve() : enterFullscreen(surface).catch(() => {});
+    alone.then(() => orientation.lock(ORIENTATIONS.get(action))).then(() => {
+      state.turned = action;
+      noteConditions(win);
+    }, (e) => {
+      if (!e || e.name !== 'NotSupportedError') return;
+      for (const each of ORIENTATIONS.keys()) state.refused.add(each);
+      noteConditions(win);
+    });
+  }
+
   const HOST_ACTIONS = new Map([
     [HOST_ACTION_POINTER_CAPTURE, (surface) => requestCapture(surfaceGeometry(surface).canvas || surface)],
+    [HOST_ACTION_FULLSCREEN, toggleFullscreen],
+    [HOST_ACTION_WAKE_LOCK, toggleWake],
+    [HOST_ACTION_LANDSCAPE, (surface, win) => toggleOrientation(HOST_ACTION_LANDSCAPE, surface, win)],
+    [HOST_ACTION_PORTRAIT, (surface, win) => toggleOrientation(HOST_ACTION_PORTRAIT, surface, win)],
   ]);
-  function runHostAction(action, surface) {
+  function runHostAction(action, surface, win) {
     const run = HOST_ACTIONS.get(action);
-    if (run) run(surface);
+    if (run) run(surface, win);
   }
 
   // ── Accessibility mirror (wasm_browser_accessibility) ─────────────
@@ -1935,7 +2304,9 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   //
   // HOST ACTIONS. A node may name one thing the host does itself when it is
   // pressed. The mirror knows where such a node is (`hostActionAt`); the
-  // pointer producer, which sees the press, runs it.
+  // pointer producer, which sees the press, runs it. A press by assistive
+  // technology or by Enter or Space on the focused node reaches the mirror's
+  // own element, and runs it there.
 
   // Roles, by wire byte: `vocabulary::ACCESS_ROLES`, each the ARIA role of
   // the same name.
@@ -1985,7 +2356,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   const A11Y_OFF_DESC_LEN = 56;             // accessibility::OFF_DESC_LEN
   const A11Y_OFF_HOST_ACTION = 58;          // accessibility::OFF_HOST_ACTION
   const A11Y_OFF_NODE_RESERVED = 59;        // accessibility::OFF_NODE_RESERVED
-  const A11Y_HOST_ACTION_COUNT = 2;         // accessibility::HOST_ACTION_COUNT
+  const A11Y_HOST_ACTION_COUNT = 6;         // accessibility::HOST_ACTION_COUNT
   const A11Y_LIVE_POLITE = 1;               // accessibility::LIVE_POLITE
   const A11Y_LIVE_ASSERTIVE = 2;            // accessibility::LIVE_ASSERTIVE
   const A11Y_STATE_FOCUSABLE = 1 << 0;      // accessibility::STATE_FOCUSABLE
@@ -2216,6 +2587,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       surface.appendChild(root);
 
       root.addEventListener('click', onClick);
+      root.addEventListener('keydown', onKeyDown);
       root.addEventListener('focusin', onFocusIn);
       root.addEventListener('focusout', onFocusOut);
       root.addEventListener('beforeinput', onBeforeInput);
@@ -2688,7 +3060,19 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       e.stopPropagation();
       const n = nodeOf(e.target);
       if (!n || n.shape !== 'div' || has(n, A11Y_STATE_DISABLED)) return;
+      // Assistive technology's press is the user's too.
+      if (n.hostAction) runHostAction(n.hostAction, surface, win);
       action(A11Y_ACTION_ACTIVATE, n.id, 0);
+    }
+
+    // Enter or Space on a node with a host action: the key goes to the
+    // application as any other, and the host does its part in the gesture.
+    function onKeyDown(e) {
+      if (e.repeat || (e.key !== 'Enter' && e.key !== ' ')) return;
+      const n = nodeOf(e.target);
+      if (n && n.shape === 'div' && n.hostAction && !has(n, A11Y_STATE_DISABLED)) {
+        runHostAction(n.hostAction, surface, win);
+      }
     }
 
     function onFocusIn(e) {
@@ -3021,11 +3405,29 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     const onLog = o.onLog || ((_lvl, msg) => console.log('[wasm]', msg));
     const onPanic = o.onPanic || ((msg) => { throw new Error('wasm panic: ' + msg); });
     const onCanvasFrame = o.onCanvasFrame || (() => {});
-    const canvasContainer = o.canvasContainer || null;
-    // Worker mode: an OffscreenCanvas (transferControlToOffscreen'd from the main
-    // thread) to render the GPU present into, since a Worker has no DOM. When
-    // set, the present path uses it directly instead of creating a <canvas>.
-    const offscreenSurface = o.offscreenSurface || null;
+    const onCanvasLayers = o.onCanvasLayers || (() => {});
+    // The page's display surfaces, bottom to top. Each is where one canvas
+    // sink's picture goes: an element of the page (`container`), or in a
+    // Worker, which has no DOM, the OffscreenCanvas the page transferred
+    // (`canvas`). The lowest is opaque, and so is one that shows in a hole of
+    // a picture above it (`input`, the raster input that picture knows it
+    // by): `video_placement`'s layers are. Any other keeps the alpha of its
+    // picture, and what is under it shows through. A page with one
+    // display names it `canvasContainer`, or `offscreenSurface` in a Worker,
+    // and its sinks need not say which they want.
+    const displays = (o.displays && o.displays.length ? o.displays
+      : [{ container: o.canvasContainer, canvas: o.offscreenSurface }]).map((d, at) => ({
+      id: d.id || '',
+      container: d.container || null,
+      offscreen: d.canvas || null,
+      over: at > 0 && (d.input === undefined || d.input === null),
+      mounted: null,  // the canvas the page shows there
+      picture: null,  // the raster sink's state (`rasterOn`)
+      gpu: null,      // the GPU present sink's (`presentConfigure`)
+    }));
+    // Which of them each canvas sink asked for, by the sink's kernel index.
+    const sinkDisplays = new Map();
+    const sinkDisplay = () => sinkDisplays.get(callerModule) || displays[0];
     const fetchUrlOverride = o.fetchUrlOverride || null;
     // Asset bank: a Map<string, Uint8Array> of assets baked into the
     // wasm bundle via the `fluxor.assets` custom section. URLs of the
@@ -3167,8 +3569,8 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         const tag = ['trace', 'debug', 'info', 'warn', 'error'][level] || ('lvl' + level);
         const msg = kstr(ptr, len);
         onLog(level, '[' + tag + '] ' + msg);
-        // Mirror info/warn/error module logs (e.g. an emulator core's frame /
-        // record counts / OVERSIZE) to the console so they show in devtools while
+        // Mirror info/warn/error module logs (e.g. a producer's frame /
+        // record counts) to the console so they show in devtools while
         // profiling — the DOM overlay alone is invisible to the profiler.
         if (level >= 2) (level >= 4 ? console.error : level >= 3 ? console.warn : console.log)('[' + tag + '] ' + msg);
       },
@@ -3190,7 +3592,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
           let url = cstr(urlPtr, urlLen);
           if (fetchUrlOverride) url = fetchUrlOverride(url);
           const handle = nextFetchHandle++;
-          const entry = { reader: null, queue: [], eof: false, contentLength: ANSWER.RETRY, bytes: 0, consumed: 0, writeKey: null, staged: [] };
+          const entry = { reader: null, queue: [], eof: false, contentLength: ANSWER.RETRY, total: null, bytes: 0, consumed: 0, writeKey: null, staged: [] };
           fetches.set(handle, entry);
           awaitEntry(entry);
 
@@ -3209,7 +3611,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
           {
             const held = objStore.get(url);
             if (held) {
-              entry.contentLength = held.byteLength;
+              entry.contentLength = entry.total = held.byteLength;
               entry.queue.push(held);
               entry.eof = true;
               entry.bytes = held.byteLength;
@@ -3234,7 +3636,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
               console.warn(`host_fetch: asset:// miss for "${name}"`);
               return handle;
             }
-            entry.contentLength = bytes.byteLength;
+            entry.contentLength = entry.total = bytes.byteLength;
             entry.queue.push(bytes);
             entry.bytes = bytes.byteLength;
             entry.eof = true;
@@ -3249,8 +3651,10 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
               settleEntry(entry);
               return;
             }
-            const cl = resp.headers.get('content-length');
-            entry.contentLength = cl ? parseInt(cl, 10) : ANSWER.UNKNOWN_OP;
+            entry.total = bodyLength(resp);
+            // `host_fetch_size` answers an i32.
+            entry.contentLength = entry.total !== null && entry.total <= 0x7FFFFFFF
+              ? entry.total : ANSWER.UNKNOWN_OP;
             settleEntry(entry);
             const reader = resp.body.getReader();
             entry.reader = reader;
@@ -3308,12 +3712,28 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         return n;
       },
       // The body's length once the head is in; RETRY before it, IO_FAILED when the
-      // fetch failed, UNKNOWN_OP when the response names no length.
+      // fetch failed, UNKNOWN_OP when the response names no length, or one past
+      // an i32.
       host_fetch_size: (handle) => {
         const entry = fetches.get(handle);
         if (!entry) return ANSWER.BAD_HANDLE;
         if (entry.contentLength === ANSWER.RETRY) awaitEntry(entry);
         return entry.contentLength;
+      },
+      // The same length as eight little-endian bytes at `outPtr`: 8 when
+      // they are written.
+      host_fetch_total: (handle, outPtr) => {
+        const entry = fetches.get(handle);
+        if (!entry) return ANSWER.BAD_HANDLE;
+        if (entry.contentLength === ANSWER.RETRY) {
+          awaitEntry(entry);
+          return ANSWER.RETRY;
+        }
+        if (entry.contentLength === ANSWER.IO_FAILED) return ANSWER.IO_FAILED;
+        if (entry.total === null) return ANSWER.UNKNOWN_OP;
+        const out = cview(outPtr, 8);
+        new DataView(out.buffer, out.byteOffset, 8).setBigUint64(0, BigInt(entry.total), true);
+        return 8;
       },
       // Append `len` bytes to the handle's staged content. Staging rather
       // than committing per call is what makes a sequence of writes one
@@ -3583,10 +4003,10 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     // Directory enumeration over the SAME flat key space the object layer
     // writes (`objStore`, OPFS-backed) unioned with a fetched manifest of
     // shipped, immutable content. `/` is the hierarchy separator, so a
-    // key "saves/tetris" makes LIST("") yield "saves" (namespace) and
-    // LIST("saves/") yield "tetris" (object). Backs src/platform/wasm/
-    // namespace.rs; lets `storage.namespace` consumers (truffle's
-    // scanner) walk a tree the browser has no POSIX readdir for.
+    // key "saves/one" makes LIST("") yield "saves" (namespace) and
+    // LIST("saves/") yield "one" (object). Backs src/platform/wasm/
+    // namespace.rs; lets `storage.namespace` consumers walk
+    // a tree the browser has no POSIX readdir for.
     const manifestIndex = new Map(); // key -> { size, mtime, etag(string) }
     // 16-char etag-ObjectId form -> manifest key (see the alias comment in
     // the hydration loop below).
@@ -4199,7 +4619,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     };
 
     // SURFACE TRAITS authority — wasm_browser_surface_traits. The browser
-    // runtime publisher (installSurfaceTraits in browser_overlay_runtime.js)
+    // runtime publisher (installSurfaceTraits in surface_runtime.js)
     // coalesces resize / visualViewport / device-pixel-ratio / pointer-class
     // / gamepad / audio changes to at most one record per animation frame
     // and pushes:
@@ -4208,7 +4628,11 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     // `dpr8` is `dpr_eighths`: surface pixels per logical pixel in eighths,
     // 1..=255 when reported.
     // `host_surface_traits_pop` serialises it to the 24-byte MSG_TRAITS
-    // record (input::surface_traits.rs). authority = 0 (browser).
+    // record (input::surface_traits.rs). authority = 0 (browser). An entry
+    // with `kind: 'conditions'`,
+    //   { audioState, offered, held, insetLeft, insetTop, insetRight,
+    //     insetBottom, epoch }
+    // is a MSG_CONDITIONS record.
     const surfaceTraitsQueue = window.__fluxor_surface_traits_queue
       || (window.__fluxor_surface_traits_queue = []);
     const surfaceTraitsShim = {
@@ -4216,6 +4640,19 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         if (surfaceTraitsQueue.length === 0 || bufLen < 24) return 0;
         const ev = surfaceTraitsQueue.shift();
         const view = new DataView(cbuf(), bufPtr, 24);
+        if (ev.kind === 'conditions') {
+          for (let i = 0; i < 24; i += 4) view.setUint32(i, 0, true);
+          view.setUint8(0, 0x02);                        // MSG_CONDITIONS
+          view.setUint8(1, ev.audioState & 0xFF);
+          view.setUint8(2, ev.offered & 0xFF);
+          view.setUint8(3, ev.held & ev.offered & 0xFF);
+          view.setUint16(4, ev.insetLeft & 0xFFFF, true);
+          view.setUint16(6, ev.insetTop & 0xFFFF, true);
+          view.setUint16(8, ev.insetRight & 0xFFFF, true);
+          view.setUint16(10, ev.insetBottom & 0xFFFF, true);
+          view.setUint32(16, (ev.epoch >>> 0), true);
+          return 24;
+        }
         view.setUint8(0, 0x01);                          // MSG_TRAITS
         view.setUint8(1, ev.orientation & 0xFF);
         view.setUint8(2, ev.sizeClassW & 0xFF);
@@ -4680,56 +5117,82 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     // Present pacing is the app graph's job (it reads StreamTime and decides
     // when to PRESENT) — no page rAF present loop.
 
-    // ── Canvas sink (wasm_browser_canvas) ────────────────────────────
+    // ── Display surfaces ─────────────────────────────────────────────
     //
-    // The canvas is the surface's extent in surface pixels. On the page it
-    // is an element mounted in `canvasContainer`; in a Worker it is the
+    // Every canvas is its picture's extent in surface pixels. On the page it
+    // is an element mounted in its surface's container; in a Worker it is the
     // OffscreenCanvas the page transferred.
 
-    // Show `el`, the canvas of the sink that is presenting, where the page
-    // shows its picture. The surface has one picture: the canvas this shows
-    // takes the place of the one before, so a graph with a canvas sink and a
-    // GPU sink shows whichever presented last. The surface's other children
-    // (the accessibility mirror among them) stay.
-    let mountedCanvas = null;
-    function mountCanvas(el) {
-      if (el === mountedCanvas) return;
-      const parent = canvasContainer || document.body;
-      const held = mountedCanvas
-        || (canvasContainer && canvasContainer.querySelector ? canvasContainer.querySelector('canvas') : null);
+    // What every canvas sink asks first: the surface its `surface` param
+    // names, or the lowest for none. The one display of a page that gave it
+    // no name answers to any.
+    const displaySurfaceShim = {
+      host_display_surface: (ptr, len) => {
+        const id = len > 0 ? cstr(ptr, len) : '';
+        const one = displays.length === 1 && !displays[0].id;
+        const at = !id || one ? displays[0] : displays.find((d) => d.id === id);
+        if (!at) return ANSWER.NOT_FOUND;
+        sinkDisplays.set(callerModule, at);
+        return ANSWER.OK;
+      },
+    };
+
+    // Show `el`, the canvas of the sink that is presenting on `d`, where the
+    // page shows that surface. A surface has one picture: the canvas this
+    // shows takes the place of the one before, so a surface with a canvas
+    // sink and a GPU sink shows whichever presented last. The container's
+    // other children (the accessibility mirror among them) stay.
+    function mountCanvas(d, el) {
+      if (d.offscreen || el === d.mounted) return;
+      const at = d.container;
+      const parent = at || document.body;
+      const held = d.mounted || (at && at.querySelector ? at.querySelector('canvas') : null);
+      if (held === el) { d.mounted = el; return; }
       if (held && held.parentNode === parent) parent.replaceChild(el, held);
-      else if (canvasContainer) parent.insertBefore(el, parent.firstChild || null);
+      else if (at) parent.insertBefore(el, parent.firstChild || null);
       else parent.appendChild(el);
-      mountedCanvas = el;
+      d.mounted = el;
     }
-    // A canvas of this page, `w` x `h`, for a sink to present on.
-    function pageCanvas(w, h) {
+    // A canvas `w` x `h` for a sink to present on.
+    function displayCanvas(d, w, h) {
+      if (d.offscreen) {
+        if (d.offscreen.width !== w) d.offscreen.width = w;
+        if (d.offscreen.height !== h) d.offscreen.height = h;
+        return d.offscreen;
+      }
       const el = document.createElement('canvas');
       el.width = w; el.height = h;
       el.style.maxWidth = '100%';
       el.style.height = 'auto';
       return el;
     }
-    let canvasEl = null;
-    let canvasCtx = null;
-    // Regions of the frame in progress, staged until its last one.
-    let canvasStaged = [];
-    // RGBA scratch for a frame that is one region: painted at once, so it
-    // needs no copy of its own and the buffer is kept from frame to frame.
-    let canvasScratch = new Uint8ClampedArray(0);
-    function ensureCanvas(w, h) {
-      if (!canvasEl || canvasEl.width !== w || canvasEl.height !== h) {
-        if (offscreenSurface) {
-          canvasEl = offscreenSurface;
-          canvasEl.width = w; canvasEl.height = h;
-        } else {
-          canvasEl = pageCanvas(w, h);
-        }
-        canvasCtx = canvasEl.getContext('2d');
-        if (!canvasCtx) onLog(3, '[canvas] the surface has no 2D context: it already presents another way');
+
+    // ── Canvas sink (wasm_browser_canvas) ────────────────────────────
+
+    // The raster sink's state on `d`.
+    function rasterOn(d) {
+      if (!d.picture) {
+        d.picture = {
+          el: null, ctx: null,
+          staged: [],     // regions of the frame in progress, until its last
+          layers: null,   // the surfaces under it, until its last
+          // RGBA scratch for a frame that is one region: painted at once, so
+          // it needs no copy of its own and the buffer is kept from frame to
+          // frame.
+          scratch: new Uint8ClampedArray(0),
+        };
       }
-      if (!offscreenSurface) mountCanvas(canvasEl);
-      return canvasCtx;
+      return d.picture;
+    }
+    function ensureCanvas(d, w, h) {
+      const p = rasterOn(d);
+      if (!p.el || p.el.width !== w || p.el.height !== h) {
+        p.el = displayCanvas(d, w, h);
+        p.ctx = p.el.getContext('2d');
+        if (!p.ctx) onLog(3, '[canvas] the surface has no 2D context: it already presents another way');
+      }
+      mountCanvas(d, p.el);
+      return p.ctx;
     }
 
     // ── DOM scrollback terminal (wasm_browser_terminal) ──────────────
@@ -4767,12 +5230,14 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     const CANVAS_PRESENT_FIRST = 1; // wasm_browser_canvas PRESENT_FIRST
     const CANVAS_PRESENT_LAST = 2;  // wasm_browser_canvas PRESENT_LAST
     const canvasShim = {
+      ...displaySurfaceShim,
       // One region of a frame: `width` x `height` pixels at (`x`, `y`) of a
       // `surfaceW` x `surfaceH` surface. The kernel has read and checked the
       // region's header; what arrives here is pixels and a rectangle.
       // `format` is the raster format's position: 0 = RGB565 little-endian
-      // (two bytes per pixel), 1 = RGBA8 in R, G, B, A byte order (the alpha
-      // byte is carried and ignored: the canvas is opaque).
+      // (two bytes per pixel), 1 = RGBA8 in R, G, B, A byte order. The alpha
+      // is straight, and is used on a surface over another; the lowest is
+      // opaque, and there it is carried and ignored.
       //
       // Regions are staged and painted together at the frame's last one, so
       // a frame of several regions appears whole. A region that opens a
@@ -4780,7 +5245,9 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       // surface of another extent takes effect when its first frame is
       // shown; until then the canvas keeps its picture.
       host_canvas_present: (ptr, len, width, height, format, x, y, surfaceW, surfaceH, flags) => {
-        if (flags & CANVAS_PRESENT_FIRST) canvasStaged = [];
+        const d = sinkDisplay();
+        const p = rasterOn(d);
+        if (flags & CANVAS_PRESENT_FIRST) p.staged = [];
         const bpp = format === 1 ? 4 : 2;
         const pixels = width * height;
         if (pixels === 0 || pixels * bpp !== len) return;
@@ -4788,12 +5255,14 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         const whole = (flags & CANVAS_PRESENT_FIRST) && (flags & CANVAS_PRESENT_LAST);
         let dst;
         if (whole) {
-          if (canvasScratch.length < pixels * 4) canvasScratch = new Uint8ClampedArray(pixels * 4);
-          dst = canvasScratch.length === pixels * 4 ? canvasScratch : canvasScratch.subarray(0, pixels * 4);
+          if (p.scratch.length < pixels * 4) p.scratch = new Uint8ClampedArray(pixels * 4);
+          dst = p.scratch.length === pixels * 4 ? p.scratch : p.scratch.subarray(0, pixels * 4);
         } else {
           dst = new Uint8ClampedArray(pixels * 4);
         }
-        if (format === 1) {
+        if (format === 1 && d.over) {
+          dst.set(src);
+        } else if (format === 1) {
           for (let i = 0; i < pixels; i++) {
             const o = i * 4;
             dst[o] = src[o]; dst[o + 1] = src[o + 1]; dst[o + 2] = src[o + 2]; dst[o + 3] = 255;
@@ -4810,14 +5279,22 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
             dst[o + 3] = 255;
           }
         }
-        canvasStaged.push({ data: dst, width, height, x, y });
+        p.staged.push({ data: dst, width, height, x, y });
         if (!(flags & CANVAS_PRESENT_LAST)) return;
-        const staged = canvasStaged;
-        canvasStaged = [];
-        const ctx = ensureCanvas(surfaceW, surfaceH);
+        const staged = p.staged, layers = p.layers;
+        p.staged = [];
+        p.layers = null;
+        const ctx = ensureCanvas(d, surfaceW, surfaceH);
         if (!ctx) return;
         for (const r of staged) ctx.putImageData(new ImageData(r.data, r.width, r.height), r.x, r.y);
-        onCanvasFrame(surfaceW, surfaceH);
+        onCanvasFrame(surfaceW, surfaceH, d.id);
+        // After the frame: the page places the layers by the canvas it shows.
+        if (layers) onCanvasLayers({ surface: d.id, width: surfaceW, height: surfaceH, layers });
+      },
+      // The surfaces under the frame in progress, bottom to top: `len / 48`
+      // records the module has checked. They go to the page with the frame.
+      host_canvas_layers: (ptr, len) => {
+        rasterOn(sinkDisplay()).layers = readLayers(cview(ptr, len));
       },
     };
 
@@ -5573,6 +6050,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     let gpuDevice = null;
     let gpuContext = null;
     let gpuCanvas = null;
+    let gpuDisplay = null; // the display surface it is on
     let gpuFormat = null;
     // Slotted resources: pipelines and vertex buffers are
     // independent id spaces; DRAW names a (pipeline_id, buffer_slot) pair.
@@ -5713,6 +6191,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     }
 
     const webgpuShim = {
+      ...displaySurfaceShim,
       // Initialize WebGPU device and context. Returns 0 on success, <0 on error.
       // Synchronous kick-off: starts the async init and returns PENDING (1).
       // The module MUST poll `host_gpu_raster_poll_init` until it returns READY (0)
@@ -5731,6 +6210,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
           return ANSWER.UNKNOWN_OP;
         }
         gpuInitStatus = GPU_INIT_PENDING;
+        gpuDisplay = sinkDisplay();
         awaitEntry(gpuRasterWait);
         (async () => {
         try {
@@ -5768,15 +6248,9 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
             });
           }
 
-          // Find or create canvas
-          gpuCanvas = canvasContainer
-            ? canvasContainer.querySelector('canvas') || document.createElement('canvas')
-            : document.createElement('canvas');
-          if (!gpuCanvas.parentElement && canvasContainer) {
-            canvasContainer.appendChild(gpuCanvas);
-          } else if (!gpuCanvas.parentElement) {
-            document.body.appendChild(gpuCanvas);
-          }
+          gpuCanvas = (gpuDisplay.container && gpuDisplay.container.querySelector('canvas'))
+            || displayCanvas(gpuDisplay, gpuWidth || 800, gpuHeight || 600);
+          mountCanvas(gpuDisplay, gpuCanvas);
           gpuCanvas.width = gpuWidth || 800;
           gpuCanvas.height = gpuHeight || 600;
 
@@ -5785,7 +6259,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
           gpuContext.configure({
             device: gpuDevice,
             format: gpuFormat,
-            alphaMode: 'opaque',
+            alphaMode: gpuDisplay.over ? 'premultiplied' : 'opaque',
           });
 
           // Depth texture is created eagerly; whether a frame attaches it is
@@ -7351,33 +7825,40 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     // ends the endpoint's configuration (the page device lost or replaced),
     // so the module can advance its generation when it changes.
     const PRESENT_HELD = 0, PRESENT_PRESENTED = 1, PRESENT_DROPPED = 3, PRESENT_REFUSED = 4;
-    let presentCanvas = null, presentCtx = null, presentDevice = null, presentFmt = null;
     let presentEpoch = 0, presentHooked = false;
-    function presentConfigure(d, w, h, fmt) {
+    // The canvas on display `at`, configured for a frame: its context, or
+    // null when the canvas has none to give.
+    function presentConfigure(at, d, w, h, fmt) {
       if (!presentHooked) {
         presentHooked = true;
-        gpuService.onLost.push(() => { presentDevice = null; presentEpoch++; });
+        gpuService.onLost.push(() => {
+          for (const each of displays) if (each.gpu) each.gpu.device = null;
+          presentEpoch++;
+        });
       }
-      if (!presentCanvas) presentCanvas = offscreenSurface || pageCanvas(w, h);
-      if (presentCanvas.width !== w) presentCanvas.width = w;
-      if (presentCanvas.height !== h) presentCanvas.height = h;
-      if (!presentCtx) presentCtx = presentCanvas.getContext('webgpu');
-      if (!presentCtx) return false;
-      if (presentDevice !== d || presentFmt !== fmt) {
-        presentCtx.configure({
-          device: d, format: fmt, alphaMode: 'opaque',
+      if (!at.gpu) {
+        const canvas = displayCanvas(at, w, h);
+        at.gpu = { canvas, ctx: canvas.getContext('webgpu'), device: null, format: null };
+      }
+      const g = at.gpu;
+      if (!g.ctx) return null;
+      if (g.canvas.width !== w) g.canvas.width = w;
+      if (g.canvas.height !== h) g.canvas.height = h;
+      if (g.device !== d || g.format !== fmt) {
+        g.ctx.configure({
+          device: d, format: fmt, alphaMode: at.over ? 'premultiplied' : 'opaque',
           usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
         });
-        presentDevice = d;
-        presentFmt = fmt;
+        g.device = d;
+        g.format = fmt;
       }
-      if (!offscreenSurface) mountCanvas(presentCanvas);
-      return true;
+      mountCanvas(at, g.canvas);
+      return g.ctx;
     }
     // Copy a frame into the canvas. Answers PRESENTED, DROPPED (no lease, no
     // device) or REFUSED (a format or source the canvas cannot take by a
     // device copy).
-    function presentCopy({ lo, hi, stride, format, width, height }) {
+    function presentCopy({ at, lo, hi, stride, format, width, height }) {
       const d = gpuService.device;
       const lease = svcLeases.get(lo + ':' + hi);
       if (!d || !lease) return PRESENT_DROPPED;
@@ -7387,8 +7868,9 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       // does not claim.
       if (!f || (f[0] !== 'rgba8unorm' && f[0] !== 'bgra8unorm')) return PRESENT_REFUSED;
       try {
-        if (!presentConfigure(d, width, height, f[0])) return PRESENT_DROPPED;
-        const dst = { texture: presentCtx.getCurrentTexture() };
+        const ctx = presentConfigure(at, d, width, height, f[0]);
+        if (!ctx) return PRESENT_DROPPED;
+        const dst = { texture: ctx.getCurrentTexture() };
         const size = { width, height, depthOrArrayLayers: 1 };
         const enc = d.createCommandEncoder();
         const tex = svcTextures.get(lease.slot);
@@ -7403,7 +7885,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
             { buffer: buf, offset: lease.offset, bytesPerRow: stride, rowsPerImage: height }, dst, size);
         }
         d.queue.submit([enc.finish()]);
-        onCanvasFrame(width, height);
+        onCanvasFrame(width, height, at.id);
         return PRESENT_PRESENTED;
       } catch (e) {
         console.error('[present]', e && e.message);
@@ -7411,52 +7893,79 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       }
     }
 
-    // The frames waiting for their refresh, in the order they came, and what
-    // became of those that no longer are, for the module to fetch.
-    const presentWaiting = [], presentSettled = [];
-    function presentSettle(f, disposition) {
-      presentSettled.push([f.lo, f.hi, disposition]);
-      hostEventNamed('wasm_browser_present');
-    }
+    // One sink's frames: those waiting for their refresh, in the order they
+    // came, and what became of those that no longer are, for the module `who`
+    // to fetch.
+    //
     // Which refresh a frame goes out at. Neither the times of the frames nor
     // those a browser gives its refreshes are exact, and the two clocks
     // drift, so frames taken as soon as they are due would come out a refresh
     // early or late whenever their times fall near one. Each goes instead at
-    // the refresh nearest `presentWait` ms after its time, which is how long
-    // the ones before it waited, followed slowly. Evenly timed frames then
-    // stand equally long, but for the one where the drift has used up a
-    // refresh.
-    let presentWait = null, presentLast = 0, presentAsked = false;
-    const presentGaps = Array(15).fill(1000 / 60); // ms between refreshes, lately
-    function presentAsk() {
-      if (presentAsked) return;
-      presentAsked = true;
-      requestAnimationFrame(presentRefresh);
-    }
-    function presentRefresh(now) {
-      presentAsked = false;
-      if (presentLast) { presentGaps.shift(); presentGaps.push(now - presentLast); }
-      const period = [...presentGaps].sort((a, b) => a - b)[7]; // the middle one
-      const wait = presentWait === null ? period / 2 : presentWait;
-      let next = -1, off = 0;
-      presentWaiting.forEach((f, i) => {
-        const o = now - f.time - wait;
-        if (o >= -period / 2 && (next < 0 || Math.abs(o) < Math.abs(off))) { next = i; off = o; }
-      });
-      if (next >= 0) {
-        for (const f of presentWaiting.splice(0, next)) presentSettle(f, PRESENT_DROPPED);
-        const f = presentWaiting.shift();
-        presentSettle(f, presentCopy(f));
-        if (presentWait === null) presentWait = (now - f.time) % period;
-        // One that came late says nothing about the refreshes.
-        else if (off < period / 2) presentWait += off / 8;
-        if (presentWait < -period / 8) presentWait += period;
-        else if (presentWait > period * 9 / 8) presentWait -= period;
+    // the refresh nearest `wait` ms after its time, which is how long the
+    // ones before it waited, followed slowly. Evenly timed frames then stand
+    // equally long, but for the one where the drift has used up a refresh.
+    function makePresenter(who) {
+      const waiting = [], settled = [];
+      let wait = null, last = 0, asked = false;
+      const gaps = Array(15).fill(1000 / 60); // ms between refreshes, lately
+      function settle(f, disposition) {
+        settled.push([f.lo, f.hi, disposition]);
+        hostEvent(who);
       }
-      presentLast = presentWaiting.length ? now : 0;
-      if (presentLast) presentAsk();
+      function ask() {
+        if (asked) return;
+        asked = true;
+        requestAnimationFrame(refresh);
+      }
+      function refresh(now) {
+        asked = false;
+        if (last) { gaps.shift(); gaps.push(now - last); }
+        const period = [...gaps].sort((a, b) => a - b)[7]; // the middle one
+        const after = wait === null ? period / 2 : wait;
+        let next = -1, off = 0;
+        waiting.forEach((f, i) => {
+          const o = now - f.time - after;
+          if (o >= -period / 2 && (next < 0 || Math.abs(o) < Math.abs(off))) { next = i; off = o; }
+        });
+        if (next >= 0) {
+          for (const f of waiting.splice(0, next)) settle(f, PRESENT_DROPPED);
+          const f = waiting.shift();
+          settle(f, presentCopy(f));
+          if (wait === null) wait = (now - f.time) % period;
+          // One that came late says nothing about the refreshes.
+          else if (off < period / 2) wait += off / 8;
+          if (wait < -period / 8) wait += period;
+          else if (wait > period * 9 / 8) wait -= period;
+        }
+        last = waiting.length ? now : 0;
+        if (last) ask();
+      }
+      return {
+        // Present `f` now, or keep it for its refresh.
+        frame(f) {
+          if (f.time && typeof requestAnimationFrame === 'function') {
+            waiting.push(f);
+            ask();
+            return PRESENT_HELD;
+          }
+          const answer = presentCopy(f);
+          // It is on the screen, and so later than any still waiting.
+          if (answer === PRESENT_PRESENTED) {
+            for (const old of waiting.splice(0)) settle(old, PRESENT_DROPPED);
+          }
+          return answer;
+        },
+        settled,
+      };
+    }
+    const presenters = new Map(); // by the sink's kernel index
+    function presenter() {
+      const who = callerModule;
+      if (!presenters.has(who)) presenters.set(who, makePresenter(who));
+      return presenters.get(who);
     }
     const presentShim = {
+      ...displaySurfaceShim,
       // `framePtr` is one video_scanout frame record, already checked by the
       // module against its generation and extent; `width` x `height` is the
       // sink's extent. Answers what `presentCopy` does, or HELD for a frame
@@ -7465,27 +7974,17 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         if (frameLen < 80) return PRESENT_REFUSED;
         const b = cview(framePtr, frameLen);
         const dv = new DataView(b.buffer, b.byteOffset, frameLen);
-        const f = {
+        return presenter().frame({
+          at: sinkDisplay(),
           lo: dv.getUint32(8, true), hi: dv.getUint32(12, true),
           stride: dv.getUint32(36, true), format: dv.getUint32(40, true),
           time: Number(dv.getBigUint64(72, true)) / 1000, width, height,
-        };
-        if (f.time && typeof requestAnimationFrame === 'function') {
-          presentWaiting.push(f);
-          presentAsk();
-          return PRESENT_HELD;
-        }
-        const answer = presentCopy(f);
-        // It is on the screen, and so later than any still waiting.
-        if (answer === PRESENT_PRESENTED) {
-          for (const old of presentWaiting.splice(0)) presentSettle(old, PRESENT_DROPPED);
-        }
-        return answer;
+        });
       },
       // The next frame that has stopped waiting: its lease at `leasePtr`, and
       // PRESENTED, DROPPED or REFUSED. 0 when there is none.
       host_present_settled: (leasePtr) => {
-        const next = presentSettled.shift();
+        const next = presenter().settled.shift();
         if (!next) return 0;
         const b = cview(leasePtr, 8);
         const dv = new DataView(b.buffer, b.byteOffset, 8);
@@ -7514,7 +8013,8 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       'wasm_browser_display_capture': displayCaptureShim,
       'wasm_browser_scan_out': scanOutShim,
       'wasm_browser_terminal': terminalShim,
-      'host_browser_fetch': pick(fetchShim, ['host_fetch_open', 'host_fetch_recv', 'host_fetch_close']),
+      'host_browser_fetch': pick(fetchShim, ['host_fetch_open', 'host_fetch_recv', 'host_fetch_total',
+        'host_fetch_close']),
       'wasm_browser_http': httpShim,
       'wasm_browser_websocket': wsShim,
       'wasm_browser_ws': wsLinkShim,
@@ -7566,7 +8066,8 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     // every handle it holds, through its family's release.
     const HANDLE_ROLES = {
       host_fetch_open: ['fetch', 'open'], host_fetch_recv: ['fetch', 'use'],
-      host_fetch_size: ['fetch', 'use'], host_fetch_write: ['fetch', 'use'],
+      host_fetch_size: ['fetch', 'use'], host_fetch_total: ['fetch', 'use'],
+      host_fetch_write: ['fetch', 'use'],
       host_fetch_close: ['fetch', 'close'],
       host_ws_open: ['ws', 'open'], host_ws_send: ['ws', 'use'], host_ws_recv: ['ws', 'use'],
       host_http_open: ['http', 'open'], host_http_status: ['http', 'use'],
@@ -7753,10 +8254,13 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   window.fluxor.surfaceGeometry = surfaceGeometry;
   window.fluxor.surfacePoint = surfacePoint;
   window.fluxor.noteSurfaceExtent = noteSurfaceExtent;
+  window.fluxor.createDisplayStack = createDisplayStack;     // several surfaces, one display
   window.fluxor.installKeyboard = installKeyboard;
   window.fluxor.keyUsage = keyUsage;                         // for a producer of its own keys
   window.fluxor.installPointer = installPointer;             // with the wheel's records
   window.fluxor.installWheel = installWheel;
   window.fluxor.createAccessibilityMirror = createAccessibilityMirror;
   window.fluxor.followNavigation = followNavigation;
+  window.fluxor.hostActions = hostActions;                   // what the traits authority reports
+  window.fluxor.bodyLength = bodyLength;
 })();

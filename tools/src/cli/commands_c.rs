@@ -325,6 +325,24 @@ fn cmd_run_dispatch(config_path: Option<&PathBuf>, flags: RunFlags, verbose: boo
         return cmd_run_inline_scenario(synth, config_path, &flags, verbose);
     }
 
+    // A wasm graph runs in a page, so one that says nothing about where it is
+    // served is served on a port of the run's own.
+    if let Some(page) = scenario::page_from_graph(config_path)? {
+        if flags.ca.is_some()
+            || flags.provision.is_some()
+            || flags.module_root.is_some()
+            || !flags.runtime_flags.is_empty()
+            || !flags.args.is_empty()
+        {
+            return Err(Error::Config(format!(
+                "fluxor run {}: a wasm graph runs in a page, which --ca, --provision, \
+                 --module-root, --runtime-flag and arguments after `--` do not reach",
+                config_path.display()
+            )));
+        }
+        return cmd_run_inline_scenario(page, config_path, &flags, verbose);
+    }
+
     // Bare graph YAML — every scenario-only flag is a user error.
     if flags.any_scenario_flag() {
         return Err(Error::Config(format!(
