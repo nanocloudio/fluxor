@@ -414,7 +414,8 @@ What a module will ask of a kernel pool at run time is declared demand
 `store_subscribers` → `events`, `handles` → `handles`), summed by the composer
 into the boot config's `DMND` section and added to the pool's derived size.
 `handles` is what an instance holds open at once of the handles a module
-provider mints (a key vault declares one per `slots`): the kernel's route
+provider mints (a key vault declares two per `slots`: a key that changes
+hands is open on both sides until the giver closes its own): the kernel's route
 table is the platform's own provider slots, plus the graph's declared
 handles, plus the reserve, and `--check` refuses a declaration past a static
 table (wasm) or the handle index range. A per-type constant
@@ -426,13 +427,16 @@ instances watch what their params name, so the type can count it instead:
 demand_from_params = { pool = "store_subs", tags = [2, 5], split = "," }
 # one rule per pool, as an array:
 # demand_from_params = [{ pool = "store_subs", tags = [5] }, { pool = "events", tags = [5] }]
+# an integer whose every unit holds two of the pool at most:
+# demand_from_params = { pool = "handles", tags = [1], each = 2 }
 ```
 
 For each instance the composer reads each tag by its param's type. A string
 param's TLV value (a chunked param's chunks are one value) is split on
 `split` (default `,`) and its non-blank entries counted; an integer param
 (`u8`, `u16`, `u32`) counts its value, its schema default when the graph
-leaves it unset. The sum is the instance's demand on `pool`. The rule takes
+leaves it unset. The sum, `each` times over (1 unless the rule says), is the
+instance's demand on `pool`. The rule takes
 the place of the type's constant for that pool, so a manifest states one or
 the other, never both (a variant's `[variant.capacities]` included), and one
 rule per pool. Each tag must name a string or integer param of the module's

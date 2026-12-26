@@ -44,6 +44,15 @@ pub struct HmacSha1Key {
 }
 
 impl HmacSha1Key {
+    /// The all-zero states [`wipe`](Self::wipe) leaves, for a holder built
+    /// before its key is known.
+    pub const fn zeroed() -> Self {
+        Self {
+            inner: [0; 5],
+            outer: [0; 5],
+        }
+    }
+
     /// Prepare `key`. A key longer than the 64-byte block is hashed first
     /// (RFC 2104 §2).
     pub fn new(key: &[u8]) -> Self {

@@ -273,11 +273,12 @@ fn replay_end(s: &mut State, live: bool, rc: i32) -> i32 {
     rc
 }
 
-/// Drop a replay through slot `i`'s key (a handle is its slot's index):
-/// the key is being replaced or wiped.
+/// Drop a replay through slot `i`'s key: the key is being replaced or
+/// wiped.
 fn replay_drop_of(s: &mut State, i: usize) {
+    let handle = slot_handle(s, i);
     let t = &s.tape;
-    if t.active && !t.live && t.handle == i as i32 {
+    if t.active && !t.live && t.handle == handle {
         tape_wipe(s);
     }
 }

@@ -192,7 +192,7 @@ fn rehydrate(s: &mut State, scope: Scope, label: &[u8]) -> Result<Option<usize>,
             return unreadable;
         }
     } else {
-        let mut probe = [0u8; MAX_KEY_BYTES];
+        let mut probe = [0u8; record::MAX_KEY];
         let opened = record::open(&s.record_key, &header[..h], &blob[h..n], &mut probe);
         zeroize(&mut probe);
         if opened.is_none() {
@@ -310,10 +310,10 @@ fn persist_key(
 fn open_persisted(s: &mut State, pi: usize) -> Result<usize, i32> {
     let entry = persisted(s)[pi];
     let scope = entry.scope();
-    let mut key = [0u8; MAX_KEY_BYTES];
+    let mut key = [0u8; record::MAX_KEY];
     let n = if entry.clear {
         let n = usize::from(entry.sealed_len);
-        if n > MAX_KEY_BYTES {
+        if n > record::MAX_KEY {
             return Err(FAILED);
         }
         key[..n].copy_from_slice(&entry.sealed[..n]);
@@ -334,7 +334,7 @@ fn open_persisted(s: &mut State, pi: usize) -> Result<usize, i32> {
         };
         n
     };
-    if n == 0 || n > MAX_KEY_BYTES {
+    if n == 0 || n > record::MAX_KEY {
         zeroize(&mut key);
         return Err(FAILED);
     }

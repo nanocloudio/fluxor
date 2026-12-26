@@ -875,8 +875,8 @@ pub fn build_dtls_ack_body(record_numbers: &[(u64, u64)], out: &mut [u8]) -> usi
 }
 
 /// Parses an ACK body, writing up to `out.len()` record numbers into
-/// `out`. Returns the number of pairs present in `body`, which may exceed
-/// `out.len()`. Framing is strict: the body length must equal
+/// `out`. Returns how many it wrote; pairs beyond the caller's room are not
+/// reported. Framing is strict: the body length must equal
 /// `2 + bytes_len` exactly, with no trailing bytes, and `bytes_len` must
 /// be a multiple of 16 (RFC 9147 §7 leaves no room for padding inside an
 /// ACK body; record padding sits outside it).
@@ -904,7 +904,7 @@ pub fn parse_dtls_ack_body(body: &[u8], out: &mut [(u64, u64)]) -> Option<usize>
         out[i] = (u64::from_be_bytes(e), u64::from_be_bytes(s));
         i += 1;
     }
-    Some(count)
+    Some(max)
 }
 
 // ============================================================================
@@ -967,6 +967,12 @@ pub fn cookie_seal(key: &[u8; 32], ip: &[u8; 4], port: u16, c: &Cookie, out: &mu
     let tag = cookie_tag(key, ip, port, &out[..head_len]);
     out[head_len..total].copy_from_slice(&tag);
     total
+}
+
+/// The tag of a cookie as it stands on the wire, unverified: one per
+/// handshake and address, so it names the hello that carried it.
+pub fn cookie_tag_of(cookie: &[u8]) -> Option<[u8; COOKIE_TAG_LEN]> {
+    cookie.last_chunk::<COOKIE_TAG_LEN>().copied()
 }
 
 /// Constant-time equality of two 32-byte tags.

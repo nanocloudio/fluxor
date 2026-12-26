@@ -101,11 +101,14 @@ pub struct Binding<'a> {
 }
 
 /// Whether an envelope can be sealed under `aead` on this target: AES-GCM
-/// only where AES runs in constant time.
+/// only where AES runs in constant time and the core seals an envelope
+/// whole, since a step's share on a paced core does not hold its one unit.
 pub fn aead_supported(aead: u16) -> bool {
     match aead {
         env::aead::CHACHA20_POLY1305 => true,
-        env::aead::AES_256_GCM => crate::crypto::aes_gcm::AES_IS_CONSTANT_TIME,
+        env::aead::AES_256_GCM => {
+            crate::crypto::aes_gcm::AES_IS_CONSTANT_TIME && crate::crypto::pace::PROFILE.is_none()
+        }
         _ => false,
     }
 }
@@ -843,7 +846,7 @@ pub mod cost {
         /// One SHA-256 compression, its block gathered.
         pub const BLOCK: u32 = 4_700;
         /// The ChaCha20 block of the Poly1305 key, and the MAC's set-up.
-        pub const AEAD_KEY: u32 = 2_100;
+        pub const AEAD_KEY: u32 = 2_250;
         /// A chunk of header into the MAC.
         pub const AAD: u32 = 1_550;
         /// The share: a ChaCha20 block and the MAC.
@@ -872,8 +875,7 @@ pub mod cost {
     }
     pub use figures::*;
 
-    /// AES-256-GCM whole. [`super::aead_supported`] admits it only where AES
-    /// runs in constant time, which is aarch64 alone, a core no pacing
-    /// profile bounds: no meter there reads this figure.
+    /// AES-256-GCM whole. [`super::aead_supported`] admits it only on a core
+    /// no pacing profile bounds: no meter there reads this figure.
     pub const AES_GCM: u32 = u32::MAX;
 }

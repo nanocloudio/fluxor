@@ -1048,6 +1048,31 @@ module_provided = true
   op = 0x18
   gate = { handle = "minted", arg = "in", max = 32, data = "out", data_max = 148 }
 
+  [[contract.op]]
+  name = "SEAL_PACKET"
+  op = 0x19
+  gate = { handle = "minted", arg = "inout", max = 39, data = "inout", data_max = 1500 }
+
+  [[contract.op]]
+  name = "OPEN_PACKET"
+  op = 0x1A
+  gate = { handle = "minted", arg = "in", max = 39, data = "inout", data_max = 1500 }
+
+  [[contract.op]]
+  name = "OFFER"
+  op = 0x1B
+  gate = { handle = "minted", arg = "inout", max = 16 }
+
+  [[contract.op]]
+  name = "TAKE"
+  op = 0x1C
+  gate = { handle = "mints", arg = "in", max = 16 }
+
+  [[contract.op]]
+  name = "DERIVE_KEYSTREAM"
+  op = 0x1D
+  gate = { handle = "minted_mints", arg = "in", max = 63 }
+
 [[contract]]
 name = "gpio"
 id = 0x06
@@ -3077,7 +3102,7 @@ manifest = true
 
 [[msgset]]
 name = "net_tlv"
-members = ["net_proto", "stream_retx", "stream_trace", "stream_cursor", "stream_credit", "datagram", "packet", "session_ctrl", "identity", "peer_identity", "mux"]
+members = ["net_proto", "stream_retx", "stream_trace", "stream_cursor", "stream_credit", "secure_session", "datagram", "packet", "session_ctrl", "identity", "peer_identity", "mux"]
 
   [[msgset.msg]]
   surface = "net_proto"
@@ -3174,6 +3199,31 @@ members = ["net_proto", "stream_retx", "stream_trace", "stream_cursor", "stream_
   name = "MSG_SEND_CREDIT"
   value = 0xD7
 
+  [[msgset.msg]]
+  surface = "secure_session"
+  name = "MSG_SESSION_AGREED"
+  value = 0xD8
+
+  [[msgset.msg]]
+  surface = "secure_session"
+  name = "MSG_OWN_CERT"
+  value = 0xD9
+
+  [[msgset.msg]]
+  surface = "secure_session"
+  name = "CMD_SESSION_CONFIRM"
+  value = 0xDA
+
+  [[msgset.msg]]
+  surface = "secure_session"
+  name = "CMD_SESSION_EXPORT"
+  value = 0xDB
+
+  [[msgset.msg]]
+  surface = "secure_session"
+  name = "MSG_SESSION_SECRET"
+  value = 0xDC
+
   [[msgset.range]]
   surface = "net_proto"
   first = 0x01
@@ -3203,6 +3253,11 @@ members = ["net_proto", "stream_retx", "stream_trace", "stream_cursor", "stream_
   surface = "stream_credit"
   first = 0xD7
   last = 0xD7
+
+  [[msgset.range]]
+  surface = "secure_session"
+  first = 0xD8
+  last = 0xDC
 
   [[msgset.range]]
   surface = "datagram"

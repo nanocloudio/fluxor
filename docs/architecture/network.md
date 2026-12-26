@@ -99,10 +99,11 @@ the bus primitives the drivers use to touch hardware, and nothing else.
 Source: `crates/fluxor-abi/src/contracts/net/net_proto.rs`.
 
 `net_proto` is the framing convention between the network provider and
-its stream consumers. It is stream-only: datagram traffic (DNS, RTP,
-log_net) uses the `datagram` contract and packet-preserving flows (QUIC,
-SRTP) use the `packet` contract, on the same channel pair, with disjoint
-opcode ranges.
+its stream consumers. It is stream-only: datagram traffic (DNS, DTLS,
+QUIC, RTP, SRTP, log_net) uses the `datagram` contract, and flows whose
+packets a stage decides on before their peer sees them (classifiers,
+forwarders) use the `packet` contract, on the same channel pair, with
+disjoint opcode ranges.
 
 The TLV format is:
 
@@ -195,7 +196,8 @@ negotiated: an HTTP client reads `h2` there and runs HTTP/2 streams over
 the connection, `http/1.1` or nothing and it speaks HTTP/1.1. `tls`
 configures what it offers (client) and selects from in its own preference
 order (server) with `alpn` — a name or a list, `h2,http/1.1` when unset
-(`http/1.1` under `alpn_h1_only`).
+(`http/1.1` under `alpn_h1_only`). Over DTLS an unset `alpn` names no
+protocol, and the handshake carries no ALPN either way.
 
 `tls` holds a dial's `MSG_CONNECTED` until the handshake completes, so a
 dial that never completes one is answered as a failed connect — the dial's
@@ -227,6 +229,7 @@ accepts, and a provider grants only what it serves.
 | `CURSORS` 0x02 | `stream_cursor` | `0xD4` `MSG_CURSOR_HORIZON` `[conn_id][bytes_through: u64]`; `0xD5` `MSG_CURSOR_RESUMED` `[conn_id][consumer_cursor: u64][in_bytes: u64][out_bytes: u64]`; `0xD6` `CMD_CURSOR_DELIVERED` `[conn_id][consumer_cursor: u64][in_bytes: u64]` |
 | `RETX` 0x04 (granted, never asked) | `stream_retx` | `0xD0` `MSG_RETX_ACK` `[conn_id][acked_seq: u32][isn: u32]`; `0xD1` `MSG_RETX_REQUEST` `[conn_id][from_seq: u32]`; `0xD2` `CMD_RETX_RESEND` `[conn_id][seq: u32][data…]` |
 | `CREDIT` 0x08 | `stream_credit` | `0xD7` `MSG_SEND_CREDIT` `[conn_id][limit: u32]` |
+| none (the graph asks, below) | `secure_session` | `0xD8` `MSG_SESSION_AGREED` `[conn_id][profile: u16]`; `0xD9` `MSG_OWN_CERT` `[sha256: 32]`; `0xDA` `CMD_SESSION_CONFIRM` `[conn_id][count: u8][sha256: 32]…`; `0xDB` `CMD_SESSION_EXPORT` `[conn_id][len: u16][label_len: u8][label…]`; `0xDC` `MSG_SESSION_SECRET` `[conn_id][status: i8][len: u16][token: 16]` |
 
 An undefined bit in a request is refused INVALID. Every consumer on a
 fanned channel skips a message type it does not know and a `conn_id` it
@@ -238,6 +241,15 @@ it up right after `MSG_ACCEPTED` / `MSG_PEER`, before the first data,
 queued like a control frame; each forwarding stage (`tls`) re-emits it with
 its own span id so the next stage parents its span correctly. A
 connection without `TRACE` never sees one.
+
+**Secure session.** What a secured session and its consumer tell each other
+beside its data: the profile the two ends agreed for traffic that runs
+beside it, secrets of the session the consumer asks for by label, this
+side's certificate, and the peer's, which the consumer confirms. No flag
+asks for these frames: the graph does, with the session stage's
+`srtp_profiles` and `peer_auth: signalled`. No secret is on the channel; a
+16-byte token takes it from the key vault
+([datagram_secure_transports.md](datagram_secure_transports.md#traffic-beside-the-session)).
 
 **Cursors.** A record layer (`tls`) reports the output horizon — the
 consumer's clear bytes on the wire, under a crash-continuous pair held by

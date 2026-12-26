@@ -80,7 +80,8 @@ use crate::wire::le;
 /// seed and report 32 — the seed reproduces the encoded key exactly, and a
 /// caller holding an already-expanded key learns from the reported length
 /// that this backend is not where it can import one. An RSA key is its
-/// PKCS#1 `RSAPrivateKey` DER, any length up to the suite's `priv_len`.
+/// PKCS#1 `RSAPrivateKey` DER, any length up to the suite's `priv_len`, and
+/// a [`suite::SECRET`] any length [`secret`] gives.
 pub use super::super::registry::key_vault::STORE;
 
 /// ECDH: derive the shared secret. handle = the key (must permit
@@ -386,6 +387,83 @@ pub use super::super::registry::key_vault::SHARE_COMBINE;
 /// policy.
 pub use super::super::registry::key_vault::ATTEST_KEY;
 
+/// Seal one packet in place under a packet key
+/// ([`suite::AES128_CTR_HMAC_SHA1_80`], [`suite::AES128_GCM_SALTED`] or
+/// [`suite::AES256_GCM_SALTED`]; must permit [`usage::SEAL`]) with the nonce
+/// the caller names. arg inout [`packet`]: in the nonce, how much of the
+/// packet stays clear and the tail, out the tag; `data` inout = the packet
+/// without its tag. Returns the tag's length: 10 bytes under the first
+/// suite, 16 under the others.
+///
+/// The packet's first `head_len` bytes stay in the clear and are
+/// authenticated; the rest is encrypted. `head_len` may be the packet's
+/// whole length: nothing to encrypt is a valid packet. The tail is
+/// authenticated behind the packet and is not part of it. What any of them
+/// mean is the caller's. So is the nonce, and never using one twice under a
+/// key, as with [`AEAD_SEAL_UNITS`].
+///
+/// Answered whole, by one call: `INVALID` for a packet longer than
+/// [`packet::MAX_LEN`] or a `head_len` past its end, `TIMED_OUT` for one
+/// longer than the call's share of its caller's step holds (a
+/// microcontroller's; a longer `step_deadline_us` holds a longer packet),
+/// which is refused untouched.
+pub use super::super::registry::key_vault::SEAL_PACKET;
+
+/// Open one packet in place, checking its tag first. handle = the key (must
+/// permit [`usage::OPEN`]). arg in [`packet`]: as [`SEAL_PACKET`] with the
+/// tag; `data` inout = the packet without its tag. Returns 0, or `INVALID`
+/// when the tag does not verify; the packet is then left as it came, and no
+/// byte of it was decrypted.
+pub use super::super::registry::key_vault::OPEN_PACKET;
+
+/// Put the key on offer to another module. handle = the key. arg inout
+/// [`offer`]: in how long it is on offer, out the 16 bytes that take it.
+/// Returns [`offer::TOKEN_LEN`].
+///
+/// The giver carries the 16 bytes to the taker by whatever wire the two
+/// share; the key itself never moves. From here on the giver can only
+/// withdraw the key ([`DESTROY`]): every other op on its handle answers
+/// `DENIED`. A key nobody takes is zeroised when its time is up, when the
+/// giver withdraws it, or when the giver is gone.
+///
+/// `INVALID` for a labelled key, which its label would hand out again, and
+/// for a limit of 0 or past [`offer::MAX_LIMIT_MS`].
+pub use super::super::registry::key_vault::OFFER;
+
+/// Take a key on offer. handle=-1. arg in `[token:16]` ([`offer`]). Returns
+/// a new handle, the caller's, for the key with the suite and the uses it
+/// had.
+///
+/// The key is the taker's alone from here: it ends with the taker, and
+/// nothing done to the giver or to the giver's handle, which names nothing
+/// any more, reaches it. The 16 bytes work once and only within one owner.
+///
+/// `NOT_FOUND` when no key is on offer under the token: it was taken
+/// already, withdrawn, or its time was up. `DENIED` to a module of another
+/// owner; the offer stands.
+pub use super::super::registry::key_vault::TAKE;
+
+/// Make a packet key from the keystream of a secret the vault holds. handle
+/// = the secret ([`suite::SECRET`], must permit [`usage::DERIVE`]). arg in
+/// [`derive_keystream`]: the target suite and uses, where in the secret an
+/// AES key and a salt lie, and the parts the new key is put together from.
+/// Returns a new handle, owned by the caller.
+///
+/// Each part is the head of the AES counter-mode keystream from the block
+/// its nonce gives, `(salt XOR (00 00 ‖ nonce)) ‖ 00 00`, the block a packet
+/// under [`suite::AES128_CTR_HMAC_SHA1_80`] starts from; the new key is the
+/// parts one after another. Which nonces, and which bytes of the secret are
+/// whose, is the caller's agreement with its peer. A derived key is as an
+/// imported one: it can be offered, and it is never persisted or wrapped.
+///
+/// `INVALID` for a range past the secret's end, a key and a salt that
+/// overlap, two parts under one nonce, parts that do not add up to the
+/// target's key, a target that is no packet suite and uses it does not
+/// have. Answered whole, by one call: `TIMED_OUT`, with nothing done, when
+/// the call's share of its caller's step cannot hold it, as
+/// [`SEAL_PACKET`].
+pub use super::super::registry::key_vault::DERIVE_KEYSTREAM;
+
 /// Key suites: what a key's bytes mean, which operations it admits, and
 /// how big each answer is.
 ///
@@ -438,8 +516,32 @@ pub mod suite {
     /// WAL or snapshot key is one, so no purpose key is ever the master.
     pub const KDF_KEY: u16 = 14;
 
+    /// Packet keys, for [`super::SEAL_PACKET`] and [`super::OPEN_PACKET`]
+    /// alone. No public half; imported ([`super::STORE`]) or derived
+    /// ([`super::DERIVE_KEYSTREAM`]), never generated, persisted or wrapped,
+    /// because each is one half of an agreement that ends with its session.
+    /// Offered only where AES runs in constant time.
+    ///
+    /// AES-128 in counter mode with HMAC-SHA-1 cut to 80 bits: the cipher's
+    /// key (16 bytes), the salt (14), the MAC's key (20). A 10-byte tag.
+    /// SHA-1 is here for this MAC, which RFC 3711 fixes, and for nothing
+    /// else.
+    pub const AES128_CTR_HMAC_SHA1_80: u16 = 15;
+    /// AES-128-GCM: the key (16 bytes), the salt (12). A 16-byte tag.
+    pub const AES128_GCM_SALTED: u16 = 16;
+    /// AES-256-GCM: the key (32 bytes), the salt (12). A 16-byte tag.
+    pub const AES256_GCM_SALTED: u16 = 17;
+
+    /// A secret two ends agreed, of any length [`super::secret`] gives: the
+    /// vault keeps it and makes packet keys from it
+    /// ([`super::DERIVE_KEYSTREAM`]), and knows nothing of what its bytes
+    /// are. Imported, never generated, persisted, wrapped or read back. The
+    /// reported private length is the ceiling. Offered where the packet
+    /// suites are.
+    pub const SECRET: u16 = 18;
+
     /// Highest id this registry defines.
-    pub const MAX_ID: u16 = KDF_KEY;
+    pub const MAX_ID: u16 = SECRET;
 }
 
 /// How [`SIGN`] treats the bytes it is given.
@@ -486,11 +588,14 @@ pub mod usage {
     /// composition, never in the clear. A key without this bit never leaves
     /// at all.
     pub const WRAP: u32 = 1 << 5;
-    /// The key may seal ([`super::AEAD_SEAL`], [`super::AEAD_SEAL_UNITS`]).
+    /// The key may seal ([`super::AEAD_SEAL`], [`super::AEAD_SEAL_UNITS`],
+    /// [`super::SEAL_PACKET`]).
     pub const SEAL: u32 = 1 << 6;
-    /// The key may open ([`super::AEAD_OPEN`], [`super::AEAD_OPEN_UNITS`]).
+    /// The key may open ([`super::AEAD_OPEN`], [`super::AEAD_OPEN_UNITS`],
+    /// [`super::OPEN_PACKET`]).
     pub const OPEN: u32 = 1 << 7;
-    /// Derive purpose keys from this key ([`super::DERIVE`]).
+    /// Derive keys from this key ([`super::DERIVE`],
+    /// [`super::DERIVE_KEYSTREAM`]).
     pub const DERIVE: u32 = 1 << 8;
 }
 
@@ -1194,6 +1299,263 @@ pub mod units {
 
     pub fn set_tag(arg: &mut [u8], tag: &[u8; TAG_LEN]) -> bool {
         super::wr(arg, TAG, tag)
+    }
+}
+
+/// [`SEAL_PACKET`] / [`OPEN_PACKET`]:
+/// `[nonce:12][tag:16][head_len:u16][tail_len:u8][tail:0..=8]`.
+///
+/// How the nonce, the head and the tail enter each suite:
+///
+/// | Suite | Encryption of `data[head_len..]` | Tag |
+/// |---|---|---|
+/// | `AES128_CTR_HMAC_SHA1_80` | AES-CTR from the counter block `(salt XOR (00 00 ‖ nonce)) ‖ 00 00` | the first 10 bytes of HMAC-SHA-1(MAC key, head ‖ ciphertext ‖ tail) |
+/// | `AES128_GCM_SALTED`, `AES256_GCM_SALTED` | AES-GCM with the IV `salt XOR nonce` | the GCM tag, `head ‖ tail` the associated data |
+pub mod packet {
+    pub const NONCE: usize = 0;
+    pub const NONCE_LEN: usize = 12;
+    pub const TAG: usize = 12;
+    /// The tag's field. A shorter tag is its first bytes, zeros after it.
+    pub const TAG_LEN: usize = 16;
+    pub const HEAD_LEN: usize = 28;
+    pub const TAIL_LEN: usize = 30;
+    pub const TAIL: usize = 31;
+    /// Longest tail.
+    pub const MAX_TAIL: usize = 8;
+    pub const MAX_ARG: usize = TAIL + MAX_TAIL;
+    /// Longest packet one call seals or opens.
+    pub const MAX_LEN: usize = 1500;
+
+    pub const fn arg_len(tail_len: usize) -> usize {
+        TAIL + tail_len
+    }
+
+    /// Encode a request into `out`: the bytes written. `tag` is ignored by
+    /// a seal.
+    pub fn encode(
+        out: &mut [u8],
+        nonce: &[u8; NONCE_LEN],
+        tag: &[u8; TAG_LEN],
+        head_len: u16,
+        tail: &[u8],
+    ) -> Option<usize> {
+        let n = arg_len(tail.len());
+        if tail.len() > MAX_TAIL || out.len() < n {
+            return None;
+        }
+        out[NONCE..NONCE + NONCE_LEN].copy_from_slice(nonce);
+        out[TAG..TAG + TAG_LEN].copy_from_slice(tag);
+        out[HEAD_LEN..HEAD_LEN + 2].copy_from_slice(&head_len.to_le_bytes());
+        out[TAIL_LEN] = tail.len() as u8;
+        out[TAIL..n].copy_from_slice(tail);
+        Some(n)
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Request<'a> {
+        pub nonce: [u8; NONCE_LEN],
+        pub tag: [u8; TAG_LEN],
+        pub head_len: usize,
+        pub tail: &'a [u8],
+    }
+
+    pub fn parse(arg: &[u8]) -> Option<Request<'_>> {
+        let tail_len = usize::from(*arg.get(TAIL_LEN)?);
+        if tail_len > MAX_TAIL {
+            return None;
+        }
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce.copy_from_slice(arg.get(NONCE..NONCE + NONCE_LEN)?);
+        Some(Request {
+            nonce,
+            tag: tag(arg)?,
+            head_len: usize::from(crate::wire::le::u16_at(arg, HEAD_LEN)?),
+            tail: arg.get(TAIL..TAIL + tail_len)?,
+        })
+    }
+
+    pub fn tag(arg: &[u8]) -> Option<[u8; TAG_LEN]> {
+        let mut t = [0u8; TAG_LEN];
+        t.copy_from_slice(arg.get(TAG..TAG + TAG_LEN)?);
+        Some(t)
+    }
+
+    pub fn set_tag(arg: &mut [u8], tag: &[u8; TAG_LEN]) -> bool {
+        super::wr(arg, TAG, tag)
+    }
+}
+
+/// [`OFFER`] / [`TAKE`]. An offer's `arg` is 16 bytes: `[limit_ms:u32]` in,
+/// the token out over all of it; a take's is the token.
+pub mod offer {
+    /// The bytes that take a key: drawn from the CSPRNG for each offer.
+    pub const TOKEN_LEN: usize = 16;
+    pub const ARG_LEN: usize = TOKEN_LEN;
+    /// The longest a key may be on offer. It is on its way between two
+    /// running modules, so this bounds a delay and not a wait.
+    pub const MAX_LIMIT_MS: u32 = 60_000;
+
+    pub const fn encode(limit_ms: u32) -> [u8; ARG_LEN] {
+        let l = limit_ms.to_le_bytes();
+        let mut b = [0u8; ARG_LEN];
+        b[0] = l[0];
+        b[1] = l[1];
+        b[2] = l[2];
+        b[3] = l[3];
+        b
+    }
+
+    /// An offer's limit; `None` unless `arg` has room for the token and the
+    /// limit is one an offer may have.
+    pub fn parse(arg: &[u8]) -> Option<u32> {
+        if arg.len() != ARG_LEN {
+            return None;
+        }
+        crate::wire::le::u32_at(arg, 0).filter(|l| *l != 0 && *l <= MAX_LIMIT_MS)
+    }
+
+    pub fn token(arg: &[u8]) -> Option<[u8; TOKEN_LEN]> {
+        let mut t = [0u8; TOKEN_LEN];
+        if arg.len() != TOKEN_LEN {
+            return None;
+        }
+        t.copy_from_slice(arg);
+        Some(t)
+    }
+}
+
+/// The length of a [`suite::SECRET`].
+pub mod secret {
+    /// Shortest: an AES key alone.
+    pub const MIN_LEN: usize = 16;
+    /// Longest: two 32-byte keys with a 12-byte salt each.
+    pub const MAX_LEN: usize = 88;
+}
+
+/// [`DERIVE_KEYSTREAM`]: arg in `[target_suite:u16][target_usage:u32]
+/// [key_off:u8][key_len:u8][salt_off:u8][salt_len:u8][n:u8]`, then `n` times
+/// `[nonce:12][len:u8]`.
+pub mod derive_keystream {
+    pub const TARGET_SUITE: usize = 0;
+    pub const TARGET_USAGE: usize = 2;
+    pub const KEY_OFF: usize = 6;
+    pub const KEY_LEN: usize = 7;
+    pub const SALT_OFF: usize = 8;
+    pub const SALT_LEN: usize = 9;
+    pub const COUNT: usize = 10;
+    pub const PARTS: usize = 11;
+    pub const NONCE_LEN: usize = super::packet::NONCE_LEN;
+    /// Bytes of one part.
+    pub const PART_LEN: usize = NONCE_LEN + 1;
+    /// Most parts a key is made of.
+    pub const MAX_PARTS: usize = 4;
+    pub const MAX_ARG: usize = PARTS + MAX_PARTS * PART_LEN;
+    /// The lengths a salt may have. A salt of 12 bytes is followed by two
+    /// zero bytes.
+    pub const SALT_LENS: [usize; 2] = [12, 14];
+
+    /// One part of the new key: `len` bytes of the keystream `nonce` gives.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Part {
+        pub nonce: [u8; NONCE_LEN],
+        pub len: u8,
+    }
+
+    /// Where a request's key and salt lie in the secret, as `(offset,
+    /// length)`, and what it asks for.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Request<'a> {
+        pub suite: u16,
+        pub usage: u32,
+        pub key: (u8, u8),
+        pub salt: (u8, u8),
+        parts: &'a [u8],
+    }
+
+    impl Request<'_> {
+        /// The parts, in the order the new key holds them.
+        pub fn parts(&self) -> impl Iterator<Item = Part> + Clone + '_ {
+            self.parts.chunks_exact(PART_LEN).map(|p| {
+                let mut nonce = [0u8; NONCE_LEN];
+                nonce.copy_from_slice(&p[..NONCE_LEN]);
+                Part {
+                    nonce,
+                    len: p[NONCE_LEN],
+                }
+            })
+        }
+
+        /// The new key's length.
+        pub fn len(&self) -> usize {
+            self.parts().map(|p| usize::from(p.len)).sum()
+        }
+
+        /// Whether the new key would hold nothing.
+        pub fn is_empty(&self) -> bool {
+            self.len() == 0
+        }
+    }
+
+    /// Encode a request into `out`: the bytes written, `None` when `out` is
+    /// short or `parts` are not one to [`MAX_PARTS`].
+    pub fn encode(
+        out: &mut [u8],
+        (suite, usage): (u16, u32),
+        (key_off, key_len): (u8, u8),
+        (salt_off, salt_len): (u8, u8),
+        parts: &[Part],
+    ) -> Option<usize> {
+        let n = PARTS + parts.len() * PART_LEN;
+        if parts.is_empty() || parts.len() > MAX_PARTS {
+            return None;
+        }
+        let out = out.get_mut(..n)?;
+        out[TARGET_SUITE..TARGET_USAGE].copy_from_slice(&suite.to_le_bytes());
+        out[TARGET_USAGE..KEY_OFF].copy_from_slice(&usage.to_le_bytes());
+        out[KEY_OFF] = key_off;
+        out[KEY_LEN] = key_len;
+        out[SALT_OFF] = salt_off;
+        out[SALT_LEN] = salt_len;
+        out[COUNT] = parts.len() as u8;
+        for (o, p) in out[PARTS..].chunks_exact_mut(PART_LEN).zip(parts) {
+            o[..NONCE_LEN].copy_from_slice(&p.nonce);
+            o[NONCE_LEN] = p.len;
+        }
+        Some(n)
+    }
+
+    /// A request that is well formed in itself: a key of 16 or 32 bytes, a
+    /// salt of a length in [`SALT_LENS`] that does not overlap it, and one to
+    /// [`MAX_PARTS`] parts, none empty and no two under one nonce.
+    pub fn parse(arg: &[u8]) -> Option<Request<'_>> {
+        let count = usize::from(*arg.get(COUNT)?);
+        let parts = arg.get(PARTS..)?;
+        if count == 0 || count > MAX_PARTS || parts.len() != count * PART_LEN {
+            return None;
+        }
+        let r = Request {
+            suite: crate::wire::le::u16_at(arg, TARGET_SUITE)?,
+            usage: crate::wire::le::u32_at(arg, TARGET_USAGE)?,
+            key: (arg[KEY_OFF], arg[KEY_LEN]),
+            salt: (arg[SALT_OFF], arg[SALT_LEN]),
+            parts,
+        };
+        let span = |(off, len): (u8, u8)| (usize::from(off), usize::from(off) + usize::from(len));
+        let ((k, k_end), (s, s_end)) = (span(r.key), span(r.salt));
+        let salt_len = usize::from(r.salt.1);
+        if !matches!(r.key.1, 16 | 32)
+            || (salt_len != SALT_LENS[0] && salt_len != SALT_LENS[1])
+            || (k < s_end && s < k_end)
+        {
+            return None;
+        }
+        let mut seen = r.parts();
+        while let Some(p) = seen.next() {
+            if p.len == 0 || seen.clone().any(|q| q.nonce == p.nonce) {
+                return None;
+            }
+        }
+        Some(r)
     }
 }
 

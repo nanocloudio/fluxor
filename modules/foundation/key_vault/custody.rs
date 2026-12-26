@@ -315,7 +315,7 @@ fn token_open_existing(
     token_done(s, &jk);
     buf[..65].copy_from_slice(&p);
     kv::open::set_len(arg, 65);
-    i as i32
+    slot_handle(s, i)
 }
 
 /// Slot `i`'s public half from the token, as stage 0 of `jk`.

@@ -2800,6 +2800,7 @@ mod continuity_tests {
                 pool: "store_subs".into(),
                 tags: vec![5],
                 split: ",".into(),
+                each: 1,
             }],
             ..Manifest::default()
         };
@@ -2841,11 +2842,15 @@ mod continuity_tests {
             pool: "store_subs".into(),
             tags: vec![5, 6, 2],
             split: ",".into(),
+            each: 1,
         };
         let integers = [(5u8, 1u32), (6, 0)];
         assert_eq!(rule.declared_count(&tlv_of(&[]), &integers), 1, "defaults");
         let tlv = tlv_of(&[(5, &[3]), (6, &[0x10, 0x01]), (2, b"/a/,/b/")]);
         assert_eq!(rule.declared_count(&tlv, &integers), 3 + 0x110 + 2);
+        // Every one counted holds `each` units.
+        let pair = crate::manifest::DemandFromParams { each: 2, ..rule };
+        assert_eq!(pair.declared_count(&tlv, &integers), 2 * (3 + 0x110 + 2));
     }
 
     fn claim(class: u8, optional: bool, active_when: &[&str]) -> ResourceClaim {
@@ -2883,6 +2888,7 @@ mod continuity_tests {
                 p(7, ParamType::Str, "key_file"),
                 p(16, ParamType::Str, "trust"),
                 p(19, ParamType::Str, "identity_label"),
+                p(32, ParamType::Str, "srtp_profiles"),
             ],
             "dns" => vec![
                 p(9, ParamType::Str, "update_zone"),
@@ -3089,6 +3095,26 @@ mod continuity_tests {
             found.len() == 1 && found[0].contains("`tls` requires `fs`"),
             "{found:?}"
         );
+    }
+
+    /// A `tls` whose sessions key the traffic beside them hands its secrets
+    /// over through the vault, whether or not it has an identity.
+    #[test]
+    fn a_session_that_exports_its_secrets_needs_a_vault() {
+        let exports = json!({"name": "tls", "srtp_profiles": "aead_aes_128_gcm"});
+        for target in [crate::test_host::host(), "bcm2712", "rp2350"] {
+            let alone = json!({"modules": [exports.clone()]});
+            let found = refusals(target, &alone, &tls_and_vault(target, false));
+            assert!(
+                found.len() == 1 && found[0].contains("`tls` requires `key_vault`"),
+                "{target}: {found:?}"
+            );
+            let with_vault = json!({"modules": [exports.clone(), {"name": "key_vault"}]});
+            assert!(
+                refusals(target, &with_vault, &tls_and_vault(target, true)).is_empty(),
+                "{target}"
+            );
+        }
     }
 
     /// `fluxor exec` gives a client `tls` of an applet that names no identity
@@ -6491,6 +6517,7 @@ mod dynamic_capacity_tests {
                 pool: "handles".into(),
                 tags: vec![1],
                 split: ",".into(),
+                each: 1,
             }],
             ..Manifest::default()
         };
@@ -6566,6 +6593,7 @@ mod dynamic_capacity_tests {
             pool: "store_subs".into(),
             tags: vec![2, 5],
             split: ",".into(),
+            each: 1,
         };
         let mut m = Manifest::default();
         m.capacities.insert("store_subscriptions".into(), 2);
@@ -10505,6 +10533,49 @@ mod check_mode_file_tests {
             s(json!(vec!["abcdefgh"; 8])).is_err(),
             "over 64 bytes in all"
         );
+    }
+
+    /// `srtp_profiles` packs as the names it lists, in their order, and one
+    /// the module would refuse to construct on is refused here.
+    #[test]
+    fn srtp_profiles_are_known_names_each_given_once() {
+        let all = |_: &str| true;
+        let pack = |v: Value| normalize_peer_names("m", "tls", json!({"srtp_profiles": v}), all);
+        for (given, packed) in [
+            (json!("aes128_cm_sha1_80"), "aes128_cm_sha1_80"),
+            (
+                json!(["aead_aes_128_gcm", "aes128_cm_sha1_80"]),
+                "aead_aes_128_gcm,aes128_cm_sha1_80",
+            ),
+            (
+                json!("aead_aes_256_gcm,aead_aes_128_gcm"),
+                "aead_aes_256_gcm,aead_aes_128_gcm",
+            ),
+        ] {
+            assert_eq!(pack(given).unwrap(), json!({ "srtp_profiles": packed }));
+        }
+        for none in [json!([]), json!("")] {
+            assert_eq!(pack(none).unwrap(), json!({}));
+        }
+        let env = json!({"env": "PROFILES"});
+        assert_eq!(pack(env.clone()).unwrap(), json!({ "srtp_profiles": env }));
+        for (bad, says) in [
+            (json!("aes128_cm_sha1_32"), "no profile this module serves"),
+            (
+                json!(["aead_aes_128_gcm", "aead_aes_128_gcm"]),
+                "'aead_aes_128_gcm' twice",
+            ),
+            (json!("aead_aes_128_gcm,"), "names ''"),
+            (json!([7]), "a profile name or a list of them"),
+            (json!(1), "a profile name or a list of them"),
+            (
+                json!({"provision": "p", "default": "AEAD_AES_128_GCM"}),
+                "the default of `srtp_profiles`",
+            ),
+        ] {
+            let err = format!("{:?}", pack(bad.clone()).unwrap_err());
+            assert!(err.contains(says), "{bad}: {err}");
+        }
     }
 }
 

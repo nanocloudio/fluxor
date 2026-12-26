@@ -71,20 +71,23 @@ transport reading it, name resolution included. A module that gives a dial
 up makes the next under another id, and closes the connection the abandoned
 one opens after all.
 
-Four sidebands ride the stream's own channel as surfaces of their own,
-each owning a dense range of the `net_tlv` values: `stream_retx`
-(0xD0–0xD2, the retransmission hand-off to a consumer that keeps its own
-copy of what it sends), `stream_trace` (0xD3, the trace context),
-`stream_cursor` (0xD4–0xD6, the continuity cursors) and `stream_credit`
-(0xD7, how far a consumer may send on a connection without holding its
-lane). A connection carries
-one only when its consumer asked (`flags` on `CMD_BIND` /
-`CMD_CONNECT_TO`: `TRACE`, `CURSORS`, `CREDIT`) and its provider granted it
-(`flags_granted`; `RETX` is granted, never asked, where every consumer of
-the channel declares `retains_send`). Every consumer of a fanned channel
-skips unknown types and connections it does not hold. Record sizes are
-bounded per port (`max_record` / `accepts_record`), not by a constant.
-Details: `network.md` §Sidebands, §Send retention, §Record bounds.
+Five sidebands ride the stream's own channel as surfaces of their own, each
+owning a dense range of the `net_tlv` values: `stream_retx` (0xD0–0xD2, the
+retransmission hand-off to a consumer that keeps its own copy of what it
+sends), `stream_trace` (0xD3, the trace context), `stream_cursor`
+(0xD4–0xD6, the continuity cursors), `stream_credit` (0xD7, how far a
+consumer may send on a connection without holding its lane) and
+`secure_session` (0xD8–0xDC, what a secured session agreed for traffic
+beside it, the secrets it exports, and the certificates of its ends). The
+graph asks for the last, in the session stage's parameters. A connection
+carries one of the others only when its consumer asked (`flags` on
+`CMD_BIND` / `CMD_CONNECT_TO`: `TRACE`, `CURSORS`, `CREDIT`) and its
+provider granted it (`flags_granted`; `RETX` is granted, never asked, where
+every consumer of the channel declares `retains_send`). Every consumer of a
+fanned channel skips unknown types and connections it does not hold. Record
+sizes are bounded per port (`max_record` / `accepts_record`), not by a
+constant. Details: `network.md` §Sidebands, §Send retention, §Record
+bounds.
 
 Who resolves: the provider that receives the `CMD_CONNECT_TO` record.
 A target is an IPv4 or IPv6 literal, or a DNS name (`AF_NAME`), and a

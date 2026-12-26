@@ -34,6 +34,7 @@ fn dispatch(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], data: &mut 
             let r = Request::of2(opcode, 0, arg, &data[..n]);
             return replayed(s, handle, &r, |s| share_rewrap(s, handle, arg, data));
         }
+        kv::TAKE => return take(s, arg),
         kv::SHARE_COMBINE => {
             let r = Request::of2(opcode, 0, arg, data);
             return replayed(s, handle, &r, |s| share_combine(s, handle, arg, data));
@@ -44,7 +45,13 @@ fn dispatch(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], data: &mut 
         }
         _ => {}
     }
-    let idx = match resolve(s, handle) {
+    // A key on offer answers its giver one op.
+    let found = if opcode == kv::DESTROY {
+        held(s, handle)
+    } else {
+        resolve(s, handle)
+    };
+    let idx = match found {
         Ok(i) => i,
         Err(e) => return e,
     };
@@ -83,8 +90,15 @@ fn dispatch(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], data: &mut 
         kv::AEAD_SEAL => aead_seal(s, idx, arg, data),
         kv::AEAD_OPEN => aead_open(s, idx, arg, data),
         kv::DERIVE => derive(s, idx, arg),
+        kv::DERIVE_KEYSTREAM => {
+            let share = call_meter(s, fluxor_sdk::crypto::pace::VAULT_CALL_OVERHEAD);
+            derive_keystream(s, idx, arg, &share)
+        }
         kv::AEAD_SEAL_UNITS => seal_unit(s, idx, arg, data),
         kv::AEAD_OPEN_UNITS => open_unit(s, idx, arg, data),
+        kv::SEAL_PACKET => packet_op(s, idx, true, arg, data),
+        kv::OPEN_PACKET => packet_op(s, idx, false, arg, data),
+        kv::OFFER => offer(s, idx, arg),
         kv::SHARE_SPLIT => {
             let r = Request::of(opcode, 0, arg);
             replayed(s, handle, &r, |s| share_split(s, idx, arg, data))
@@ -128,6 +142,8 @@ fn store_op(s: &mut State, arg: &[u8], key: &[u8]) -> i32 {
     let want = suite_private_len(suite);
     let fits = if is_rsa_suite(suite) {
         key_len > 0 && key_len <= want
+    } else if suite == kv::suite::SECRET {
+        (kv::secret::MIN_LEN..=want).contains(&key_len)
     } else {
         key_len == want
     };
@@ -257,8 +273,8 @@ fn generate(s: &mut State, handle: i32, arg: &mut [u8], buf: &mut [u8]) -> i32 {
     let _ = handle;
     let priv_len = suite_private_len(suite);
     let pub_len = suite_public_len(suite);
-    // RSA keys are imported, never minted here.
-    if priv_len == 0 || is_rsa_suite(suite) {
+    // RSA keys, packet keys and secrets are imported, never minted here.
+    if priv_len == 0 || imported_only(suite) {
         return UNKNOWN_OP;
     }
     if usage == 0 || usage & !suite_usage(suite) != 0 {
@@ -278,7 +294,7 @@ fn generate(s: &mut State, handle: i32, arg: &mut [u8], buf: &mut [u8]) -> i32 {
     let Some(idx) = alloc_slot(s) else {
         return NO_MEMORY;
     };
-    let mut key = [0u8; MAX_KEY_BYTES];
+    let mut key = [0u8; record::MAX_KEY];
     if !generate_into(s, suite, &mut key[..priv_len]) {
         zeroize(&mut key);
         return FAILED;
@@ -554,7 +570,8 @@ fn open_by_label(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], buf: &
         && suite == kv::suite::P256
         && scope.is_node();
     let pub_len = if token { 65 } else { suite_public_len(suite) };
-    if !token && suite_private_len(suite) == 0 {
+    // A label names a key this vault made and can make again.
+    if !token && (suite_private_len(suite) == 0 || imported_only(suite)) {
         return UNKNOWN_OP;
     }
     // Sized before anything is opened or made.
@@ -584,7 +601,7 @@ fn open_by_label(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], buf: &
             return e;
         }
         kv::open::set_len(arg, pub_len);
-        return i as i32;
+        return slot_handle(s, i);
     }
     let req = LabelOpen {
         who,
@@ -683,7 +700,7 @@ fn open_software(
                 log(s, 2, b"[key_vault] open refused: no free slot");
                 return NO_MEMORY;
             };
-            let mut key = [0u8; MAX_KEY_BYTES];
+            let mut key = [0u8; record::MAX_KEY];
             if !generate_into(s, suite, &mut key[..priv_len]) {
                 zeroize(&mut key);
                 return FAILED;

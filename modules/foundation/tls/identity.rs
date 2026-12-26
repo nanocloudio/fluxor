@@ -487,6 +487,7 @@ unsafe fn identity_accept_chain(s: &mut TlsState, pl: usize, now: u64) {
         .map_or(0, |c| c.not_after.saturating_sub(c.not_before));
     core::ptr::copy_nonoverlapping(chain.as_ptr(), s.cert.as_mut_ptr(), pl);
     s.cert_len = pl;
+    own_cert_changed(s);
     s.label_id.state = ID_CERTIFIED;
     // Renewed at two thirds of its lifetime, measured from now rather than
     // from notBefore: monotonic time needs no trusted clock.
@@ -1139,6 +1140,7 @@ unsafe fn creds_install(
     if cert_on {
         core::ptr::copy(dest[CRED_CERT].0, s.cert.as_mut_ptr(), cert_len);
         s.cert_len = cert_len;
+        own_cert_changed(s);
     }
     if key_on {
         let old = s.key_vault_handle;

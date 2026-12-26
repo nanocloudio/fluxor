@@ -19,6 +19,10 @@ modules/foundation/
 │   ├── record.rs             # TLS record framing (TCP)
 │   ├── dtls_record.rs        # DTLS 1.3 record codec (RFC 9147)
 │   ├── dtls.rs               # DTLS sessions: datagrams, flights, cookies
+│   ├── dtls_hello.rs         # ClientHellos that arrive in fragments
+│   ├── use_srtp.rs           # The profile agreed for traffic beside a session
+│   ├── exporter.rs           # Secrets of a session, exported by label
+│   ├── signalled.rs          # Certificates that signalling vouches for
 │   ├── key_schedule.rs
 │   ├── x509.rs
 │   ├── cred_file.rs          # Credentials read at runtime
@@ -44,6 +48,8 @@ crates/
 ├── fluxor-rt/src/datagram_endpoint.rs   # Shared bind/send/recv datagram core
 └── fluxor-sdk/src/crypto/
     ├── aes_gcm.rs            # AES-GCM (AesGcm::new_128 / new_256) + Aes128Hp
+    ├── aes_ct.rs             # AES in constant time without AES instructions
+    ├── packet.rs             # One packet sealed under a caller's nonce
     ├── chacha20.rs           # ChaCha20-Poly1305
     ├── hmac.rs               # HMAC + HKDF
     ├── sha256.rs, sha384.rs  # FIPS 180-4 hashes
@@ -62,6 +68,12 @@ The TLS-1.3-grade primitives:
   `hkdf_expand_label`, `derive_secret`).
 - `aes_gcm.rs` — AES-GCM via one `AesGcm` type with `new_128` /
   `new_256` constructors, plus `Aes128Hp` for QUIC header protection.
+- `aes_ct.rs` — the AES under `aes_gcm.rs` on a target without AES
+  instructions, bitsliced so that neither a table index nor a branch
+  depends on the key (RP2040 and wasm keep the table form, and offer no AES
+  suite that holds a key of the vault's).
+- `packet.rs` — one packet sealed or opened under a caller's nonce, for the
+  vault's packet keys.
 - `chacha20.rs` — ChaCha20-Poly1305
   (`chacha20_poly1305_encrypt` / `chacha20_poly1305_decrypt`).
 - `p256.rs` — P-256 ECDH + ECDSA, with a step-split scalar-mul ladder
@@ -146,9 +158,12 @@ module. The `transport` param (id 4) selects it: `0` runs TLS records
 over a stream channel, `1` runs DTLS records over a datagram channel.
 Companion params: `dtls_port` (id 5, default 4433) — the port the
 instance binds, server or client — `authority` (id 17), the peer a
-client dials, written `host[:port]` with port 4433 when it names none,
-and `dtls_idle_ms` (id 29, default 60 000), after which a session that
-heard nothing authenticated is released. The authority is a v4 literal:
+client dials by itself, written `host[:port]` with port 4433 when it names
+none, and `dtls_idle_ms` (id 29, default 60 000), after which a session
+that heard nothing authenticated is released. Under `dtls_idle_ms: 0`
+silence ends no session: it stands until its consumer closes it, its
+consumer is gone, or the same peer completes a new handshake. The
+authority is a v4 literal:
 a datagram session is keyed by the address its records arrive from, so
 a peer known only by name has nothing to key on until it answers, and
 `verify_hostname` is what names a peer reached by address. A stream
@@ -174,8 +189,25 @@ speaks datagram-contract opcodes on them: it binds `dtls_port` with
 then `MSG_PEER` for each session, `MSG_DATA` both ways (one `CMD_SEND`
 is one record, at most `DTLS_APP_PLAINTEXT_MAX` bytes; a larger message
 is dropped whole and counted), `MSG_CLOSED` when a session ends.
-`CMD_BIND` and `CMD_CONNECT_TO` are answered `WRONG_MODE`: the
-instance binds its own port and dials its own authority.
+`CMD_BIND` is answered `WRONG_MODE`: the instance binds its own port.
+
+A peer known only once the graph runs is dialled with `CMD_CONNECT_TO`, to
+an IPv4 address and port, from the one socket the instance has bound. A
+server takes such dials too, and is the client of the sessions they open.
+Each dial has one answer: `MSG_CONNECTED` once the handshake is done, or
+`MSG_ERROR` with
+- `INVALID` for an address it cannot reach;
+- `NO_MEMORY` with every session seat taken;
+- `RETRY` before the port is bound or the instance has its certificate;
+- `DENIED` where the instance's `peer_auth` cannot judge that peer;
+- `BUSY` where a session with that address stands;
+- `TIMED_OUT` where the peer did not finish the handshake in time;
+- `REFUSED` where the handshake failed.
+
+Two peers that dial each other at once end with one session: the dial with
+the lower ClientHello random gives way to the other, and is answered
+`BUSY`. An instance that names an `authority` answers a consumer's dial
+`WRONG_MODE`, having one peer and dialling it itself.
 
 The wire follows RFC 9147: epoch 0 records are `DTLSPlaintext`
 (13-byte header); protected records use the 5-byte unified header with
@@ -184,7 +216,8 @@ under the per-epoch `sn` key; the key schedule's labels carry the
 `dtls13` prefix. Handshake messages are fragmented to
 `DTLS_HS_FRAGMENT_MAX` bytes and coalesced into datagrams; a flight is
 retransmitted under fresh record numbers on a timer that starts at one
-second and doubles to a minute, until every record of it is
+second (400 ms on an instance that keys media, RFC 9147 §5.8.2) and
+doubles to a minute, until every record of it is
 acknowledged (an ACK record, or the peer's next flight) or eight
 retransmissions have failed. A repeated fragment from the peer is
 acknowledged again and answered with the flight it evidently missed.
@@ -198,15 +231,84 @@ carrying one (an HMAC over the client's address and port, the suite,
 the group requested and the hash of the first hello, under a secret
 rotated every minute with the previous honoured), and only a hello
 whose cookie opens allocates a session. A cookie from another address
-is refused with an `illegal_parameter` alert and no state. A client
-instance speaks to the peer it dialled and no other, dropping datagrams
-from any other address, and dials again after its session ends, with
-backoff from one second to a minute. `verify_peer` 1 and 2 run on a
-DTLS server through the shared CertificateRequest path.
+is refused with an `illegal_parameter` alert and no state. An answer given
+without a session takes its record number from the hello it answers, and
+the session's own records count on from there, so no two records of one
+handshake share a number.
+
+A hello repeated while its handshake runs is answered with the flight the
+peer evidently missed, under the same keys and new record numbers; once
+the handshake is done it changes nothing. A hello that proves its address
+with a cookie of its own is a peer starting over, and its session replaces
+the old one.
+
+A ClientHello may come in any number of fragments, up to 2 KB, in any
+order. What an instance lends to hellos not yet whole is fixed
+(`HELLO_SLOTS` buffers, each given up after a second, the oldest first
+when all are taken), and a hello that arrives in one piece needs none of
+it.
+
+A client instance speaks to the peers it dialled and no other, dropping
+datagrams from any other address. One with an `authority` dials again after
+its session ends, with backoff from one second to a minute. `verify_peer` 1
+and 2 run on a DTLS server through the shared CertificateRequest path.
 
 The module is held to this against itself: two instances over a relayed
 datagram pair with loss and replay injected, and two runtimes over the
 host's UDP stack.
+
+### Traffic beside the session
+
+Source: `modules/foundation/tls/use_srtp.rs`, `exporter.rs`, `signalled.rs`,
+`crates/fluxor-abi/src/contracts/net/secure_session.rs`.
+
+A DTLS session may be there to key traffic that never passes through it, as
+the media of a call does (DTLS-SRTP, RFC 5764). `tls` does what TLS defines
+for that and no more:
+
+| Who | Owns |
+|-----|------|
+| `tls` | The handshake, the number of the protection profile it agrees (`use_srtp`), and the exporter (RFC 8446 §7.5), whose secrets it puts in the vault. It does not know what a label or a profile means, and makes no key |
+| `key_vault` | The secret, the keys made from it, and sealing or opening one packet under a nonce the caller names. It knows neither what the secret's bytes are nor what a packet is |
+| the consumer | Every rule of the protocol it keys: which label to export, how long a secret, what lies where in it, which keys come of it, and the packets themselves |
+
+**The profile.** `srtp_profiles` (id 32) turns it on: one name or a list, in
+this instance's order of preference, of `aes128_cm_sha1_80`,
+`aead_aes_128_gcm` and `aead_aes_256_gcm`. A client offers them, a server
+takes the first of its own that the client offers, and a handshake with none
+in common fails. With `MSG_ACCEPTED` or `MSG_CONNECTED`, and before any
+data, the consumer gets `MSG_SESSION_AGREED` with the number both ends hold.
+
+**Exporting.** The consumer sends `CMD_SESSION_EXPORT` with a label of 1 to
+32 bytes and a length of 16 to 88. `tls` derives the secret from the
+session's exporter master secret, stores it as one key of the vault's
+`SECRET` suite, wipes its own copy, puts the key on offer and answers
+`MSG_SESSION_SECRET`. The consumer takes it with `key_vault::TAKE` within
+ten seconds. It is the consumer's from then on and outlives the session,
+and `tls` itself.
+
+- Each request is answered exactly once, in the order of the requests, or
+  the session ends. One out of bounds is `INVALID`. One made before the last
+  is settled (its answer owed, or its secret not yet taken) is `BUSY`.
+- An instance without `srtp_profiles` keeps no exporter master secret and
+  answers `UNKNOWN_OP`.
+- A vault with no room for the secret ends the session.
+
+The contract does not say that an export is DTLS's: a stream's session would
+answer the same request in the same way. Today only a DTLS instance does.
+
+**A peer known by its fingerprint.** `peer_auth: signalled` is for a peer
+known only by its certificate's fingerprint, which the consumer learned some
+other way, such as a call's signalling. The peer proves the key of whatever
+certificate it presents, the session is announced, and until the consumer
+names the certificate with `CMD_SESSION_CONFIRM` no data passes and no
+export is answered. A confirmation is one to four SHA-256 fingerprints, any
+of which may match. A mismatch ends the session with `bad_certificate`, and
+none within `confirm_within_ms` (id 33, default 10 000) with
+`certificate_unknown`. It is a DTLS instance's profile, and a server needs
+`verify_peer: 1` with it. An instance with either parameter also reports the
+fingerprint of its own certificate (`MSG_OWN_CERT`), to be signalled in
+turn.
 
 ## QUIC v1
 

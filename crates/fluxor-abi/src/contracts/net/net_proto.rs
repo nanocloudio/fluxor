@@ -11,11 +11,14 @@
 // continuity cursors are `stream_cursor`, and the send limit that keeps one
 // slow peer from holding its lane is `stream_credit`. A connection carries those
 // only when it asked for them and the transport granted them
-// ([`flag`]), on the same channel and in order with its stream.
+// ([`flag`]), on the same channel and in order with its stream. What a
+// secured session agreed, the secrets it exports and the certificates of its
+// ends are `secure_session`, which the graph asks for.
 //
-// Stream only. Datagram traffic (UDP and friends) lives on the `datagram`
-// surface; packet-preserving flows (QUIC/SRTP/classifiers) live on
-// `packet`. The ABI registry's `net_tlv` msgset (`abi/registry.toml`) gives
+// Stream only. Datagram traffic (UDP and what runs over it: DNS, DTLS,
+// QUIC, RTP) lives on the `datagram` surface; flows whose packets
+// a stage decides on before their peer sees them (classifiers, forwarders)
+// live on `packet`. The ABI registry's `net_tlv` msgset (`abi/registry.toml`) gives
 // every message type of every surface sharing this header a distinct value
 // inside the range its surface owns, so a shared channel carries several
 // contracts unambiguously.

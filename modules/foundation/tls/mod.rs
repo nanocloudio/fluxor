@@ -121,7 +121,11 @@ include!("handshake.rs");
 include!("handshake_driver.rs");
 include!("handshake_pump.rs");
 include!("dtls_record.rs");
+include!("dtls_hello.rs");
 include!("dtls.rs");
+include!("use_srtp.rs");
+include!("exporter.rs");
+include!("signalled.rs");
 // Checkpoint chunking and CRC32, shared with the session-handoff surface.
 use fluxor_abi::wire::crc32;
 pub use fluxor_sdk::cores::session_handoff::*;
@@ -222,9 +226,9 @@ struct EphKey {
 /// `stream_client` session carries no DTLS state, and its manifest restates
 /// the session's cost (`[variant.capacities]`).
 const SESSION_HEAP_BYTES: usize = match (cfg!(target_arch = "aarch64"), STREAM_CLIENT) {
-    (true, false) => 96070,
+    (true, false) => 96542,
     (true, true) => 94334,
-    (false, false) => 41302,
+    (false, false) => 41774,
     (false, true) => 39678,
 };
 const _: [(); SESSION_HEAP_BYTES] = [(); core::mem::size_of::<TlsSession>()
@@ -244,6 +248,14 @@ const _: [(); ID_INBOX_HEAP_BYTES] = [(); ID_INBOX_BYTES];
 /// where the param is set: the manifest charges it per unit of the param.
 const ISSUER_CHECK_HEAP_BYTES: usize = 3496;
 const _: [(); ISSUER_CHECK_HEAP_BYTES] = [(); core::mem::size_of::<IssuerCheck>()];
+/// The fragmented hellos a DTLS instance may be reassembling: the manifest
+/// charges them per unit of `transport`, 1 for DTLS.
+const HELLO_HEAP_BYTES: usize = if cfg!(target_arch = "aarch64") {
+    9312
+} else {
+    4656
+};
+const _: [(); HELLO_HEAP_BYTES] = [(); HELLO_SLOTS * core::mem::size_of::<HelloSlot>()];
 const CONT_WIRED_HEAP_BYTES: usize = if cfg!(target_arch = "aarch64") {
     629168
 } else {
@@ -319,6 +331,7 @@ unsafe fn carve_tables(s: &mut TlsState, c: &mut Carve) -> HeapTable<u8> {
     s.anchors = c.take(a);
     s.anchor_lens = c.take(a);
     s.cred_stage_trust = c.take(if CRED_ROTATE { a * MAX_CERT_LEN } else { 0 });
+    s.dgram_hellos = c.take(if dgram(s) { HELLO_SLOTS } else { 0 });
     s.label_id.inbox = c.take(if s.identity_cert_in >= 0 {
         ID_INBOX_BYTES
     } else {
@@ -828,11 +841,19 @@ fn wire_room(sess: &TlsSession) -> usize {
     room
 }
 
+/// Whether session `sess` waits for its consumer to confirm the peer's
+/// certificate (`peer_auth: signalled`): no data passes either way.
+fn session_unconfirmed(sess: &TlsSession) -> bool {
+    sess.driver.dtls && sess.peer_cert.unconfirmed
+}
+
 /// Whether a stream still owes its consumer something that goes before its
-/// data: the completion, the peer, the resumption, the first send limit.
+/// data: the completion, the peer, what was agreed for the traffic beside
+/// it, the resumption, the first send limit.
 fn announce_owed(sess: &TlsSession) -> bool {
     sess.held_msg_type != 0
         || sess.peer_pending
+        || sess.agreed_owed
         || sess.cont.resumed_owed
         || (credited(sess) && !sess.credit_told)
 }
@@ -1144,6 +1165,15 @@ struct TlsSession {
     /// epochs, flights, acknowledgements. Inert on a stream session, and
     /// absent from a build without DTLS (`DGRAM_PARTS`).
     dgram: Part<Dgram, DGRAM_PARTS>,
+    /// The profile agreed for the traffic beside a DTLS session
+    /// (use_srtp.rs), and whether its consumer has yet to be told.
+    agreed: u16,
+    agreed_owed: bool,
+    /// The secrets its consumer asks for (exporter.rs); as `dgram`.
+    exporter: Part<Exporter, DGRAM_PARTS>,
+    /// The peer's certificate, where the consumer confirms it
+    /// (signalled.rs); as `dgram`.
+    peer_cert: Part<PeerCert, DGRAM_PARTS>,
 }
 
 // A session slot is filled field by field where it lies
@@ -1232,6 +1262,10 @@ impl TlsSession {
             cipher_flags: 0,
             clear_flags: 0,
             dgram: Part([const { Dgram::empty() }; DGRAM_PARTS]),
+            agreed: NO_SRTP_PROFILE,
+            agreed_owed: false,
+            exporter: Part([const { Exporter::empty() }; DGRAM_PARTS]),
+            peer_cert: Part([const { PeerCert::empty() }; DGRAM_PARTS]),
         } nested {
             driver: HandshakeDriver::init_in_place,
         });
@@ -1365,8 +1399,12 @@ impl TlsSession {
         self.clear_flags = 0;
         self.read_keys = TrafficKeys::empty();
         self.write_keys = TrafficKeys::empty();
+        self.agreed = NO_SRTP_PROFILE;
+        self.agreed_owed = false;
         if DGRAM_PARTS != 0 {
             self.dgram.reset();
+            self.exporter.reset();
+            *self.peer_cert = PeerCert::empty();
         }
     }
 }
@@ -1799,17 +1837,41 @@ struct TlsState {
     /// what decides whether the value belongs here at all.
     dtls_authority: DtlsAuthority,
     /// Milliseconds a Ready DTLS session may hear nothing before it is
-    /// released (`dtls_idle_ms`).
+    /// released (`dtls_idle_ms`); 0 for never.
     dtls_idle_ms: u32,
+    /// The profiles of `srtp_profiles`, first the preferred, and how many;
+    /// none on an instance whose sessions stand for no other traffic.
+    /// `srtp_refused`: the value names something else.
+    srtp_list: [u16; SRTP_PROFILES.len()],
+    srtp_count: u8,
+    srtp_refused: bool,
+    /// Milliseconds an announced session waits for its confirmation under
+    /// `peer_auth: signalled` (`confirm_within_ms`).
+    confirm_ms: u32,
+    /// The fingerprint of this instance's own certificate as its consumer
+    /// was last told it (`own_cert_step`), and the hash that makes the next.
+    own_cert_due: bool,
+    own_cert_told: bool,
+    own_cert_hashed: u16,
+    own_cert: [u8; ss::FINGERPRINT_LEN],
+    own_cert_hash: Sha256,
     /// The DTLS client's next dial: 0 now, `u64::MAX` while a session is
     /// live, else the wall-clock millisecond to dial at; and the backoff.
     dgram_redial_at_ms: u64,
+    /// The module this DTLS instance serves has finished: its sessions end
+    /// and none is opened.
+    dgram_consumer_gone: bool,
     dgram_redial_ms: u32,
     /// The stateless cookie's HMAC keys, current and previous, and when the
     /// current one was minted (RFC 9147 §5.1).
     cookie_keys: [[u8; 32]; 2],
     cookie_rotated_ms: u64,
     cookie_have: bool,
+    /// Hellos arriving in fragments from peers without a session
+    /// (dtls_hello.rs), empty on a stream instance; and the hellos dropped:
+    /// given up incomplete, too long, crowded out or malformed.
+    dgram_hellos: HeapTable<HelloSlot>,
+    dgram_hello_dropped: u32,
     /// Datagrams from a peer with no session and no hello to start one.
     dgram_unroutable: u32,
     /// Clear-side messages longer than one DTLS record carries, dropped.
@@ -1975,8 +2037,7 @@ fluxor_rt::define_params! {
     // CertificateVerify is due then, and the session reports no peer
     // identity, so bearer-token clients work beside certificate-holding
     // ones. A certificate that IS presented is verified exactly as under 1.
-    // TLS over TCP only: the DTLS server asks no client for a certificate,
-    // so `2` there is refused at construction.
+    // The same over DTLS as over a stream.
     2, verify_peer, u8, 1
         => |s, d, len| { s.verify_peer = p_u8(d, len, 0, 1); };
 
@@ -2024,12 +2085,14 @@ fluxor_rt::define_params! {
     7, key_file, str, 0
         => |s, d, len| { s.creds.files[CRED_KEY].set_path(core::slice::from_raw_parts(d, len)); };
 
-    // The next allocation is 30.
-    // The DTLS client's peer, `host[:port]` with port 4433 when it names
-    // none. A v4 literal: a datagram session is keyed by the address its
-    // records arrive from, so there is nothing to key on until a name
-    // resolves, and `verify_hostname` is what names a peer reached by
-    // address.
+    // The next allocation is 34.
+    // The one peer a DTLS client keeps a session with, `host[:port]` with
+    // port 4433 when it names none: dialled once bound and again whenever
+    // the session ends. Without it a DTLS instance dials what its consumer
+    // asks for (`CMD_CONNECT_TO`). A v4 literal: a datagram session is keyed
+    // by the address its records arrive from, so there is nothing to key on
+    // until a name resolves, and `verify_hostname` is what names a peer
+    // reached by address.
     17, authority, str, 0
         => |s, d, len| { s.dtls_authority.set(core::slice::from_raw_parts(d, len)); };
 
@@ -2055,8 +2118,38 @@ fluxor_rt::define_params! {
     // Milliseconds a Ready DTLS session may hear nothing from its peer
     // before it is released (a close_notify sent, best effort). Datagrams
     // report no peer close, so silence is the only sign the peer is gone.
+    // 0: silence ends nothing. That is for a session that keys traffic
+    // carried elsewhere, silent for as long as its call lasts: it ends when
+    // its consumer closes it, or when its peer closes or starts over.
     29, dtls_idle_ms, u32, 60000
         => |s, d, len| { s.dtls_idle_ms = p_u32(d, len, 0, 60000); };
+
+    // The protection profiles a DTLS session negotiates for traffic beside
+    // it (`use_srtp`, RFC 5764): comma-separated names in this instance's
+    // preference order, of `aes128_cm_sha1_80`, `aead_aes_128_gcm` and
+    // `aead_aes_256_gcm`. A client offers them; a server takes the first of
+    // its own the client offered; with none in common the handshake fails.
+    // The consumer is told which was agreed, and may export secrets of the
+    // session to key that traffic from (exporter.rs). Unset, a handshake
+    // offers and answers none, and nothing is exported.
+    32, srtp_profiles, str, 0
+        => |s, d, len| {
+            if len > 0 {
+                match srtp_profiles_of(core::slice::from_raw_parts(d, len)) {
+                    Some((list, n)) => {
+                        s.srtp_list = list;
+                        s.srtp_count = n;
+                    }
+                    None => s.srtp_refused = true,
+                }
+            }
+        };
+
+    // Under `peer_auth: signalled`: how long a session may stand announced
+    // before its consumer has confirmed the peer's certificate. The
+    // signalling that names it may arrive after the handshake is done.
+    33, confirm_within_ms, u32, 10000, range 1..=600000
+        => |s, d, len| { s.confirm_ms = p_u32(d, len, 0, 10000); };
 
     // The counts the instance's heap tables are carved for. The composer
     // sizes the heap from the same values (`[capacities]` in the manifest),
@@ -2087,7 +2180,10 @@ fluxor_rt::define_params! {
 
     // Peer-authentication profile. `none` is not a permissive default: a
     // client-mode instance that still carries it refuses to construct.
-    11, peer_auth, u8, 0, enum { none=0, pinned=1, ca_dns=2, ca_uri=3, insecure_no_verify=255 }
+    // `signalled` (DTLS): the peer proves the key of whatever certificate it
+    // presents, and its session carries no data and exports nothing until
+    // the consumer names that certificate (`CMD_SESSION_CONFIRM`).
+    11, peer_auth, u8, 0, enum { none=0, pinned=1, ca_dns=2, ca_uri=3, signalled=4, insecure_no_verify=255 }
         => |s, d, len| { s.peer_auth = p_u8(d, len, 0, 0); };
 
     // Certificate validity posture. `require` needs a synchronised wall
@@ -2307,12 +2403,20 @@ pub unsafe extern "C" fn module_new(
     s.dtls_peer_port = DTLS_DEFAULT_PORT;
     s.dtls_authority = DtlsAuthority::empty();
     s.dtls_idle_ms = DTLS_IDLE_DEFAULT_MS;
+    s.srtp_list = [NO_SRTP_PROFILE; SRTP_PROFILES.len()];
+    s.srtp_count = 0;
+    s.srtp_refused = false;
+    s.own_cert_told = false;
+    s.own_cert = [0; ss::FINGERPRINT_LEN];
+    own_cert_changed(s);
     s.dgram_redial_at_ms = 0;
+    s.dgram_consumer_gone = false;
     s.dgram_redial_ms = 0;
     s.cookie_keys = [[0; 32]; 2];
     s.cookie_rotated_ms = 0;
     s.cookie_have = false;
     s.dgram_unroutable = 0;
+    s.dgram_hello_dropped = 0;
     s.dgram_oversize_dropped = 0;
     s.record_size_limit_offer = RECORD_SIZE_LIMIT_OFFER;
     s.max_fragment_length_offer = MAX_FRAGMENT_LENGTH_OFFER;
@@ -2458,6 +2562,21 @@ pub unsafe extern "C" fn module_new(
             }
         }
     }
+    if s.srtp_refused {
+        let msg = b"[tls] refusing to construct: `srtp_profiles` is a comma-separated list of aes128_cm_sha1_80, aead_aes_128_gcm and aead_aes_256_gcm, each at most once";
+        dev_log(sys, 1, msg.as_ptr(), msg.len());
+        return abi::answer::FAILED;
+    }
+    if s.srtp_count > 0 && !dgram(s) {
+        let msg = b"[tls] refusing to construct: `srtp_profiles` is of the traffic beside a DTLS session (transport: 1); a stream has none";
+        dev_log(sys, 1, msg.as_ptr(), msg.len());
+        return abi::answer::FAILED;
+    }
+    if s.peer_auth == PROFILE_SIGNALLED && !signalled_admissible(s) {
+        let msg = b"[tls] refusing to construct: `peer_auth: signalled` is a DTLS instance's (transport: 1), and a server's needs the certificate it speaks of (verify_peer: 1)";
+        dev_log(sys, 1, msg.as_ptr(), msg.len());
+        return abi::answer::FAILED;
+    }
     if s.verify_peer > VERIFY_PEER_OPTIONAL {
         let msg = b"[tls] refusing to construct: verify_peer is 0 (none), 1 (a client certificate is required) or 2 (optional)";
         dev_log(sys, 1, msg.as_ptr(), msg.len());
@@ -2478,6 +2597,9 @@ pub unsafe extern "C" fn module_new(
     if s.peer_auth == PROFILE_INSECURE_NO_VERIFY {
         let msg = b"[tls] peer auth DISABLED - insecure_no_verify profile: the peer is encrypted to, not authenticated";
         dev_log(sys, 1, msg.as_ptr(), msg.len());
+    } else if s.peer_auth == PROFILE_SIGNALLED {
+        let msg = b"[tls] peers are vouched for by signalling: a session stays closed until its consumer confirms its certificate";
+        dev_log(sys, 3, msg.as_ptr(), msg.len());
     } else if s.clock_policy != CLOCK_POLICY_REQUIRE {
         let msg = b"[tls] validity unchecked (clock_policy=unchecked): certificate lifetime is not enforced";
         dev_log(sys, 2, msg.as_ptr(), msg.len());
@@ -2668,14 +2790,17 @@ fn alpn_list_ok(list: &[u8]) -> bool {
 
 /// The protocols this instance offers (client) or accepts (server), in its
 /// preference order, comma-separated: the `alpn` parameter, else
-/// `http/1.1` under `alpn_h1_only`, else `h2,http/1.1`. Copied out so a
-/// caller holding a session borrow can use it.
+/// `http/1.1` under `alpn_h1_only`, else `h2,http/1.1` over a stream and
+/// none over datagrams, where no HTTP runs and a peer may refuse the names.
+/// Copied out so a caller holding a session borrow can use it.
 fn alpn_list(s: &TlsState) -> ([u8; ALPN_CFG_MAX], usize) {
     let mut out = [0u8; ALPN_CFG_MAX];
     let src: &[u8] = if s.alpn_cfg_len > 0 {
         &s.alpn_cfg[..s.alpn_cfg_len as usize]
     } else if s.alpn_h1_only != 0 {
         b"http/1.1"
+    } else if dgram(s) {
+        b""
     } else {
         ALPN_DEFAULT
     };
@@ -2830,6 +2955,9 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
     if s.clear_owed_len > 0 && flush_clear_owed(s) {
         did_work = true;
     }
+    if own_cert_step(s) {
+        did_work = true;
+    }
 
     // Transport continuity: acknowledgements are taken first, so a
     // horizon the standby confirms is crossed in this same step.
@@ -2965,6 +3093,12 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
         pos += fmt_u32_dec(u32::from(s.last_err_site), buf.add(pos));
         emit(b" refused=", &mut pos);
         pos += fmt_u32_dec(s.sess_refused, buf.add(pos));
+        if dgram(s) {
+            emit(b" unrouted=", &mut pos);
+            pos += fmt_u32_dec(s.dgram_unroutable, buf.add(pos));
+            emit(b" hello_drop=", &mut pos);
+            pos += fmt_u32_dec(s.dgram_hello_dropped, buf.add(pos));
+        }
         dev_log(sys, 3, buf, pos);
         s.clear_in_bytes = 0;
         s.clear_out_bytes = 0;
@@ -3013,8 +3147,8 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
             let msg: &[u8] = b"[tls] handshake deadline; session->Error";
             dev_log(sys, 2, msg.as_ptr(), msg.len());
             s.sessions[i].state = SessionState::Error;
-            s.sessions[i].err_site = 51;
-            s.last_err_site = 51;
+            s.sessions[i].err_site = SITE_HANDSHAKE_DEADLINE;
+            s.last_err_site = SITE_HANDSHAKE_DEADLINE;
         }
         if s.sessions[i].state == SessionState::Handshaking {
             // How many handshake state transitions this session may take per
@@ -3813,6 +3947,24 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
         s.clear_in_bytes = s.clear_in_bytes.wrapping_add(3 + payload_len as u32);
         match msg_type {
             t if t == NET_CMD_DELIVERED => take_delivered(s, payload_len),
+            t if t == ss::CMD_SESSION_CONFIRM && dgram(s) => {
+                let pl = payload_len as usize;
+                let mut payload = [0u8; ss::CONFIRM_LEN_MAX];
+                let rd = pl.min(payload.len());
+                (sys.channel_read)(s.clear_in, payload.as_mut_ptr(), rd);
+                tls_discard(sys, s.clear_in, pl - rd);
+                session_confirm(s, if pl == rd { &payload[..rd] } else { &[] });
+            }
+            t if t == ss::CMD_SESSION_EXPORT => {
+                let pl = payload_len as usize;
+                // One byte more than a request may have, so that a longer
+                // one is not taken for its head.
+                let mut payload = [0u8; ss::EXPORT_PAYLOAD_MAX + 1];
+                let rd = pl.min(payload.len());
+                (sys.channel_read)(s.clear_in, payload.as_mut_ptr(), rd);
+                tls_discard(sys, s.clear_in, pl - rd);
+                session_export(s, &payload[..rd]);
+            }
             t if t == NET_CMD_SEND => {
                 // Encrypt and forward as CMD_SEND on cipher_out
                 let pl = payload_len as usize;
@@ -3846,7 +3998,10 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
                     let si = find_session_by_conn_id(s, conn_id);
                     if si >= 0 {
                         let idx = si as usize;
-                        if s.sessions[idx].state == SessionState::Ready && data_len > 0 {
+                        if s.sessions[idx].state == SessionState::Ready
+                            && data_len > 0
+                            && !session_unconfirmed(&s.sessions[idx])
+                        {
                             if !take_clear(s, idx, data_len) {
                                 break;
                             }
@@ -4016,9 +4171,16 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
                 // and expects nothing.
                 let (expected, expected_len, expected_is_ip) = connect_expected(s, &req.target);
                 if dgram(s) {
-                    // A DTLS instance dials its own `authority`; the stream
-                    // request has no meaning here.
-                    refuse_dial(s, asker, abi::answer::WRONG_MODE as i8);
+                    // A session from the instance's own port: no transport is
+                    // asked for a connection, and the handshake is the
+                    // answer.
+                    let to = match req.target {
+                        net_proto::Target::V4(ip) => Some((ip, req.port)),
+                        _ => None,
+                    };
+                    if let Err(why) = dgram_connect(s, to, asked, asker) {
+                        refuse_dial(s, asker, why as i8);
+                    }
                 } else if asked & !flag::REQUESTABLE != 0 {
                     refuse_dial(s, asker, abi::answer::INVALID as i8);
                 } else if !connect_admissible(s, expected_len) {
@@ -4102,6 +4264,13 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
                 dgram_seal_drive(s, i);
             }
             report_credit(s, i);
+            // The confirmation it waits for, and the secrets asked of it.
+            if s.sessions[i].driver.dtls {
+                let now = dev_millis(sys);
+                if confirm_step(s, i, now) || export_step(s, i, now) {
+                    did_work = true;
+                }
+            }
             // No data before what announces the stream.
             if s.sessions[i].recv_len >= 5 && !announce_owed(&s.sessions[i]) {
                 if s.sessions[i].driver.dtls {
@@ -4300,7 +4469,8 @@ fn records_held(s: &TlsState) -> bool {
             return true;
         }
         if x.driver.dtls {
-            return x.recv_len > 0;
+            // Data of an unconfirmed session waits for its consumer.
+            return x.recv_len > 0 && !(x.dgram.held.live && session_unconfirmed(x));
         }
         // One behind the peer's Finished waits for the application keys, and
         // the handshake for whatever its own next step asked for.
@@ -4759,9 +4929,19 @@ fn selected_anchor<'a>(s: &'a TlsState, links: &DeferredLinks) -> &'a [u8] {
 /// a profile.
 fn peer_auth_admissible(s: &TlsState) -> bool {
     let authenticates = s.mode == MODE_CLIENT || s.verify_peer != 0;
-    if !authenticates {
-        return true;
-    }
+    !authenticates || profile_admissible(s)
+}
+
+/// Whether `peer_auth: signalled` is one this instance can hold to: over
+/// datagrams, whose sessions wait for a confirmation, and with a
+/// certificate to speak of from every peer.
+fn signalled_admissible(s: &TlsState) -> bool {
+    dgram(s) && (s.mode == MODE_CLIENT || s.verify_peer == 1)
+}
+
+/// Whether the configured profile is one, with all of its material: what a
+/// role that authenticates its peer needs.
+fn profile_admissible(s: &TlsState) -> bool {
     // `trust: "system"` is a complete trust source that happens to hold no
     // anchors HERE: the platform holds them and answers about them. Counting
     // this instance's empty table would refuse the one configuration that
@@ -4796,12 +4976,13 @@ fn peer_auth_admissible(s: &TlsState) -> bool {
             // takes the identity it expects from each dial's target; the
             // override, when given, must be a name rather than an address
             // (RFC 6066 §3) — an address is dialled, not overridden to.
-            if s.mode == MODE_CLIENT && s.expected_dns_len > 0 {
+            if (s.mode == MODE_CLIENT || dgram(s)) && s.expected_dns_len > 0 {
                 !is_ip_literal(&s.expected_dns[..s.expected_dns_len])
             } else {
                 true
             }
         }
+        PROFILE_SIGNALLED => signalled_admissible(s),
         PROFILE_INSECURE_NO_VERIFY => true,
         _ => false,
     }
@@ -4810,7 +4991,8 @@ fn peer_auth_admissible(s: &TlsState) -> bool {
 /// The identity a session opened by a dial to `target` expects of its
 /// peer: `(bytes, len, is_ip)`. The `verify_hostname` override wins; else a
 /// named target is expected as a `dNSName` and a literal as an `iPAddress`.
-/// A server-mode instance relays the dial in cleartext and expects nothing.
+/// A server-mode stream instance relays the dial in cleartext and expects
+/// nothing; a DTLS instance of either mode secures what it dials.
 /// A name the session cannot hold whole is not held at all: `len` is 0 and
 /// the CONNECT-time gate refuses the dial.
 fn connect_expected(
@@ -4818,7 +5000,7 @@ fn connect_expected(
     target: &net_proto::Target<'_>,
 ) -> ([u8; MAX_EXPECTED_DNS], u8, bool) {
     let mut out = [0u8; MAX_EXPECTED_DNS];
-    if s.mode != MODE_CLIENT {
+    if s.mode != MODE_CLIENT && !dgram(s) {
         return (out, 0, false);
     }
     if s.expected_dns_len > 0 {
@@ -4856,10 +5038,15 @@ fn connect_expected(
 /// address on every connect, and a dial that names neither (a name too long
 /// to hold) is refused `DENIED`, not forwarded unauthenticated.
 fn connect_admissible(s: &TlsState, expected_len: u8) -> bool {
-    if !peer_auth_admissible(s) {
+    if dgram(s) {
+        // A session it opens authenticates its peer, whichever role the
+        // instance accepts in.
+        if !profile_admissible(s) {
+            return false;
+        }
+    } else if !peer_auth_admissible(s) {
         return false;
-    }
-    if s.mode != MODE_CLIENT {
+    } else if s.mode != MODE_CLIENT {
         return true;
     }
     match s.peer_auth {
@@ -5445,13 +5632,16 @@ unsafe fn intake_certificate(s: &mut TlsState, idx: usize) -> Option<bool> {
         return None;
     }
     let len = s.sessions[idx].driver.intake_len as usize;
+    // SAFETY: the message stays in the scratch for the intake: nothing the
+    // hash or the verification writes touches it.
+    let body = core::slice::from_raw_parts(s.sessions[idx].driver.scratch.as_ptr().add(4), len - 4);
+    if s.peer_auth == PROFILE_SIGNALLED && !hash_peer_cert(s, idx, body) {
+        return None;
+    }
     let mut gate = StageGate::new(s);
     if !gate.open() {
         return None;
     }
-    // SAFETY: the message stays in the scratch for the intake: nothing the
-    // verification writes touches it.
-    let body = core::slice::from_raw_parts(s.sessions[idx].driver.scratch.as_ptr().add(4), len - 4);
     let r = session_cert_stepped(s, idx, body, &mut gate);
     gate.charge();
     s.step_meter = gate.meter;
@@ -6028,7 +6218,8 @@ fluxor_rt::name_table!(
         b"pinned",
         b"ca_dns",
         b"ca_uri",
-        b"insecure_no_verify"
+        b"insecure_no_verify",
+        b"signalled"
     ]
 );
 
@@ -6038,6 +6229,7 @@ fn peer_auth_text(profile: u8) -> &'static [u8] {
         PROFILE_CA_DNS => 2,
         PROFILE_CA_URI => 3,
         PROFILE_INSECURE_NO_VERIFY => 4,
+        PROFILE_SIGNALLED => 5,
         _ => 0,
     };
     PEER_AUTH_NAMES.get(i)
@@ -6935,6 +7127,7 @@ unsafe fn pump_recv_client_hello(s: &mut TlsState, idx: usize) -> bool {
     // Captured before the `sess` borrow so the ALPN selection below can consult
     // it without re-borrowing `s`.
     let (accepted, accepted_len) = alpn_list(s);
+    let (srtp_mine, srtp_count) = (s.srtp_list, srtp_profiles(s).len());
     let sess = &mut s.sessions[idx];
 
     let (total, msg_type) = match driver_read_handshake_message(sess) {
@@ -7040,6 +7233,21 @@ unsafe fn pump_recv_client_hello(s: &mut TlsState, idx: usize) -> bool {
                 );
                 sess.driver.alpn_selected_len = n as u8;
                 break;
+            }
+        }
+    }
+
+    // The SRTP profile, as the ALPN name: this instance's order decides.
+    // The hello was refused before it opened the session if it offers none
+    // of them.
+    if srtp_count > 0 {
+        match srtp_select(&srtp_mine[..srtp_count], ch.srtp_profiles) {
+            Some(p) => sess.agreed = p,
+            None => {
+                sess.state = SessionState::Error;
+                sess.err_site = SITE_NO_SRTP_PROFILE;
+                s.last_err_site = SITE_NO_SRTP_PROFILE;
+                return true;
             }
         }
     }
@@ -7282,8 +7490,24 @@ unsafe fn pump_derive_handshake_keys(s: &mut TlsState, idx: usize) -> bool {
         }
         let suite = sess.driver.suite;
         note_aes_gcm_exposure(s, suite);
+        if handshake_left_over(&s.sessions[idx]) {
+            fail_left_over(s, idx);
+        }
     }
     true
+}
+
+/// Whether handshake bytes the peer sent under the outgoing keys are still
+/// unread as the next ones come in. A message crosses no key change (RFC
+/// 8446 §5.1): read now, they would pass for ones sent under the new keys.
+fn handshake_left_over(sess: &TlsSession) -> bool {
+    sess.driver.in_len != 0 || (sess.driver.dtls && dgram_part_message(sess))
+}
+
+fn fail_left_over(s: &mut TlsState, idx: usize) {
+    s.sessions[idx].state = SessionState::Error;
+    s.sessions[idx].err_site = SITE_LEFT_OVER;
+    s.last_err_site = SITE_LEFT_OVER;
 }
 
 /// Telemetry metric ids (`[observability].metrics`). 0-4 are emitted on
@@ -7339,6 +7563,8 @@ unsafe fn pump_send_encrypted_extensions(s: &mut TlsState, idx: usize) -> bool {
         // both directions. Neither, and records stay at the protocol's
         // ceiling within this side's command.
         let dtls = sess.driver.dtls;
+        // The profile selected from the client's `use_srtp` (RFC 5764 §4.1).
+        let srtp_profile = sess.agreed;
         let mut limit_echo = 0u16;
         let mut mfl_echo = 0u8;
         if sess.peer_record_size_limit != 0 && offer != 0 {
@@ -7356,6 +7582,7 @@ unsafe fn pump_send_encrypted_extensions(s: &mut TlsState, idx: usize) -> bool {
             &[],
             limit_echo,
             mfl_echo,
+            srtp_profile,
         );
         if let Some(ref mut t) = sess.driver.transcript {
             t.update(&sess.driver.scratch[..msg_len]);
@@ -7870,9 +8097,11 @@ unsafe fn flush_clear_owed(s: &mut TlsState) -> bool {
 /// `MSG_CONNECTED` or a `MSG_ERROR` on that dial ends. A `MSG_CLOSED` under
 /// an id it never learned names nothing it holds, so it would sit until its
 /// own connect timeout. It is answered instead as the connect failure it is,
-/// `REFUSED` on its dial, the shape every other refused dial here takes. A
-/// connect no dial of the consumer's waits on (`TlsSession::downstream`) is
-/// an error on its connection id.
+/// `REFUSED` on its dial, the shape every other refused dial here takes, or
+/// over datagrams, where this module is the transport too, `TIMED_OUT` for a
+/// peer that never answered and `BUSY` for one that is dialling this
+/// instance itself. A connect no dial of the consumer's waits on
+/// (`TlsSession::downstream`) is an error on its connection id.
 /// Every other session — established, or an accept its consumer has not
 /// seen — is told `MSG_CLOSED`: `CLOSED_GONE`, or `CLOSED_TRUNCATED` where
 /// the peer's FIN came with no close_notify and has not been told.
@@ -7889,7 +8118,14 @@ unsafe fn tell_session_ended(s: &mut TlsState, idx: usize) -> bool {
         } else {
             net_proto::ErrorOf::Conn(cid)
         };
-        let err = net_proto::error(of, abi::answer::REFUSED as i8);
+        let why = match s.sessions[idx].err_site {
+            SITE_HANDSHAKE_DEADLINE | SITE_FLIGHT_GIVEN_UP if s.sessions[idx].driver.dtls => {
+                abi::answer::TIMED_OUT
+            }
+            SITE_DIALLED_BACK => abi::answer::BUSY,
+            _ => abi::answer::REFUSED,
+        };
+        let err = net_proto::error(of, why as i8);
         return clear_ctl(s, NET_MSG_ERROR, &err);
     }
     let cut = s.half_close == 0
@@ -8077,6 +8313,22 @@ unsafe fn forward_held_completion(s: &mut TlsState, idx: usize) {
             return;
         }
     }
+    // What the handshake agreed for the traffic beside the session.
+    if s.sessions[idx].agreed_owed {
+        let rec = ss::agreed(conn_id, s.sessions[idx].agreed);
+        if tls_write_raw_frame(
+            &*s.syscalls,
+            s.clear_out,
+            ss::MSG_SESSION_AGREED,
+            rec.as_ptr(),
+            rec.len() as u16,
+        ) {
+            s.sessions[idx].agreed_owed = false;
+        } else {
+            s.frame_write_dropped = s.frame_write_dropped.wrapping_add(1);
+            return;
+        }
+    }
     // A stream resumed here: where its predecessor's consumer stood, after
     // the peer report and before any data. Retried until the write lands.
     // Only a consumer granted the cursors is told; one that was not keeps
@@ -8139,12 +8391,21 @@ unsafe fn pump_derive_app_keys(s: &mut TlsState, idx: usize) -> bool {
     let mut meter = s.step_meter;
     let keys = pump_derive_app_keys_core(&mut s.sessions[idx].driver, &mut meter);
     s.step_meter = meter;
-    let sess = &mut s.sessions[idx];
     let keys = match keys {
         AppKeys::Pending => return true,
         AppKeys::Done(wk, rk) => Some((wk, rk)),
         AppKeys::Missing => None,
     };
+    if handshake_left_over(&s.sessions[idx]) {
+        fail_left_over(s, idx);
+        return true;
+    }
+    if s.sessions[idx].driver.dtls && keys.is_some() {
+        s.sessions[idx].agreed_owed = s.sessions[idx].agreed != NO_SRTP_PROFILE;
+        confirm_session_ready(s, idx);
+        export_session_ready(s, idx);
+    }
+    let sess = &mut s.sessions[idx];
     if let Some((wk, rk)) = keys {
         let hs_write = sess.write_keys.clone();
         let hs_read = sess.read_keys.clone();
@@ -8580,6 +8841,7 @@ unsafe fn service_pending_peer_identity(s: &mut TlsState) {
 unsafe fn pump_send_client_hello(s: &mut TlsState, idx: usize) -> bool {
     let s_offer = s.record_size_limit_offer;
     let s_mfl = s.max_fragment_length_offer;
+    let (srtp_offer, srtp_count) = (s.srtp_list, srtp_profiles(s).len());
     let sys = &*s.syscalls;
     // The offer is `alpn_list`, the list the server side selects from:
     // `alpn`, else `http/1.1` under `alpn_h1_only`, else `h2,http/1.1`.
@@ -8657,6 +8919,7 @@ unsafe fn pump_send_client_hello(s: &mut TlsState, idx: usize) -> bool {
         sni,
         record_size_limit: record_size_limit_offer(s_offer, dtls),
         max_fragment_length: s_mfl,
+        srtp_profiles: &srtp_offer[..srtp_count],
     };
     let msg_len = build_client_hello(&hello, &mut sess.driver.scratch);
 
@@ -8739,6 +9002,22 @@ unsafe fn pump_recv_encrypted(
                         s.sessions[idx].err_site = 66;
                         s.last_err_site = 66;
                         return true;
+                    }
+                }
+                if dtls {
+                    match srtp_answered(s, &data[4..len]) {
+                        Ok(p) => s.sessions[idx].agreed = p,
+                        Err(alert) => {
+                            let site = if alert == ALERT_HANDSHAKE_FAILURE {
+                                SITE_NO_SRTP_PROFILE
+                            } else {
+                                SITE_SRTP_ANSWER
+                            };
+                            s.sessions[idx].state = SessionState::Error;
+                            s.sessions[idx].err_site = site;
+                            s.last_err_site = site;
+                            return true;
+                        }
                     }
                 }
                 s.sessions[idx].driver.alpn_selected_len = 0;
@@ -9337,17 +9616,49 @@ unsafe fn log_record_overflow(sys: &SyscallTable, rec_len: usize) {
     dev_log(sys, 1, buf.as_ptr(), pos);
 }
 
+// The error sites (`TlsSession::err_site`) another part of the module asks
+// about by name.
+/// The handshake's deadline passed.
+const SITE_HANDSHAKE_DEADLINE: u16 = 51;
+/// A flight went unanswered through its last repeat.
+const SITE_FLIGHT_GIVEN_UP: u16 = 65;
+/// No SRTP profile in common.
+const SITE_NO_SRTP_PROFILE: u16 = 68;
+/// The server answered `use_srtp` with a profile that was not offered.
+const SITE_SRTP_ANSWER: u16 = 69;
+/// A secret the consumer asked for could not be stored or handed over.
+const SITE_EXPORT: u16 = 70;
+/// The consumer named another certificate than the peer's.
+const SITE_WRONG_CERT: u16 = 71;
+/// No confirmation came for the peer's certificate.
+const SITE_UNCONFIRMED: u16 = 72;
+/// The peer dialled this instance while it dialled the peer, and its dial
+/// stands (`random_before`).
+const SITE_DIALLED_BACK: u16 = 73;
+/// Handshake bytes were left unread at a change of keys.
+const SITE_LEFT_OVER: u16 = 74;
+
+/// End session `idx` at `site`, saying why.
+unsafe fn session_fail(s: &mut TlsState, idx: usize, site: u16, msg: &[u8]) {
+    dev_log(&*s.syscalls, 1, msg.as_ptr(), msg.len());
+    s.sessions[idx].state = SessionState::Error;
+    s.sessions[idx].err_site = site;
+    s.last_err_site = site;
+}
+
+/// The alert a session that ended at `site` sends its peer.
 fn alert_for_site(site: u16) -> u8 {
     match site {
         16 | 49 => ALERT_BAD_RECORD_MAC,
         1 | 8 => ALERT_RECORD_OVERFLOW,
-        7 | 9 | 11 | 13 | 14 | 22 | 41 | 42 | 43 | 44 | 46 | 47 | 52 | 53 | 55 | 56 => {
-            ALERT_UNEXPECTED_MESSAGE
-        }
+        7 | 9 | 11 | 13 | 14 | 22 | 41 | 42 | 43 | 44 | 46 | 47 | 52 | 53 | 55 | 56
+        | SITE_LEFT_OVER => ALERT_UNEXPECTED_MESSAGE,
         23 | 38 => ALERT_DECODE_ERROR,
         24 => ALERT_PROTOCOL_VERSION,
-        25 | 27 => ALERT_HANDSHAKE_FAILURE,
-        58 | 66 => ALERT_ILLEGAL_PARAMETER,
+        25 | 27 | SITE_NO_SRTP_PROFILE => ALERT_HANDSHAKE_FAILURE,
+        58 | 66 | SITE_SRTP_ANSWER => ALERT_ILLEGAL_PARAMETER,
+        SITE_WRONG_CERT => ALERT_BAD_CERTIFICATE,
+        SITE_UNCONFIRMED => ALERT_CERTIFICATE_UNKNOWN,
         62 => ALERT_RECORD_OVERFLOW,
         _ => ALERT_INTERNAL_ERROR,
     }
@@ -9507,7 +9818,10 @@ unsafe fn cipher_in_head_quiet(s: &TlsState) -> bool {
 unsafe fn clear_in_head_quiet(s: &TlsState) -> bool {
     matches!(
         head_frame(s, s.clear_in),
-        Some((NET_CMD_SEND | NET_CMD_DELIVERED | NET_CMD_CLOSE, _))
+        Some((
+            NET_CMD_SEND | NET_CMD_DELIVERED | NET_CMD_CLOSE | ss::CMD_SESSION_CONFIRM,
+            _
+        ))
     )
 }
 
@@ -10659,6 +10973,12 @@ pub mod test_helpers {
         super::ISSUER_CHECK_HEAP_BYTES
     }
 
+    /// Heap bytes the manifest charges a DTLS instance for the fragmented
+    /// hellos it may be putting together.
+    pub fn hello_heap_bytes() -> usize {
+        super::HELLO_HEAP_BYTES
+    }
+
     /// The error site that most recently ended a session.
     ///
     /// # Safety
@@ -10854,6 +11174,133 @@ pub mod test_helpers {
             }
         }
         (s.dgram_unroutable, queue, s.dgram_oversize_dropped)
+    }
+
+    /// ClientHellos, and fragments of them, a UDP instance dropped.
+    ///
+    /// # Safety
+    /// `state` must point to an initialised `TlsState`.
+    pub unsafe fn dtls_hello_drops(state: *const u8) -> u32 {
+        (*(state as *const TlsState)).dgram_hello_dropped
+    }
+
+    /// The `len` bytes a session whose exporter master secret under `alg` is
+    /// `master` exports for `label`, under DTLS's label prefix (`dtls`) or
+    /// TLS's.
+    pub fn export(
+        dtls: bool,
+        alg: super::HashAlg,
+        master: &[u8],
+        label: &[u8],
+        len: usize,
+    ) -> Vec<u8> {
+        let mut e = super::Exporter::empty();
+        e.master[..master.len()].copy_from_slice(master);
+        e.begin(label, len as u16);
+        while e.stage == super::EXPORT_MAKE {
+            super::export_next(&mut e, alg, super::label_prefix(dtls));
+        }
+        e.buf[..len].to_vec()
+    }
+
+    /// What a UDP instance offers or accepts from here on: `profiles`, in
+    /// place of its `srtp_profiles`.
+    ///
+    /// # Safety
+    /// `state` must point to an initialised `TlsState` nothing else borrows.
+    pub unsafe fn set_srtp_profiles(state: *mut u8, profiles: &[u16]) {
+        let s = &mut *(state as *mut TlsState);
+        s.srtp_list[..profiles.len()].copy_from_slice(profiles);
+        s.srtp_count = profiles.len() as u8;
+    }
+
+    /// What a UDP instance holds of the secrets of the session bound to
+    /// `conn_id`: the exporter master secret, anything made from it, and a
+    /// handle of the vault's.
+    ///
+    /// # Safety
+    /// `state` must point to an initialised `TlsState`.
+    pub unsafe fn exporter_held(state: *const u8, conn_id: u16) -> Option<(bool, bool, bool)> {
+        let s = &*(state as *const TlsState);
+        s.sessions
+            .iter()
+            .find(|sess| sess.state != SessionState::Idle && sess.conn_id == conn_id)
+            .map(|sess| {
+                let e: &super::Exporter = &sess.exporter;
+                (
+                    e.master.iter().any(|b| *b != 0),
+                    e.own.iter().chain(&e.buf).any(|b| *b != 0),
+                    e.handle >= 0,
+                )
+            })
+    }
+
+    /// What each protected record of `datagram` holds, which session `idx`
+    /// sealed under the write keys it has.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `TlsState`; `idx` is a session.
+    pub unsafe fn dtls_sent_plaintext(
+        state: *const u8,
+        idx: usize,
+        datagram: &[u8],
+    ) -> Vec<Vec<u8>> {
+        let s = &*(state as *const TlsState);
+        let sess = &s.sessions[idx];
+        let d: &Dgram = &sess.dgram;
+        let suite = sess.driver.suite;
+        let mut out = Vec::new();
+        let mut rest = datagram;
+        while !rest.is_empty() {
+            if let Some(h) = super::parse_plaintext_header(rest) {
+                rest = &rest[super::DTLS_PLAINTEXT_HDR_LEN + h.len..];
+                continue;
+            }
+            let h = super::parse_unified_header(rest).expect("a record");
+            let (rec, tail) = rest.split_at(h.hdr_len + h.body_len);
+            let mut rec = rec.to_vec();
+            let mut keys = sess.write_keys.clone();
+            let sn = &d.sn_write[..suite.key_len()];
+            let high = keys.seq;
+            let o = super::open_dtls_record(suite, &mut keys, sn, high, &h, &mut rec)
+                .expect("a record of the session's");
+            out.push(rec[h.hdr_len..h.hdr_len + o.pt_len].to_vec());
+            rest = tail;
+        }
+        out
+    }
+
+    /// `body` as one handshake record numbered `seq`, under the write keys
+    /// session `idx` has.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `TlsState`; `idx` is a session.
+    pub unsafe fn dtls_seal_handshake(
+        state: *const u8,
+        idx: usize,
+        seq: u64,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let s = &*(state as *const TlsState);
+        let sess = &s.sessions[idx];
+        let d: &Dgram = &sess.dgram;
+        let suite = sess.driver.suite;
+        let mut keys = sess.write_keys.clone();
+        keys.seq = seq;
+        let mut rec = vec![0u8; super::DTLS_UNIFIED_HDR_LEN + body.len() + 32];
+        rec[super::DTLS_UNIFIED_HDR_LEN..][..body.len()].copy_from_slice(body);
+        let n = super::seal_dtls_record(
+            suite,
+            &mut keys,
+            &d.sn_write[..suite.key_len()],
+            d.send_epoch,
+            super::CT_HANDSHAKE,
+            body.len(),
+            &mut rec,
+        )
+        .expect("sealed");
+        rec.truncate(n);
+        rec
     }
 
     /// `(send epoch, recv epoch, retransmissions, flight outstanding)` of

@@ -589,6 +589,12 @@ unsafe fn pump_derive_handshake_keys(s: &mut QuicState, idx: usize) -> bool {
     // Install QUIC Handshake-level keys (key/iv/hp under "quic"
     // labels) — different label set than TLS-over-TCP's TrafficKeys.
     install_handshake_keys(conn);
+    if conn.driver.in_len > 0 {
+        // Bytes of the Initial level behind the hello: no message crosses a
+        // key change (RFC 8446 §5.1).
+        conn.fail(ERR_PROTOCOL_VIOLATION);
+        return true;
+    }
 
     if conn.is_server {
         conn.driver.hs_state = HandshakeState::SendEncryptedExtensions;
@@ -1171,6 +1177,11 @@ unsafe fn pump_derive_app_keys(s: &mut QuicState, idx: usize) -> bool {
         ks.derive_app_secrets(&transcript_hash[..hl]);
     }
     install_one_rtt_keys(conn);
+    if conn.driver.in_len > 0 {
+        // As at the handshake keys.
+        conn.fail(ERR_PROTOCOL_VIOLATION);
+        return true;
+    }
     conn.driver.hs_state = HandshakeState::Complete;
     // Server-only: now that we have master_secret + the
     // client_finished_hash, derive RMS and queue a NewSessionTicket
@@ -1348,6 +1359,7 @@ unsafe fn pump_send_client_hello(s: &mut QuicState, idx: usize) -> bool {
             suites: QUIC_PACKET_SUITES,
             quic_tp: &tp[..tp_len],
             alpn,
+            srtp_profiles: &[],
             sni,
             record_size_limit: 0,
             max_fragment_length: 0,
@@ -1407,6 +1419,7 @@ unsafe fn pump_send_client_hello(s: &mut QuicState, idx: usize) -> bool {
         suites: QUIC_PACKET_SUITES,
         quic_tp: &tp[..tp_len],
         alpn,
+        srtp_profiles: &[],
         sni,
         record_size_limit: 0,
         max_fragment_length: 0,
@@ -4288,7 +4301,20 @@ unsafe fn deliver_crypto(conn: &mut QuicConnection, level: EncLevel) {
         EncLevel::Handshake => conn.handshake.reassembler.contiguous_high,
         EncLevel::OneRtt => conn.one_rtt.reassembler.contiguous_high,
     };
-    if high == 0 {
+    if high == 0 || matches!(conn.phase, ConnPhase::Errored) {
+        return;
+    }
+    // Handshake bytes belong to the level they came in at (RFC 9001
+    // §4.1.3): once the keys of the next are in, that level has said all it
+    // had to say, and more of it would reach the driver as if it had been
+    // sent under the newer keys.
+    let over = match level {
+        EncLevel::Initial => conn.handshake.keys_set,
+        EncLevel::Handshake => conn.one_rtt.keys_set,
+        EncLevel::OneRtt => false,
+    };
+    if over {
+        conn.fail(ERR_PROTOCOL_VIOLATION);
         return;
     }
     // Post-handshake CRYPTO at OneRtt = NewSessionTicket / KeyUpdate

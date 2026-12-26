@@ -3,306 +3,62 @@
 //
 // # Timing exposure
 //
-// Two implementations share this file, selected by
-// `cfg(all(target_arch = "aarch64", target_feature = "aes"))`.
+// Three implementations of the block cipher and of GHASH stand behind one
+// interface. Which one a build carries is its target's:
 //
-// On aarch64 with the ARMv8 Cryptography Extension the whole AEAD is
-// data-independent: the block cipher runs on AESE/AESMC, the key schedule's
-// SubWord runs on AESE against a zero key, and GHASH runs on PMULL/PMULL2
-// with a Karatsuba product and one Montgomery reduction per group of
-// blocks. No secret byte selects a load address or a branch on that path.
+// - **The AES instructions**, where `target_feature = "aes"` is set on
+//   aarch64 (the bcm2712 module build, and every build for the aarch64
+//   process-host triple): the block cipher runs on AESE/AESMC, the key
+//   schedule's SubWord on AESE against a zero key, and GHASH on
+//   PMULL/PMULL2 with a Karatsuba product and one Montgomery reduction per
+//   group of blocks.
+// - **The bitsliced cipher** (`aes_ct.rs`), on every other target but the
+//   two below: rp2350, x86-64 hosts, aarch64 without the extension. The
+//   S-box is a circuit over whole words, and GHASH multiplies integers
+//   whose carries cannot meet.
+// - **The table-driven cipher**, on rp2040 and wasm32. `sub_bytes` and the
+//   key schedule index the 256-byte `SBOX` with a byte of the AES state or
+//   of a round key; the state is a function of the secret key, so the
+//   address of every S-box load is secret-dependent. An adversary who can
+//   observe the cache footprint of this code can recover the key by the
+//   standard cache-timing attack on table-driven AES. The table living in
+//   `.rodata` bounds nothing here: read-only memory is cached like any
+//   other. GHASH there is branchless: the accumulator bit and the reduction
+//   carry are widened to masks over a fixed 128-iteration schedule, so the
+//   GHASH subkey `H` (`AES_K(0^128)`, whose recovery is a tag-forgery
+//   capability) drives neither control flow nor a load address. Neither
+//   target offers an AES suite; what they encrypt with it (QUIC's Initial
+//   packets) is under keys an onlooker derives too.
 //
-// Every other build (x86-64 hosts, wasm32, rp2040, rp2350) takes the
-// table-driven cipher. There `sub_bytes` and the key schedule index the
-// 256-byte `SBOX` with a byte of the AES state or of a round key; the
-// state is a function of the secret key, so the address of every S-box
-// load is secret-dependent. An adversary who can observe the data-cache
-// footprint of this code (shared cache, co-located hyperthread, or any
-// local process on a host shared with other parties) can recover the key
-// by the standard cache-timing attack on table-driven AES. The table living
-// in `.rodata` bounds nothing here: read-only memory is cached like any
-// other. GHASH on that path is branchless: the accumulator bit and the
-// reduction carry are widened to masks and XORed unconditionally over a
-// fixed 128-iteration schedule, so the GHASH subkey `H` (`AES_K(0^128)`,
-// whose recovery is a tag-forgery capability) drives neither control flow
-// nor a load address.
+// On the first two no secret byte selects a load address or a branch, and
+// `AES_IS_CONSTANT_TIME` says so.
 //
-// `target_feature = "aes"` is set for the bcm2712 module build
-// (`tools/src/modules_build.rs` appends `-C
-// target-feature=+aes,+sha2,+neon`) and for every build for the
-// aarch64 process-host triple (`.cargo/config.toml` carries the same
-// flags): the process host's kernel, the CLI and every host build of the
-// known-answer tests. Every other build compiles the scalar path, because
-// rustc does not infer the build host's CPU features without
+// `target_feature = "aes"` comes from the build: `tools/src/modules_build.rs`
+// appends `-C target-feature=+aes,+sha2,+neon` for bcm2712, and
+// `.cargo/config.toml` carries the same flags for the process host. rustc
+// does not infer the build host's CPU features without
 // `-C target-cpu=native`.
 //
 // Key material lives in `AesKey`, `GhashKey`, `AesGcm` and `Aes128Hp`.
 // They are plain `Copy` values so a holder may keep them beside the raw
 // key and copy them with it; the holder wipes them with `wipe()` (or by
 // overwriting with `zeroed()`) when it retires the key.
-//
-// Callers that need a portable AEAD with no key-dependent memory
-// addressing and no key-dependent branches should select
-// ChaCha20-Poly1305 (`chacha20.rs`) instead.
 
 use crate::crypto::zeroize::zeroize;
 
-// AES S-box (256 bytes, const — placed in .rodata, safe for PIC)
-pub const SBOX: [u8; 256] = [
-    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
-    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
-    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
-    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
-    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
-    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
-    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
-    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
-    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
-    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
-    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
-    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
-    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
-    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
-    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
-    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
-];
-
-pub const RCON: [u8; 11] = [
-    0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36,
-];
-
-// ============================================================================
-// AES core. SubBytes on the table-driven path is a secret-indexed lookup
-// into the `.rodata` S-box — see the timing-exposure note at the top of
-// this file.
-// ============================================================================
-
-/// Multiply by 2 in GF(2^8)
-#[inline(always)]
-pub fn xtime(a: u8) -> u8 {
-    let r = (a as u16) << 1;
-    (r ^ (((r >> 8) & 1) * 0x1b)) as u8
-}
-
-/// Multiply in GF(2^8)
-#[inline(always)]
-pub fn gmul(mut a: u8, mut b: u8) -> u8 {
-    let mut p = 0u8;
-    let mut i = 0;
-    while i < 8 {
-        if b & 1 != 0 {
-            p ^= a;
-        }
-        let hi = a & 0x80;
-        a <<= 1;
-        if hi != 0 {
-            a ^= 0x1b;
-        }
-        b >>= 1;
-        i += 1;
-    }
-    p
-}
-
-/// SubWord of the key schedule: the S-box applied to each byte of a word.
-/// Table-driven, so the round-key byte is a load address.
-#[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
-#[inline(always)]
-fn sub_word(w: [u8; 4]) -> [u8; 4] {
-    [
-        SBOX[w[0] as usize],
-        SBOX[w[1] as usize],
-        SBOX[w[2] as usize],
-        SBOX[w[3] as usize],
-    ]
-}
-
-/// SubWord of the key schedule on AESE against a zero round key: the
-/// word fills all four columns, so ShiftRows is the identity and the
-/// first column comes out as SubBytes of the word.
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-#[inline(always)]
-fn sub_word(w: [u8; 4]) -> [u8; 4] {
-    // SAFETY: compiled only where the AES extension exists (the cfg above).
-    unsafe { neon::sub_word(w) }
-}
-
-/// AES round key schedule — up to AES-256 (15 round keys × 16 bytes).
-/// A plain value: the holder wipes it with `wipe` when the key retires.
-#[derive(Clone, Copy)]
-pub struct AesKey {
-    pub round_keys: [[u8; 16]; 15],
-    pub rounds: usize,
-}
-
-impl AesKey {
-    /// An all-zero schedule, for holders built before their key is known.
-    pub const fn zeroed() -> Self {
-        Self {
-            round_keys: [[0u8; 16]; 15],
-            rounds: 10,
-        }
-    }
-
-    pub fn expand_128(key: &[u8; 16]) -> Self {
-        let mut rk = [[0u8; 16]; 15];
-        rk[0] = *key;
-
-        let mut i = 1;
-        while i <= 10 {
-            let prev = rk[i - 1];
-            // RotWord + SubWord + RCON
-            let t = sub_word([prev[12], prev[13], prev[14], prev[15]]);
-            rk[i][0] = t[1] ^ RCON[i] ^ prev[0];
-            rk[i][1] = t[2] ^ prev[1];
-            rk[i][2] = t[3] ^ prev[2];
-            rk[i][3] = t[0] ^ prev[3];
-            let mut j = 4;
-            while j < 16 {
-                rk[i][j] = rk[i][j - 4] ^ prev[j];
-                j += 1;
-            }
-            i += 1;
-        }
-        Self {
-            round_keys: rk,
-            rounds: 10,
-        }
-    }
-
-    pub fn expand_256(key: &[u8; 32]) -> Self {
-        let mut rk = [[0u8; 16]; 15];
-        let mut j = 0;
-        while j < 16 {
-            rk[0][j] = key[j];
-            rk[1][j] = key[16 + j];
-            j += 1;
-        }
-
-        let mut i = 2;
-        let mut rcon_idx = 1;
-        while i <= 14 {
-            let prev = rk[i - 1];
-            let prev2 = rk[i - 2];
-            let t = sub_word([prev[12], prev[13], prev[14], prev[15]]);
-
-            if i % 2 == 0 {
-                // RotWord + SubWord + RCON
-                rk[i][0] = t[1] ^ RCON[rcon_idx] ^ prev2[0];
-                rk[i][1] = t[2] ^ prev2[1];
-                rk[i][2] = t[3] ^ prev2[2];
-                rk[i][3] = t[0] ^ prev2[3];
-                rcon_idx += 1;
-            } else {
-                // AES-256 odd-index step: SubWord (no RotWord, no RCON)
-                // applied to the last word of the previous round key
-                // (W[i-1] in FIPS-197 notation), i.e. `prev[12..16]`.
-                rk[i][0] = t[0] ^ prev2[0];
-                rk[i][1] = t[1] ^ prev2[1];
-                rk[i][2] = t[2] ^ prev2[2];
-                rk[i][3] = t[3] ^ prev2[3];
-            }
-
-            let mut j = 4;
-            while j < 16 {
-                rk[i][j] = rk[i][j - 4] ^ prev2[j];
-                j += 1;
-            }
-            i += 1;
-        }
-        Self {
-            round_keys: rk,
-            rounds: 14,
-        }
-    }
-
-    /// Encrypt one block in place.
-    pub fn encrypt_block(&self, block: &mut [u8; 16]) {
-        // ARMv8 Cryptography Extension path. Gated on `target_feature =
-        // "aes"` (not just `target_arch = "aarch64"`): ARMv8-A without the
-        // extension SIGILLs on AESE/AESMC, and the extension is optional
-        // (the Cortex-A76 of the bcm2712 has it).
-        //
-        // No `return` here: the two arms are mutually exclusive by cfg, so
-        // the scalar block below is absent whenever this one is present.
-        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-        // SAFETY: compiled only where the AES extension exists (the cfg
-        // above); the routine reads `rounds + 1` of the 15 round keys and
-        // one 16-byte block, both borrowed here.
-        unsafe {
-            neon::encrypt_block(&self.round_keys, self.rounds, block);
-        }
-        // The path of every build without the AES extension (aarch64
-        // without it, rp2040, rp2350, wasm32, x86-64).
-        #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
-        self.encrypt_block_scalar(block);
-    }
-
-    /// One block through the table-driven cipher: AddRoundKey, then
-    /// SubBytes + ShiftRows + MixColumns + AddRoundKey per round, the last
-    /// round without MixColumns. The whole cipher on targets without the
-    /// AES extension, and present on every target so that the aarch64
-    /// known-answer tests run it against the extension path.
-    pub fn encrypt_block_scalar(&self, block: &mut [u8; 16]) {
-        // AddRoundKey (initial)
-        xor_block(block, &self.round_keys[0]);
-
-        // Main rounds
-        let mut r = 1;
-        while r < self.rounds {
-            sub_bytes(block);
-            shift_rows(block);
-            mix_columns(block);
-            xor_block(block, &self.round_keys[r]);
-            r += 1;
-        }
-
-        // Final round (no MixColumns)
-        sub_bytes(block);
-        shift_rows(block);
-        xor_block(block, &self.round_keys[self.rounds]);
-    }
-
-    /// Counter mode over `data` in place: each 16-byte block of `data` is
-    /// XORed with `AES_K(ctr)` and the 32-bit big-endian counter in
-    /// `ctr[12..16]` advances by one per block, a trailing partial block
-    /// included. On return `ctr` holds the next unused counter block.
-    pub fn ctr_xor(&self, ctr: &mut [u8; 16], data: &mut [u8]) {
-        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-        // SAFETY: compiled only where the AES extension exists (the cfg
-        // above); the routine reads `rounds + 1` of the 15 round keys and
-        // stays within `data` and `ctr`, both borrowed here.
-        unsafe {
-            neon::ctr_xor(&self.round_keys, self.rounds, ctr, data);
-        }
-        #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
-        {
-            let mut offset = 0;
-            while offset < data.len() {
-                let mut block = *ctr;
-                self.encrypt_block_scalar(&mut block);
-                let remain = data.len() - offset;
-                let take = if remain < 16 { remain } else { 16 };
-                let mut j = 0;
-                while j < take {
-                    data[offset + j] ^= block[j];
-                    j += 1;
-                }
-                inc_counter(ctr);
-                offset += take;
-            }
-        }
-    }
-
-    /// Volatile-zero the schedule.
-    pub fn wipe(&mut self) {
-        let mut i = 0;
-        while i < self.round_keys.len() {
-            zeroize(&mut self.round_keys[i]);
-            i += 1;
-        }
-    }
-}
+/// The block cipher's key schedule: the bitsliced cipher's.
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_feature = "aes"),
+    target_arch = "wasm32",
+    all(target_arch = "arm", not(target_has_atomic = "ptr"))
+)))]
+pub use crate::crypto::aes_ct::AesCtKey as AesKey;
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "aes"),
+    target_arch = "wasm32",
+    all(target_arch = "arm", not(target_has_atomic = "ptr"))
+))]
+pub use bytes::*;
 
 /// Advance the 32-bit big-endian counter in `ctr[12..16]`.
 #[inline(always)]
@@ -324,53 +80,306 @@ pub fn xor_block(a: &mut [u8; 16], b: &[u8; 16]) {
     }
 }
 
-/// SubBytes. The index is a byte of the AES state and therefore
-/// secret; this is a secret-indexed table lookup, and the load
-/// address it produces is observable through the data cache. See the
-/// timing-exposure note at the top of this file.
-pub fn sub_bytes(block: &mut [u8; 16]) {
-    let mut i = 0;
-    while i < 16 {
-        block[i] = SBOX[block[i] as usize];
-        i += 1;
+// ============================================================================
+// AES over bytes: the schedule both the AES instructions and the table-driven
+// cipher take, and that cipher.
+// ============================================================================
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "aes"),
+    target_arch = "wasm32",
+    all(target_arch = "arm", not(target_has_atomic = "ptr"))
+))]
+mod bytes {
+    use super::xor_block;
+    use crate::crypto::zeroize::zeroize;
+
+    // AES S-box (256 bytes, const — placed in .rodata, safe for PIC)
+    pub const SBOX: [u8; 256] = [
+        0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab,
+        0x76, 0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4,
+        0x72, 0xc0, 0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71,
+        0xd8, 0x31, 0x15, 0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2,
+        0xeb, 0x27, 0xb2, 0x75, 0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6,
+        0xb3, 0x29, 0xe3, 0x2f, 0x84, 0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb,
+        0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf, 0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45,
+        0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8, 0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5,
+        0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2, 0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44,
+        0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73, 0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a,
+        0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb, 0xe0, 0x32, 0x3a, 0x0a, 0x49,
+        0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79, 0xe7, 0xc8, 0x37, 0x6d,
+        0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08, 0xba, 0x78, 0x25,
+        0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a, 0x70, 0x3e,
+        0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e, 0xe1,
+        0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+        0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb,
+        0x16,
+    ];
+
+    pub const RCON: [u8; 11] = [
+        0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36,
+    ];
+
+    // ============================================================================
+    // AES core. SubBytes on the table-driven path is a secret-indexed lookup
+    // into the `.rodata` S-box — see the timing-exposure note at the top of
+    // this file.
+    // ============================================================================
+
+    /// Multiply by 2 in GF(2^8)
+    #[inline(always)]
+    pub fn xtime(a: u8) -> u8 {
+        let r = (a as u16) << 1;
+        (r ^ (((r >> 8) & 1) * 0x1b)) as u8
     }
-}
 
-pub fn shift_rows(s: &mut [u8; 16]) {
-    // Row 1: shift left 1
-    let t = s[1];
-    s[1] = s[5];
-    s[5] = s[9];
-    s[9] = s[13];
-    s[13] = t;
-    // Row 2: shift left 2
-    let t0 = s[2];
-    let t1 = s[6];
-    s[2] = s[10];
-    s[6] = s[14];
-    s[10] = t0;
-    s[14] = t1;
-    // Row 3: shift left 3 (= right 1)
-    let t = s[15];
-    s[15] = s[11];
-    s[11] = s[7];
-    s[7] = s[3];
-    s[3] = t;
-}
+    /// SubWord of the key schedule: the S-box applied to each byte of a word.
+    /// Table-driven, so the round-key byte is a load address.
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+    #[inline(always)]
+    fn sub_word(w: [u8; 4]) -> [u8; 4] {
+        [
+            SBOX[w[0] as usize],
+            SBOX[w[1] as usize],
+            SBOX[w[2] as usize],
+            SBOX[w[3] as usize],
+        ]
+    }
 
-pub fn mix_columns(s: &mut [u8; 16]) {
-    let mut i = 0;
-    while i < 16 {
-        let a0 = s[i];
-        let a1 = s[i + 1];
-        let a2 = s[i + 2];
-        let a3 = s[i + 3];
-        let t = a0 ^ a1 ^ a2 ^ a3;
-        s[i] = a0 ^ xtime(a0 ^ a1) ^ t;
-        s[i + 1] = a1 ^ xtime(a1 ^ a2) ^ t;
-        s[i + 2] = a2 ^ xtime(a2 ^ a3) ^ t;
-        s[i + 3] = a3 ^ xtime(a3 ^ a0) ^ t;
-        i += 4;
+    /// SubWord of the key schedule on AESE against a zero round key: the
+    /// word fills all four columns, so ShiftRows is the identity and the
+    /// first column comes out as SubBytes of the word.
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    #[inline(always)]
+    fn sub_word(w: [u8; 4]) -> [u8; 4] {
+        // SAFETY: compiled only where the AES extension exists (the cfg above).
+        unsafe { super::neon::sub_word(w) }
+    }
+
+    /// AES round key schedule — up to AES-256 (15 round keys × 16 bytes).
+    /// A plain value: the holder wipes it with `wipe` when the key retires.
+    #[derive(Clone, Copy)]
+    pub struct AesKey {
+        pub round_keys: [[u8; 16]; 15],
+        pub rounds: usize,
+    }
+
+    impl AesKey {
+        /// An all-zero schedule, for holders built before their key is known.
+        pub const fn zeroed() -> Self {
+            Self {
+                round_keys: [[0u8; 16]; 15],
+                rounds: 10,
+            }
+        }
+
+        pub fn expand_128(key: &[u8; 16]) -> Self {
+            let mut rk = [[0u8; 16]; 15];
+            rk[0] = *key;
+
+            let mut i = 1;
+            while i <= 10 {
+                let prev = rk[i - 1];
+                // RotWord + SubWord + RCON
+                let t = sub_word([prev[12], prev[13], prev[14], prev[15]]);
+                rk[i][0] = t[1] ^ RCON[i] ^ prev[0];
+                rk[i][1] = t[2] ^ prev[1];
+                rk[i][2] = t[3] ^ prev[2];
+                rk[i][3] = t[0] ^ prev[3];
+                let mut j = 4;
+                while j < 16 {
+                    rk[i][j] = rk[i][j - 4] ^ prev[j];
+                    j += 1;
+                }
+                i += 1;
+            }
+            Self {
+                round_keys: rk,
+                rounds: 10,
+            }
+        }
+
+        pub fn expand_256(key: &[u8; 32]) -> Self {
+            let mut rk = [[0u8; 16]; 15];
+            let mut j = 0;
+            while j < 16 {
+                rk[0][j] = key[j];
+                rk[1][j] = key[16 + j];
+                j += 1;
+            }
+
+            let mut i = 2;
+            let mut rcon_idx = 1;
+            while i <= 14 {
+                let prev = rk[i - 1];
+                let prev2 = rk[i - 2];
+                let t = sub_word([prev[12], prev[13], prev[14], prev[15]]);
+
+                if i % 2 == 0 {
+                    // RotWord + SubWord + RCON
+                    rk[i][0] = t[1] ^ RCON[rcon_idx] ^ prev2[0];
+                    rk[i][1] = t[2] ^ prev2[1];
+                    rk[i][2] = t[3] ^ prev2[2];
+                    rk[i][3] = t[0] ^ prev2[3];
+                    rcon_idx += 1;
+                } else {
+                    // AES-256 odd-index step: SubWord (no RotWord, no RCON)
+                    // applied to the last word of the previous round key
+                    // (W[i-1] in FIPS-197 notation), i.e. `prev[12..16]`.
+                    rk[i][0] = t[0] ^ prev2[0];
+                    rk[i][1] = t[1] ^ prev2[1];
+                    rk[i][2] = t[2] ^ prev2[2];
+                    rk[i][3] = t[3] ^ prev2[3];
+                }
+
+                let mut j = 4;
+                while j < 16 {
+                    rk[i][j] = rk[i][j - 4] ^ prev2[j];
+                    j += 1;
+                }
+                i += 1;
+            }
+            Self {
+                round_keys: rk,
+                rounds: 14,
+            }
+        }
+
+        /// Encrypt one block in place.
+        pub fn encrypt_block(&self, block: &mut [u8; 16]) {
+            // ARMv8 Cryptography Extension path. Gated on `target_feature =
+            // "aes"` (not just `target_arch = "aarch64"`): ARMv8-A without the
+            // extension SIGILLs on AESE/AESMC, and the extension is optional
+            // (the Cortex-A76 of the bcm2712 has it).
+            //
+            // No `return` here: the two arms are mutually exclusive by cfg, so
+            // the scalar block below is absent whenever this one is present.
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+            // SAFETY: compiled only where the AES extension exists (the cfg
+            // above); the routine reads `rounds + 1` of the 15 round keys and
+            // one 16-byte block, both borrowed here.
+            unsafe {
+                super::neon::encrypt_block(&self.round_keys, self.rounds, block);
+            }
+            // The path of the targets without a constant-time cipher (rp2040,
+            // wasm32).
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+            self.encrypt_block_scalar(block);
+        }
+
+        /// One block through the table-driven cipher: AddRoundKey, then
+        /// SubBytes + ShiftRows + MixColumns + AddRoundKey per round, the last
+        /// round without MixColumns. The whole cipher on rp2040 and wasm32, and
+        /// present beside the extension path so that the aarch64 known-answer
+        /// tests run it too.
+        pub fn encrypt_block_scalar(&self, block: &mut [u8; 16]) {
+            // AddRoundKey (initial)
+            xor_block(block, &self.round_keys[0]);
+
+            // Main rounds
+            let mut r = 1;
+            while r < self.rounds {
+                sub_bytes(block);
+                shift_rows(block);
+                mix_columns(block);
+                xor_block(block, &self.round_keys[r]);
+                r += 1;
+            }
+
+            // Final round (no MixColumns)
+            sub_bytes(block);
+            shift_rows(block);
+            xor_block(block, &self.round_keys[self.rounds]);
+        }
+
+        /// Counter mode over `data` in place: each 16-byte block of `data` is
+        /// XORed with `AES_K(ctr)` and the 32-bit big-endian counter in
+        /// `ctr[12..16]` advances by one per block, a trailing partial block
+        /// included. On return `ctr` holds the next unused counter block.
+        pub fn ctr_xor(&self, ctr: &mut [u8; 16], data: &mut [u8]) {
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+            // SAFETY: compiled only where the AES extension exists (the cfg
+            // above); the routine reads `rounds + 1` of the 15 round keys and
+            // stays within `data` and `ctr`, both borrowed here.
+            unsafe {
+                super::neon::ctr_xor(&self.round_keys, self.rounds, ctr, data);
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+            {
+                let mut offset = 0;
+                while offset < data.len() {
+                    let mut block = *ctr;
+                    self.encrypt_block_scalar(&mut block);
+                    let remain = data.len() - offset;
+                    let take = if remain < 16 { remain } else { 16 };
+                    let mut j = 0;
+                    while j < take {
+                        data[offset + j] ^= block[j];
+                        j += 1;
+                    }
+                    super::inc_counter(ctr);
+                    offset += take;
+                }
+            }
+        }
+
+        /// Volatile-zero the schedule.
+        pub fn wipe(&mut self) {
+            let mut i = 0;
+            while i < self.round_keys.len() {
+                zeroize(&mut self.round_keys[i]);
+                i += 1;
+            }
+        }
+    }
+
+    /// SubBytes. The index is a byte of the AES state and therefore
+    /// secret; this is a secret-indexed table lookup, and the load
+    /// address it produces is observable through the data cache. See the
+    /// timing-exposure note at the top of this file.
+    pub fn sub_bytes(block: &mut [u8; 16]) {
+        let mut i = 0;
+        while i < 16 {
+            block[i] = SBOX[block[i] as usize];
+            i += 1;
+        }
+    }
+
+    pub fn shift_rows(s: &mut [u8; 16]) {
+        // Row 1: shift left 1
+        let t = s[1];
+        s[1] = s[5];
+        s[5] = s[9];
+        s[9] = s[13];
+        s[13] = t;
+        // Row 2: shift left 2
+        let t0 = s[2];
+        let t1 = s[6];
+        s[2] = s[10];
+        s[6] = s[14];
+        s[10] = t0;
+        s[14] = t1;
+        // Row 3: shift left 3 (= right 1)
+        let t = s[15];
+        s[15] = s[11];
+        s[11] = s[7];
+        s[7] = s[3];
+        s[3] = t;
+    }
+
+    pub fn mix_columns(s: &mut [u8; 16]) {
+        let mut i = 0;
+        while i < 16 {
+            let a0 = s[i];
+            let a1 = s[i + 1];
+            let a2 = s[i + 2];
+            let a3 = s[i + 3];
+            let t = a0 ^ a1 ^ a2 ^ a3;
+            s[i] = a0 ^ xtime(a0 ^ a1) ^ t;
+            s[i + 1] = a1 ^ xtime(a1 ^ a2) ^ t;
+            s[i + 2] = a2 ^ xtime(a2 ^ a3) ^ t;
+            s[i + 3] = a3 ^ xtime(a3 ^ a0) ^ t;
+            i += 4;
+        }
     }
 }
 
@@ -695,8 +704,8 @@ mod neon {
 // ============================================================================
 
 /// The GHASH subkey, expanded for the hashing path of this build: the
-/// powers H^1..H^4 on the PMULL path, the subkey itself on the scalar
-/// path. A plain value the holder wipes with `wipe`.
+/// powers H^1..H^4 on the PMULL path, the subkey itself elsewhere. A plain
+/// value the holder wipes with `wipe`.
 #[derive(Clone, Copy)]
 pub struct GhashKey {
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
@@ -743,32 +752,91 @@ impl GhashKey {
     }
 }
 
-/// A GHASH in progress over one key.
-pub struct GHash {
+/// The accumulator of a GHASH under one key, on the PMULL path.
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+struct Accumulator {
     key: GhashKey,
-    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     y: [u8; 16],
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+impl Accumulator {
+    fn new(key: &GhashKey) -> Self {
+        Self {
+            key: *key,
+            y: [0; 16],
+        }
+    }
+
+    fn absorb(&mut self, data: &[u8]) {
+        // SAFETY: compiled only where the AES extension (and with it
+        // PMULL) exists; the routine stays within `data` and the
+        // accumulator.
+        unsafe { neon::update(&self.key.pow, &mut self.y, data) };
+    }
+
+    fn value(&self) -> [u8; 16] {
+        // SAFETY: compiled only where the AES extension exists.
+        unsafe { neon::finish(&self.y) }
+    }
+
+    fn wipe(&mut self) {
+        zeroize(&mut self.y);
+        self.key.wipe();
+    }
+}
+
+/// The accumulator of a GHASH under one key, by integer multiplication.
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_feature = "aes"),
+    target_arch = "wasm32",
+    all(target_arch = "arm", not(target_has_atomic = "ptr"))
+)))]
+struct Accumulator(crate::crypto::aes_ct::GhashCt);
+
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_feature = "aes"),
+    target_arch = "wasm32",
+    all(target_arch = "arm", not(target_has_atomic = "ptr"))
+)))]
+impl Accumulator {
+    fn new(key: &GhashKey) -> Self {
+        Self(crate::crypto::aes_ct::GhashCt::new(&key.h))
+    }
+
+    fn absorb(&mut self, data: &[u8]) {
+        each_block(data, |b| self.0.block(b));
+    }
+
+    fn value(&self) -> [u8; 16] {
+        self.0.value()
+    }
+
+    fn wipe(&mut self) {
+        self.0.wipe();
+    }
+}
+
+/// The accumulator of a GHASH under one key, bit by bit.
+#[cfg(any(
+    target_arch = "wasm32",
+    all(target_arch = "arm", not(target_has_atomic = "ptr"))
+))]
+struct Accumulator {
+    h: [u8; 16],
     y_hi: u64,
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
     y_lo: u64,
 }
 
-impl GHash {
-    /// Start a hash under the subkey `h`, expanding it first.
-    pub fn new(h: &[u8; 16]) -> Self {
-        Self::with_key(&GhashKey::new(h))
-    }
-
-    /// Start a hash under an expanded subkey.
-    pub fn with_key(key: &GhashKey) -> Self {
+#[cfg(any(
+    target_arch = "wasm32",
+    all(target_arch = "arm", not(target_has_atomic = "ptr"))
+))]
+impl Accumulator {
+    fn new(key: &GhashKey) -> Self {
         Self {
-            key: *key,
-            #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-            y: [0u8; 16],
-            #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+            h: key.h,
             y_hi: 0,
-            #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
             y_lo: 0,
         }
     }
@@ -782,9 +850,8 @@ impl GHash {
     /// mask is ANDed with the operand, and the result is XORed
     /// unconditionally. No secret value selects a control-flow edge
     /// or a memory address here.
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
     fn gf_mul(&mut self) {
-        let h = &self.key.h;
+        let h = &self.h;
         let mut v_hi = u64::from_be_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
         let mut v_lo = u64::from_be_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]);
         let mut z_hi: u64 = 0;
@@ -821,80 +888,107 @@ impl GHash {
         self.y_lo = z_lo;
     }
 
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
-    fn update_block(&mut self, block: &[u8; 16]) {
-        self.y_hi ^= u64::from_be_bytes([
-            block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
-        ]);
-        self.y_lo ^= u64::from_be_bytes([
-            block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15],
-        ]);
-        self.gf_mul();
+    fn absorb(&mut self, data: &[u8]) {
+        each_block(data, |b| {
+            self.y_hi ^= u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            self.y_lo ^= u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+            self.gf_mul();
+        });
+    }
+
+    fn value(&self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&self.y_hi.to_be_bytes());
+        out[8..].copy_from_slice(&self.y_lo.to_be_bytes());
+        out
+    }
+
+    fn wipe(&mut self) {
+        zeroize(&mut self.h);
+    }
+}
+
+/// `data` in blocks of sixteen, the last padded with zeros.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+#[inline(always)]
+fn each_block(data: &[u8], mut f: impl FnMut(&[u8; 16])) {
+    let mut at = 0;
+    while at < data.len() {
+        let mut block = [0u8; 16];
+        let mut j = 0;
+        while j < 16 && at + j < data.len() {
+            block[j] = data[at + j];
+            j += 1;
+        }
+        f(&block);
+        at += 16;
+    }
+}
+
+/// A GHASH in progress over one key.
+pub struct GHash {
+    acc: Accumulator,
+}
+
+impl GHash {
+    /// Start a hash under the subkey `h`, expanding it first.
+    pub fn new(h: &[u8; 16]) -> Self {
+        Self::with_key(&GhashKey::new(h))
+    }
+
+    /// Start a hash under an expanded subkey.
+    pub fn with_key(key: &GhashKey) -> Self {
+        Self {
+            acc: Accumulator::new(key),
+        }
     }
 
     /// Absorb `data`, zero-padding a trailing partial block to the GCM
     /// block boundary.
     pub fn update(&mut self, data: &[u8]) {
-        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-        // SAFETY: compiled only where the AES extension (and with it
-        // PMULL) exists; the routine stays within `data` and the
-        // accumulator.
-        unsafe {
-            neon::update(&self.key.pow, &mut self.y, data);
+        self.acc.absorb(data);
+    }
+
+    /// Absorb the concatenation of `parts`, zero-padding its trailing
+    /// partial block; where the parts meet does not matter.
+    pub fn update_parts(&mut self, parts: &[&[u8]]) {
+        let mut block = [0u8; 16];
+        let mut fill = 0;
+        for part in parts {
+            let mut rest = *part;
+            while !rest.is_empty() {
+                if fill == 0 {
+                    let (whole, left) = rest.split_at(rest.len() & !15);
+                    self.acc.absorb(whole);
+                    rest = left;
+                }
+                while let [b, left @ ..] = rest {
+                    block[fill & 15] = *b;
+                    fill += 1;
+                    rest = left;
+                    if fill == 16 {
+                        self.acc.absorb(&block);
+                        block = [0; 16];
+                        fill = 0;
+                        break;
+                    }
+                }
+            }
         }
-        #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
-        {
-            let mut offset = 0;
-            while offset + 16 <= data.len() {
-                let mut block = [0u8; 16];
-                block.copy_from_slice(&data[offset..offset + 16]);
-                self.update_block(&block);
-                offset += 16;
-            }
-            if offset < data.len() {
-                let mut block = [0u8; 16];
-                let remain = data.len() - offset;
-                block[..remain].copy_from_slice(&data[offset..]);
-                self.update_block(&block);
-            }
+        if fill > 0 {
+            self.acc.absorb(&block);
         }
     }
 
     /// Absorb the length block and return the hash.
     pub fn finalize_tag(mut self, aad_len: usize, ct_len: usize) -> [u8; 16] {
         let mut len_block = [0u8; 16];
-        let a = ((aad_len as u64) * 8).to_be_bytes();
-        let c = ((ct_len as u64) * 8).to_be_bytes();
-        let mut i = 0;
-        while i < 8 {
-            len_block[i] = a[i];
-            len_block[8 + i] = c[i];
-            i += 1;
-        }
-        self.update(&len_block);
-
-        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-        {
-            // SAFETY: compiled only where the AES extension exists.
-            let tag = unsafe { neon::finish(&self.y) };
-            zeroize(&mut self.y);
-            self.key.wipe();
-            tag
-        }
-        #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
-        {
-            let mut tag = [0u8; 16];
-            let hi = self.y_hi.to_be_bytes();
-            let lo = self.y_lo.to_be_bytes();
-            let mut i = 0;
-            while i < 8 {
-                tag[i] = hi[i];
-                tag[8 + i] = lo[i];
-                i += 1;
-            }
-            self.key.wipe();
-            tag
-        }
+        len_block[..8].copy_from_slice(&((aad_len as u64) * 8).to_be_bytes());
+        len_block[8..].copy_from_slice(&((ct_len as u64) * 8).to_be_bytes());
+        self.acc.absorb(&len_block);
+        let tag = self.acc.value();
+        self.acc.wipe();
+        tag
     }
 }
 
@@ -907,46 +1001,32 @@ pub const AES256_KEY_LEN: usize = 32;
 pub const GCM_NONCE_LEN: usize = 12;
 pub const GCM_TAG_LEN: usize = 16;
 
-/// True when this build's AES-GCM is data-independent, i.e. when the
-/// ARMv8 Cryptography Extension path is compiled: the block cipher runs on
-/// AESE/AESMC, the key schedule's SubWord on AESE, and GHASH on PMULL.
-/// Derived from the same `cfg` as `AesKey::encrypt_block`'s fast path, so
-/// the two cannot drift.
+/// True when this build's AES is data-independent: the AES instructions or
+/// the bitsliced cipher, each with a GHASH to match. Derived from the same
+/// `cfg` that picks the cipher, so the two cannot drift.
 ///
 /// False means every block encryption and every key expansion indexes
-/// `SBOX` with a key-dependent byte. GHASH is branchless regardless.
-///
-/// True for the aarch64 builds, which carry the extension: the bcm2712
-/// PIC module build and every build for the aarch64 process-host triple
-/// (the process host's kernel, the CLI, the known-answer tests). wasm32,
-/// rp2040, rp2350 and x86-64 hosts are false.
-pub const AES_IS_CONSTANT_TIME: bool = cfg!(all(target_arch = "aarch64", target_feature = "aes"));
+/// `SBOX` with a key-dependent byte: rp2040 and wasm32.
+pub const AES_IS_CONSTANT_TIME: bool = !cfg!(any(
+    target_arch = "wasm32",
+    all(target_arch = "arm", not(target_has_atomic = "ptr"))
+));
 
 /// Whether AES-GCM cipher suites may be offered or accepted by suite
 /// selection on this target. Consulted by the TLS suite tables; this
 /// module does not select suites itself.
 ///
-/// When `AES_IS_CONSTANT_TIME` is false, selecting AES-GCM puts the
-/// record key on the secret-indexed S-box, so selection becomes an
-/// explicit posture rather than a fallback reachable by peer
-/// preference alone. ChaCha20-Poly1305 (`chacha20.rs`) is
-/// constant-time on every target and is the preferred suite.
-///
 /// Defaults:
 ///
-///   - rp2040, rp2350 (`target_arch = "arm"`) and wasm32: **off**.
-///     These are not general-purpose TLS clients, so RFC 8446 §9.1's
-///     mandatory-to-implement argument for `TLS_AES_128_GCM_SHA256`
-///     does not bind them, and declining AES-GCM is the complete
-///     mitigation there.
-///   - Every other target: on. On the aarch64 builds the block cipher is
-///     data-independent. A build without the extension (an x86-64 host)
-///     runs it on the secret-indexed S-box: such a host is shared,
-///     with hardware data caches and possible co-resident untrusted
-///     workloads, but it must also interoperate with arbitrary peers, and a
-///     node that cannot speak `TLS_AES_128_GCM_SHA256` is not a TLS 1.3
-///     implementation. The default is therefore on and the exposure is
-///     accepted, not absent.
+///   - rp2040, rp2350 (`target_arch = "arm"`) and wasm32: **off**. These
+///     are not general-purpose TLS clients, so RFC 8446 §9.1's
+///     mandatory-to-implement argument for `TLS_AES_128_GCM_SHA256` does
+///     not bind them. ChaCha20-Poly1305 (`chacha20.rs`) is constant-time on
+///     every target and several times faster there than AES without
+///     instructions.
+///   - Every other target: on. Each must interoperate with arbitrary peers,
+///     and a node that cannot speak `TLS_AES_128_GCM_SHA256` is not a TLS
+///     1.3 implementation.
 pub const AES_GCM_SUITES_ENABLED: bool = !cfg!(any(target_arch = "arm", target_arch = "wasm32"));
 
 /// AES-GCM context: the expanded key and the expanded GHASH subkey
@@ -1045,85 +1125,125 @@ impl AesGcm {
         inc_counter(ctr);
     }
 
-    /// Encrypt data in-place and return tag.
-    pub fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
-        let mut ctr = Self::make_j0(nonce);
+    /// The tag's mask (`E(J0)`) and the keystream of the first block, which
+    /// a cipher that works on two blocks at once makes together. Elsewhere
+    /// the second half is left for [`rest`](Self::rest) to make.
+    #[inline(always)]
+    fn start(&self, nonce: &[u8; 12]) -> [[u8; 16]; 2] {
+        let mut mask = Self::make_j0(nonce);
+        let mut first = mask;
+        inc_counter(&mut first);
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_feature = "aes"),
+            target_arch = "wasm32",
+            all(target_arch = "arm", not(target_has_atomic = "ptr"))
+        )))]
+        self.aes.encrypt_pair(&mut mask, &mut first);
+        #[cfg(any(
+            all(target_arch = "aarch64", target_feature = "aes"),
+            target_arch = "wasm32",
+            all(target_arch = "arm", not(target_has_atomic = "ptr"))
+        ))]
+        self.aes.encrypt_block(&mut mask);
+        [mask, first]
+    }
 
-        // Encrypt J0 for tag XOR
-        let mut tag_mask = ctr;
-        self.aes.encrypt_block(&mut tag_mask);
-
-        // Encrypt data with counter starting at J0+1
-        inc_counter(&mut ctr);
-        self.ctr_xor(&mut ctr, data);
-
-        // GHASH. `update` zero-pads each call's trailing partial block up
-        // to the GCM block boundary (see GHash::update), which is exactly
-        // the padding GCM requires between AAD and ciphertext and before
-        // the length block; no further padding block is added.
-        let mut ghash = GHash::with_key(&self.ghash);
-        ghash.update(aad);
-        ghash.update(data);
-
-        let mut tag = ghash.finalize_tag(aad.len(), data.len());
-        // XOR with encrypted J0
-        let mut i = 0;
-        while i < 16 {
-            tag[i] ^= tag_mask[i];
-            i += 1;
+    /// The payload's keystream over `data`, `first` as
+    /// [`start`](Self::start) left it.
+    #[inline(always)]
+    fn rest(&self, nonce: &[u8; 12], first: &mut [u8; 16], data: &mut [u8]) {
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_feature = "aes"),
+            target_arch = "wasm32",
+            all(target_arch = "arm", not(target_has_atomic = "ptr"))
+        )))]
+        {
+            let n = if data.len() < 16 { data.len() } else { 16 };
+            let (head, tail) = data.split_at_mut(n);
+            for (d, k) in head.iter_mut().zip(first.iter()) {
+                *d ^= *k;
+            }
+            *first = Self::make_j0(nonce);
+            first[15] = 3;
+            self.ctr_xor(first, tail);
         }
-        zeroize(&mut tag_mask);
-        zeroize(&mut ctr);
+        #[cfg(any(
+            all(target_arch = "aarch64", target_feature = "aes"),
+            target_arch = "wasm32",
+            all(target_arch = "arm", not(target_has_atomic = "ptr"))
+        ))]
+        {
+            let _ = nonce;
+            self.ctr_xor(first, data);
+        }
+    }
+
+    /// The tag over `aad`'s concatenation and `data`, the ciphertext.
+    fn tag(&self, mask: &[u8; 16], aad: &[&[u8]], data: &[u8]) -> [u8; 16] {
+        // Each of the two runs is zero-padded to the block boundary on its
+        // own, which is the padding GCM requires between them and before
+        // the length block.
+        let mut ghash = GHash::with_key(&self.ghash);
+        ghash.update_parts(aad);
+        ghash.update(data);
+        let mut aad_len = 0;
+        for part in aad {
+            aad_len += part.len();
+        }
+        let mut tag = ghash.finalize_tag(aad_len, data.len());
+        xor_block(&mut tag, mask);
         tag
     }
 
-    /// Decrypt data in-place. Returns true if tag matches.
+    /// Encrypt `data` in place and return the tag.
+    pub fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
+        self.encrypt_parts(nonce, &[aad], data)
+    }
+
+    /// Encrypt `data` in place and return the tag; the associated data is
+    /// the concatenation of `aad`.
+    pub fn encrypt_parts(&self, nonce: &[u8; 12], aad: &[&[u8]], data: &mut [u8]) -> [u8; 16] {
+        let [mut mask, mut first] = self.start(nonce);
+        self.rest(nonce, &mut first, data);
+        let tag = self.tag(&mask, aad, data);
+        zeroize(&mut mask);
+        zeroize(&mut first);
+        tag
+    }
+
+    /// Decrypt `data` in place. Returns whether the tag matches; `data` is
+    /// left as it came when it does not.
     pub fn decrypt(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> bool {
-        let mut ctr = Self::make_j0(nonce);
+        self.decrypt_parts(nonce, &[aad], data, tag)
+    }
 
-        // Encrypt J0 for tag XOR
-        let mut tag_mask = ctr;
-        self.aes.encrypt_block(&mut tag_mask);
-
-        // GHASH over the ciphertext, before decryption; padded as in
-        // `encrypt`.
-        let mut ghash = GHash::with_key(&self.ghash);
-        ghash.update(aad);
-        ghash.update(data);
-        let mut computed_tag = ghash.finalize_tag(aad.len(), data.len());
+    /// [`decrypt`](Self::decrypt) with the associated data the
+    /// concatenation of `aad`.
+    pub fn decrypt_parts(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[&[u8]],
+        data: &mut [u8],
+        tag: &[u8; 16],
+    ) -> bool {
+        let [mut mask, mut first] = self.start(nonce);
+        let mut computed = self.tag(&mask, aad, data);
+        // All 16 bytes are folded into `diff` before any branch, so neither
+        // the number of matching bytes nor the place of the first mismatch
+        // is observable.
+        let mut diff = 0u8;
         let mut i = 0;
         while i < 16 {
-            computed_tag[i] ^= tag_mask[i];
+            diff |= computed[i] ^ tag[i];
             i += 1;
         }
-
-        // Tag comparison is constant-time in the tag: all 16 bytes are
-        // folded into `diff` before any branch, so neither the number
-        // of matching bytes nor the position of the first mismatch is
-        // observable. This covers the comparison only — the GHASH that
-        // produced `computed_tag` and the AES that produced `tag_mask`
-        // carry the exposures documented at the top of this file.
-        let mut diff = 0u8;
-        i = 0;
-        while i < 16 {
-            diff |= computed_tag[i] ^ tag[i];
-            i += 1;
+        if diff == 0 {
+            self.rest(nonce, &mut first, data);
         }
-
-        if diff != 0 {
-            zeroize(&mut tag_mask);
-            zeroize(&mut computed_tag);
-            zeroize(&mut ctr);
-            return false;
-        }
-
-        // Decrypt
-        inc_counter(&mut ctr);
-        self.ctr_xor(&mut ctr, data);
-        zeroize(&mut tag_mask);
-        zeroize(&mut computed_tag);
-        zeroize(&mut ctr);
-        true
+        zeroize(&mut mask);
+        zeroize(&mut first);
+        zeroize(&mut computed);
+        diff == 0
     }
 
     /// Counter-mode keystream XOR over `data`; see `AesKey::ctr_xor`.

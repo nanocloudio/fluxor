@@ -71,17 +71,18 @@ heap_per_param = { base = 89912 }
 
 [capacities]
 # Every table from the heap, one allocation each (the base covers the
-# allocator's per-allocation rounding): a slot is 176 bytes, a persisted
+# allocator's per-allocation rounding): a slot is 232 bytes, a persisted
 # record 200, a job 1040 (its request and its paced computation, the
 # Ed25519 signature with its message prints the widest; `sign.rs` asserts
-# it), an anti-replay id 16, and
+# it), an anti-replay id 16, an expanded packet key 376 at most, and
 # the store's image with its bounce block at most twice `image`.
 heap_per_param = { base = 256, params = [
-    { tag = 1, default = 8, bytes_each = 176 },
+    { tag = 1, default = 8, bytes_each = 232 },
     { tag = 2, default = 8, bytes_each = 200 },
     { tag = 3, default = 2, bytes_each = 1040 },
     { tag = 4, default = 0, bytes_each = 2 },
     { tag = 5, default = 32, bytes_each = 16 },
+    { tag = 11, default = 0, bytes_each = 376 },
 ] }
 # The shortest step deadline, in microseconds, a caller of this vault (or
 # its own step) may run under: the pacing profile's `min_deadline_us` of the
@@ -93,9 +94,10 @@ heap_per_param = { base = 256, params = [
 # SDK's.
 min_caller_deadline_us = { default = 0, thumbv6m = 1997, thumbv8m = 1960 }
 # Each slot (tag 1) is a key a caller may hold open: a handle the kernel
-# routes to the vault. The graph declares them, so the node's route table
-# holds every one.
-demand_from_params = [{ pool = "handles", tags = [1] }]
+# routes to the vault. One that changes hands (`OFFER`, `TAKE`) has two
+# until the module that gave it away closes its own. The graph declares them,
+# so the node's route table holds every one.
+demand_from_params = [{ pool = "handles", tags = [1], each = 2 }]
 
 [observability]
 exempt = "a key custodian: its '[key_vault]' construct, store and custody lines are the observable; key material is never logged"

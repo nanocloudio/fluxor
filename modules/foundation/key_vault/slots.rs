@@ -1,17 +1,27 @@
 // ── Key slots and who holds them ────────────────────────────────────────
 //
-// A handle names one key for one owner. The vault answers a slot's index;
-// the kernel wraps it in a handle whose generation guards a caller's
-// staleness. The slot records the module occupancy that created it, so a
-// handle is useless to any other module, and every slot-bound op resolves
-// its handle through `resolve`, which checks all of that before anything
-// touches key material.
+// A handle names one key for one owner. The vault answers a slot's index
+// and the turn the slot is on; the kernel wraps it in a handle whose
+// generation guards a caller's staleness. A turn ends when a key changes
+// hands (`offer.rs`), so the handle its giver still holds names nothing.
+// The slot records the module occupancy that created it, so a handle is
+// useless to any other module, and every slot-bound op resolves its handle
+// through `resolve`, which checks all of that before anything touches key
+// material.
 
 /// Most slots an instance may hold: the handle word's index field.
-const MAX_HANDLE_SLOTS: usize = 4096;
-/// Largest key a slot holds. 32 bytes is a P-256 scalar or a seed; an RSA
-/// key lives in the RSA scratch and its slot names the entry.
-const MAX_KEY_BYTES: usize = record::MAX_KEY;
+const MAX_HANDLE_SLOTS: usize = 1 << HANDLE_SLOT_BITS;
+/// The handle word: the slot's index, and above it the turn the slot is on.
+const HANDLE_SLOT_BITS: u32 = 12;
+/// Highest turn, after which the first comes again: what is left of a
+/// handle that is never negative.
+const MAX_TURN: u32 = (1 << (31 - HANDLE_SLOT_BITS)) - 1;
+/// Largest key a slot holds: a secret keys are derived from. What a record
+/// keeps on the medium, or a wrapped key carries, is shorter
+/// (`record::MAX_KEY`); an RSA key lives in the RSA scratch and its slot
+/// names the entry.
+const MAX_KEY_BYTES: usize = kv::secret::MAX_LEN;
+const _: () = assert!(MAX_KEY_BYTES >= record::MAX_KEY);
 /// Longest label.
 const MAX_LABEL: usize = record::MAX_LABEL;
 
@@ -30,6 +40,9 @@ const FLAG_TOKEN: u8 = 0x10;
 /// A token key whose owner is gone, waiting for its token handle to be
 /// released (`custody_step`).
 const FLAG_TOKEN_RELEASE: u8 = 0x20;
+/// The key is on offer to another module (`offer.rs`): its owner may only
+/// withdraw it.
+const FLAG_OFFERED: u8 = 0x40;
 
 /// The realm of a key made by node code: every module the node runs itself.
 const NODE_REALM: [u8; 16] = [0; 16];
@@ -74,8 +87,21 @@ struct Slot {
     owner: [u8; 8],
     namespace: u32,
     realm: [u8; 16],
+    /// Under `FLAG_OFFERED`: what takes the key, and until when
+    /// (milliseconds since boot).
+    offer: [u8; kv::offer::TOKEN_LEN],
+    offer_until: u64,
+    /// The turn the slot is on; it outlives the keys.
+    turn: u32,
+    /// The place of its expanded packet key, plus one (`packet.rs`); 0 with
+    /// none kept.
+    kept: u16,
+    _pad1: u16,
     data: [u8; MAX_KEY_BYTES],
 }
+
+/// The heap one takes (`[capacities] heap_per_param`, tag 1).
+const _: () = assert!(core::mem::size_of::<Slot>() <= 232);
 
 impl Slot {
     fn label_bytes(&self) -> &[u8] {
@@ -180,6 +206,8 @@ fn zeroise_slot(s: &mut State, i: usize) {
         return;
     }
     drop_jobs_of(s, i);
+    offer_end(s, i);
+    kept_drop(s, i);
     #[cfg(feature = "rsa")]
     rsa_release(s, i);
     let sl = &mut slots(s)[i];
@@ -202,6 +230,11 @@ fn zeroise_slot(s: &mut State, i: usize) {
         owner: [0xFF; 8],
         namespace: 0,
         realm: NODE_REALM,
+        offer: [0; kv::offer::TOKEN_LEN],
+        offer_until: 0,
+        turn: sl.turn,
+        kept: 0,
+        _pad1: 0,
         data: [0; MAX_KEY_BYTES],
     };
     *sl = generation_free;
@@ -237,8 +270,12 @@ fn alloc_slot(s: &mut State) -> Option<usize> {
     slots(s).iter().position(|sl| sl.flags == 0)
 }
 
-/// Give slot `i` to `c` in `scope` and return what the kernel mints a
-/// handle from: its index.
+/// What the kernel mints a handle to slot `i` from: its index and turn.
+fn slot_handle(s: &mut State, i: usize) -> i32 {
+    ((slots(s)[i].turn << HANDLE_SLOT_BITS) | i as u32) as i32
+}
+
+/// Give slot `i` to `c` in `scope` and return its handle.
 fn mint(s: &mut State, i: usize, c: Caller, scope: Scope) -> i32 {
     let owner = caller_owner(s);
     let sl = &mut slots(s)[i];
@@ -246,22 +283,32 @@ fn mint(s: &mut State, i: usize, c: Caller, scope: Scope) -> i32 {
     sl.owner = owner;
     sl.namespace = scope.namespace;
     sl.realm = scope.realm;
-    i as i32
+    slot_handle(s, i)
 }
 
-/// The slot `handle` names, if the caller may use it: `INVALID` for
-/// something that is not a vault index, `NOT_FOUND` for a key that no longer
-/// exists, `DENIED` for another module's key.
+/// The slot `handle` names, if the caller may use its key: as [`held`], and
+/// `DENIED` for a key on offer, which its giver may only withdraw.
 fn resolve(s: &mut State, handle: i32) -> Result<usize, i32> {
+    let i = held(s, handle)?;
+    if slots(s)[i].flags & FLAG_OFFERED != 0 {
+        return Err(DENIED);
+    }
+    Ok(i)
+}
+
+/// The slot `handle` names, if it is the caller's: `INVALID` for something
+/// that is not a vault index, `NOT_FOUND` for a key that no longer exists or
+/// has changed hands, `DENIED` for another module's key.
+fn held(s: &mut State, handle: i32) -> Result<usize, i32> {
     if handle < 0 {
         return Err(INVALID);
     }
-    let i = handle as usize;
+    let i = handle as usize & (MAX_HANDLE_SLOTS - 1);
     if i >= usize::from(s.n_slots) {
         return Err(INVALID);
     }
     let sl = slots(s)[i];
-    if !sl.in_use() {
+    if !sl.in_use() || sl.turn != handle as u32 >> HANDLE_SLOT_BITS {
         return Err(NOT_FOUND);
     }
     // A key whose owner is gone no longer exists, for anyone.
@@ -288,6 +335,7 @@ fn fill_slot(s: &mut State, i: usize, suite: u16, usage: u32, key: &[u8], flags:
         unsafe { core::ptr::write_volatile(&raw mut sl.data[j], *b) };
     }
     sl.flags = flags;
+    kept_add(s, i);
 }
 
 /// File slot `i` under `label`.

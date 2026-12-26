@@ -1,0 +1,34 @@
+version = "1.0.0"
+# Every target whose vault offers the packet suites; the process hosts for a
+# sanity run.
+hardware_targets = ["rp2350", "bcm2712", "process"]
+
+# Reads the microsecond clock around each call; what it measures does not
+# depend on the cadence it is stepped at.
+timer_class = "wall_clock"
+
+# What a packet costs in the key vault, seen from its caller: a key of each
+# packet suite sealing and opening one packet of `len` bytes, one call a
+# step, `rounds` times with the flash cache swept first and as often without.
+# Every opened packet is held to the text that was sealed. One line a suite,
+# and again every 5 s:
+#
+#   [packet_bench] suite=<suite> len=<len> key_us=<cold> derive_us=<cold>
+#                  seal_us=<cold max>/<warm min> open_us=<cold max>/<warm min>
+#   [packet_bench] suite=<suite> len=<len> refused rc=-<answer>
+#   [packet_bench] FAIL suite=<suite> <what>
+#
+# `key_us` is the call that stored the key and `derive_us` the one that made
+# another of its kind from a secret (`DERIVE_KEYSTREAM`), the key's
+# expansion included where the vault keeps it expanded (`packet_keys`).
+# `refused` is the vault's `TIMED_OUT` for a packet longer than this module's
+# step holds, or its answer to a suite it does not offer.
+#
+# Params: 1 len (u16, default 180), 2 rounds (u8, default 32).
+
+[[resources]]
+requires_contract = "key_vault"
+access = "write"
+
+[observability]
+exempt = "measurement fixture — its findings are its log lines, not a data path"

@@ -16,6 +16,7 @@
 pub mod crypto {
     //! Hashes, MACs, AEADs, signatures and key agreement.
     pub mod aead_job;
+    pub mod aes_ct;
     pub mod aes_gcm;
     pub mod b64;
     pub mod chacha20;
@@ -28,6 +29,7 @@ pub mod crypto {
     pub mod p256_m0;
     pub mod p384;
     pub mod pace;
+    pub mod packet;
     pub mod rfc6979;
     pub mod rsa;
     pub mod seal;

@@ -512,6 +512,12 @@ impl KeySchedule {
         );
     }
 
+    /// Derive exporter_master_secret from master_secret + transcript hash
+    /// through server Finished (RFC 8446 §7.1, §7.5).
+    pub fn derive_exporter_master(&self, transcript_hash: &[u8], out: &mut [u8; 48]) {
+        self.derive_into(&self.master_secret, b"exp master", transcript_hash, out);
+    }
+
     /// Derive a PSK from RMS + ticket_nonce (RFC 8446 §4.6.1):
     /// PSK = HKDF-Expand-Label(RMS, "resumption", ticket_nonce, hash_len)
     pub fn ticket_psk(&self, rms: &[u8], ticket_nonce: &[u8], out: &mut [u8]) {

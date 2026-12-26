@@ -169,13 +169,36 @@ const fn is_rsa_suite(suite: u16) -> bool {
     )
 }
 
+/// Whether a key of `suite` is never made from nothing here: an RSA identity,
+/// a secret two ends agreed, or a packet key, one half of an agreement.
+const fn imported_only(suite: u16) -> bool {
+    is_rsa_suite(suite) || suite == kv::suite::SECRET || packet_suite(suite).is_some()
+}
+
 /// Private-key length for a suite, or 0 when this build cannot use it.
 const fn suite_private_len(suite: u16) -> usize {
     match suite {
         kv::suite::P256 | kv::suite::ED25519 => 32,
         kv::suite::AEAD_KEY | kv::suite::HMAC_SHA256 | kv::suite::KDF_KEY => 32,
-        // Only where the block cipher is constant-time.
-        kv::suite::AEAD_AES256_GCM if fluxor_sdk::crypto::aes_gcm::AES_IS_CONSTANT_TIME => 32,
+        // Only where the block cipher is constant-time and a unit, sealed
+        // whole whatever its length, is no matter of a caller's step.
+        kv::suite::AEAD_AES256_GCM
+            if fluxor_sdk::crypto::aes_gcm::AES_IS_CONSTANT_TIME
+                && fluxor_sdk::crypto::pace::PROFILE.is_none() =>
+        {
+            32
+        }
+        kv::suite::AES128_CTR_HMAC_SHA1_80
+        | kv::suite::AES128_GCM_SALTED
+        | kv::suite::AES256_GCM_SALTED => match packet_suite(suite) {
+            Some(p) if fluxor_sdk::crypto::aes_gcm::AES_IS_CONSTANT_TIME => p.key_len(),
+            _ => 0,
+        },
+        // At its ceiling. Packet keys are all it makes, so it is where they
+        // are.
+        kv::suite::SECRET if fluxor_sdk::crypto::aes_gcm::AES_IS_CONSTANT_TIME => {
+            kv::secret::MAX_LEN
+        }
         // The ML-DSA private key held is the 32-byte FIPS 204 seed.
         #[cfg(feature = "ml_dsa")]
         _ if ml_dsa_set_for(suite).is_some() => ml_dsa::SEED_LEN,
@@ -242,6 +265,10 @@ const fn suite_usage(suite: u16) -> u32 {
         }
         kv::suite::KDF_KEY => u::DERIVE | u::PERSIST | u::WRAP,
         kv::suite::HMAC_SHA256 => u::SIGN | u::VERIFY | u::PERSIST | u::WRAP,
+        kv::suite::AES128_CTR_HMAC_SHA1_80
+        | kv::suite::AES128_GCM_SALTED
+        | kv::suite::AES256_GCM_SALTED => u::SEAL | u::OPEN,
+        kv::suite::SECRET => u::DERIVE,
         _ if is_ml_dsa(suite) => u::SIGN | u::VERIFY | u::EXPORT_PUBLIC | u::PERSIST,
         _ => 0,
     }
@@ -650,7 +677,7 @@ fn suite_record(s: &State, cursor: u16) -> Option<kv::describe_suite::Record> {
         let priv_len = suite_private_len(c);
         if priv_len != 0 {
             let mut flags = ds::flags::IMPORT;
-            if !is_rsa_suite(c) {
+            if !imported_only(c) {
                 flags |= ds::flags::GENERATE;
             }
             if signs_resumably(c) {

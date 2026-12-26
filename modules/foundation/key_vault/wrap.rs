@@ -114,7 +114,7 @@ fn key_unwrap(s: &mut State, idx: usize, blob: &[u8]) -> i32 {
         zeroize(&mut shared);
         return FAILED;
     };
-    let mut key = [0u8; MAX_KEY_BYTES];
+    let mut key = [0u8; record::MAX_KEY];
     let opened = op_kw_open(s, &shared, &my_pub, &attest, blob, &mut key);
     zeroize(&mut shared);
     let Some(Ok(opened)) = opened else {
@@ -122,7 +122,11 @@ fn key_unwrap(s: &mut State, idx: usize, blob: &[u8]) -> i32 {
         return INVALID;
     };
     let (suite, usage, key_len) = (opened.suite, opened.usage, opened.key_len);
-    if suite_private_len(suite) != key_len || usage & !suite_usage(suite) != 0 || usage == 0 {
+    if suite_private_len(suite) != key_len
+        || imported_only(suite)
+        || usage & !suite_usage(suite) != 0
+        || usage == 0
+    {
         zeroize(&mut key);
         return INVALID;
     }

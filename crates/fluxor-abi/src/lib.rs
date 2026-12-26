@@ -105,6 +105,9 @@ pub mod contracts {
         /// segments, peer routes and held addresses, realized by the
         /// platform or a module provider and reported per entry.
         pub mod route;
+        /// What a secured session tells its consumer beside its data: what it
+        /// agreed, the secrets it exports, and the certificates of its ends.
+        pub mod secure_session;
         pub mod session_ctrl;
         /// How far a consumer may send on a connection without holding its
         /// lane.

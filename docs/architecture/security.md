@@ -136,10 +136,21 @@ Every slot names its **suite**:
 - P-256, Ed25519, one of the three ML-DSA parameter sets, or RSA at 2048,
   3072 or 4096 bits;
 - `AEAD_KEY` (ChaCha20-Poly1305), `AEAD_AES256_GCM`, or `HMAC_SHA256`;
-- `KDF_KEY`, a derivation master whose only use is `DERIVE`.
+- `KDF_KEY`, a derivation master whose only use is `DERIVE`;
+- a packet key, for `SEAL_PACKET` and `OPEN_PACKET` alone:
+  `AES128_CTR_HMAC_SHA1_80`, `AES128_GCM_SALTED` or `AES256_GCM_SALTED`
+  (§Packet keys);
+- `SECRET`, 16 to 88 bytes two ends agreed, whose only use is
+  `DERIVE_KEYSTREAM` (§Packet keys).
 
-`AEAD_AES256_GCM` is offered only where AES runs in constant time (aarch64
-with the AES extension); elsewhere `DESCRIBE_SUITE` skips it.
+The AES suites are offered only where AES runs in constant time; elsewhere
+`DESCRIBE_SUITE` skips them. It does on aarch64 with the AES instructions,
+and in the bitsliced form the SDK carries (`crypto/aes_ct.rs`), which
+RP2350, x86-64 and aarch64 without the instructions run. RP2040 and wasm
+have neither, and offer no AES suite and no `SECRET`. RP2350 offers only the
+packet keys and `SECRET`: an `AEAD_AES256_GCM` unit or a share envelope
+under AES-256-GCM is sealed whole, which a microcontroller's step does not
+hold, and ChaCha20-Poly1305 does both there in less time.
 
 The suite decides what the key bytes mean, which operations the slot admits,
 and how big each answer is. Opcodes:
@@ -171,6 +182,11 @@ and how big each answer is. Opcodes:
 | `0x0516` | `SHARE_REWRAP` | Open one share envelope and seal the share to a new recipient under a new grant, in place. |
 | `0x0517` | `SHARE_COMBINE` | One envelope per call: the first share is held (`IN_PROGRESS`), the second reconstructs the key into a new, never-persisted handle. |
 | `0x0518` | `ATTEST_KEY` | The challenge-bound record of a key's suite, uses, owner and custody, and a commitment to it; the caller signs it. |
+| `0x0519` | `SEAL_PACKET` | Seal one packet in place under a packet key: a clear head, the text, and a tail that is authenticated and not carried. The tag comes back in `arg`. |
+| `0x051A` | `OPEN_PACKET` | Check a packet's tag and open it in place; one that fails is left as it came. |
+| `0x051B` | `OFFER` | Put a key on offer to another module for a time. Returns the 16 bytes that take it. |
+| `0x051C` | `TAKE` | Take a key on offer: a new handle, the caller's own. |
+| `0x051D` | `DERIVE_KEYSTREAM` | Make a packet key from the AES counter-mode keystream of a `SECRET`: a new handle, never persisted. |
 
 Every op is one flat `arg` record and at most one `data` span; no field is
 an address or a handle. A module that calls the vault claims it in its
@@ -187,6 +203,63 @@ The unit operations take the caller's nonces, which is what a storage device
 writing under one key for years needs: its nonce space is a reserved,
 monotone sequence that it owns. The key is owned by that one module, so no
 other module can seal under it.
+
+### Packet keys
+
+`SEAL_PACKET` and `OPEN_PACKET` protect one packet of up to 1500 bytes in
+one call, in place, for traffic whose packets each carry their own number.
+The caller names the 12-byte nonce, how much of the packet stays readable
+(the head), and up to 8 bytes that are authenticated and travel some other
+way (the tail). The vault mixes the key's salt into the nonce, and that is
+all it knows of the packet: what its header says, how its number is
+counted, and whether it has been seen before are its caller's.
+
+A packet is sealed whole or not at all. On a microcontroller the call has
+its caller's share of the step (`provider_step_share`), and one too long for
+that is refused `TIMED_OUT` with the packet untouched; a longer
+`step_deadline_us` on the caller holds a longer packet. There the key's
+expansion is a good part of a short packet's work, so the vault keeps the
+first `packet_keys` keys it is handed expanded, 376 bytes each, until they
+go; it is 0 by default, and a graph with calls on a microcontroller sets it
+to the packet keys it has in use. A core with the AES instructions gains
+nothing by it.
+
+A packet key is imported or derived, never generated, labelled, persisted or
+wrapped: it is one half of an agreement that ends with its session. The
+vault's SHA-1 serves one of these suites, `AES128_CTR_HMAC_SHA1_80`, whose
+MAC RFC 3711 fixes as HMAC-SHA-1; no signature and no other suite uses it.
+
+A derived one comes from a `SECRET`: bytes that two ends of a session agreed
+and that the vault holds without knowing what they are. Such a key permits
+`DERIVE` alone. It is stored and may change hands, and no operation reads
+it, wraps it or files it under a label. `DERIVE_KEYSTREAM` names where in
+the secret an AES key and a salt lie and up to four parts, each a nonce and
+a length. The new key is those parts one after another, and each part is the
+head of the AES counter-mode keystream from the block a packet under that
+nonce would start from. Which bytes are whose and which nonces make which
+key is the caller's agreement with its peer. The call is answered whole and
+priced like a packet: one the caller's step does not hold is refused
+`TIMED_OUT`, with nothing made. So no key of a session crosses a channel in
+the clear, from the handshake to the packet: the stage that ran the
+handshake offers the secret, the stage that sends the packets takes it,
+derives its keys and destroys it.
+
+### A key that changes hands
+
+A slot belongs to the module that made it, and a handle is no use to any
+other. `OFFER` and `TAKE` are the one way a key moves between modules, for
+a stage that makes a secret or a key which another works under. The giver
+offers its key for up to a minute and gets 16 random bytes, which it
+carries to the taker by whatever wire the two share. The taker's `TAKE`
+answers a handle of its own, with the suite and uses the key had.
+
+- The 16 bytes work once, within one owner. A module of another owner that
+  presents them is answered `DENIED`.
+- While a key is on offer its giver can only withdraw it (`DESTROY`).
+- Once taken it is the taker's alone. The giver's handle names nothing, and
+  neither its `DESTROY` nor its end reaches the key.
+- A key nobody takes in time is zeroised, as is one whose giver has gone.
+- A labelled key cannot be offered, since its label would open it again.
 
 ### Recovery shares
 
@@ -851,7 +924,8 @@ a module. The kernel keeps only what the root of trust needs: `ed25519`
 verify for the loader and node-image signatures, `sha256` and `sha512`
 their hashes, and HKDF-SHA256 (`hmac`) for `SEAL_KEY_DERIVE`. Everything
 that signs, agrees or seals — P-256, Ed25519 signing, ML-DSA and the SHA-3
-it expands from, RSA, ChaCha20-Poly1305, AES-GCM — is the key vault's.
+it expands from, RSA, ChaCha20-Poly1305, AES-GCM, and AES-CTR with
+HMAC-SHA-1 for packets — is the key vault's.
 
 P-256 has a compact implementation for Armv6-M (`p256_m0`, constant-time
 per layer as its header states), a quarter the size of the wider one, which

@@ -7,7 +7,8 @@
 //! caller. A handle names one key for one module occupancy (the caller's
 //! scheduler slot and generation, `CALLER_MODULE`), so a key is useless to
 //! any other module and dies with its owner's occupancy (`MODULE_LIVE`,
-//! checked before every use and every allocation).
+//! checked before every use and every allocation). `OFFER` and `TAKE` hand
+//! a key from one owner to another without its bytes leaving the slot.
 //!
 //! Labels live in a scope: the owning module's type (`CALLER_MODULE`'s type
 //! hash) within its realm: the node's for every caller acting with the
@@ -55,7 +56,8 @@
 //! progress against the caller and the op's bytes.
 //!
 //! **Suites** are the variant's: `p256_ed25519` (P-256, Ed25519, HMAC,
-//! ChaCha20-Poly1305 and AES-256-GCM keys, KDF masters), `pq` adds ML-DSA,
+//! ChaCha20-Poly1305 and AES-256-GCM keys, packet keys, KDF masters; the
+//! AES ones where AES runs in constant time), `pq` adds ML-DSA,
 //! `rsa` adds imported RSA identities, `full` both. P-256 signs as a job of
 //! metered units (`fluxor_sdk::crypto::pace`): a call spends the target's
 //! share of its caller's step, derived from the step deadline and clock the
@@ -65,10 +67,10 @@
 //! point is derived under the same meter by the vault's own steps: `OPEN`
 //! and `OPEN_OR_GENERATE` answer `RETRY` until it is.
 //!
-//! Parameters: `slots`, `persisted`, `sign_jobs`, `consumed` size the
-//! tables (from the heap the composer sizes for them); `image`,
-//! `start_sector`, `sector_count` the store; `seal`; `sign_bits`;
-//! `custody`.
+//! Parameters: `slots`, `persisted`, `sign_jobs`, `consumed`,
+//! `packet_keys` size the tables (from the heap the composer sizes for
+//! them); `image`, `start_sector`, `sector_count` the store; `seal`;
+//! `sign_bits`; `custody`.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 #![cfg_attr(not(feature = "host-test"), no_main)]
@@ -112,6 +114,8 @@ include!("store.rs");
 include!("ops.rs");
 include!("share.rs");
 include!("wrap.rs");
+include!("packet.rs");
+include!("offer.rs");
 #[cfg(not(target_arch = "arm"))]
 include!("custody.rs");
 include!("attest.rs");
@@ -172,6 +176,8 @@ pub struct State {
     _pad0: u8,
     n_consumed: u16,
     sign_bits: u16,
+    n_packet_keys: u16,
+    _pad1: u16,
     image_len: u32,
     start_sector: u32,
     sector_count: u32,
@@ -182,6 +188,9 @@ pub struct State {
     consumed: *mut [u8; 16],
     consumed_next: u16,
     consumed_live: u16,
+    /// Keys on offer (`offer.rs`).
+    offers: u16,
+    packet_keys: *mut KeptKey,
     #[cfg(feature = "ml_dsa")]
     ml: *mut MlScratch,
     #[cfg(feature = "rsa")]
@@ -263,6 +272,9 @@ mod params_def {
 
         10, custody, u8, 0, enum { software=0, token=1 }
             => |s, d, len| { s.custody = p_u8(d, len, 0, 0); };
+
+        11, packet_keys, u16, 0, range 0..=super::MAX_HANDLE_SLOTS
+            => |s, d, len| { s.n_packet_keys = p_u16(d, len, 0, 0); };
     }
 }
 
@@ -422,6 +434,7 @@ fn construct(s: &mut State, blocks: i32) -> i32 {
     s.persisted = take_table::<Persisted>(s, usize::from(s.n_persisted));
     s.jobs = take_table::<SignJob>(s, usize::from(s.n_jobs));
     s.consumed = take_table::<[u8; 16]>(s, usize::from(s.n_consumed));
+    s.packet_keys = take_table::<KeptKey>(s, usize::from(s.n_packet_keys));
     #[cfg(feature = "ml_dsa")]
     {
         s.ml = take_table::<MlScratch>(s, 1);
@@ -442,6 +455,7 @@ fn construct(s: &mut State, blocks: i32) -> i32 {
         || s.jobs.is_null()
         || s.consumed.is_null()
         || (s.n_persisted != 0 && s.persisted.is_null())
+        || (s.n_packet_keys != 0 && s.packet_keys.is_null())
         || ml_short
         || rsa_short
     {
@@ -453,6 +467,7 @@ fn construct(s: &mut State, blocks: i32) -> i32 {
     for i in 0..usize::from(s.n_jobs) {
         jobs(s)[i] = SignJob::empty();
     }
+    kept_init(s);
     #[cfg(feature = "rsa")]
     rsa_init(s);
     if wired && !store_init(s, blocks) {
@@ -581,6 +596,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     store_step(s);
     derive_step(s);
     ml_wipe_step(s);
+    offers_expire(s);
     #[cfg(not(target_arch = "arm"))]
     custody_step(s);
     arm_step(s, mark);
@@ -633,7 +649,8 @@ fn step_mark(s: &State) -> u64 {
 /// pass; metered work in hand (a derivation, a workspace wipe) runs again
 /// next pass; an IO in flight at the blocks source is reaped once more, so
 /// its `RETRY` leaves this vault the source's waiter, stepped when the
-/// next completion lands; a backoff arms its end. Callers still owed an answer are told
+/// next completion lands; a backoff arms its end, a key on offer the end of
+/// its time. Callers still owed an answer are told
 /// again once a sign job's idle limit has passed, the longest any
 /// "call again" here waits on the clock.
 fn arm_step(s: &mut State, mark: u64) {
@@ -657,16 +674,20 @@ fn arm_step(s: &mut State, mark: u64) {
         return;
     }
     let st = &s.store;
-    let wait_us = if st.phase == phase::BACKOFF {
-        let left = st.until.saturating_sub(now_ms(s)).min(RETRY_MS) as u32;
-        left.saturating_mul(1000).max(1)
+    let wait_ms = if st.phase == phase::BACKOFF {
+        Some(st.until.saturating_sub(now_ms(s)).min(RETRY_MS) as u32)
     } else if s.waiters != 0 {
-        (kv::sign::JOB_IDLE_MS as u32).saturating_mul(1000)
+        Some(kv::sign::JOB_IDLE_MS as u32)
     } else {
-        return;
+        None
+    };
+    let wait_ms = match (wait_ms, offers_due_ms(s)) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return,
     };
     // SAFETY: as above.
-    unsafe { dev_wake_in(sys, wait_us) };
+    unsafe { dev_wake_in(sys, wait_ms.saturating_mul(1000).max(1)) };
 }
 
 /// # Safety
@@ -777,6 +798,31 @@ fn seal_in_step(s: &mut State) {
             s.key_state = record_key::READY;
         }
         zeroize(&mut frame);
+    }
+}
+
+#[cfg(feature = "host-test")]
+pub mod test_helpers {
+    use super::{derive_keystream, resolve, Meter, State};
+
+    /// `DERIVE_KEYSTREAM` by a call that may spend `instructions`: a share
+    /// smaller than any a graph can set, for a core whose calls have none.
+    ///
+    /// # Safety
+    /// `state` is an initialised instance's, which nothing else uses for
+    /// the call.
+    pub unsafe fn derive_keystream_within(
+        state: *mut u8,
+        handle: i32,
+        arg: &[u8],
+        instructions: u32,
+    ) -> i32 {
+        // SAFETY: the caller's word.
+        let s = unsafe { &mut *state.cast::<State>() };
+        match resolve(s, handle) {
+            Ok(idx) => derive_keystream(s, idx, arg, &Meter::instructions(instructions)),
+            Err(e) => e,
+        }
     }
 }
 

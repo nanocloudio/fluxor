@@ -1941,6 +1941,11 @@ pub const PROFILE_CA_DNS: u8 = 2;
 /// written that asks for both name rules and gets whichever the code
 /// checks first.
 pub const PROFILE_CA_URI: u8 = 3;
+/// The peer's certificate is named elsewhere: the signalling that set the
+/// session up carries its fingerprint (RFC 8122), and whoever read it says
+/// so once the handshake is done. Here the peer must present a certificate
+/// that parses, whatever its issuer, names and dates, and prove its key.
+pub const PROFILE_SIGNALLED: u8 = 4;
 pub const PROFILE_INSECURE_NO_VERIFY: u8 = 255;
 
 /// Most anchors one policy carries. A private PKI has one; a rotation
@@ -2604,6 +2609,15 @@ pub fn verify_chain_stepped(
         if policy.profile == PROFILE_INSECURE_NO_VERIFY {
             return Some(CERT_OK);
         }
+        if policy.profile == PROFILE_SIGNALLED {
+            let mut chain: [&[u8]; MAX_CHAIN_LEN] = [&[]; MAX_CHAIN_LEN];
+            return Some(match parse_cert_chain(cert_msg_body, &mut chain) {
+                Err(rc) => rc,
+                Ok(0) => CERT_ERR_MSG_MALFORMED,
+                Ok(_) if parse_certificate(chain[0]).is_none() => CERT_ERR_MALFORMED,
+                Ok(_) => CERT_OK,
+            });
+        }
     }
     let mut first = true;
     loop {
@@ -2757,7 +2771,10 @@ pub fn anchor_admissible(der: &[u8], profile: u8) -> u32 {
     let Some(cert) = parse_certificate(der) else {
         return CERT_ERR_ANCHOR_MALFORMED;
     };
-    if profile == PROFILE_PINNED || profile == PROFILE_INSECURE_NO_VERIFY {
+    if matches!(
+        profile,
+        PROFILE_PINNED | PROFILE_SIGNALLED | PROFILE_INSECURE_NO_VERIFY
+    ) {
         return CERT_OK;
     }
     if cert.not_before > cert.not_after {

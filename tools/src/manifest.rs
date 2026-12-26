@@ -1641,7 +1641,7 @@ impl HeapFromParams {
 /// param's chunks joined) is split on `split` and its non-blank entries
 /// counted; an integer param (`u8`, `u16`, `u32`) contributes its value,
 /// its schema default when the graph leaves it unset. The instance declares
-/// the sum of `pool`. A type states the rule in place of its `[capacities]`
+/// the sum of `pool`, `each` units to one counted. A type states the rule in place of its `[capacities]`
 /// constant for the pool, never beside it, one rule per pool, and `pack`
 /// holds every tag to a string or integer param of the module's schema. A
 /// graph's own figure for the instance (`demand: { <pool>: n }` on the
@@ -1653,6 +1653,9 @@ pub struct DemandFromParams {
     pub tags: Vec<u8>,
     /// Separator between entries in one param's value; `","` by default.
     pub split: String,
+    /// Units of the pool one counted entry, or one of an integer's value,
+    /// may hold at once; 1 by default.
+    pub each: u32,
 }
 
 impl DemandFromParams {
@@ -1661,7 +1664,8 @@ impl DemandFromParams {
     /// lists the module's integer params as `(tag, schema default)`: such a
     /// tag counts its value (little-endian, the default when absent). Every
     /// other tag is a string: its entries joined (a chunked param arrives in
-    /// several), split on `split`, and the non-blank pieces counted.
+    /// several), split on `split`, and the non-blank pieces counted. The
+    /// sum is taken `each` times.
     pub fn declared_count(&self, tlv: &[u8], integers: &[(u8, u32)]) -> u64 {
         let mut values: Vec<(u8, Vec<u8>)> = self.tags.iter().map(|&t| (t, Vec::new())).collect();
         for (tag, value) in fluxor_contracts::params_tlv::entries(tlv) {
@@ -1683,7 +1687,8 @@ impl DemandFromParams {
                     .filter(|e| !e.trim().trim_matches('\0').is_empty())
                     .count() as u64,
             })
-            .sum()
+            .sum::<u64>()
+            .saturating_mul(u64::from(self.each))
     }
 }
 
@@ -6422,8 +6427,8 @@ enum TomlCapacity {
     Value(CapacityValue),
 }
 
-/// `demand_from_params = { pool = "...", tags = [...], split = "," }`, or an
-/// array of them, one per pool.
+/// `demand_from_params = { pool = "...", tags = [...], split = ",", each = 1 }`,
+/// or an array of them, one per pool.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TomlDemandFromParams {
@@ -6431,6 +6436,7 @@ struct TomlDemandFromParams {
     /// Required; optional here so a rule without it is refused by name.
     tags: Option<Vec<u8>>,
     split: Option<String>,
+    each: Option<u32>,
 }
 
 /// `heap_per_demand = { pool = "...", bytes_each = ... }`, `bytes_each`
@@ -6526,7 +6532,8 @@ struct ResolvedCapacities {
 }
 
 /// One `demand_from_params` table, checked: a pool a module declares demand
-/// on, at least one tag, each a module params tag, and a non-empty `split`.
+/// on, at least one tag, each a module params tag, a non-empty `split`, and
+/// an `each` of one or more.
 fn demand_rule(r: TomlDemandFromParams, field: &str) -> Result<DemandFromParams> {
     if !crate::capacity::DECLARED_DEMAND
         .iter()
@@ -6561,10 +6568,17 @@ fn demand_rule(r: TomlDemandFromParams, field: &str) -> Result<DemandFromParams>
             "{field}.split is empty — it separates one param's entries"
         )));
     }
+    let each = r.each.unwrap_or(1);
+    if each == 0 {
+        return Err(Error::Module(format!(
+            "{field}.each is 0 — the rule would declare no demand"
+        )));
+    }
     Ok(DemandFromParams {
         pool: r.pool,
         tags,
         split,
+        each,
     })
 }
 
@@ -9431,6 +9445,7 @@ store_subscriptions = 1
                 pool: "store_subs".into(),
                 tags: vec![2, 5],
                 split: ",".into(),
+                each: 1,
             }]
         );
         assert_eq!(
@@ -9448,16 +9463,16 @@ store_subscriptions = 1
         let m = Manifest::from_toml_str_for_target(
             "version = \"1.0.0\"\nresume_after_fault = true\n[capacities]\n\
              demand_from_params = [{ pool = \"store_subs\", tags = [5] }, \
-             { pool = \"events\", tags = [5] }]\n",
+             { pool = \"events\", tags = [5], each = 2 }]\n",
             Some("aarch64"),
         )
         .expect("per-instance demand");
         assert_eq!(
             m.demand_from_params
                 .iter()
-                .map(|r| r.pool.as_str())
+                .map(|r| (r.pool.as_str(), r.each))
                 .collect::<Vec<_>>(),
-            ["store_subs", "events"]
+            [("store_subs", 1), ("events", 2)]
         );
         // A store module that subscribes to nothing may attest.
         Manifest::from_toml_str_for_target(
@@ -9482,6 +9497,10 @@ store_subscriptions = 1
             (
                 "[capacities]\ndemand_from_params = { pool = \"store_subs\", tags = [2], split = \"\" }\n",
                 "split is empty",
+            ),
+            (
+                "[capacities]\ndemand_from_params = { pool = \"store_subs\", tags = [2], each = 0 }\n",
+                "each is 0",
             ),
             (
                 "[capacities]\nheap_per_demand = { pool = \"channels\", bytes_each = 8, base = 1 }\n",

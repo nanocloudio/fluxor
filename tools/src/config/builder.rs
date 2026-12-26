@@ -2489,9 +2489,11 @@ pub(crate) fn lift_credential_sources(
     Ok((validated, packed, sources))
 }
 
-/// The peer-name keys of tls and quic: schema strings, so a workload binds
-/// any of them from its environment (`{env: NAME}`) like any other string.
-pub(crate) const PEER_NAME_KEYS: [&str; 3] = ["verify_hostname", "verify_uri", "alpn"];
+/// What tls and quic know a peer, or what they agree with it, by name:
+/// schema strings, so a workload binds any of them from its environment
+/// (`{env: NAME}`) like any other string.
+pub(crate) const PEER_NAME_KEYS: [&str; 4] =
+    ["verify_hostname", "verify_uri", "alpn", "srtp_profiles"];
 
 /// The longest `verify_hostname` tls and quic hold (`MAX_EXPECTED_DNS`,
 /// quic's field): a longer one is refused rather than truncated, since a
@@ -2499,8 +2501,9 @@ pub(crate) const PEER_NAME_KEYS: [&str; 3] = ["verify_hostname", "verify_uri", "
 const VERIFY_HOSTNAME_MAX: usize = 64;
 
 /// Check the [`PEER_NAME_KEYS`] a module's schema declares under the
-/// module's own rules, and put each in the form it packs as: `alpn`'s list
-/// joined with commas, an empty value dropped (it names nothing). An
+/// module's own rules, and put each in the form it packs as: a list
+/// (`alpn`, `srtp_profiles`) joined with commas, an empty value dropped (it
+/// names nothing). An
 /// `{env: NAME}` binding is left for the node to fill at `CREATE`, where
 /// the module holds the value to the same rule and refuses to construct
 /// on one that breaks it. A provisioned value (`${provision:<key>}`, or
@@ -2593,6 +2596,9 @@ fn hoist_wrapped_keys(
 fn peer_name(name: &str, type_name: &str, key: &str, v: &Value) -> Result<Option<String>> {
     if key == "alpn" {
         return alpn_param(name, type_name, Some(v));
+    }
+    if key == "srtp_profiles" {
+        return srtp_profiles_param(name, v);
     }
     let Some(text) = v.as_str() else {
         return Err(Error::Config(format!(
@@ -3782,6 +3788,51 @@ fn alpn_param(name: &str, type_name: &str, v: Option<&Value>) -> Result<Option<S
         }
     }
     Ok(Some(alpn))
+}
+
+/// The protection profiles a tls instance agrees with a DTLS peer for the
+/// traffic beside it (`use_srtp`, RFC 5764 §4.1.2, RFC 7714 §14.2), by the
+/// names the module knows them by (its `SRTP_PROFILE_NAMES`). Every target
+/// tls runs on has a key vault that serves all three.
+const SRTP_PROFILE_NAMES: [&str; 3] = ["aes128_cm_sha1_80", "aead_aes_128_gcm", "aead_aes_256_gcm"];
+
+/// The `srtp_profiles` parameter, comma-joined in the order of preference
+/// it is written in: a string (`"aead_aes_128_gcm"`, or several with commas
+/// between) or a list of names. `None` when it names none. A name that is no
+/// profile, and one given twice, is refused here: the module would refuse to
+/// construct on it.
+fn srtp_profiles_param(name: &str, v: &Value) -> Result<Option<String>> {
+    let shape = || {
+        Error::Config(format!(
+            "module '{name}': srtp_profiles is a profile name or a list of them ({})",
+            SRTP_PROFILE_NAMES.join(", ")
+        ))
+    };
+    let names: Vec<&str> = match v {
+        Value::Null => return Ok(None),
+        Value::String(s) if s.is_empty() => return Ok(None),
+        Value::String(s) => s.split(',').collect(),
+        Value::Array(items) => items
+            .iter()
+            .map(|it| it.as_str().ok_or_else(shape))
+            .collect::<Result<_>>()?,
+        _ => return Err(shape()),
+    };
+    for (i, profile) in names.iter().enumerate() {
+        if !SRTP_PROFILE_NAMES.contains(profile) {
+            return Err(Error::Config(format!(
+                "module '{name}': srtp_profiles names '{profile}', which is no profile this \
+                 module serves ({})",
+                SRTP_PROFILE_NAMES.join(", ")
+            )));
+        }
+        if names[..i].contains(profile) {
+            return Err(Error::Config(format!(
+                "module '{name}': srtp_profiles names '{profile}' twice"
+            )));
+        }
+    }
+    Ok((!names.is_empty()).then(|| names.join(",")))
 }
 
 /// The longest `verify_uri` the tls module accepts: its `PEER_PRINCIPAL_MAX`,

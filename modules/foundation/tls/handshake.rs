@@ -33,6 +33,8 @@ const EXT_KEY_SHARE: u16 = 51;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
 const EXT_SUPPORTED_GROUPS: u16 = 10;
 const EXT_ALPN: u16 = 16;
+/// `use_srtp` (RFC 5764 §4.1).
+pub const EXT_USE_SRTP: u16 = 14;
 const EXT_SERVER_NAME: u16 = 0;
 /// RFC 6066 §4 `max_fragment_length`.
 pub const EXT_MAX_FRAGMENT_LENGTH: u16 = 1;
@@ -357,8 +359,12 @@ pub struct ClientHelloOffer<'a> {
     /// varint TLV list per RFC 9000 §18), wrapped here in the
     /// [type(2)][length(2)][data] envelope; empty leaves it out.
     pub quic_tp: &'a [u8],
-    /// The ALPN protocols; empty keeps the default h2,http/1.1 offer.
+    /// The ALPN protocols; empty keeps the default h2,http/1.1 offer, and
+    /// in a DTLS hello, which carries no HTTP, leaves the extension out.
     pub alpn: &'a [u8],
+    /// The SRTP protection profiles offered (RFC 5764 §4.1.2), most wanted
+    /// first; empty leaves `use_srtp` out.
+    pub srtp_profiles: &'a [u16],
     /// The `server_name` (RFC 6066 §3); empty leaves it out.
     pub sni: &'a [u8],
     /// The `record_size_limit` offered (RFC 8449): the largest protected
@@ -389,6 +395,7 @@ pub fn build_client_hello(hello: &ClientHelloOffer<'_>, out: &mut [u8]) -> usize
         suites,
         quic_tp,
         alpn,
+        srtp_profiles,
         sni,
         record_size_limit,
         max_fragment_length,
@@ -434,7 +441,10 @@ pub fn build_client_hello(hello: &ClientHelloOffer<'_>, out: &mut [u8]) -> usize
     pos = write_ext_supported_groups(out, pos, x25519_pub.is_some());
     pos = write_ext_key_share_client(out, pos, pub_key, x25519_pub);
     pos = write_ext_signature_algorithms(out, pos);
-    pos = write_ext_alpn_client(out, pos, alpn);
+    if !dtls || !alpn.is_empty() {
+        pos = write_ext_alpn_client(out, pos, alpn);
+    }
+    pos = write_ext_use_srtp(out, pos, srtp_profiles);
     pos = write_ext_cookie(out, pos, cookie);
     pos = write_ext_record_size_limit(out, pos, record_size_limit);
     pos = write_ext_max_fragment_length(out, pos, max_fragment_length);
@@ -768,27 +778,29 @@ pub fn build_certificate_request(out: &mut [u8]) -> usize {
 /// protocol. `alpn` should be a single protocol name like `b"h2"` or
 /// `b"http/1.1"` — pass an empty slice to omit ALPN.
 pub fn build_encrypted_extensions(out: &mut [u8], alpn: &[u8]) -> usize {
-    build_encrypted_extensions_limits(out, alpn, &[], 0, 0)
+    build_encrypted_extensions_limits(out, alpn, &[], 0, 0, 0)
 }
 
 /// Variant taking a QUIC `transport_parameters` extension payload —
 /// see `build_client_hello` for the framing convention. Used by
 /// the QUIC server to advertise its transport parameters in EE.
 pub fn build_encrypted_extensions_ext(out: &mut [u8], alpn: &[u8], quic_tp: &[u8]) -> usize {
-    build_encrypted_extensions_limits(out, alpn, quic_tp, 0, 0)
+    build_encrypted_extensions_limits(out, alpn, quic_tp, 0, 0, 0)
 }
 
 /// EncryptedExtensions with the record-size agreement (RFC 8449 §4, RFC
 /// 6066 §4): `record_size_limit` is this server's own limit, written when
 /// the client offered one; `max_fragment_length` echoes the client's code
 /// when that is what was negotiated instead. 0 leaves each out, and a
-/// server never writes both.
+/// server never writes both. `srtp_profile` is the one profile selected of
+/// those the client offered (RFC 5764 §4.1.1), 0 for none.
 pub fn build_encrypted_extensions_limits(
     out: &mut [u8],
     alpn: &[u8],
     quic_tp: &[u8],
     record_size_limit: u16,
     max_fragment_length: u8,
+    srtp_profile: u16,
 ) -> usize {
     // SAFETY: pointer arithmetic over the handshake-state buffer; bounds
     // checked against the message length before each deref.
@@ -841,6 +853,11 @@ pub fn build_encrypted_extensions_limits(
             *p.add(pos + 4) = max_fragment_length;
             pos += 5;
         }
+
+        if srtp_profile != 0 {
+            pos = write_ext_use_srtp(out, pos, &[srtp_profile]);
+        }
+        let p = out.as_mut_ptr();
 
         let ext_len = (pos - ext_start) as u16;
         *p.add(ext_len_pos) = (ext_len >> 8) as u8;
@@ -1159,6 +1176,9 @@ pub struct ClientHello<'a> {
     /// The client's `max_fragment_length` code (RFC 6066 §4), 1 to 4; any
     /// other refuses the hello.
     pub max_fragment_length: Option<u8>,
+    /// The SRTP protection profiles of `use_srtp` (RFC 5764 §4.1.2), two
+    /// bytes each, most wanted first.
+    pub srtp_profiles: Option<&'a [u8]>,
 }
 
 /// Iterator over an ALPN ProtocolNameList. Yields each protocol name
@@ -1244,6 +1264,7 @@ pub fn parse_client_hello_for(data: &[u8], dtls: bool) -> Option<ClientHello<'_>
     let mut cookie = None;
     let mut record_size_limit = None;
     let mut max_fragment_length = None;
+    let mut srtp_profiles = None;
     let wanted = selected_version(dtls);
 
     let mut i = 0;
@@ -1274,6 +1295,12 @@ pub fn parse_client_hello_for(data: &[u8], dtls: bool) -> Option<ClientHello<'_>
                     return None;
                 }
                 max_fragment_length = Some(code);
+            }
+            EXT_USE_SRTP => {
+                // A client that names an MKI still takes an answer without
+                // one (RFC 5764 §4.1.3).
+                let (profiles, _mki) = use_srtp_parts(ext.data)?;
+                srtp_profiles = Some(profiles);
             }
             EXT_PSK_KEY_EXCHANGE_MODES => {
                 // RFC 8446 §4.2.9: `ke_modes<1..255>`.
@@ -1365,7 +1392,20 @@ pub fn parse_client_hello_for(data: &[u8], dtls: bool) -> Option<ClientHello<'_>
         cookie,
         record_size_limit,
         max_fragment_length,
+        srtp_profiles,
     })
+}
+
+/// The profile list and the MKI of a `use_srtp` body (RFC 5764 §4.1.1):
+/// `SRTPProtectionProfiles<2..2^16-1>`, then `srtp_mki<0..255>`.
+fn use_srtp_parts(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut e = Bytes::new(data);
+    let profiles = e.vec16()?;
+    let mki = e.vec8()?;
+    if profiles.len() < 2 || !profiles.len().is_multiple_of(2) || !e.at_end() {
+        return None;
+    }
+    Some((profiles, mki))
 }
 
 /// Each `(identity, obfuscated_ticket_age)` of an `identities` vector
@@ -1597,6 +1637,18 @@ pub fn parse_encrypted_extensions_alpn(body: &[u8]) -> Option<&[u8]> {
         return None;
     }
     Some(name)
+}
+
+/// The server's answer to `use_srtp` in an EncryptedExtensions body: `None`
+/// when it gave none, `Some(None)` for one that is no answer to an offer
+/// without an MKI (RFC 5764 §4.1.1: exactly one profile, and no MKI the
+/// client did not name).
+pub fn parse_encrypted_extensions_srtp(body: &[u8]) -> Option<Option<u16>> {
+    let d = encrypted_extension(body, EXT_USE_SRTP)?;
+    Some(match use_srtp_parts(d) {
+        Some((&[hi, lo], [])) => Some(u16::from_be_bytes([hi, lo])),
+        _ => None,
+    })
 }
 
 /// Select best cipher suite from client's list. Preference order:
@@ -1980,6 +2032,25 @@ fn write_ext_server_name(out: &mut [u8], mut pos: usize, host: &[u8]) -> usize {
 /// the module happened to be loaded.
 pub fn tls_default_alpn_offers(proto: &[u8]) -> bool {
     proto == b"h2" || proto == b"http/1.1"
+}
+
+/// `use_srtp` (RFC 5764 §4.1.1): the profiles, and an empty MKI. Nothing is
+/// written for no profile.
+fn write_ext_use_srtp(out: &mut [u8], mut pos: usize, profiles: &[u16]) -> usize {
+    if profiles.is_empty() {
+        return pos;
+    }
+    let list = 2 * profiles.len();
+    put_u16(out, pos, EXT_USE_SRTP);
+    put_u16(out, pos + 2, (2 + list + 1) as u16);
+    put_u16(out, pos + 4, list as u16);
+    pos += 6;
+    for &p in profiles {
+        put_u16(out, pos, p);
+        pos += 2;
+    }
+    out[pos] = 0;
+    pos + 1
 }
 
 /// `record_size_limit` (RFC 8449 §4): `uint16 RecordSizeLimit`. Nothing
