@@ -143,6 +143,10 @@ limit_register_coverage = "fail"
 # `tests/host/wasm_host_actions_e2e.sh` presses a drawn control in headless
 # Chromium, with a mouse and with a finger: the display goes fullscreen and
 # back, and the wake lock and the pointer are taken.
+# `tests/host/wasm_page_color_e2e.sh` loads the shell's page in headless
+# Chromium at a phone's size: from the first paint on, the box iOS Safari
+# takes its status bar's colour from has the page's one opaque colour, and a
+# safe area that changes with no resize is reported.
 # `tests/host/linux_headless_input_e2e.sh` drives a drawn UI through the
 # display provider's headless mode: a scripted pointer and key sequence
 # reaches the graph as window input, frame by frame, with no display.
@@ -173,6 +177,10 @@ limit_register_coverage = "fail"
 # `tests/host/wasm_host_files_e2e.sh` publishes the wasm kernel and its
 # browser host files to an isolated store and syncs a scratch consumer: each
 # lands beside `fluxor.wasm`, byte-identical to the tree's.
+# `tests/host/wasm_page_package_e2e.sh` emits, publishes, installs and
+# serves an applet whose page has a font and a document built by its
+# `assets:`: the package carries both, and a module of the page opens each at
+# launch under `node` against the host shims.
 # `tests/host/raster_vectors_cortex_m.sh` builds the reference rasteriser as
 # Cortex-M object code for each RP target and runs every vector of both
 # sets under `qemu-system-arm` in bands of 1, 3, 16 and 40 rows.
@@ -185,7 +193,7 @@ limit_register_coverage = "fail"
 # (`node`, QEMU, Chromium): a script that exits 0 without running reads as a
 # pass.
 parallel = true
-scripts = ["tools/ci/deps_budget.sh", "tests/host/workload_package_e2e.sh", "tests/host/program_section.sh", "tests/host/state_budget_paths.sh", "tests/host/large_params.sh", "tests/host/large_params_override.sh", "tests/host/boot_leave_out.sh", "tools/ci/premmu_atomics.sh", "tests/host/transport_continuity_move.sh", "tests/host/transport_continuity_crash.sh", "tests/host/transport_continuity_horizon.sh", "tests/host/transport_continuity_halfclose.sh", "tests/host/transport_continuity_crash_halfclose.sh", "tests/host/packet_seam_v6.sh", "tests/host/packet_seam_sharded.sh", "tests/host/quic_v6.sh", "tests/host/dtls_loopback.sh", "tests/host/transport_continuity_own_close.sh", "tests/host/transport_continuity_v6.sh", "tests/host/transport_continuity_unconsumed.sh", "tests/host/transport_continuity_resumed.sh", "tests/host/transport_continuity_pipelined.sh", "tests/host/transport_continuity_capsfull.sh", "tests/host/transport_continuity_smallrecords.sh", "tests/host/transport_continuity_owed_key_update.sh", "tests/host/transport_continuity_client.sh", "tests/host/transport_continuity_rst_in.sh", "tests/host/transport_continuity_rst_out.sh", "tests/host/transport_continuity_timewait.sh", "tests/host/transport_continuity_timers.sh", "tests/host/quic_continuity_move.sh", "tests/host/rescue_tunnel.sh", "tests/host/remote_channel_mux.sh", "tests/host/cli_out_drain.sh", "tests/host/agent_remote.sh", "examples/dns_server/linux_e2e.sh", "tests/host/linux_drawn_ui_e2e.sh", "tests/host/linux_display_layers_e2e.sh", "tests/host/linux_headless_input_e2e.sh", "tests/host/linux_audio_wav_e2e.sh", "tests/host/wasm_raster_mirror_e2e.sh", "tests/host/wasm_a11y_fixture_e2e.sh", "tests/host/wasm_draw_vectors_e2e.sh", "tests/host/wasm_display_layers_e2e.sh", "tests/host/wasm_host_actions_e2e.sh", "tests/host/wasm_input_e2e.sh", "tests/host/wasm_input_map_e2e.sh", "tests/host/wasm_audio_format_e2e.sh", "tests/host/wasm_provider_e2e.sh", "tests/host/wasm_large_bundle_e2e.sh", "tests/host/wasm_host_files_e2e.sh", "tests/host/raster_vectors_cortex_m.sh", "tests/host/key_vault_pace_cortex_m.sh"]
+scripts = ["tools/ci/deps_budget.sh", "tests/host/workload_package_e2e.sh", "tests/host/program_section.sh", "tests/host/state_budget_paths.sh", "tests/host/large_params.sh", "tests/host/large_params_override.sh", "tests/host/boot_leave_out.sh", "tools/ci/premmu_atomics.sh", "tests/host/transport_continuity_move.sh", "tests/host/transport_continuity_crash.sh", "tests/host/transport_continuity_horizon.sh", "tests/host/transport_continuity_halfclose.sh", "tests/host/transport_continuity_crash_halfclose.sh", "tests/host/packet_seam_v6.sh", "tests/host/packet_seam_sharded.sh", "tests/host/quic_v6.sh", "tests/host/dtls_loopback.sh", "tests/host/transport_continuity_own_close.sh", "tests/host/transport_continuity_v6.sh", "tests/host/transport_continuity_unconsumed.sh", "tests/host/transport_continuity_resumed.sh", "tests/host/transport_continuity_pipelined.sh", "tests/host/transport_continuity_capsfull.sh", "tests/host/transport_continuity_smallrecords.sh", "tests/host/transport_continuity_owed_key_update.sh", "tests/host/transport_continuity_client.sh", "tests/host/transport_continuity_rst_in.sh", "tests/host/transport_continuity_rst_out.sh", "tests/host/transport_continuity_timewait.sh", "tests/host/transport_continuity_timers.sh", "tests/host/quic_continuity_move.sh", "tests/host/rescue_tunnel.sh", "tests/host/remote_channel_mux.sh", "tests/host/cli_out_drain.sh", "tests/host/agent_remote.sh", "examples/dns_server/linux_e2e.sh", "tests/host/linux_drawn_ui_e2e.sh", "tests/host/linux_display_layers_e2e.sh", "tests/host/linux_headless_input_e2e.sh", "tests/host/linux_audio_wav_e2e.sh", "tests/host/wasm_raster_mirror_e2e.sh", "tests/host/wasm_a11y_fixture_e2e.sh", "tests/host/wasm_draw_vectors_e2e.sh", "tests/host/wasm_display_layers_e2e.sh", "tests/host/wasm_host_actions_e2e.sh", "tests/host/wasm_page_color_e2e.sh", "tests/host/wasm_input_e2e.sh", "tests/host/wasm_input_map_e2e.sh", "tests/host/wasm_audio_format_e2e.sh", "tests/host/wasm_provider_e2e.sh", "tests/host/wasm_large_bundle_e2e.sh", "tests/host/wasm_host_files_e2e.sh", "tests/host/wasm_page_package_e2e.sh", "tests/host/raster_vectors_cortex_m.sh", "tests/host/key_vault_pace_cortex_m.sh"]
 
 [ci.cargo]
 # Where the cargo phase runs. fluxor's workspace root is the bare-metal

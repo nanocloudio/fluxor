@@ -83,6 +83,9 @@ const SURFACE_MARKER: &str = "<!--FLUXOR_SURFACE_RUNTIME-->";
 const OVERLAY_MARKER: &str = "<!--FLUXOR_OVERLAY_RUNTIME-->";
 /// Where it takes the application's static page (`crate::static_page`).
 const STATIC_PAGE_MARKER: &str = "<!--FLUXOR_STATIC_PAGE-->";
+/// Where it takes the application's page colour, over the default its style
+/// sheet gives (`crate::presentation_shell::page_color`).
+const PAGE_COLOR_MARKER: &str = "<!--FLUXOR_PAGE_COLOR-->";
 const INLINED: [(&str, &str); 2] = [
     (SURFACE_MARKER, "surface_runtime.js"),
     (OVERLAY_MARKER, "browser_overlay_runtime.js"),
@@ -120,16 +123,28 @@ impl HostFiles {
     }
 
     /// The runtime shell with each of [`INLINED`] and the application's
-    /// static page, if it has one, at its marker, so the page stays one
-    /// document.
-    fn runtime_html(&self, scenario_path: &Path, static_page: Option<&str>) -> Result<String> {
+    /// static page and page colour, if it has them, at its marker, so the
+    /// page stays one document. The colour is in the page and not only in
+    /// `scenario.json`: it is the page's from its first paint, and iOS Safari
+    /// keeps the first one it takes for its status bar.
+    fn runtime_html(
+        &self,
+        scenario_path: &Path,
+        static_page: Option<&str>,
+        page_color: Option<&str>,
+    ) -> Result<String> {
         let mut page = self.read("runtime.html", scenario_path)?;
         for (marker, file) in INLINED {
             let script = self.read(file, scenario_path)?;
             page = page.replace(marker, &format!("<script>\n{script}\n</script>"));
         }
+        let color = page_color.map_or(String::new(), |c| {
+            format!("<style>:root {{ --page-color: {c}; }}</style>")
+        });
         let frame = static_page.map_or(String::new(), crate::static_page::frame);
-        Ok(page.replace(STATIC_PAGE_MARKER, &frame))
+        Ok(page
+            .replace(PAGE_COLOR_MARKER, &color)
+            .replace(STATIC_PAGE_MARKER, &frame))
     }
 }
 
@@ -309,10 +324,13 @@ fn write_root(scenario: &Scenario, scenario_path: &Path, places: &Places) -> Res
                 Some(page) => link(&absolute_or_join(base, page), &dir.join("index.html"))
                     .map_err(|e| at(format!("cannot link {}", page.display()), e))?,
                 None => {
-                    let page = crate::static_page::of(&presentation, &graph_dir).map_err(|e| {
-                        Error::Config(format!("scenario {}: {e}", scenario_path.display()))
-                    })?;
-                    let shell = host.runtime_html(scenario_path, page.as_deref())?;
+                    let refused =
+                        |e| Error::Config(format!("scenario {}: {e}", scenario_path.display()));
+                    let page =
+                        crate::static_page::of(&presentation, &graph_dir).map_err(refused)?;
+                    let color =
+                        crate::presentation_shell::page_color(&presentation).map_err(refused)?;
+                    let shell = host.runtime_html(scenario_path, page.as_deref(), color)?;
                     files.push(("index.html", shell));
                 }
             }

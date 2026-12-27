@@ -398,12 +398,12 @@ fn begin<const OPS: u64>(painter: &mut Painter<'_, OPS>, clip: PRect, region: PR
 
 /// Walk `frame` once for its SURFACE records: `f` is called at each with
 /// the painter in the state it is drawn in, and the record's input, filter,
-/// `src` and `dst`. A BAND's records are placed inside its rows, or, with
-/// `whole`, as they are in the whole frame.
+/// `src` and `dst`. A record is placed inside the frame's damage, and a BAND's
+/// inside its rows; or, with `within`, inside that alone.
 fn each_surface<const OPS: u64, F>(
     frame: &[u8],
     painter: &mut Painter<'_, OPS>,
-    whole: bool,
+    within: Option<PRect>,
     mut f: F,
 ) where
     F: FnMut(&Painter<'_, OPS>, u8, u8, &PRect, &Rect),
@@ -424,7 +424,7 @@ fn each_surface<const OPS: u64, F>(
         match record {
             Record::Frame { damage: d, .. } => {
                 damage = Some(d);
-                painter.begin(d);
+                painter.begin(within.unwrap_or(d));
             }
             Record::Band { y, rows } => {
                 if let Some(d) = damage {
@@ -434,11 +434,7 @@ fn each_surface<const OPS: u64, F>(
                         w: d.w,
                         h: rows,
                     };
-                    painter.begin(if whole {
-                        d
-                    } else {
-                        intersect(d, rows).unwrap_or(NONE)
-                    });
+                    painter.begin(within.unwrap_or(intersect(d, rows).unwrap_or(NONE)));
                 }
             }
             Record::Commit { .. } => break,
@@ -469,7 +465,7 @@ pub fn surface_reach<const OPS: u64>(
     height: u16,
 ) -> Option<PRect> {
     let mut found: Option<(u32, u32, u32, u32)> = None;
-    each_surface(frame, painter, false, |painter, input, _, _, dst| {
+    each_surface(frame, painter, None, |painter, input, _, _, dst| {
         if input >= 32 || inputs & (1 << input) == 0 || dst.w <= 0 || dst.h <= 0 {
             return;
         }
@@ -548,7 +544,8 @@ impl Layers {
     }
 }
 
-/// The layers `frame` is shown over, on a `width × height` picture.
+/// The layers `frame` is shown over, on a `width × height` picture: all of
+/// them, whatever part of the picture the frame repaints.
 pub fn layers<const OPS: u64>(
     frame: &[u8],
     painter: &mut Painter<'_, OPS>,
@@ -556,15 +553,26 @@ pub fn layers<const OPS: u64>(
     height: u16,
 ) -> Layers {
     let mut found = Layers::NONE;
-    each_surface(frame, painter, true, |painter, input, filter, src, dst| {
-        if usize::from(input) >= LAYERS_MAX {
-            return;
-        }
-        match painter.layer(input, filter, src, dst, (width, height)) {
-            Ok(Some(layer)) => found.put(layer),
-            Ok(None) => {}
-            Err(Unplaced) => found.unplaced |= 1 << input,
-        }
-    });
+    let picture = PRect {
+        x: 0,
+        y: 0,
+        w: width,
+        h: height,
+    };
+    each_surface(
+        frame,
+        painter,
+        Some(picture),
+        |painter, input, filter, src, dst| {
+            if usize::from(input) >= LAYERS_MAX {
+                return;
+            }
+            match painter.layer(input, filter, src, dst, (width, height)) {
+                Ok(Some(layer)) => found.put(layer),
+                Ok(None) => {}
+                Err(Unplaced) => found.unplaced |= 1 << input,
+            }
+        },
+    );
     found
 }

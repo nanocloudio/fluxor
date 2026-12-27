@@ -91,7 +91,7 @@ wasm component) the root holds:
 
 | File                   | Content                                                    |
 |------------------------|------------------------------------------------------------|
-| `index.html`           | `runtime.html` with `surface_runtime.js`, the overlay renderer and the application's static page inlined, or a link to the component's `host_page` |
+| `index.html`           | `runtime.html` with `surface_runtime.js`, the overlay renderer and the application's static page and page colour inlined, or a link to the component's `host_page` |
 | `fluxor.wasm`          | a link to the component's bundle, `target/wasm/<graph>.wasm` |
 | `host_shims.js`        | the kernel's import surface and bindings                   |
 | `fluxor-worker.js`     | the worker-mode script                                     |
@@ -203,8 +203,8 @@ modules:
   such a picture and says where the holes are
   ([displays.md](../guides/displays.md#placed-surfaces)); the shell's
   canvas sink takes those records on its `placement` port (§4.2), and the
-  page moves, scales and clips the surface's canvas to match
-  (`createDisplayStack` in `host_shims.js`). A surface without one fills
+  page cuts the part they name to the surface's canvas, then moves, scales
+  and clips the canvas to match (`createDisplayStack` in `host_shims.js`). A surface without one fills
   the display.
 - The top surface takes the pointer, carries the accessibility mirror, and
   is the one the surface traits measure. A `fullscreen` host action (§4.8)
@@ -257,6 +257,60 @@ The page goes with the first frame the user can see: one of the top
 surface, or of a surface with no `surface_input`. A graph stops when its
 last module finishes, on a trap or a panic, or when its bundle cannot be
 fetched; the first reason is the one shown.
+
+### The page's colour
+
+`presentation.page_color` is the colour of the page behind and around the
+display: what shows where the application draws nothing, and under a static
+page that paints no background of its own.
+
+```yaml
+presentation:
+  page_color: "#0f1410"
+```
+
+It is one opaque colour, `#rrggbb`, in quotes: YAML takes a bare `#` for a
+comment. `fluxor build` refuses anything else, a translucent colour among
+them. Without the key the page has the host's own near-black (`--bg-canvas`
+in `runtime.html`).
+
+The key is the browser's alone. A native window and a panel show nothing of a
+page: their picture is the size of the display, and a build for one checks
+the key and does nothing with it. A page in player mode
+(`presentation.controls`) has its own colours, and a component with a
+`host_page` reads the key from `scenario.json` and applies it itself.
+
+**Why it is there.** Since iOS 26, Safari and the web apps it installs blur
+the top of a page under the status bar, some way into the page itself. They
+leave the blur out where WebKit finds a colour to paint the bar with, and a
+page has a say in that only through its boxes. `theme-color` is not read.
+WebKit's rule (`LocalFrameView::fixedContainerEdges` and
+`_shouldHideTopScrollPocket`, read at `b9c1028b0d79`) is:
+
+- It looks at one point, 4 pixels down in the middle of the page, and goes up
+  from what lies there to the first `position: fixed` or `sticky` box. With
+  no such box there is no colour and the blur stays: the background of `html`
+  or `body` alone does not do.
+- The box is at least 0.9 of the page's width, and at most 1.05 of its height.
+- The colour is the box's `background-color`. Each box on the way up that is
+  as wide and has a background has to have the same one: with two colours, or
+  a `backdrop-filter`, WebKit samples pixels or falls back to the page's
+  background.
+- The first colour found for a box the size of the page is kept, so a colour
+  that comes later changes nothing.
+
+So the shell puts the colour on everything WebKit meets there: the container
+of the display surfaces (`#surfaces`), which is fixed and fills the page, the
+holder of a layered display inside it, and the static page's frame, with
+`html` and `body` behind them. `fluxor` writes it into `index.html`, which has
+it from the first paint. The layered surfaces themselves stay transparent. The
+debug log, which is fixed and narrow, stays right of the middle and below the
+safe area. A change to the shell has to leave all of that so; the page colour
+e2e applies the rule to the page in Chromium.
+
+Do not add `apple-mobile-web-app-status-bar-style: black-translucent`: the page
+then runs under the status bar, and installed apps that have it are reported
+to stay blurred whatever their boxes are.
 
 ### Worker mode
 
@@ -954,7 +1008,12 @@ own (`MSG_CONDITIONS`), sent when any of it changes:
   (`sound_note`);
 - the insets: how far in from each edge of the display the screen's shape
   or the system's bars cover it, in logical pixels, measured from the
-  display's own edges with `env(safe-area-inset-*)`;
+  display's own edges with `env(safe-area-inset-*)`. A browser changes those
+  with no event of its own, and may do it after the `resize` of a toolbar that
+  moved, so the publisher also watches the size of the element it measures
+  them with. What it reports is what the browser says: Safari is reported
+  to keep a top inset that is too large after its toolbar shrinks, until the
+  page is shown again, and measuring once more gives the same number;
 - the host actions `offered` and `held` (§4.8).
 
 **Wheel.** A `wheel` listener on each display surface, not passive so

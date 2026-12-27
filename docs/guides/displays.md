@@ -72,6 +72,13 @@ picture     ──VideoRaster or VideoScanout───────────�
 | the host's display window | `layer0` to `layer3`, the rasteriser's raster inputs 0 to 3 |
 | a panel driver | none: it merges at scan-out, as it draws |
 
+The rasteriser never sees a placed picture, so it cannot know its size: the
+`src` of a `SURFACE` goes to the display as the application wrote it, and the
+display cuts it to the picture's extent. What is left fills the box, as it
+does when the rasteriser draws the surface. An application so shows the whole
+of a picture, whatever its size, with a `src` of `0, 0, 65535, 65535`, and a
+picture that changes size is cut again with its next frame.
+
 A picture that is scaled is filtered by the display, so its edges and its
 interpolated pixels are the display's own. The interface and the records are
 the same on every one. A `SURFACE` inside a group, or under a rotation, a
@@ -89,6 +96,29 @@ raster input once, where the frame's last `SURFACE` naming it put it. A layer
 is opaque, whatever alpha its picture carries. And the rasteriser never sees
 the picture, so the hole is there before the picture's first frame, and over a
 `src` that lies outside it, and shows black.
+
+### Repainting a box
+
+By default every frame repaints the whole surface, and `draw_raster` sends
+all of it: 8.3 MB for a 1920 × 1080 interface in RGBA8, however little of it
+changed. With `damage: partial` a frame may name a box as its `damage`, and
+`draw_raster` draws and sends that box alone.
+
+- The application's `draw` port says that its frames name boxes, with
+  `partial` as its `damage` fact. The build refuses that against an instance
+  at `full`, the default. An instance at `partial` takes whole frames too.
+- A frame carries every record that shows inside its box. The box is cleared
+  and drawn from that frame alone, never over what was there.
+- Over placed surfaces a frame carries every `SURFACE` of the picture,
+  those outside its box too. The display shows the pictures the latest frame
+  names, so one that is left out disappears.
+- The first frame of a stream is sent whole, whatever box it names.
+- `partial` needs `placed: 1`, or no `surfaces`. An instance that draws
+  pictures itself draws one again, when it changes, from the last frame's
+  records, which then have to be all of the interface.
+
+A whole frame also repairs whatever the display missed. A box does not: where
+a display refused a region, the old pixels stay until a frame repaints them.
 
 ## The ST7701S panel driver
 

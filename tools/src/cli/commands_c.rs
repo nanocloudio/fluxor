@@ -2579,15 +2579,16 @@ fn cmd_emit_graph(
     let config: serde_json::Value = serde_yaml::from_str(&written)
         .map_err(|e| Error::Config(format!("{}: parse graph: {e}", graph.display())))?;
     let target = resolve_target(&config, target_override, &project_root)?;
-    let (resolved, _) = crate::workload_src::resolve_graph(
+    let resolved = crate::workload_src::resolve_graph(
         graph,
         written,
         &project_root,
         &target,
+        None,
         module_root,
         verbose,
     )?;
-    crate::store_sync::write_file_atomic(output, resolved.as_bytes(), false)
+    crate::store_sync::write_file_atomic(output, resolved.text.as_bytes(), false)
         .map_err(|e| Error::Config(format!("{}: {e}", output.display())))?;
     println!("  graph {} → {}", graph.display(), output.display());
     Ok(())

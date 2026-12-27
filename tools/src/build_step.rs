@@ -488,6 +488,28 @@ pub(crate) fn mark(modules: Vec<Value>, dir: &Path) -> Vec<Value> {
     }
 }
 
+/// Longest asset name, in bytes: a node image's asset table carries a
+/// name's length in a byte.
+const MAX_ASSET_NAME_BYTES: usize = 255;
+
+/// An asset name is one path segment: it is a file under `target/assets/`
+/// and in a package, and the key a bundle serves it at. It holds no `,`,
+/// which joins a list's elements.
+pub fn check_asset_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.contains(['/', '\\', '}', '\0', ','])
+        || name.len() > MAX_ASSET_NAME_BYTES
+    {
+        return Err(format!(
+            "'{name}' is not an asset name — one path segment of at most \
+             {MAX_ASSET_NAME_BYTES} bytes, not starting with `.`, with no `/`, `\\`, `}}` \
+             or `,`"
+        ));
+    }
+    Ok(())
+}
+
 /// The first string of a step's `from` or `params` that `holds`, with the
 /// key it is under.
 fn holding<'a>(step: &'a Value, holds: impl Fn(&str) -> bool) -> Option<(String, &'a str)> {
@@ -546,43 +568,176 @@ pub fn settle(graph: &mut Value, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// [`settle`] for a graph a workload package carries, its params not
-/// rendered: what a package cannot carry is refused. An inline step runs as
-/// the package is emitted, before any param has a value; and the launch
-/// reads the graph from a directory of its own, where a relative path of an
-/// `assets:` entry names nothing.
-pub fn settle_for_package(graph: &mut Value, dir: &Path) -> Result<(), String> {
-    const PARAM: &str = "${param:";
-    for site in sites(graph) {
-        let step = site.step(graph);
-        let held = holding(step, |s| s.contains(PARAM)).or_else(|| {
-            let build = step.get(BUILD_KEY)?.as_str()?;
-            build
-                .contains(PARAM)
-                .then(|| (BUILD_KEY.to_string(), build))
+/// When the steps under a package graph's `assets:` run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssetSteps {
+    /// At each launch, through the stacks the package pins: a process
+    /// host's graph.
+    AtLaunch,
+    /// As the package is emitted, which carries what they write as files: a
+    /// page's graph, since a browser runs no step.
+    AtEmit,
+}
+
+/// The placeholder a value names a graph's param by.
+const PARAM: &str = "${param:";
+
+/// The param the first `${param:<name>}` in `text` names.
+fn param_in(text: &str) -> Option<&str> {
+    let (_, rest) = text.split_once(PARAM)?;
+    Some(rest.split_once('}').map_or("?", |(name, _)| name))
+}
+
+/// The assets `text` names, `${asset:<name>}` each.
+fn assets_in(text: &str) -> impl Iterator<Item = &str> {
+    text.split("${asset:")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('}').map(|(name, _)| name))
+}
+
+/// Every string of `v`, each with the key of `v` it is under (`params: <k>`
+/// for one of a step's params).
+fn strings(v: &Value) -> Vec<(String, &str)> {
+    fn walk<'a>(v: &'a Value, at: &str, out: &mut Vec<(String, &'a str)>) {
+        match v {
+            Value::String(s) => out.push((at.to_string(), s)),
+            Value::Array(items) => items.iter().for_each(|i| walk(i, at, out)),
+            Value::Object(m) => {
+                for (k, v) in m {
+                    let at = if at.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{at}: {k}")
+                    };
+                    walk(v, &at, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(v, "", &mut out);
+    out
+}
+
+/// Whether an `assets:` entry waits for a launch: it names a param, which
+/// has no value before one.
+pub fn waits_for_launch(entry: &Value) -> bool {
+    strings(entry).iter().any(|(_, s)| param_in(s).is_some())
+}
+
+/// The assets of `graph` only a launch can give, by name, each with the
+/// param it takes its file from: an entry that names a param, and one built
+/// from such an entry.
+fn launch_assets(graph: &Value) -> BTreeMap<String, String> {
+    let mut late: BTreeMap<String, String> = BTreeMap::new();
+    let entries = graph.get("assets").and_then(Value::as_array);
+    for entry in entries.into_iter().flatten() {
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let texts = strings(entry);
+        let param = texts.iter().find_map(|(_, s)| {
+            param_in(s)
+                .map(str::to_string)
+                .or_else(|| assets_in(s).find_map(|a| late.get(a).cloned()))
         });
-        if let Some((key, text)) = held {
-            let name = text
-                .split_once(PARAM)
-                .and_then(|(_, rest)| rest.split_once('}'))
-                .map_or("?", |(n, _)| n);
+        if let Some(param) = param {
+            late.insert(name.to_string(), param);
+        }
+    }
+    late
+}
+
+/// Refuse a step that runs as a package is emitted and depends on what only
+/// a launch gives: a param, or an asset of `late`, whose file a param names.
+/// `instead` says what else to write.
+fn refuse_late(step: &Value, late: &BTreeMap<String, String>, instead: &str) -> Result<(), String> {
+    for (key, text) in strings(step) {
+        if let Some(name) = param_in(text) {
             return Err(format!(
-                "{}: `{key}` depends on param '{name}', which has no value until a launch \
-                 gives it one, and a package carries the bytes the step wrote when it was \
-                 emitted. Write the value out, or build a file at launch with an `assets:` \
-                 entry",
-                site.label(graph)
+                "`{key}` depends on param '{name}', which has no value until a launch gives it \
+                 one, and a package carries the bytes the step wrote when it was emitted. \
+                 {instead}"
+            ));
+        }
+        if let Some((asset, param)) = assets_in(text).find_map(|a| late.get_key_value(a)) {
+            return Err(format!(
+                "`{key}` names asset '{asset}', which depends on param '{param}': it has no \
+                 file until a launch gives the param its value, and a package carries the bytes \
+                 the step wrote when it was emitted. {instead}"
             ));
         }
     }
-    refuse_relative_assets(graph)?;
+    Ok(())
+}
+
+/// [`settle`] for a graph a workload package carries, its params not
+/// rendered: what a package cannot carry is refused. An inline step runs as
+/// the package is emitted, before any param has a value, and so does each
+/// `assets:` step of a page (`assets`), whose file the package carries. A
+/// launch reads the graph from a directory of its own, where any other
+/// relative path of an `assets:` entry names nothing.
+pub fn settle_for_package(graph: &mut Value, dir: &Path, assets: AssetSteps) -> Result<(), String> {
+    let late = launch_assets(graph);
+    for site in sites(graph) {
+        refuse_late(
+            site.step(graph),
+            &late,
+            match assets {
+                AssetSteps::AtLaunch => {
+                    "Write the value out, or build a file at launch with an `assets:` entry"
+                }
+                AssetSteps::AtEmit => "Write the value out",
+            },
+        )
+        .map_err(|e| format!("{}: {e}", site.label(graph)))?;
+    }
+    if assets == AssetSteps::AtEmit {
+        check_page_steps(graph, &late)?;
+    }
+    refuse_relative_assets(graph, assets)?;
     settle(graph, dir)
+}
+
+/// Hold each `assets:` step of a page's graph to what emitting its package
+/// can run: it depends on nothing a launch gives.
+fn check_page_steps(graph: &Value, late: &BTreeMap<String, String>) -> Result<(), String> {
+    let entries = graph.get("assets").and_then(Value::as_array);
+    for (i, entry) in entries.into_iter().flatten().enumerate() {
+        if entry.get(BUILD_KEY).is_none() {
+            continue;
+        }
+        let at = |e: String| match entry.get("name").and_then(Value::as_str) {
+            Some(n) => format!("asset '{n}': {e}"),
+            None => format!("assets[{i}]: {e}"),
+        };
+        refuse_late(
+            entry,
+            late,
+            "A browser runs no build step, so a page's assets are built before any launch: \
+             write the value out, or take the built file from the launch, as a `file` param",
+        )
+        .map_err(at)?;
+        if let Some((key, text)) = strings(entry)
+            .into_iter()
+            .find(|(_, s)| holds_foreign_placeholder(s))
+        {
+            return Err(at(format!(
+                "`{key}` is {text:?}. A page's build step takes an earlier asset's \
+                 `${{asset:<name>}}` and the build's `${{build:target}}` or \
+                 `${{build:runtime}}`, and no other placeholder"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Refuse an `assets:` entry of a package's graph that names its file
 /// relative to the graph. A path that opens with a placeholder is the
-/// launch's to give.
-fn refuse_relative_assets(graph: &Value) -> Result<(), String> {
+/// launch's to give, and what a step that runs `AtEmit` builds from is read
+/// where the graph is.
+fn refuse_relative_assets(graph: &Value, assets: AssetSteps) -> Result<(), String> {
     let relative = |v: &Value| {
         v.as_str()
             .filter(|s| {
@@ -592,6 +747,9 @@ fn refuse_relative_assets(graph: &Value) -> Result<(), String> {
     };
     let entries = graph.get("assets").and_then(Value::as_array);
     for (i, entry) in entries.into_iter().flatten().enumerate() {
+        if assets == AssetSteps::AtEmit && entry.get(BUILD_KEY).is_some() {
+            continue;
+        }
         let pinned = entry.get(BUILD_KEY).is_none()
             && entry
                 .get("from")
@@ -775,7 +933,9 @@ workloads:
 
     #[test]
     fn a_package_refuses_what_only_a_launch_could_give() {
-        let refuse = |yaml: &str| settle_for_package(&mut graph(yaml), Path::new("/p"));
+        let refuse = |yaml: &str| {
+            settle_for_package(&mut graph(yaml), Path::new("/p"), AssetSteps::AtLaunch)
+        };
         for step in [
             "{ build: '@c', from: '${param:which}.plan' }",
             "{ build: '@c', from: x, params: { p: '${param:which}' } }",
@@ -799,5 +959,73 @@ workloads:
             assert!(e.starts_with(want), "{e}");
         }
         refuse("assets: [ /a.png, { name: f, build: '@c', from: '${param:f}' } ]").unwrap();
+        // A blob's step builds from an asset only a launch has.
+        let e = refuse(
+            "assets: [ { name: f, build: '@c', from: '${param:font}' } ]\n\
+             modules: [ { name: a, plan: { build: '@c', from: '${asset:f}' } } ]",
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("`from` names asset 'f', which depends on param 'font'"),
+            "{e}"
+        );
+    }
+
+    /// A page's `assets:` steps run as its package is emitted, so what each
+    /// builds from is read where the graph is, and depends on nothing a
+    /// launch gives, itself or through an earlier asset.
+    #[test]
+    fn a_pages_steps_depend_on_nothing_a_launch_gives() {
+        let settled = |assets: &str| {
+            let mut g = graph(&format!("assets: {assets}"));
+            settle_for_package(&mut g, Path::new("/p"), AssetSteps::AtEmit)
+        };
+        settled(
+            "[ { path: '${param:game}' }, { name: rom, path: '${param:game}' }, \
+               { name: f, build: '@c', from: ../f.ttf }, \
+               { name: g, build: '@c', from: [ a, /b ] }, \
+               { name: d, build: '@c', from: d.html, params: { fonts: '${asset:f}', \
+                 target: '${build:target}', n: 3 } } ]",
+        )
+        .unwrap();
+        for (assets, want) in [
+            (
+                "[ { name: f, build: '@c', from: '${param:font}' } ]",
+                "asset 'f': `from` depends on param 'font'",
+            ),
+            (
+                "[ { name: f, build: '@c', from: [ a, '${param:font}' ] } ]",
+                "asset 'f': `from` depends on param 'font'",
+            ),
+            (
+                "[ { name: f, build: '@c', from: x, params: { sizes: '1,${param:size}' } } ]",
+                "asset 'f': `params: sizes` depends on param 'size'",
+            ),
+            (
+                "[ { name: f, build: '${param:by}', from: x } ]",
+                "asset 'f': `build` depends on param 'by'",
+            ),
+            (
+                "[ { name: rom, path: '${param:game}' }, \
+                   { name: f, build: '@c', from: '${asset:rom}' } ]",
+                "asset 'f': `from` names asset 'rom', which depends on param 'game'",
+            ),
+            (
+                "[ { name: rom, path: '${param:game}' }, \
+                   { name: f, build: '@c', from: x, params: { with: '${asset:rom}' } } ]",
+                "asset 'f': `params: with` names asset 'rom', which depends on param 'game'",
+            ),
+            (
+                "[ { name: f, build: '@c', from: x, params: { at: '${launch:dir}' } } ]",
+                "asset 'f': `params: at` is \"${launch:dir}\"",
+            ),
+            // A file no step makes is still the launch's to give.
+            ("[ { name: a, path: b } ]", "asset 'a': `path: b`"),
+        ] {
+            let e = settled(assets).unwrap_err();
+            assert!(e.starts_with(want), "{assets}: {e}");
+        }
+        assert!(waits_for_launch(&json!({ "path": "${param:game}" })));
+        assert!(!waits_for_launch(&json!({ "name": "f", "from": "x" })));
     }
 }

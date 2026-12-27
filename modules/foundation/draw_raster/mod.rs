@@ -291,6 +291,10 @@ pub struct State {
     filter_rows: u16,
     /// 1: RGB565 output is ordered-dithered (`Band::set_dither`).
     dither: u8,
+    /// 1: a frame's damage may be a box, which is all of it that is drawn.
+    damage: u8,
+    /// A frame of the open stream has been drawn, over which a box can be.
+    begun: bool,
     /// 1: the display shows the raster inputs on layers under the picture.
     /// 0 in a build without `placed`.
     placed: u8,
@@ -401,6 +405,8 @@ macro_rules! params_with {
         32, surface13_bytes, u32, 0 => |s, d, len| { s.input_bytes[13] = p_u32(d, len, 0, 0); };
         33, surface14_bytes, u32, 0 => |s, d, len| { s.input_bytes[14] = p_u32(d, len, 0, 0); };
         37, dither, u8, 0, max 1 => |s, d, len| { s.dither = p_u8(d, len, 0, 0); };
+        42, damage, u8, 0, enum { full = 0, partial = 1 }
+            => |s, d, len| { s.damage = p_u8(d, len, 0, 0); };
         $($extra)*
     }
     };
@@ -611,7 +617,7 @@ fn limits(s: &State) -> vd::Limits {
         resource_bytes: s.resource_bytes,
         frame_bytes: s.frame_bytes,
         band_rows: 0,
-        damage_full: true,
+        damage_full: s.damage == 0,
         surfaces: s.surfaces,
         path_commands: PATH_COMMANDS,
         path_edges: PATH_EDGES,
@@ -884,6 +890,10 @@ pub unsafe extern "C" fn module_new(
         || (s.filter_results != 0 && s.layer_depth == 0)
     {
         Some(b"[draw_raster] refusing to construct: filter_results is at most 8, and a filter needs a layer_depth")
+    } else if s.damage > 1 || (s.damage == 1 && held_inputs(s) != 0) {
+        // An input's commit draws the box around its SURFACE records again
+        // from the retained frame, which then has to be all of the picture.
+        Some(b"[draw_raster] refusing to construct: damage is full or partial, and partial takes no surfaces but placed ones")
     } else {
         placed_refusal(s, sys)
     };
@@ -1440,6 +1450,17 @@ unsafe fn run_job(s: &mut State) -> bool {
     }
 }
 
+/// The box `frame`'s first record says it repaints.
+fn damage(frame: &[u8]) -> Option<vd::PRect> {
+    match vd::parse_for::<OPS>(frame, frame.len()) {
+        vd::Parse::Record {
+            record: vd::Record::Frame { damage, .. },
+            ..
+        } => Some(damage),
+        _ => None,
+    }
+}
+
 /// With nothing being sent: show the raster frames that are ready, redraw
 /// what they changed, or take records from `draw` until a frame commits.
 /// Whether a frame was started.
@@ -1482,6 +1503,7 @@ unsafe fn idle(s: &mut State) -> bool {
             Event::Ended => {}
             Event::Faulted { fault, offset } => log_fault(sys, fault, offset),
             Event::Opened => {
+                s.begun = false;
                 // The retained frame is gone: what was shown goes black,
                 // or transparent over no layer.
                 if let Some((w, h)) = s.shown.take() {
@@ -1496,7 +1518,14 @@ unsafe fn idle(s: &mut State) -> bool {
                 s.stale = 0;
                 let (w, h) = ingest.extent();
                 let whole = vd::PRect { x: 0, y: 0, w, h };
-                start(&mut s.job, (w, h), whole, false);
+                // A box is drawn over what the consumer holds: the frame
+                // before it, of the same stream.
+                let region = match ingest.frame() {
+                    Some((frame, _)) if s.begun => damage(frame).unwrap_or(whole),
+                    _ => whole,
+                };
+                s.begun = true;
+                start(&mut s.job, (w, h), region, false);
                 place(s, false);
                 return true;
             }

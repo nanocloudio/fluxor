@@ -60,8 +60,9 @@ pub const MT_FLUXOR_STACK: &str = "application/vnd.nanocloud.fluxor.stack.v1+yam
 /// A stack's module references: the module artifacts, per target, its
 /// modules resolve to, as `fluxor.lock` entries.
 pub const MT_FLUXOR_STACK_MODULES: &str = "application/vnd.nanocloud.fluxor.stack.modules.v1+json";
-/// A published output (`packaging/data/<name>.yaml`): the artifact type,
-/// and its bytes' media type unless the stack that made them declares one.
+/// Bytes a build step wrote. A published output (`packaging/data/<name>.yaml`):
+/// the artifact type, and its bytes' media type unless the stack that made
+/// them declares one. In a workload package, each built asset a page carries.
 pub const MT_FLUXOR_DATA: &str = "application/vnd.nanocloud.fluxor.data.v1";
 /// A published output's provenance (`data::Provenance`), its second layer.
 pub const MT_FLUXOR_DATA_PROVENANCE: &str =
@@ -1623,7 +1624,8 @@ pub struct PackageArtifact<'a> {
     /// `resources.json` and `graph.yaml` for a target's one implementation;
     /// then each build-step stack it pins, as
     /// [`crate::workload::build_stack_file`] names it (a layer of
-    /// [`MT_FLUXOR_STACK`]).
+    /// [`MT_FLUXOR_STACK`]), and each built asset it carries, as
+    /// [`crate::workload::asset_file`] names it ([`MT_FLUXOR_DATA`]).
     pub documents: &'a [(String, Vec<u8>)],
     /// `(module name, .fmod bytes)` for every module an implementation
     /// pins. A name two of them pin for different ABIs is here once for each.
@@ -1940,6 +1942,12 @@ impl OciStore {
                     .or_default()
                     .push(&bs.digest);
             }
+            for a in &imp.assets {
+                pinned
+                    .entry(crate::workload::asset_file(i, &a.name))
+                    .or_default()
+                    .push(&a.digest);
+            }
         }
         if b.documents.is_empty() {
             return Err(Error::Config(
@@ -2038,6 +2046,8 @@ impl OciStore {
                     MT_FLUXOR_GRAPH
                 } else if name.starts_with("stack.") {
                     MT_FLUXOR_STACK
+                } else if name.starts_with(crate::workload::ASSET_DIR_PREFIX) {
+                    MT_FLUXOR_DATA
                 } else {
                     MT_FLUXOR_RESOURCES
                 }

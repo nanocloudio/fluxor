@@ -108,6 +108,8 @@ wiring:
 - Each frame shown is black, then each layer the picture's records place,
   scaled into its hole by the filter they name, then the picture by its own
   alpha. File and headless mode write the whole of it.
+- The part of a layer a record names is cut to the layer's frame, and what is
+  left fills the hole. A part wholly outside the frame shows nothing.
 - A layer is a `VideoRaster` stream like `pixels`, at its own extent and its
   own pace. A new frame of one is shown at once, over the picture last
   shown; only the box it shows in is put together again.

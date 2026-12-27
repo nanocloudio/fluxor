@@ -10,8 +10,11 @@ capabilities = ["video.draw", "video.raster"]
 # It retains the last committed frame's records, not its pixels: a frame is
 # drawn a band at a time into one band buffer and sent as regions that update
 # the consumer's retained surface (`FLAG_DAMAGE`, the last with `FLAG_LAST`).
-# So every frame's damage must be the whole surface, and the consumer of
-# `pixels` holds the picture.
+# So the consumer of `pixels` holds the picture, and every frame's damage must
+# be the whole surface, unless `damage` is `partial`: a frame then sends the
+# box it names alone, drawn from its own records, which hold all that shows
+# there and every SURFACE of the picture. An instance with raster inputs of its
+# own refuses that: it draws their boxes again from the retained frame.
 #
 # `surface0` to `surface14` are raster inputs a SURFACE record places, RGB565
 # or RGBA8: each is held whole at its own resolution, double-buffered. The
@@ -104,6 +107,7 @@ capabilities = ["video.draw", "video.raster"]
 # | 39  | filter_results | u8   | 0       | Default build: result slots a filter program writes, at most 8 (the `filter_results` fact); 0 admits no filter. |
 # | 40  | filter_bytes   | u32  | 0       | Default build: the heap filters take, which the instance names when short: the program (4,096), `filter_results` + 2 images of the band widened by `filter_reach` on every side (four bytes a pixel), and each group, mask and clip-path level's growth to that widened band. |
 # | 41  | placed         | u8   | 0       | Default build: 1: the display shows the raster inputs on layers under the picture, which `placement` places. Needs `format` rgba8. |
+# | 42  | damage         | u8   | full    | What a frame may repaint: `full`, the whole surface; `partial`, any box, which needs `surfaces` 0 or `placed` 1. |
 
 [[params]]
 name = "pack0"
@@ -213,7 +217,7 @@ pixmap_formats = ["rgba8", "rgb565"]
 glyph_formats = ["a1", "a8", "picture", "rgba8"]
 max_depth = 8
 max_resources = { param = "max_resources" }
-damage = ["full"]
+damage = { param = "damage" }
 atomic = ["yes", "no"]
 surfaces = { param = "surfaces" }
 path_commands = 4096

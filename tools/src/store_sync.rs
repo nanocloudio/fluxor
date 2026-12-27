@@ -468,6 +468,7 @@ pub fn package_dir(project_root: &Path, name: &str) -> PathBuf {
 /// <dest>/workload.json  graph.yaml  resources.json
 /// <dest>/modules/<module>.fmod      # every module the graphs pin
 /// <dest>/wasm/graph.<i>.yaml  resources.<i>.json  stack.file_server.yaml
+/// <dest>/wasm/assets.<i>/<name>     # every asset its steps built
 /// <dest>/wasm/modules/              # every module the pages pin
 /// <dest>/wasm/host-modules/         # every module their server pins
 /// <dest>/.fluxor-sync-stamp         # artifact digest + content digest
@@ -479,15 +480,15 @@ pub fn package_dir(project_root: &Path, name: &str) -> PathBuf {
 ///
 /// Every layer is read through `read_blob`, which hashes it against its
 /// layer digest, and is then held to `workload.json`: each graph, resource
-/// profile and stack must be the bytes its implementation pins, and each
+/// profile, stack and asset must be the bytes its implementation pins, and each
 /// module the bytes its module reference pins. A run launches from
 /// exactly these files, so a package is never paired with modules other than
 /// the ones it was published with. Skipped when the stamp names this
 /// artifact and the tree still holds the bytes it was written with.
 pub fn materialize_package(store: &OciStore, e: &Artifact, dest: &Path) -> Result<String> {
     use crate::oci_store::{
-        sha256_hex_prefixed, MT_FLUXOR_GRAPH, MT_FLUXOR_MODULE, MT_FLUXOR_RESOURCES,
-        MT_FLUXOR_STACK, MT_FLUXOR_WORKLOAD,
+        sha256_hex_prefixed, MT_FLUXOR_DATA, MT_FLUXOR_GRAPH, MT_FLUXOR_MODULE,
+        MT_FLUXOR_RESOURCES, MT_FLUXOR_STACK, MT_FLUXOR_WORKLOAD,
     };
     if let Some(stamp) = read_sync_stamp(dest) {
         if stamp.digest == e.digest
@@ -570,6 +571,19 @@ pub fn materialize_package(store: &OciStore, e: &Artifact, dest: &Path) -> Resul
                 &bs.digest,
             )
         }));
+        // Each built asset it carries. Its name is the publisher's, and
+        // becomes a file's.
+        for a in &imp.assets {
+            path_component(
+                &format!("workload package '{}' asset name", e.name),
+                &a.name,
+            )?;
+            files.push((
+                MT_FLUXOR_DATA,
+                crate::workload::asset_file(*i, &a.name),
+                &a.digest,
+            ));
+        }
         for (mt, file, pinned) in files {
             let at = dir.join(&file);
             if documents.iter().any(|(n, _)| *n == at) {
@@ -1954,14 +1968,15 @@ mod tests {
     /// A page's package carries modules for two ABIs, the browser's and its
     /// server's, and one name may be a module of both: each is published,
     /// found again by its bytes, and laid out on its own side with its own
-    /// manifest.
+    /// manifest. The files its build steps wrote are layers of their own,
+    /// laid out where its graph names them.
     #[test]
     fn a_package_round_trips_a_page_with_a_module_of_both_sides() {
         use crate::oci_store::{
             publish_module, sha256_hex_prefixed, ModulePublish, PackageArtifact, ANN_TITLE,
-            PROVENANCE_PUBLISHED,
+            MT_FLUXOR_DATA, PROVENANCE_PUBLISHED,
         };
-        use crate::workload::{build_stack_file, FILE_SERVER, PAGE_HOST_MODULES};
+        use crate::workload::{asset_file, build_stack_file, FILE_SERVER, PAGE_HOST_MODULES};
         let dir = tempfile::tempdir().unwrap();
         let store = OciStore::open(dir.path().join("store")).unwrap();
         // `(module ABI, bytes, manifest, where a launch reads it)`.
@@ -1982,6 +1997,7 @@ mod tests {
         let resources = br#"{"modules":1,"edges":0,"stateBytes":0,"bufferBytes":0}"#.to_vec();
         let graph = b"modules:\n  - name: pipe\nwiring: []\n".to_vec();
         let stack = b"stack: web_files\nmodules:\n  - name: pipe\nwiring: []\n".to_vec();
+        let font = b"\0 the pack a step baked".to_vec();
         let workload = format!(
             r#"{{ "schemaVersion": 1, "name": "tool", "version": "1.0.0", "role": "cli",
   "contract": {{
@@ -2000,7 +2016,8 @@ mod tests {
     "pageHost": {{
       "target": {{ "family": "{family}", "architecture": "aarch64", "fluxorAbi": 1 }},
       "modules": [ {{ "name": "pipe", "digest": "{server}" }} ]
-    }}
+    }},
+    "assets": [ {{ "name": "page.gpk", "digest": "{asset}" }} ]
   }} ],
   "verbs": [ {{ "name": "serve" }} ]
 }}"#,
@@ -2012,6 +2029,7 @@ mod tests {
             server = sha256_hex_prefixed(&sides[1].1),
             r = sha256_hex_prefixed(&resources),
             st = sha256_hex_prefixed(&stack),
+            asset = sha256_hex_prefixed(&font),
         );
         let report =
             crate::workload::validate(&crate::workload::parse_manifest(&workload).unwrap());
@@ -2028,22 +2046,29 @@ mod tests {
             ("resources.0.json".into(), resources),
             ("graph.0.yaml".into(), graph),
             (build_stack_file(FILE_SERVER), stack),
+            (asset_file(0, "page.gpk"), font),
         ];
         let modules: Vec<(String, Vec<u8>)> = sides
             .iter()
             .map(|(_, bytes, ..)| ("pipe".to_string(), bytes.clone()))
             .collect();
-        let prepare = |modules: &[(String, Vec<u8>)]| {
+        let prepare_with = |documents: &[(String, Vec<u8>)], modules: &[(String, Vec<u8>)]| {
             store.prepare_package(
                 &PackageArtifact {
                     workload_json: &workload,
-                    documents: &documents,
+                    documents,
                     modules,
                     ref_name: "tool:1.0.0",
                 },
                 &meta,
             )
         };
+        let prepare = |modules: &[(String, Vec<u8>)]| prepare_with(&documents, modules);
+        // An asset of other bytes than the pinned ones is not published.
+        let mut other = documents.clone();
+        other.last_mut().unwrap().1.push(0);
+        let e = prepare_with(&other, &modules).err().unwrap().to_string();
+        assert!(e.contains("assets.0/page.gpk"), "{e}");
         // The browser's module does not stand in for its server's.
         let e = prepare(&modules[..1]).err().unwrap().to_string();
         assert!(
@@ -2058,10 +2083,17 @@ mod tests {
             .unwrap();
         drop(txn);
         let desc = store.resolve("tool:1.0.0").unwrap();
-        let titled = store
-            .read_manifest(&desc)
-            .unwrap()
-            .layers
+        let layers = store.read_manifest(&desc).unwrap().layers;
+        let asset = layers
+            .iter()
+            .find(|l| {
+                l.annotations
+                    .get(ANN_TITLE)
+                    .is_some_and(|t| t == "assets.0/page.gpk")
+            })
+            .unwrap();
+        assert_eq!(asset.media_type, MT_FLUXOR_DATA);
+        let titled = layers
             .iter()
             .filter(|l| {
                 l.annotations

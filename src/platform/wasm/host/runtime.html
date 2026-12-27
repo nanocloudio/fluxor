@@ -24,10 +24,19 @@
       --accent-strong: #3a7a3a;
       --err: #ff8080;
       --info: #c8f2c8;
+      /* The page behind the display, `presentation.page_color` where the
+         application names one. iOS Safari gives the strip behind the status
+         bar the colour of the fixed, full-width box at the top of the page,
+         and blurs the page there when it finds none, or finds more than one
+         between that box and what lies at the top. So it is opaque, and
+         `html`, `body`, #surfaces, #static-page and what holds the display
+         in #surfaces all take this one. */
+      --page-color: var(--bg-canvas);
     }
+    html { background: var(--page-color); }
     body {
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      background: var(--bg);
+      background: var(--page-color);
       color: var(--fg);
       margin: 0;
       padding: 16px;
@@ -66,14 +75,15 @@
     /* Several display surfaces are one display: they lie over each other in
        a holder of its size, the last on top, and `createDisplayStack`
        (host_shims.js) moves the ones that show through a hole in a picture
-       above them. What no surface covers is black. */
+       above them. What no surface covers is the page's colour, fullscreen
+       too, where the holder is all there is of the page. */
     [data-display-stack]:not(.surface) {
       position: relative;
       isolation: isolate;
       overflow: hidden;
       min-height: 200px;
       width: 100%;
-      background: #000;
+      background: var(--page-color);
     }
     [data-display-stack]:not(.surface) > .surface[data-role="display"] {
       margin: 0; border: none; border-radius: 0; min-height: 0;
@@ -94,7 +104,7 @@
     #static-page {
       position: fixed; inset: 0; z-index: 15;
       width: 100%; height: 100%; border: 0;
-      background: var(--bg);
+      background: var(--page-color);
     }
     #static-page[hidden] { display: none; }
     /* Over the display while the browser holds the page's sound back. The
@@ -206,6 +216,9 @@
        display gets the room; the toolbar toggle expands it on demand. */
     #debug.collapsed #log { display: none; }
     #debug-toolbar .spacer { flex: 1 1 auto; }
+
+    /* A page in player mode is its body's colour, a colour of its own. */
+    html:has(> body.player-mode) { background: none; }
 
     /* ── Player mode ──────────────────────────────────────────────────
        Activated (body.player-mode) when the scenario declares
@@ -414,7 +427,6 @@
     body.content-fullbleed {
       margin: 0; padding: 0; max-width: none;
       height: 100dvh; overflow: hidden;
-      background: var(--bg-canvas);
       /* The whole page is an app surface: nothing on it is text to
          select, an image to save, or a region to zoom. Kill every
          browser affordance that can grab focus mid-play — selection
@@ -439,15 +451,17 @@
     body.content-fullbleed > h1,
     body.content-fullbleed > p,
     body.content-fullbleed > #status { display: none; }
+    /* The box Safari takes the status bar's colour from (`--page-color`). */
     body.content-fullbleed > #surfaces {
       position: fixed; inset: 0; margin: 0;
       display: flex; align-items: center; justify-content: center;
+      background: var(--page-color);
     }
     body.content-fullbleed .surface[data-role="display"] {
       margin: 0; border: none; border-radius: 0;
       width: 100%; height: 100%;
       display: flex; align-items: center; justify-content: center;
-      background: var(--bg-canvas);
+      background: var(--page-color);
     }
     body.content-fullbleed [data-display-stack]:not(.surface) { height: 100%; }
     body.content-fullbleed [data-display-stack]:not(.surface) > .surface[data-role="display"] {
@@ -457,17 +471,23 @@
       max-width: 100%; max-height: 100dvh; width: auto; height: auto;
     }
     /* Top-right so it never collides with the shell's bottom transport
-       bar (content plane owns the bottom edge). */
+       bar (content plane owns the bottom edge), and short of the middle:
+       a fixed box over the page's top centre is the one Safari looks at, and
+       this one is no page's width. Its buttons say what it is. */
     body.content-fullbleed > #debug {
-      position: fixed; right: 6px; top: 6px; bottom: auto; left: auto;
-      margin: 0; width: auto; max-width: 72vw; z-index: 20; opacity: 0.4;
+      position: fixed; right: 6px; bottom: auto; left: auto;
+      top: calc(6px + env(safe-area-inset-top, 0px));
+      margin: 0; width: auto; max-width: calc(50vw - 12px); z-index: 20; opacity: 0.4;
     }
     body.content-fullbleed > #debug:hover { opacity: 1; }
+    body.content-fullbleed > #debug #debug-toolbar .title { display: none; }
     body.content-fullbleed > #debug #log {
-      position: fixed; right: 6px; top: 34px; bottom: auto; left: auto;
+      position: fixed; right: 6px; bottom: auto; left: auto;
+      top: calc(34px + env(safe-area-inset-top, 0px));
       width: min(92vw, 620px); max-height: 46vh;
     }
   </style>
+  <!--FLUXOR_PAGE_COLOR-->
 </head>
 <body>
   <h1 id="scenarioTitle">Fluxor — WASM</h1>

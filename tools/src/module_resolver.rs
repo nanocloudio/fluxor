@@ -1447,7 +1447,9 @@ pub fn write_chosen_variants(config: &mut serde_json::Value, r: &ModuleResolver)
     Ok(())
 }
 
-fn apply_chosen(config: &mut serde_json::Value, chosen: &[ChosenVariant]) {
+/// Name in `config` the variant `chosen` gives each instance, where it is
+/// not the default build.
+pub fn apply_chosen(config: &mut serde_json::Value, chosen: &[ChosenVariant]) {
     use serde_json::Value;
     for c in chosen {
         let Some(v) = &c.variant else {

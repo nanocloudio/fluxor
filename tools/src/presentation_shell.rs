@@ -127,6 +127,29 @@ pub const SURFACE_ID_MAX: usize = 32;
 /// (`abi::contracts::video_placement::LAYERS_MAX`).
 pub const SURFACE_INPUTS: u64 = 15;
 
+/// The colour of the application's page in a browser, `presentation.page_color`:
+/// `#rrggbb`, so always opaque. `None` for a graph that names none, whose page
+/// has the host's own.
+pub fn page_color(presentation: &Value) -> Result<Option<&str>, String> {
+    let Some(value) = presentation.get("page_color") else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .filter(|c| {
+            c.strip_prefix('#').is_some_and(|digits| {
+                digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        })
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "presentation.page_color is {value}: write one opaque colour as \"#rrggbb\", \
+                 in quotes (YAML takes a bare `#` for a comment)"
+            )
+        })
+}
+
 /// Validate `config.presentation` if present, and the device pixel ratio a
 /// panel authority declares.
 /// `module_names` is the set of declared module instance names, used to
@@ -147,6 +170,7 @@ pub fn validate(config: &Value, module_names: &[String]) -> Result<(), String> {
     if let Some(page) = presentation.get("static_page") {
         crate::static_page::check(page)?;
     }
+    page_color(presentation)?;
     let shell = match presentation.get("shell") {
         Some(s) => s,
         None => {

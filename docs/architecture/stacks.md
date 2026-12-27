@@ -357,6 +357,7 @@ relative to the graph's directory, or a map:
 assets:
   - art/logo.png                          # named by its basename
   - { path: art/font.bin, name: font }    # named explicitly
+  - { path: [art/a.png, art/b.png], name: faces }  # a list: faces.0, faces.1
   - name: album_browser.doc               # built at build time
     build: "@document_compiler"
     from: ../documents/album_browser.html
@@ -405,7 +406,8 @@ assets:
     params: { sizes: "16,24" }
 ```
 
-An empty list builds nothing. The entry's name names its elements
+An empty list builds nothing. A `path:` may be a written-out list too, each
+element a file carried as it is. The entry's name names its elements
 together: `${asset:face.gpk}` is each element's value joined by `,`, in
 order, and `""` for an empty list, always as the whole value (inside a
 longer one it is refused). In a later build step's params it is the
@@ -598,7 +600,16 @@ entry). `fluxor ci` runs with `verify`, so a step that is not
 deterministic fails there rather than as a stale asset later.
 
 **In a package.** A step on a blob param runs when the package is emitted,
-and the package carries its bytes. The steps under `assets:` run at launch, so a
+and the package carries its bytes. So does each step under the `assets:` of a
+page, a graph a launch bundles for the browser, where no step can run: the
+package carries what it wrote as a file, `assets.<i>/<name>` beside the
+page's graph, pinned by its digest under the implementation's `assets`, and
+the graph it carries names that file in the entry's place. Each runs as in a
+project build, after the assets its params name, and is refused when it
+depends on a `${param:}`, which has no value until a launch
+([workload-packages.md](../guides/workload-packages.md#pages)).
+
+The steps under the `assets:` of a process host's graph run at launch, so a
 workload package pins the stacks they name: emitting it resolves each `@<name>` as the emitting project
 binds it and carries the stack's document (`stack.<name>.yaml`, pinned
 under the implementation's `buildStacks`) and the stack's modules. A launch

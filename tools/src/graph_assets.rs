@@ -21,7 +21,7 @@
 //! each element's value joined by `,`, and to `""` when the list is empty.
 //! A module reads such a value with `fluxor_rt::asset::each`. An element is
 //! named through its list, never on its own: how many there are is the
-//! run's choice.
+//! run's choice. A path entry whose `path:` is a list is one the same way.
 //!
 //! `${asset:<name>}` resolves by the graph's target family: `asset://<name>`
 //! on wasm (out of the bundle) and on a process host (the file the node
@@ -601,30 +601,6 @@ pub fn asset_files(declared: &Declared, project_root: &Path) -> Result<Vec<PathB
     Ok(files)
 }
 
-/// Longest asset name, in bytes: a node image's asset table carries a
-/// name's length in a byte.
-const MAX_ASSET_NAME_BYTES: usize = 255;
-
-/// An asset name is one path segment: it is a file under `target/assets/`
-/// and the key a bundle serves it at. It holds no `,`, which joins a list's
-/// elements.
-fn check_name(name: &str) -> std::result::Result<(), String> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.starts_with('.')
-        || name.contains(['/', '\\', '}', '\0', ','])
-        || name.len() > MAX_ASSET_NAME_BYTES
-    {
-        return Err(format!(
-            "'{name}' is not an asset name — one path segment of at most \
-             {MAX_ASSET_NAME_BYTES} bytes, not starting with `.`, with no `/`, `\\`, `}}` \
-             or `,`"
-        ));
-    }
-    Ok(())
-}
-
 /// Whether `name` is the name element `<list>.<i>` of list `list` would
 /// take, for some `i`.
 fn is_element_name(name: &str, list: &str) -> bool {
@@ -661,12 +637,12 @@ pub fn declared(config: &Value, graph: &Path) -> Result<Declared> {
         let at =
             |why: String| Error::Config(format!("graph `{}`: assets[{i}]: {why}", graph.display()));
         let (name, list, assets) = parse_entry(entry, &base, &project_root).map_err(at)?;
-        check_name(&name).map_err(at)?;
+        build_step::check_asset_name(&name).map_err(at)?;
         if names.iter().any(|(_, n, _)| *n == name) {
             return Err(at(format!("asset '{name}' is declared twice")));
         }
         for asset in &assets {
-            check_name(&asset.name).map_err(at)?;
+            build_step::check_asset_name(&asset.name).map_err(at)?;
             let Source::Build { params, from, .. } = &asset.source else {
                 continue;
             };
@@ -798,6 +774,9 @@ fn parse_entry(
         Some(_) => Err(format!("`{key}:` must be a string")),
     };
     let name = text("name")?;
+    if let (None, Some(Value::Array(items))) = (m.get("build"), m.get("path")) {
+        return parse_files(m, name, items, base);
+    }
     let path = text("path")?;
     if m.get("build").is_none() {
         if let Some(key) = ["timeout_s", "params", "output"]
@@ -879,6 +858,42 @@ fn parse_entry(
         .enumerate()
         .map(|(i, f)| build(format!("{name}.{i}"), f, Some(name.to_string())))
         .collect();
+    Ok((name.to_string(), true, assets))
+}
+
+/// A path entry whose `path:` is a list, `items`: an asset per file, named
+/// together by the entry's `name` as a build step's list is.
+fn parse_files(
+    m: &serde_json::Map<String, Value>,
+    name: Option<&str>,
+    items: &[Value],
+    base: &Path,
+) -> std::result::Result<(String, bool, Vec<Asset>), String> {
+    if let Some(k) = m.keys().find(|k| !matches!(k.as_str(), "name" | "path")) {
+        return Err(format!(
+            "`{k}:` belongs to a build step (`build: \"@<name>\"`)"
+        ));
+    }
+    let name = name.ok_or("a list of paths needs a `name:`, which names its files together")?;
+    if items.len() > fluxor_tools::params::MAX_LIST_ITEMS {
+        return Err(format!(
+            "`path:` lists {} files; a list entry holds at most {}",
+            items.len(),
+            fluxor_tools::params::MAX_LIST_ITEMS
+        ));
+    }
+    let assets = items
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let path = p.as_str().ok_or("`path:` is a path, or a list of paths")?;
+            Ok(Asset {
+                name: format!("{name}.{i}"),
+                source: Source::File(absolute(&base.join(path))),
+                list: Some(name.to_string()),
+            })
+        })
+        .collect::<std::result::Result<_, String>>()?;
     Ok((name.to_string(), true, assets))
 }
 
@@ -2418,14 +2433,47 @@ pub fn build_graph(config: &mut Value, graph: &Path, r: &ModuleResolver, how: St
         Steps::Run { verbose } => build_steps(config, graph, verbose, &cache, &compose_step)?,
         Steps::StandIn => AssetsBuilt::unbuilt(config, graph)?,
     };
-    record_asset_requires(config, &assets);
+    record_asset_requires(config, &assets, recorded_names);
     give_bytes(config, graph, steps, how, &cache, &compose_step, &assets)
 }
 
+/// The assets each param of a module entry names, by param.
+type NamedByParam = Vec<(String, Vec<String>)>;
+
+/// [`NamedByParam`] as the resolver recorded it ([`ASSET_NAMES_KEY`]), once it
+/// has put values in the placeholders' place.
+fn recorded_names(entry: &serde_json::Map<String, Value>) -> NamedByParam {
+    let recorded = entry.get(ASSET_NAMES_KEY).and_then(Value::as_object);
+    recorded
+        .into_iter()
+        .flatten()
+        .map(|(param, named)| {
+            let named = named.as_array().into_iter().flatten();
+            let named = named.filter_map(Value::as_str).map(str::to_string);
+            (param.clone(), named.collect())
+        })
+        .collect()
+}
+
+/// The same, in a graph as written: its placeholders still say it.
+fn written_names(entry: &serde_json::Map<String, Value>) -> NamedByParam {
+    let wrapped = entry.get("params").and_then(Value::as_object);
+    entry
+        .iter()
+        .filter(|(k, _)| k.as_str() != "params")
+        .chain(wrapped.into_iter().flatten())
+        .map(|(param, v)| (param.clone(), placeholders(v).unwrap_or_default()))
+        .collect()
+}
+
 /// Record on each module entry the capabilities its params' built assets
-/// require ([`ASSET_REQUIRES_KEY`]), from the assets each param named
-/// ([`ASSET_NAMES_KEY`]): a list's elements each count.
-fn record_asset_requires(config: &mut Value, assets: &AssetsBuilt) {
+/// require ([`ASSET_REQUIRES_KEY`]), from the assets `names_of` says each
+/// param names: a list's elements each count.
+fn record_asset_requires(
+    config: &mut Value,
+    assets: &AssetsBuilt,
+    names_of: fn(&serde_json::Map<String, Value>) -> NamedByParam,
+) {
     if assets.requires.is_empty() {
         return;
     }
@@ -2440,18 +2488,10 @@ fn record_asset_requires(config: &mut Value, assets: &AssetsBuilt) {
             continue;
         };
         for entry in entries.iter_mut().filter_map(Value::as_object_mut) {
-            let Some(Value::Object(names)) = entry.get(ASSET_NAMES_KEY) else {
-                continue;
-            };
             let mut by_param = serde_json::Map::new();
-            for (param, named) in names {
+            for (param, names) in names_of(entry) {
                 let mut caps: BTreeSet<String> = BTreeSet::new();
-                for name in named
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
+                for name in &names {
                     for i in assets.declared.lookup(name).unwrap_or_default() {
                         let member = &assets.declared.assets[i].name;
                         caps.extend(assets.requires.get(member).into_iter().flatten().cloned());
@@ -2459,7 +2499,7 @@ fn record_asset_requires(config: &mut Value, assets: &AssetsBuilt) {
                 }
                 if !caps.is_empty() {
                     by_param.insert(
-                        param.clone(),
+                        param,
                         Value::Array(caps.into_iter().map(Value::String).collect()),
                     );
                 }
@@ -2493,6 +2533,75 @@ pub fn build_params(
         _ => AssetsBuilt::unbuilt(config, graph)?,
     };
     give_bytes(config, graph, steps, how, &cache, &compose_step, &assets)
+}
+
+/// [`build_params`] for a page's graph a package carries, and every step
+/// under its `assets:` run as well: a browser runs none, so the package
+/// carries what they write. Each such entry becomes a path entry naming the
+/// file `file_of` gives its asset, relative to the graph; the assets come
+/// back with their bytes, in declaration order, for the caller to put there.
+///
+/// An entry that waits for a launch (its file is a param's) is left as
+/// written: no step here depends on one ([`build_step::settle_for_package`]).
+/// What the built assets require of the modules that open them is settled
+/// here too, as the `variant:` of each, since a file says nothing of it.
+pub fn build_page(
+    config: &mut Value,
+    graph: &Path,
+    r: &ModuleResolver,
+    file_of: &dyn Fn(&str) -> String,
+    verbose: bool,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let how = Steps::Run { verbose };
+    give_pinned(config, graph)?;
+    let mut fixed = config.clone();
+    if let Some(entries) = fixed.get_mut(ASSETS_KEY).and_then(Value::as_array_mut) {
+        entries.retain(|e| !build_step::waits_for_launch(e));
+    }
+    check_assets(&fixed, graph)?;
+    let steps = inline_steps(config, graph, r, how)?;
+    let cache = CacheUse::own()?;
+    let assets = build_steps(&fixed, graph, verbose, &cache, &compose_step)?;
+    give_bytes(config, graph, steps, how, &cache, &compose_step, &assets)?;
+
+    let mut asks = config.clone();
+    record_asset_requires(&mut asks, &assets, written_names);
+    let chosen = crate::module_resolver::chosen_variants(&asks, r)?;
+    crate::module_resolver::apply_chosen(config, &chosen);
+
+    let mut carried = Vec::new();
+    for (asset, file) in assets.declared.assets.iter().zip(&assets.files) {
+        if matches!(asset.source, Source::Build { .. }) {
+            let bytes = std::fs::read(file).map_err(|e| {
+                Error::Config(format!(
+                    "graph `{}`: asset '{}': {}: {e}",
+                    graph.display(),
+                    asset.name,
+                    file.display()
+                ))
+            })?;
+            carried.push((asset.name.clone(), bytes));
+        }
+    }
+    let entries = config.get_mut(ASSETS_KEY).and_then(Value::as_array_mut);
+    for entry in entries.into_iter().flatten() {
+        let Some(name) = entry
+            .get("build")
+            .and_then(|_| entry.get("name"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let path = if assets.declared.is_list(name) {
+            let members = assets.declared.lookup(name).unwrap_or_default();
+            let files = members.into_iter().map(|i| &assets.declared.assets[i].name);
+            Value::Array(files.map(|n| Value::String(file_of(n))).collect())
+        } else {
+            Value::String(file_of(name))
+        };
+        *entry = json!({ "name": name, "path": path });
+    }
+    Ok(carried)
 }
 
 /// Put in `config` the pinned bytes of each blob param whose whole value
@@ -3823,6 +3932,82 @@ mod tests {
             g
         )
         .is_ok());
+    }
+
+    /// A path entry may list its files: an asset each, named together as a
+    /// build step's list is, and nothing builds.
+    #[test]
+    fn a_list_path_names_its_files_together() {
+        let g = Path::new("/p/examples/g.yaml");
+        let mut graph_of = graph(
+            "target: $HOST\nassets:\n  - { name: f, path: [a.gpk, /fonts/b.gpk] }\n  - { name: \
+             none, path: [] }\nmodules:\n  - { name: m, fonts: \"${asset:f}\", extra: \
+             \"${asset:none}\" }\n",
+        );
+        let d = declared(&graph_of, g).unwrap();
+        let named: Vec<(&str, &Source)> = d
+            .assets
+            .iter()
+            .map(|a| (a.name.as_str(), &a.source))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("f.0", &Source::File("/p/examples/a.gpk".into())),
+                ("f.1", &Source::File("/fonts/b.gpk".into())),
+            ]
+        );
+        assert_eq!(d.lists, BTreeSet::from(["f".into(), "none".into()]));
+        assert!(build_bindings(&graph_of).is_empty());
+        resolve_placeholders(
+            &mut graph_of,
+            g,
+            crate::test_host::family(),
+            Path::new("/p"),
+        )
+        .unwrap();
+        assert_eq!(graph_of["modules"][0]["fonts"], "asset://f.0,asset://f.1");
+        assert_eq!(graph_of["modules"][0]["extra"], "");
+
+        let many = vec!["a"; fluxor_tools::params::MAX_LIST_ITEMS + 1].join(", ");
+        for (entry, want) in [
+            ("{ path: [a] }".to_string(), "needs a `name:`"),
+            ("{ name: f, path: [a, 3] }".into(), "or a list of paths"),
+            (format!("{{ name: f, path: [{many}] }}"), "holds at most"),
+            (
+                "{ name: f, path: [a], params: {} }".into(),
+                "`params:` belongs to a build step",
+            ),
+        ] {
+            let e = declared(&graph(&format!("target: $HOST\nassets: [ {entry} ]\n")), g)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(want), "{entry}: {e}");
+        }
+    }
+
+    /// What a built asset requires is asked of each module whose param names
+    /// it, read from the graph as written: directly on the entry, under its
+    /// `params:`, and for each element of a list.
+    #[test]
+    fn a_graph_as_written_says_which_modules_open_a_built_asset() {
+        let g = Path::new("/p/g.yaml");
+        let mut config = graph(
+            "target: $HOST\nassets:\n  - { name: a, build: \"@b\", from: x }\n  - { name: l, \
+             build: \"@b\", from: [x, y] }\nmodules:\n  - { name: one, doc: \"${asset:a}\" }\n  \
+             - { name: two, params: { docs: \"${asset:l}\" } }\n  - { name: three, n: 1 }\n",
+        );
+        let mut built = AssetsBuilt::unbuilt(&config, g).unwrap();
+        built.requires = BTreeMap::from([
+            ("a".to_string(), vec!["eng.x".to_string()]),
+            ("l.0".to_string(), vec!["eng.y".to_string()]),
+            ("l.1".to_string(), vec!["eng.x".to_string()]),
+        ]);
+        record_asset_requires(&mut config, &built, written_names);
+        let asked = |i: usize| config["modules"][i].get(ASSET_REQUIRES_KEY).cloned();
+        assert_eq!(asked(0), Some(json!({ "doc": ["eng.x"] })));
+        assert_eq!(asked(1), Some(json!({ "docs": ["eng.x", "eng.y"] })));
+        assert_eq!(asked(2), None);
     }
 
     /// A list names its elements joined by `,`, on every family, and an

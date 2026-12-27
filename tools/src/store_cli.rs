@@ -296,6 +296,10 @@ pub fn stage_package(
                     documents.push((file.clone(), read(at, &file)?));
                 }
             }
+            for a in &imp.assets {
+                let file = fluxor_tools::workload::asset_file(i, &a.name);
+                documents.push((file.clone(), read(at, &file)?));
+            }
         }
     }
     if documents.is_empty() {

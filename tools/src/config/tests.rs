@@ -8190,7 +8190,8 @@ mod port_fact_tests {
     /// type into a port without the rule takes as many as are wired.
     #[test]
     fn a_second_producer_is_refused_where_the_port_takes_one() {
-        let source = "[[ports]]\nname = \"p\"\ndirection = \"output\"\ncontent_type = \"KeyEvents\"\n";
+        let source =
+            "[[ports]]\nname = \"p\"\ndirection = \"output\"\ncontent_type = \"KeyEvents\"\n";
         let sink = |rule: &str| {
             manifest(&format!(
                 "[[ports]]\nname = \"p\"\ndirection = \"input\"\ncontent_type = \"KeyEvents\"\n{rule}"
@@ -8582,6 +8583,7 @@ resource_bytes = 16384
                 "resource_bytes" => 16384,
                 "frame_bytes" => 8192,
                 "refresh_mhz" => 60000,
+                "damage" => return Ok(BoundParam::Named(0, "full".into())),
                 _ => return Ok(BoundParam::NoSchema),
             }))
         }
@@ -8635,6 +8637,47 @@ resource_bytes = 16384
         assert!(e.contains("names none of"), "{e}");
         // Without the schema at hand the fact is undeclared, so unconstrained.
         edge(BoundParam::NoSchema).expect("undeclared");
+    }
+
+    /// `draw_raster`'s `draw` states the instance's `damage` the same way. A
+    /// producer whose frames may name a box is refused by an instance at
+    /// `full`, naming the edge, and admitted by one at `partial`. That one
+    /// admits a producer of whole frames, and of both, as well.
+    #[test]
+    fn a_consumer_that_repaints_any_box_takes_whole_frames() {
+        let edge = |sent: &str, damage: BoundParam| {
+            let (cfg, m) = graph(
+                &[
+                    ("doc", port("output", "VideoDraw", sent)),
+                    ("raster", shipped(DRAW_RASTER, "full")),
+                ],
+                json!([{"from": "doc.p", "to": "raster.draw"}]),
+            );
+            let param_of = move |e: &Value, name: &str| -> Result<BoundParam> {
+                if name == "damage" {
+                    Ok(damage.clone())
+                } else {
+                    defaults_of(false)(e, name)
+                }
+            };
+            validate_port_facts(&cfg, &m, &param_of).map_err(|e| e.to_string())
+        };
+        let full = || BoundParam::Named(0, "full".into());
+        let partial = || BoundParam::Named(1, "partial".into());
+        const WHOLE: &str = "damage = [\"full\"]";
+        const BOX: &str = "damage = [\"partial\"]";
+        const BOTH: &str = "damage = [\"full\", \"partial\"]";
+        edge(WHOLE, full()).expect("whole frames alone");
+        for sent in [BOX, BOTH] {
+            let e = edge(sent, full()).unwrap_err();
+            assert!(
+                e.contains("may send partial") && e.contains("doc.p") && e.contains("raster.draw"),
+                "{sent}: {e}"
+            );
+        }
+        for sent in [WHOLE, BOX, BOTH] {
+            edge(sent, partial()).unwrap_or_else(|e| panic!("{sent}: {e}"));
+        }
     }
 
     /// Stage 5c: a producer that may open a group (`layer`) is refused by

@@ -726,6 +726,45 @@ bindings:
         assert_eq!(named["surfaces"].as_array().unwrap().len(), 1);
     }
 
+    /// The page's colour is in the page itself, over the style sheet's
+    /// default, so it is there at the first paint; `scenario.json` says it
+    /// too, for a component's own `host_page`. Nothing but a colour gets in.
+    #[test]
+    fn the_page_colour_is_in_the_page_and_in_the_scenario() {
+        let (project, _) = make_temp_tree("page_color", "");
+        let graph = project.path().join("viewer/graph.yaml");
+        let root = |block: &str| {
+            fs::write(
+                &graph,
+                format!("target: wasm\n{block}modules: []\nwiring: []\n"),
+            )
+            .unwrap();
+            let page = page_from_graph(&graph).unwrap().unwrap();
+            write_document_root(&page, &graph)
+        };
+        let index = |root: &Path| fs::read_to_string(root.join("index.html")).unwrap();
+        let said = "<style>:root { --page-color: #0F1410; }</style>";
+
+        let at = root("presentation: { page_color: \"#0F1410\" }\n").unwrap();
+        let page = index(&at);
+        let default = page.find("--page-color: var(--bg-canvas);").unwrap();
+        assert!(default < page.find(said).unwrap());
+        assert!(page.find(said).unwrap() < page.find("<body>").unwrap());
+        assert!(!page.contains(PAGE_COLOR_MARKER));
+        let scenario: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(at.join("scenario.json")).unwrap()).unwrap();
+        assert_eq!(scenario["presentation"]["page_color"], "#0F1410");
+
+        let page = index(&root("").unwrap());
+        assert_eq!(page.matches("--page-color:").count(), 1, "the default");
+        assert!(!page.contains(PAGE_COLOR_MARKER));
+
+        let e = root("presentation: { page_color: \"red; } body { display: none\" }\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("presentation.page_color"), "{e}");
+    }
+
     /// The page is served with the host files installed beside the wasm
     /// kernel in the scenario's project, the pinned ones in a consumer, not
     /// a copy the CLI carries; without them the root is refused, naming the

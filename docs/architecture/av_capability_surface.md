@@ -97,7 +97,8 @@ colours are sRGB `[r][g][b][a]`, not premultiplied.
 | Drawing | `FILL_RECT`, `FILL_RRECT`, `BORDER`, `PIXMAP`, `GLYPHS`, `SURFACE`, `SHADOW_RRECT`, `FILL_ARC_BAND`, `FILL_PATH`, `STROKE_PATH`, `STROKE_PATH_DASHED`, `PICTURE` |
 
 - **Frames.** Records from `FRAME` to `COMMIT` are one frame, composited
-  in stream order. `damage` is the region the frame repaints.
+  in stream order. `damage` is the region the frame repaints, from its own
+  records: it carries all that shows there.
 - **Bands.** A stream with a band height is banded: inside a frame every
   drawing record sits in a `BAND`, bands cover the damage rows top to
   bottom, and the paint state resets at each. A consumer that holds one
@@ -201,7 +202,7 @@ gives the same bytes on every target. Its consumers:
 | Module | Draws into | Retains | Takes |
 |---|---|---|---|
 | `st7701s` (`draw`) | the panel, a band of `band_rows` rows at a time, again every refresh | two frames of `frame_bytes`; the frame shown changes whole at a refresh | default variant `panel`: every operation but `layer`, `mask` and `clip_path` (gradients of up to 16 stops); variant `full`: every operation, `layer_depth`, `mask_depth` and `clip_paths` its params (default 1 each), and `filter_reach`, `filter_results` and `filter_bytes` (no filter by default); damage `full`; one surface (`surface0`); paths of up to 1,024 commands and 8,192 segments; `refresh_mhz` and `dither` are its params ([displays.md](../guides/displays.md)) |
-| `draw_raster` (`draw`) | region rasters on `pixels`, a band at a time, when a frame commits or a surface changes | two frames of `frame_bytes`; its consumer holds the pixels | default variant `full`: every operation, gradients of up to 32 stops, `layer_depth`, `mask_depth` and `clip_paths` its params (default 4, 2, 8); variant `panel`: every operation but `layer`, `mask` and `clip_path` (16 stops); damage `full`; up to 15 surfaces (`surfaces`, its param) and resource ids as its `max_resources` param states; paths of up to 4,096 commands and 16,384 segments; `dither` its param for RGB565 output; with `placed` (variant `full`) the surfaces are the display's to show, `pixels` is RGBA8 with a straight alpha, and `placement` says where they go |
+| `draw_raster` (`draw`) | region rasters on `pixels`, a band at a time, when a frame commits or a surface changes | two frames of `frame_bytes`; its consumer holds the pixels | default variant `full`: every operation, gradients of up to 32 stops, `layer_depth`, `mask_depth` and `clip_paths` its params (default 4, 2, 8); variant `panel`: every operation but `layer`, `mask` and `clip_path` (16 stops); damage `full`, or any box with `damage: partial`, for an instance that holds no surfaces; up to 15 surfaces (`surfaces`, its param) and resource ids as its `max_resources` param states; paths of up to 4,096 commands and 16,384 segments; `dither` its param for RGB565 output; with `placed` (variant `full`) the surfaces are the display's to show, `pixels` is RGBA8 with a straight alpha, and `placement` says where they go |
 
 A consumer's groups, masks and clip paths draw through buffers of the
 band (a group buffer is four bytes a pixel, a mask or clip-path mask one),
@@ -231,7 +232,7 @@ the time one costs.
 | `max_depth`, `max_resources`, `resource_bytes` | u32 | producer ≤ consumer |
 | `frame_bytes` | u32 | producer's largest frame ≤ what the consumer retains; a consumer declaring 0 retains nothing |
 | `band_rows` | u32 | when the consumer's `frame_bytes` is 0, the producer is banded in bands no taller than the consumer's |
-| `damage` | `full partial` | producer ⊆ consumer; a consumer that replays retained records takes `full` only |
+| `damage` | `full partial` | producer ⊆ consumer, and a consumer that takes `partial` takes `full`; a consumer that draws again from the last frame's records alone takes `full` only |
 | `atomic` | `yes no` | producer ⊆ consumer; a producer that needs a frame shown whole declares `yes` |
 | `refresh_mhz` | u32 | consumer ≤ producer: the refresh a consumer scans at against the band rate the producer sustains |
 | `surfaces` | u32 | raster inputs the producer's `SURFACE` records name ≤ the consumer's |

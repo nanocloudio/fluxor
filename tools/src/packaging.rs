@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::applet_verbs::{self, Selector, Verb, VerbTable};
+use crate::build_step::AssetSteps;
 use crate::params::{self, ParamSpec, ParamValue};
 
 /// Where a project's published stacks live.
@@ -349,10 +350,9 @@ pub fn is_emitted(target: &str, verb: Option<&str>) -> bool {
 
 /// The port a page's graph `doc` is served on, from its inline `scenario:`
 /// block: the one `fluxor run` reads, so the graph is served the same way
-/// either way it is started. A package carries no file beside its graph and
+/// either way it is started. A package carries no scenario or shell file and
 /// a page runs no process of its own, so the block is held to the graph
-/// alone: `host: { port: … }` and one `serve: main` at `/`, and its
-/// `assets:` are files a param names, none built by a step.
+/// alone: `host: { port: … }` and one `serve: main` at `/`.
 pub fn page_port(doc: &serde_json::Value) -> Result<u16, String> {
     let s = doc
         .get("scenario")
@@ -394,14 +394,6 @@ pub fn page_port(doc: &serde_json::Value) -> Result<u16, String> {
             "`scenario.host.{key}`: a page in a package is served by the file server the package \
              pins; it takes `port`"
         ));
-    }
-    let assets = doc.get("assets").and_then(serde_json::Value::as_array);
-    if assets.is_some_and(|a| a.iter().any(|e| e.get("build").is_some())) {
-        return Err(
-            "`assets:`: a page's assets are files its params name; one a build step makes \
-             (`build:`) is not carried"
-                .into(),
-        );
     }
     host.and_then(|h| h.get("port"))
         .and_then(serde_json::Value::as_u64)
@@ -502,10 +494,14 @@ pub fn check_package(path: &Path, project_root: &Path) -> Result<Vec<(PathBuf, S
         let at = |e: String| format!("{}: {e}", graph.display());
         let (mut doc, declared) =
             crate::stack::read_expanded(graph, project_root, None).map_err(at)?;
-        if crate::target::is_page_target(target) {
+        // A page's `assets:` are built as its package is emitted.
+        let steps = if crate::target::is_page_target(target) {
             page_port(&doc).map_err(at)?;
-        }
-        crate::build_step::settle_for_package(&mut doc, crate::stack::graph_dir(graph))
+            AssetSteps::AtEmit
+        } else {
+            AssetSteps::AtLaunch
+        };
+        crate::build_step::settle_for_package(&mut doc, crate::stack::graph_dir(graph), steps)
             .map_err(at)?;
         read.push((*graph, *verb, doc, declared));
     }
@@ -525,10 +521,16 @@ pub fn check_package(path: &Path, project_root: &Path) -> Result<Vec<(PathBuf, S
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The kind of package directory `path` sits in, by its grandparent.
+/// The kind of package directory `path` sits in, by its grandparent: `path`
+/// as given, which may be relative to the working directory.
 fn kind_of(path: &Path, project_root: &Path) -> Kind {
-    let parent = path.parent().and_then(Path::parent);
-    if parent.is_some_and(|p| p == project_root.join(APPLET_DIR)) {
+    let path = std::path::absolute(path).ok();
+    let dir = path
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(Path::parent);
+    let applets = std::path::absolute(project_root.join(APPLET_DIR)).ok();
+    if dir.is_some() && dir == applets.as_deref() {
         Kind::Applet
     } else {
         Kind::Service
@@ -864,6 +866,20 @@ mod tests {
         assert_eq!(s.data, vec![root.join("packaging/data/font.yaml")]);
     }
 
+    /// A manifest is of the kind its directory says, named from the working
+    /// directory or in full.
+    #[test]
+    fn a_packages_kind_is_its_directorys_however_it_is_named() {
+        let here = std::env::current_dir().unwrap();
+        for (at, want) in [
+            ("packaging/applet/tool/workload.toml", Kind::Applet),
+            ("packaging/service/svc/workload.toml", Kind::Service),
+        ] {
+            assert_eq!(kind_of(Path::new(at), &here), want, "{at}");
+            assert_eq!(kind_of(&here.join(at), &here), want, "{at}");
+        }
+    }
+
     #[test]
     fn a_package_is_checked_at_its_place_with_its_role() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1025,6 +1041,27 @@ mod tests {
             "{e}"
         );
 
+        // An asset a step builds is built as the package is emitted, from
+        // files beside the graph; not from what a launch gives.
+        let built = |from: &str| {
+            PAGE.replace(
+                "assets:\n",
+                &format!("assets:\n  - {{name: font, build: \"@baker\", from: {from}}}\n"),
+            )
+        };
+        write(root, &format!("{dir}/page.yaml"), &built("font.ttf"));
+        assert_eq!(check_package(&at, root).unwrap().len(), 1);
+        write(
+            root,
+            &format!("{dir}/page.yaml"),
+            &built("\"${param:game}\""),
+        );
+        let e = check_package(&at, root).unwrap_err();
+        assert!(
+            e.contains("page.yaml") && e.contains("asset 'font': `from` depends on param 'game'"),
+            "{e}"
+        );
+
         let unnamed = manifest.replace("verb = \"serve\"\ngraph", "graph");
         let e = parse_source_manifest(&unnamed).unwrap_err();
         assert!(
@@ -1071,7 +1108,6 @@ mod tests {
                 ("- serve: main", "- {list: games, formats: [.gb]}"),
                 "one `serve: main` at `/`",
             ),
-            (("path: \"${param:game}\"", "build: \"@baker\""), "`build:`"),
             (
                 ("port: 9000", "port: 9000, tls: true"),
                 "`scenario.host.tls`",

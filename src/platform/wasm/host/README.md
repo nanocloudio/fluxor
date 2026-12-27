@@ -153,8 +153,9 @@ and hit regions.
 
 Several `role: display` entries are one display, laid over each other from
 the first up, and `static_page` names a page of the application's own for
-before its graph draws and after it stops: see "Display surfaces" and "The
-static page" in
+before its graph draws and after it stops. `page_color` is the one colour
+behind all of them: see "Display surfaces", "The static page" and "The page's
+colour" in
 [`wasm_browser_host.md`](../../../../docs/architecture/wasm_browser_host.md#display-surfaces).
 
 ## Adding new surface roles

@@ -1,0 +1,30 @@
+version = "1.0.0"
+hardware_targets = ["wasm", "process"]
+
+# Fixture for the assets a graph gives a module as files: at launch it opens
+# the assets `first` and `second` name (`${asset:<name>}`) through the node's
+# `fs`, one after the other, reads each whole and logs what it read, so a
+# test can compare it with the bytes that were meant to arrive:
+#
+#   [asset_probe] first size=<n> sha=<hex8>
+#   [asset_probe] second size=<n> sha=<hex8>
+#   [asset_probe] second error=-<answer>     (it could not be opened or read)
+#
+# `sha` is the first four bytes of the SHA-256. A param the graph leaves out
+# logs nothing.
+
+[[params]]
+name = "first"
+asset = true
+
+[[params]]
+name = "second"
+asset = true
+
+[[resources]]
+requires_contract = "fs"
+access = "read"
+
+# Module-scope observability — exempt.
+[observability]
+exempt = "test fixture; its '[asset_probe]' log lines are the observable"

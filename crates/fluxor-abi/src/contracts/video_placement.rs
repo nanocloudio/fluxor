@@ -27,7 +27,8 @@
 //                        the input `src` names falls. It may reach past
 //                        `show`, which cuts it
 //   [40..48]  src        x, y, w, h u16: the part of the input shown, in
-//                        its own pixels; cut to the input's extent
+//                        its own pixels, as the SURFACE names it. The
+//                        display cuts it to the input's extent (THE CUT)
 //
 // A SET is the records from one to the next with `FLAG_LAST`: every layer
 // under one frame, bottom to top, each input at most once. A set that
@@ -39,6 +40,21 @@
 // the display moves its layers when it shows that frame. A display that
 // refused a frame's records has lost the count: it takes the newest set
 // that has arrived, and counts on from there.
+//
+// ALL OF THE PICTURE. A set holds every layer the picture is shown over,
+// whatever part of the picture its frame repaints. A layer is placed by the
+// clips the frame sets for its SURFACE, not by the frame's damage, which a
+// `video_draw` clip starts from. So a frame that repaints a box carries
+// every SURFACE of the picture, those outside the box too, and an input it
+// leaves out is no longer shown.
+//
+// THE CUT. The rasteriser never sees an input, so `src` may reach past the
+// input's extent: `0, 0, 65535, 65535` is all of it, whatever its size. The
+// display knows the extent, and cuts `src` to it before anything else, as a
+// SURFACE that is drawn is cut: what is left is scaled onto the whole of
+// `dst`. It cuts against the frame it shows, so again when a frame of
+// another extent comes. A `src` that lies wholly outside shows nothing of
+// the input.
 //
 // WHAT SHOWS. The hole carries the SURFACE's alpha and every clip on it,
 // with their anti-aliased edges, so the drawn picture over the layers is

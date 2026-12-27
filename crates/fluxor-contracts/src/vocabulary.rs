@@ -578,9 +578,10 @@ pub const CAPABILITY_FACTS: &[CapabilityFacts] = &[
             // The band height of a banded stream; compared by the banding
             // rule (`BANDING`).
             ("band_rows", FACT_NUMERIC),
-            // What a frame's damage may be. A consumer that replays retained
-            // records can only show what the last frame holds, so it
-            // declares `full` alone.
+            // What a frame's damage may be: the whole surface, or
+            // (`partial`) any box of it, the whole one included. A consumer
+            // that draws its picture again from the last frame's records can
+            // only show what that frame holds, so it declares `full` alone.
             ("damage", &["full", "partial"]),
             // Whether a frame must appear whole. A producer that needs it
             // declares `yes`; a consumer that retains pixels or records

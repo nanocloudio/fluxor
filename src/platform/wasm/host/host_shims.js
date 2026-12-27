@@ -1431,7 +1431,8 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   // fullscreen action shows. `surfaces` are bottom to top: `id`, the
   // element `el`, and for one that shows in a hole of a picture above it,
   // the raster input `input` that picture knows it by. Such a surface is
-  // hidden until it is placed, and whenever a frame leaves it out.
+  // hidden until it is placed, whenever a frame leaves it out, and while the
+  // part of it a frame names lies outside its canvas.
   //
   // Returns `{ frame, place, layout, stop }`: `frame(id, width, height)`
   // after each frame shown, `place(m)` with what `onCanvasLayers` gave, and
@@ -1451,8 +1452,23 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     }
 
     const px = (v) => (Math.round(v * 1000) / 1000) + 'px';
+    // The part of `src` that lies on a canvas of `width` x `height`, or null
+    // when none does. A picture that shows a surface through a hole never
+    // sees it, and may name more than the canvas has (0, 0, 65535, 65535 is
+    // all of it): the cut is the display's, and what is left fills `dst`.
+    const cut = (src, width, height) => {
+      const w = Math.min(src.x + src.w, width) - src.x;
+      const h = Math.min(src.y + src.h, height) - src.y;
+      return w > 0 && h > 0 ? { x: src.x, y: src.y, w, h } : null;
+    };
     function lay(s, over, layer, order) {
-      const { show, src, radii } = layer;
+      const { show, radii } = layer;
+      const inner = surfaceGeometry(s.el);
+      const src = inner.canvas ? cut(layer.src, inner.width, inner.height) : layer.src;
+      if (!src) {
+        s.el.style.visibility = 'hidden';
+        return;
+      }
       const g = surfaceGeometry(over.el);
       const box = holder.getBoundingClientRect();
       const m = placed.get(over.id);
@@ -1467,7 +1483,6 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         width: px(show.w * kx), height: px(show.h * ky),
         borderRadius: radii.map((r) => px(r * kx)).join(' ') + ' / ' + radii.map((r) => px(r * ky)).join(' '),
       });
-      const inner = surfaceGeometry(s.el);
       if (!inner.canvas) return;
       // Where `src` falls, from the hole's corner. A pixel of the hole that
       // `dst` covers in part belongs to the layer whole, so an edge that

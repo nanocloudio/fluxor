@@ -38,7 +38,8 @@
 //!
 //! A page — an applet's implementation for the browser, which a launch
 //! serves ([`fluxor_tools::workload::PageHost`]) — lies under `wasm/`: its
-//! numbered documents, the browser's `modules/`, its file server's
+//! numbered documents, what the build steps of its `assets:` wrote in
+//! `assets.<i>/`, the browser's `modules/`, its file server's
 //! `stack.file_server.yaml`, and that stack's modules, built for the host
 //! that serves it, in `host-modules/`.
 //!
@@ -54,12 +55,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::build_step::AssetSteps;
 use crate::error::{Error, Result};
 use fluxor_tools::packaging::SourceManifest;
 use fluxor_tools::params::{self, ParamSpec, ParamValue};
 use fluxor_tools::workload::{
-    validate, Bindings, Contract, DigestRef, Export, Health, Implementation, ModuleRef, PageHost,
-    ResourceProfileDoc, Target, UpdatePolicy, WorkloadManifest, FILE_SERVER, PAGE_HOST_MODULES,
+    asset_file, validate, AssetRef, Bindings, Contract, DigestRef, Export, Health, Implementation,
+    ModuleRef, PageHost, ResourceProfileDoc, Target, UpdatePolicy, WorkloadManifest,
+    ASSET_DIR_PREFIX, FILE_SERVER, PAGE_HOST_MODULES,
 };
 
 /// The package source manifest, read by the one reader `fluxor ci` and the
@@ -191,14 +194,35 @@ impl PackageModules {
     }
 }
 
-/// The module artefacts a package pins for `facts`, each resolved as the
-/// build of its graph resolves it: name and bytes, in declaration order, two
+/// The module artefacts a package pins for the modules `facts` names, each
+/// resolved as the build of its graph resolves it ([`pin_modules`]).
+fn package_modules(
+    facts: &GraphFacts,
+    r: &crate::module_resolver::ModuleResolver,
+) -> Result<PackageModules> {
+    // The `trust_store` a run's composer adds for `trust = "system"`.
+    let added = crate::config::package_needs_trust_store(&facts.entries)
+        .then(|| serde_json::json!({ "name": "trust_store" }));
+    let named = facts
+        .entries
+        .iter()
+        .chain(added.iter())
+        .map(|entry| {
+            let (name, ty, variant) = crate::module_resolver::entry_identity(entry)
+                .ok_or_else(|| Error::Config("graph module without name/type".into()))?;
+            r.require(name, ty, variant)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    pin_modules(&named, r)
+}
+
+/// `modules` as a package pins them: name and bytes, in the order given, two
 /// instances of one artefact once. A host-provider module, which the host
 /// realises, is pinned by none. Returns the artefacts and the resident state
 /// they record (`module_facts!`, read at pack time), with the number that
 /// record none.
-fn package_modules(
-    facts: &GraphFacts,
+fn pin_modules(
+    modules: &[std::rc::Rc<crate::module_resolver::ModuleArtifact>],
     r: &crate::module_resolver::ModuleResolver,
 ) -> Result<PackageModules> {
     let fixtures = r.project_root().join("modules/fixtures");
@@ -207,13 +231,7 @@ fn package_modules(
     let mut own: Vec<String> = Vec::new();
     let mut exec_grant: Vec<String> = Vec::new();
     let (mut state, mut unknown) = (0u64, 0usize);
-    // The `trust_store` a run's composer adds for `trust = "system"`.
-    let added = crate::config::package_needs_trust_store(&facts.entries)
-        .then(|| serde_json::json!({ "name": "trust_store" }));
-    for entry in facts.entries.iter().chain(added.iter()) {
-        let (name, ty, variant) = crate::module_resolver::entry_identity(entry)
-            .ok_or_else(|| Error::Config("graph module without name/type".into()))?;
-        let a = r.require(name, ty, variant)?;
+    for a in modules {
         if a.is_host_provider() || out.iter().any(|(n, _)| *n == a.artifact) {
             continue;
         }
@@ -221,8 +239,9 @@ fn package_modules(
         // workload package.
         if a.source_dir().is_some_and(|d| d.starts_with(&fixtures)) {
             return Err(Error::Config(format!(
-                "module '{ty}' is a fixtures-layer test instrument and cannot be referenced \
-                 by a workload package"
+                "module '{}' is a fixtures-layer test instrument and cannot be referenced \
+                 by a workload package",
+                a.type_name
             )));
         }
         let info = a.module_info()?.expect("a PIC module");
@@ -236,7 +255,7 @@ fn package_modules(
         if holds_exec_grant(&info.manifest)? {
             exec_grant.push(a.artifact.clone());
         }
-        manifests.push((a.artifact.clone(), r.manifest_text(&a)?));
+        manifests.push((a.artifact.clone(), r.manifest_text(a)?));
         out.push((a.artifact.clone(), info.data.clone()));
     }
     Ok(PackageModules {
@@ -316,7 +335,7 @@ fn bake_stack(
     r: &crate::module_resolver::ModuleResolver,
     verbose: bool,
 ) -> std::result::Result<String, String> {
-    crate::build_step::settle_for_package(&mut modules, Path::new("."))?;
+    crate::build_step::settle_for_package(&mut modules, Path::new("."), AssetSteps::AtLaunch)?;
     crate::graph_assets::build_params(
         &mut modules,
         graph_path,
@@ -429,8 +448,8 @@ fn write_package_modules(
 
 /// Remove the documents an earlier emission left in a target directory —
 /// its `graph.yaml`, `resources.json` and per-implementation
-/// `graph.<i>.yaml`, `resources.<i>.json` — so none outlives the layout
-/// that wrote it.
+/// `graph.<i>.yaml`, `resources.<i>.json` and `assets.<i>/` — so none
+/// outlives the layout that wrote it.
 fn remove_documents(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -445,6 +464,8 @@ fn remove_documents(dir: &Path) {
             || (name.starts_with("resources.") && name.ends_with(".json"));
         if document {
             let _ = std::fs::remove_file(e.path());
+        } else if name.starts_with(ASSET_DIR_PREFIX) {
+            let _ = std::fs::remove_dir_all(e.path());
         }
     }
 }
@@ -458,6 +479,29 @@ fn includes_stacks(doc: &serde_yaml::Value) -> bool {
             .get(WORKLOADS_KEY)
             .and_then(serde_yaml::Value::as_sequence)
             .is_some_and(|w| w.iter().any(|x| x.get(INCLUDE_KEY).is_some()))
+}
+
+/// Write each of `assets`, a page's built ones by the file its graph names,
+/// under `dir`, the directory that graph lies in.
+fn write_assets(dir: &Path, assets: &[(String, Vec<u8>)]) -> Result<()> {
+    for (file, bytes) in assets {
+        let at = dir.join(file);
+        if let Some(parent) = at.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(at, bytes)?;
+    }
+    Ok(())
+}
+
+/// A graph as [`resolve_graph`] leaves it.
+pub(crate) struct ResolvedGraph {
+    pub text: String,
+    /// The graph's params, by name.
+    pub params: BTreeMap<String, ParamSpec>,
+    /// What the steps of a page's `assets:` wrote, by asset, in declaration
+    /// order. The text names each as the file [`asset_file`] gives.
+    pub assets: Vec<(String, Vec<u8>)>,
 }
 
 /// The resolve pass: the graph file at `graph_path`, whose text is
@@ -474,6 +518,11 @@ fn includes_stacks(doc: &serde_yaml::Value) -> bool {
 /// from the `requires:` it carries, so it builds to the image its source
 /// does.
 ///
+/// `page` is the index of the implementation the graph is of a package, for
+/// a page's: the steps of its `assets:` run here too, and the package
+/// carries what they wrote as files beside the graph. Those of any other
+/// graph are left for the launch, which has the files they read.
+///
 /// A workload package carries this graph, and `fluxor build <graph>
 /// --emit=graph` writes it. The expansion reads the graph as the build
 /// does, so the resolved graph is what building the source graph would have
@@ -484,24 +533,39 @@ pub(crate) fn resolve_graph(
     written: String,
     project_root: &Path,
     target: &crate::target::TargetDescriptor,
+    page: Option<usize>,
     module_root: Option<&Path>,
     verbose: bool,
-) -> Result<(String, BTreeMap<String, ParamSpec>)> {
+) -> Result<ResolvedGraph> {
     let at = |e: String| Error::Config(format!("{}: {e}", graph_path.display()));
     let (mut doc, declared) =
         fluxor_tools::stack::read_expanded(graph_path, project_root, None).map_err(at)?;
-    crate::build_step::settle_for_package(&mut doc, fluxor_tools::stack::graph_dir(graph_path))
-        .map_err(at)?;
-    let builds =
-        !crate::build_step::sites(&doc).is_empty() || !crate::data::blob_values(&doc).is_empty();
+    let steps = match page {
+        Some(_) => AssetSteps::AtEmit,
+        None => AssetSteps::AtLaunch,
+    };
+    crate::build_step::settle_for_package(
+        &mut doc,
+        fluxor_tools::stack::graph_dir(graph_path),
+        steps,
+    )
+    .map_err(at)?;
+    let builds = !crate::build_step::sites(&doc).is_empty()
+        || !crate::data::blob_values(&doc).is_empty()
+        || (page.is_some() && !crate::graph_assets::build_bindings(&doc).is_empty());
     let raw: serde_yaml::Value =
         serde_yaml::from_str(&written).map_err(|e| at(format!("parse graph: {e}")))?;
     let paged =
         fluxor_tools::static_page::embed(&mut doc, fluxor_tools::stack::graph_dir(graph_path))
             .map_err(at)?;
     if !includes_stacks(&raw) && !builds && !paged {
-        return Ok((written, declared));
+        return Ok(ResolvedGraph {
+            text: written,
+            params: declared,
+            assets: Vec::new(),
+        });
     }
+    let mut assets = Vec::new();
     if builds {
         let r = crate::module_resolver::ModuleResolver::for_graph(
             &doc,
@@ -509,12 +573,23 @@ pub(crate) fn resolve_graph(
             Some(target),
             module_root,
         )?;
-        crate::graph_assets::build_params(
-            &mut doc,
-            graph_path,
-            &r,
-            crate::graph_assets::Steps::Run { verbose },
-        )?;
+        match page {
+            Some(index) => {
+                assets = crate::graph_assets::build_page(
+                    &mut doc,
+                    graph_path,
+                    &r,
+                    &|name| asset_file(index, name),
+                    verbose,
+                )?;
+            }
+            None => crate::graph_assets::build_params(
+                &mut doc,
+                graph_path,
+                &r,
+                crate::graph_assets::Steps::Run { verbose },
+            )?,
+        }
     }
     // Only a platform stack reads the mark, and a graph without one has
     // nothing to carry it to.
@@ -525,8 +600,12 @@ pub(crate) fn resolve_graph(
         let schema = serde_json::to_value(&declared).map_err(|e| at(e.to_string()))?;
         obj.insert(params::PARAMS_KEY.to_string(), schema);
     }
-    let expanded = serde_yaml::to_string(&doc).map_err(|e| at(format!("serialise graph: {e}")))?;
-    Ok((expanded, declared))
+    let text = serde_yaml::to_string(&doc).map_err(|e| at(format!("serialise graph: {e}")))?;
+    Ok(ResolvedGraph {
+        text,
+        params: declared,
+        assets,
+    })
 }
 
 fn sha256_ref(bytes: &[u8]) -> String {
@@ -632,15 +711,18 @@ pub fn emit_package(
         let graph_path = manifest_dir.join(&imp.graph);
         let written = std::fs::read_to_string(&graph_path)
             .map_err(|e| Error::Config(format!("read graph {}: {e}", graph_path.display())))?;
-        let (template, declared) = resolve_graph(
+        // Emitted, and no process host's: a page.
+        let page = (!host.is_process()).then_some(graphs.len());
+        let resolved = resolve_graph(
             &graph_path,
             written,
             &project_root,
             &host,
+            page,
             module_root,
             verbose,
         )?;
-        graphs.push((imp, host, graph_path, template, declared));
+        graphs.push((imp, host, graph_path, resolved));
     }
     let verbs = src.verbs();
     let identity = fluxor_tools::packaging::PackageSource {
@@ -652,7 +734,7 @@ pub fn emit_package(
     };
     let declared: Vec<_> = graphs
         .iter()
-        .map(|(imp, _, _, _, d)| (imp.verb.as_deref(), d))
+        .map(|(imp, _, _, g)| (imp.verb.as_deref(), &g.params))
         .collect();
     let params = fluxor_tools::packaging::package_params(&identity, &declared)
         .map_err(|e| Error::Config(format!("{}: {e}", manifest_path.display())))?;
@@ -664,8 +746,23 @@ pub fn emit_package(
     let mut carried: BTreeMap<PathBuf, PackageModules> = BTreeMap::new();
     let mut cleared: Vec<PathBuf> = Vec::new();
 
-    for (index, (imp, host, graph_path, template, graph_params)) in graphs.into_iter().enumerate() {
-        // Emitted, and no process host's: a page.
+    for (index, (imp, host, graph_path, resolved)) in graphs.into_iter().enumerate() {
+        let ResolvedGraph {
+            text: template,
+            params: graph_params,
+            assets,
+        } = resolved;
+        // What the graph's steps built, by the file it names each as.
+        let assets: Vec<(AssetRef, (String, Vec<u8>))> = assets
+            .into_iter()
+            .map(|(name, bytes)| {
+                let digest = sha256_ref(&bytes);
+                let file = asset_file(index, &name);
+                (AssetRef { name, digest }, (file, bytes))
+            })
+            .collect();
+        let (asset_refs, assets): (Vec<AssetRef>, Vec<(String, Vec<u8>)>) =
+            assets.into_iter().unzip();
         let page = !host.is_process();
         let single = counts[index] == 1 && !page;
         let (graph_file, resources_file) = if single {
@@ -691,6 +788,7 @@ pub fn emit_package(
         std::fs::create_dir_all(&target_dir)?;
 
         std::fs::write(target_dir.join(&graph_file), &graph_bytes)?;
+        write_assets(&target_dir, &assets)?;
         let doc = serde_json::to_value(params::parse_graph(&template).map_err(Error::Config)?.doc)
             .map_err(|e| Error::Config(e.to_string()))?;
         if page {
@@ -761,12 +859,7 @@ pub fn emit_package(
                 None
             }
         };
-        let module_refs = modules.refs();
         let module_count = modules.artefacts.len();
-        carried
-            .entry(target_dir.join("modules"))
-            .or_default()
-            .merge(modules);
         // A node admits a graph on its state; a page runs in a browser, which
         // admits nothing.
         if unknown_state_modules > 0 && page_host.is_none() {
@@ -817,6 +910,15 @@ pub fn emit_package(
                 build()
             }
         };
+        // The modules composing the graph adds to the ones it names (its
+        // `platform:` ones, a `tee` or `merge` where one port is wired to
+        // several, the variant a value's `requires` chose), which a launch of
+        // the package composes from too.
+        let composed = std::cell::RefCell::new(PackageModules::default());
+        let note = |built: crate::BuildResult| -> Result<()> {
+            *composed.borrow_mut() = pin_modules(built.modules.artifacts(), &r)?;
+            Ok(())
+        };
         if graph_params.is_empty() && single && purpose == Emit::Run {
             as_applet(&|| {
                 crate::build_one_from(
@@ -825,7 +927,7 @@ pub fn emit_package(
                     module_root,
                     verbose,
                 )
-                .map(|_| ())
+                .and_then(note)
             })?;
         } else {
             let _ = std::fs::remove_file(target_dir.join("node.img"));
@@ -835,7 +937,10 @@ pub fn emit_package(
                 std::process::id()
             ));
             std::fs::create_dir_all(&check_dir)?;
-            let check_graph = if graph_params.is_empty() {
+            // A graph that names files the package carries is checked as the
+            // package carries it, beside them.
+            write_assets(&check_dir, &assets)?;
+            let check_graph = if graph_params.is_empty() && assets.is_empty() {
                 graph_path.clone()
             } else {
                 let values = params::check_values(
@@ -859,7 +964,7 @@ pub fn emit_package(
                             module_root,
                             verbose,
                         )
-                        .map(|_| ())
+                        .and_then(note)
                     })?;
                     // One server serves every page of a package.
                     if page && !page_host_checked {
@@ -884,6 +989,13 @@ pub fn emit_package(
                 }
             })?;
         }
+
+        modules.merge(composed.into_inner());
+        let module_refs = modules.refs();
+        carried
+            .entry(target_dir.join("modules"))
+            .or_default()
+            .merge(modules);
 
         let mut export_bindings = BTreeMap::new();
         for e in &src.exports {
@@ -914,6 +1026,7 @@ pub fn emit_package(
             },
             build_stacks: build_stacks.into_iter().map(|(pin, _)| pin).collect(),
             page_host,
+            assets: asset_refs,
         });
         emitted_targets.push((imp.target.clone(), target_dir));
     }
@@ -1794,6 +1907,34 @@ fn launch_package(
     check_host_process(&manifest.name, &manifest.host_process.allow, &exec_grant)
         .map_err(Error::Config)?;
     std::fs::write(&graph, rendered)?;
+    // The files the graph names beside itself, each held to its pin.
+    let assets = imp
+        .assets
+        .iter()
+        .map(|a| {
+            let file = asset_file(index, &a.name);
+            let at = target_dir.join(&file);
+            let bytes = std::fs::read(&at).map_err(|e| {
+                Error::Config(format!(
+                    "package asset '{}': {} ({e}) — re-emit the package or re-sync it",
+                    a.name,
+                    at.display()
+                ))
+            })?;
+            let actual = sha256_ref(&bytes);
+            if actual != a.digest {
+                return Err(Error::Config(format!(
+                    "package asset '{}': {} is {actual} but the package pins {} — re-emit the \
+                     package or re-sync it",
+                    a.name,
+                    at.display(),
+                    a.digest
+                )));
+            }
+            Ok((file, bytes))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    write_assets(&scratch.dir, &assets)?;
     let report = compose_report(is_applet, verbose, std::env::var_os("FLUXOR_LOG"));
     let mut image = scratch.dir.join("node.img");
     let composition = LaunchComposition {
@@ -2921,7 +3062,7 @@ buffer_bytes = 32768
                     as: s\n    modules: []\n",
         );
         std::fs::write(&graph, text).unwrap();
-        let (carried, _) = resolve_graph(
+        let carried = resolve_graph(
             &graph,
             text.to_string(),
             dir.path(),
@@ -2931,9 +3072,11 @@ buffer_bytes = 32768
             )
             .unwrap(),
             None,
+            None,
             false,
         )
-        .unwrap();
+        .unwrap()
+        .text;
         let doc: serde_yaml::Value = serde_yaml::from_str(&carried).unwrap();
         let w = &doc["workloads"][0];
         assert!(w.get("include").is_none(), "{carried}");

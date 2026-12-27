@@ -147,6 +147,27 @@ pub const FILE_SERVER: &str = "file_server";
 /// for each side.
 pub const PAGE_HOST_MODULES: &str = "host-modules";
 
+/// An asset a page carries as a file (`assets`): what a build step of its
+/// graph wrote when the package was emitted, in the file [`asset_file`]
+/// names, its digest the file's bytes. The graph names the file by that
+/// path, relative to itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssetRef {
+    /// The asset's name (`${asset:<name>}`).
+    pub name: String,
+    pub digest: String,
+}
+
+/// The file a package carries asset `name` of implementation `index` as,
+/// beside that implementation's graph and as a layer of the stored package.
+pub fn asset_file(index: usize, name: &str) -> String {
+    format!("{ASSET_DIR_PREFIX}{index}/{name}")
+}
+
+/// What the name of a directory of [`asset_file`]s starts with.
+pub const ASSET_DIR_PREFIX: &str = "assets.";
+
 /// What serves a page where it is launched (`pageHost`). A page is an
 /// implementation whose graph runs in a browser: its `modules` are the
 /// browser's, and a launch bundles them, then runs this process host's
@@ -226,6 +247,9 @@ pub struct Implementation {
     /// What serves it, when it is a page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_host: Option<PageHost>,
+    /// The built assets a page carries, in the order its graph declares them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<AssetRef>,
 }
 
 impl Implementation {
@@ -674,6 +698,25 @@ fn validate_implementation(
         }
     }
 
+    if !imp.assets.is_empty() && imp.page_host.is_none() {
+        r.push(format!(
+            "{p}.assets: only a page carries its assets as files; a process host's are built at \
+             launch"
+        ));
+    }
+    for (j, a) in imp.assets.iter().enumerate() {
+        let at = format!("{p}.assets[{j}]");
+        if let Err(e) = crate::build_step::check_asset_name(&a.name) {
+            r.push(format!("{at}: {e}"));
+        }
+        if !is_sha256(&a.digest) {
+            r.push(format!("{at} ({}): digest not sha256:", a.name));
+        }
+        if imp.assets[..j].iter().any(|o| o.name == a.name) {
+            r.push(format!("{at}: '{}' is carried twice", a.name));
+        }
+    }
+
     // Every required import bound exactly once.
     for imp_decl in &m.contract.imports {
         if !imp.bindings.imports.contains_key(&imp_decl.name) {
@@ -1105,6 +1148,51 @@ mod tests {
             .map(|r| r.name.as_str())
             .collect();
         assert_eq!(pinned, ["protocol_router", "http"]);
+    }
+
+    /// What a page's steps built it carries as files, one path segment
+    /// each, in a directory of its implementation's; nothing else does.
+    #[test]
+    fn a_page_carries_its_built_assets_as_files() {
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let with = |index: usize, names: &[&str], digest: &str| {
+            let mut m = page_manifest();
+            m.implementations[index].assets = names
+                .iter()
+                .map(|n| AssetRef {
+                    name: (*n).into(),
+                    digest: digest.into(),
+                })
+                .collect();
+            m
+        };
+        let m = with(0, &["page.doc", "face.gpk.0"], &digest);
+        assert!(validate(&m).is_ok(), "{:?}", validate(&m).errors);
+        assert_eq!(
+            parse_manifest(&serde_json::to_string(&m).unwrap()).unwrap(),
+            m
+        );
+        assert_eq!(asset_file(0, "page.doc"), "assets.0/page.doc");
+        for (m, want) in [
+            (
+                with(1, &["page.doc"], &digest),
+                "implementations[1].assets: only a page",
+            ),
+            (with(0, &["../page.doc"], &digest), "is not an asset name"),
+            (with(0, &[".."], &digest), "is not an asset name"),
+            (with(0, &["a", "a"], &digest), "'a' is carried twice"),
+            (
+                with(0, &["a"], "sha256:00"),
+                "assets[0] (a): digest not sha256:",
+            ),
+        ] {
+            let e = validate(&m).errors.join("\n");
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        // A package that carries none is the bytes it was.
+        assert!(!serde_json::to_string(&page_manifest())
+            .unwrap()
+            .contains("\"assets\""));
     }
 
     #[test]

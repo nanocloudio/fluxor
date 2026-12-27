@@ -1328,7 +1328,8 @@ fn cmd_mktable_config(
     verbose: bool,
 ) -> Result<()> {
     let config_data = generate_config_bytes(config_path, module_root, verbose)?;
-    let (table, modules) = module_table_bytes(config_path, module_root, &config_data)?;
+    let (table, graph) = module_table_bytes(config_path, module_root, &config_data)?;
+    let modules = graph.table()?;
     std::fs::write(output, &table)?;
     println!(
         "{} modules from {} → {}",
@@ -1336,18 +1337,18 @@ fn cmd_mktable_config(
         config_path.display(),
         output.display()
     );
-    for (name, len) in &modules {
-        println!("  {name} ({len} bytes)");
+    for m in &modules {
+        println!("  {} ({} bytes)", m.name, m.data.len());
     }
     Ok(())
 }
 
-/// A packed module table, with each module's name and size.
-type ModuleTable = (Vec<u8>, Vec<(String, usize)>);
+/// A packed module table, with the modules it was packed from.
+type ModuleTable = (Vec<u8>, crate::module_resolver::GraphModules);
 
 /// The module table a hosted build packs for the graph at `config_path`,
-/// compiled to `config_data`, with each module's name and size: the modules
-/// the graph names, and the fans its composed graphs run. It encodes no param
+/// compiled to `config_data`, with the modules: those the graph names, those
+/// its `platform:` brings, and the fans its composed graphs run. It encodes no param
 /// and runs no build step: [`generate_config_bytes`], which compiled
 /// `config_data`, built the files the programs it packs are read from.
 fn module_table_bytes(
@@ -1381,13 +1382,7 @@ fn module_table_bytes(
     // module_count=0 and loads no code.
     let programs = crate::modules::collect_programs(&config)?;
     let table = crate::modules::build_module_table_with_programs(&modules, &programs)?;
-    Ok((
-        table,
-        modules
-            .iter()
-            .map(|m| (m.name.clone(), m.data.len()))
-            .collect(),
-    ))
+    Ok((table, graph))
 }
 
 /// `fluxor inspect <new> --against <old>`: compose both graphs, their build
@@ -1419,6 +1414,10 @@ struct BuildResult {
     /// The runtime binary the image runs on, for a process host's build
     /// (`[kernel] process`, `[build] runtime_bin`); `None` elsewhere.
     runtime: Option<PathBuf>,
+    /// The modules a process host's image or a browser's bundle was packed
+    /// from: those the graph names and those composing it added. None for a
+    /// board, whose image is packed with its firmware.
+    modules: crate::module_resolver::GraphModules,
 }
 
 /// Derive the output subdirectory from a YAML path relative to `examples/`.
@@ -1599,6 +1598,7 @@ fn build_one_from(
         std::fs::create_dir_all(parent)?;
     }
 
+    let mut packed = crate::module_resolver::GraphModules::default();
     match family.as_str() {
         "rp2" | "bcm" => {
             require_firmware_and_modules(
@@ -1701,8 +1701,10 @@ fn build_one_from(
             // refuses (an anchor file that does not load, say) leaves nothing
             // behind. Signed with the workspace key when there is one, which
             // a runtime whose image carries that key's root requires.
-            let config_data = generate_config_bytes(yaml_path, Some(modules_dir.as_path()), verbose)?;
-            let (table, _) = module_table_bytes(yaml_path, Some(&modules_dir), &config_data)?;
+            let config_data =
+                generate_config_bytes(yaml_path, Some(modules_dir.as_path()), verbose)?;
+            let (table, modules) = module_table_bytes(yaml_path, Some(&modules_dir), &config_data)?;
+            packed = modules;
             let seed = crate::signing::seed(None, &project_root)?;
             let image = crate::node_image::compose(&table, &config_data, 0, 0, seed.as_ref())?;
             // Renamed into place: a runtime still reading the image this
@@ -1754,7 +1756,8 @@ fn build_one_from(
             let modules_bin_path = work_dir.join(format!("{name}.modules.bin"));
             let config_bin_path = work_dir.join(format!("{name}.config.bin"));
 
-            let config_bin = generate_config_bytes(yaml_path, Some(modules_dir.as_path()), verbose)?;
+            let config_bin =
+                generate_config_bytes(yaml_path, Some(modules_dir.as_path()), verbose)?;
             // A wasm kernel embeds its graph and takes no provisioning
             // record.
             provision::check_record_room(
@@ -1763,7 +1766,9 @@ fn build_one_from(
                 "a wasm runtime",
             )?;
             std::fs::write(&config_bin_path, &config_bin)?;
-            let (modules_bin, _) = module_table_bytes(yaml_path, Some(&modules_dir), &config_bin)?;
+            let (modules_bin, modules) =
+                module_table_bytes(yaml_path, Some(&modules_dir), &config_bin)?;
+            packed = modules;
             std::fs::write(&modules_bin_path, &modules_bin)?;
 
             let kernel_bytes = std::fs::read(&kernel_wasm_path)?;
@@ -1813,6 +1818,7 @@ fn build_one_from(
         family,
         board_id,
         runtime,
+        modules: packed,
     })
 }
 

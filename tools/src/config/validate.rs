@@ -3007,19 +3007,27 @@ pub fn bind_capability_facts(
     Ok(())
 }
 
+/// Values of a set fact that another of its values takes in, as
+/// `(capability, fact, value, within)`: a consumer that declares `within`
+/// takes `value` too. One that repaints any box repaints the whole surface,
+/// and a consumer whose `damage` is a param's value can state only one of the
+/// two.
+const VALUES_TAKEN_IN: &[(&str, &str, &str, &str)] = &[("video.draw", "damage", "full", "partial")];
+
 /// Compare the stream facts both ends of each edge declare, and refuse fan-in
 /// onto a record-stream input port.
 ///
 /// `[ports.facts]` is the build-time half of a stream's description (the
 /// runtime half is the stream's own records). For every fact both ports
 /// declare, the producer's terms must fit the consumer's: a set is a subset
-/// (everything the producer may send, the consumer takes), an exact number
-/// is equal, a ceiling is not exceeded, a floor is met. A fact only one end
-/// declares is unconstrained on that edge — the honest reading of an
-/// undeclared fact — except a fact in `UNDECLARED_IS_NONE`, which a consumer
-/// that declares nothing takes none of: a requester whose `request_out`
-/// declares an exchange `binding` is refused against a provider whose
-/// `request_in` does not speak it.
+/// (everything the producer may send, the consumer takes, by its own name or
+/// within a wider value, [`VALUES_TAKEN_IN`]), an exact number is equal, a
+/// ceiling is not exceeded, a floor is met. A fact only one end declares is
+/// unconstrained on that edge — the honest reading of an undeclared fact —
+/// except a fact in `UNDECLARED_IS_NONE`, which a consumer that declares
+/// nothing takes none of: a requester whose `request_out` declares an
+/// exchange `binding` is refused against a provider whose `request_in` does
+/// not speak it.
 ///
 /// A fact that is the subject of a cross-fact rule
 /// (`vocabulary::CROSS_FACT_RULES`) is judged by that rule in place of its
@@ -3136,10 +3144,16 @@ pub fn validate_port_facts(
             };
             match fact_rule(fact, admitted) {
                 FactRule::Subset => {
+                    let takes = |sent: &str| {
+                        taken.iter().any(|t| {
+                            let within = (capability, fact.as_str(), sent, t.as_str());
+                            t == sent || VALUES_TAKEN_IN.contains(&within)
+                        })
+                    };
                     let missing: Vec<&str> = sent
                         .iter()
-                        .filter(|v| !taken.contains(v))
                         .map(String::as_str)
+                        .filter(|v| !takes(v))
                         .collect();
                     if !missing.is_empty() {
                         return refuse(format!(

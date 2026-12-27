@@ -113,7 +113,9 @@
 // content on a consumer that retains pixels, and opaque black on one that
 // does not. On one whose display shows the raster inputs itself, under the
 // drawn picture (`video_placement`), they are transparent, and a SURFACE
-// clears its box instead of painting it.
+// clears its box instead of painting it. There every frame carries every
+// SURFACE of the picture, those outside its damage too: the inputs shown
+// are the ones it names.
 //
 // A stream with `band_rows > 0` is banded: inside a frame every paint-state
 // and drawing record sits in a BAND; bands cover only damage rows, in

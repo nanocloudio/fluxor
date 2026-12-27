@@ -336,21 +336,22 @@ as `graph.<i>.yaml` and `resources.<i>.json`, `<i>` its index in
 the package is published, materialised and launched; a target with one
 implementation keeps `graph.yaml` and `resources.json`, byte for byte.
 
-A graph's build steps run at one of two times, by where they stand
-([stacks.md](../architecture/stacks.md#build-time-assets)):
+A graph's build steps run at one of two times, by where they stand and what
+the graph is for ([stacks.md](../architecture/stacks.md#build-time-assets)):
 
 | Form | Runs | The package carries |
 |---|---|---|
 | `build:` on a blob param | when the package is emitted or published | the bytes, as `{ hex: … }` in its `graph.yaml` |
-| `assets:` with `build:` | at each launch | the stack it builds through, pinned |
+| `assets:` with `build:`, in a process host's graph | at each launch | the stack it builds through, pinned |
+| `assets:` with `build:`, in a [page](#pages)'s graph | when the package is emitted or published | the file the step wrote, pinned |
 
 A page of the application's own (`presentation.static_page`) is carried the
 same way as the first: its HTML, stylesheets and pictures folded into one
 document, as `{ hex: … }` in the package's `graph.yaml`.
 
 Use `build:` on a blob param for bytes fixed when the package is made. Use
-`assets:` for a file the module opens, and for anything built from a param
-the launch gives.
+`assets:` for a file the module opens and, outside a page, for anything built
+from a param the launch gives.
 
 A step on a blob param leaves nothing else in the package: no source, stack
 or module, and no `buildStacks` entry. One whose `from` or `params` depends
@@ -358,11 +359,13 @@ on a `${param:}` is refused when the package is emitted, naming the param,
 because its value is known only at launch. A secret is never a build input
 or output: the bytes lie unencrypted in the asset cache and the package.
 
-A package carries no files beside its graph, so a relative `path:` or
+A package carries none of its sources, so a relative `path:` or
 `from:` under `assets:` is refused when the package is emitted. Take the
-file as a `file` param (`from: ${param:document}`).
+file as a `file` param (`from: ${param:document}`). A page's build steps are
+the exception: they read their sources as the package is emitted, so a
+relative `from:` is relative to the graph, as in a project build.
 
-The steps under `assets:` run in the launch's composition
+The steps under a process host's `assets:` run in the launch's composition
 and write the assets they build under the launch's private directory, never
 the installing project's `target/assets/`: concurrent runs with different
 inputs each get their own. The stacks they build through are pinned in the
@@ -414,6 +417,14 @@ scenario:
     - serve: main
 assets:
   - { path: "${param:game}", name: game.bin }
+  - name: sans.gpk
+    build: "@font_baker"
+    from: ../fonts/DejaVuSans.ttf
+    params: { sizes: "16,24" }
+  - name: menu.doc
+    build: "@document_compiler"
+    from: menu.html
+    params: { fonts: "${asset:sans.gpk}" }
 ```
 
 ```console
@@ -424,12 +435,25 @@ http://localhost:9876/ (Ctrl-C to stop)
 **The graph.** It says how it is served in its inline `scenario:` block, the
 one `fluxor run <graph>` reads
 ([wasm_browser_host.md](../architecture/wasm_browser_host.md#serving)). A
-package carries no file beside the graph, so the block holds `name`,
+package carries no scenario file or page shell, so the block holds `name`,
 `bindings` with one `serve: main` at `/`, and `host` with its `port`;
-anything else is refused when the package is emitted. The page's `assets:`
-are files its params name: one a build step makes is refused. A page may show
+anything else is refused when the package is emitted. A page may show
 one of its own while its bundle downloads and after its graph stops
 ([wasm_browser_host.md](../architecture/wasm_browser_host.md#the-static-page)).
+
+**Its assets.** Each is a file one of its params names, or one a build step
+makes. No step runs in the browser, nor at a launch: each runs when the
+package is emitted or published, in the order the entries are declared, and
+the package carries what it wrote as a file of the page. `${asset:<name>}`
+then names that file, and the bundle of every launch holds it, so an
+installed applet needs neither the step's stack nor its sources. A step may
+build from an earlier one's file (`${asset:sans.gpk}` above). One that
+depends on a `${param:}`, itself or through an asset a param names, is
+refused when the package is emitted, naming the asset and the param: take
+the built file as a `file` param instead. A list `from:` carries one file for
+each element, `<name>.<i>`. What a step's output requires of the module
+that opens it is settled at the same time, and written in the graph the
+package carries as that module's `variant:`.
 
 **What serves it.** The stack the emitting project binds as `@file_server`
 ([stacks.md](../architecture/stacks.md#bound-names)), run by this machine's
@@ -442,15 +466,19 @@ built for both sides:
 ```text
 wasm/
   graph.<i>.yaml  resources.<i>.json
+  assets.<i>/<name>           # what its build steps wrote
   modules/                    # the page's, built for the browser
   stack.file_server.yaml
   host-modules/               # the file server's, built for the process host
 ```
 
 In `workload.json` the implementation pins the stack under `buildStacks`,
-bound to `file_server`, and the process host and those modules under
-`pageHost` (`target`, `modules`). A launch considers a page where its
-`pageHost` is this machine's.
+bound to `file_server`, the process host and those modules under
+`pageHost` (`target`, `modules`), and each built asset under `assets`
+(`name`, `digest`); the graph names an asset's file by its path beside it.
+In the store that file is a layer of media type
+`application/vnd.nanocloud.fluxor.data.v1` titled with its path. A launch
+considers a page where its `pageHost` is this machine's.
 
 **A launch** holds every file to its pin, then composes the bundle and its
 server in the launch's private directory, with the browser host files of the
@@ -501,7 +529,10 @@ target/fluxor/packages/<name>/
 Each module comes with the `manifest.toml` it was published with
 (`<module>.toml`), taken from the store's module artefact that carries those
 bytes, so a run of the package resolves its modules from the package alone:
-never from the `fluxor.lock` or tree of the project it is run in.
+never from the `fluxor.lock` or tree of the project it is run in. The
+package holds every module its graph is composed of: those the graph names,
+those its `platform:` brings, and the `tee` or `merge` of a port wired more
+than once. A module the host itself provides is not among them.
 
 `fluxor run <name>` runs the project's own `packaging/` package of that name
 when it ships one, else the package its `fluxor.lock` pins (materialising it

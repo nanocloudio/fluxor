@@ -307,6 +307,17 @@
       const onChange = () => schedule();
       const listeners = [['resize', w]];
       w.addEventListener('resize', onChange);
+      // The safe area changes with no event of its own, and may do so after
+      // the `resize` it comes with, as a phone's browser moves its bars: the
+      // ruler, which `env()` pads, changes size whenever it does.
+      let insetWatch = null;
+      if (w.ResizeObserver) {
+        safeArea();
+        if (ruler) {
+          insetWatch = new w.ResizeObserver(onChange);
+          insetWatch.observe(ruler, { box: 'border-box' });
+        }
+      }
       if (w.visualViewport && w.visualViewport.addEventListener) {
         w.visualViewport.addEventListener('resize', onChange);
         listeners.push(['resize', w.visualViewport]);
@@ -347,6 +358,7 @@
       armDpr();
       stop = () => {
         for (const [evt, tgt, fn] of listeners) tgt.removeEventListener(evt, fn || onChange);
+        if (insetWatch) insetWatch.disconnect();
         disarmDpr();
       };
     }
