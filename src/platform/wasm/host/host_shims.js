@@ -1662,12 +1662,9 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
 
   // `opts.target` is where the listeners go (the window by default).
   // `opts.onKey(keyCode, down)` sees every record as it is queued.
-  // `opts.defer`
-  // replaces the one-task post, for a caller that drives tasks itself.
-  // Returns `{ key, noteText, stop }`: `key(keyCode, down)` queues a key
-  // that has no DOM event (an on-screen control), held and let go by the
-  // same rules; `noteText()` is the mirror saying it translated the
-  // `beforeinput` of the key in flight. A page that hands its queues to a
+  // `opts.defer` replaces the one-task post, for a caller that drives tasks
+  // itself. Returns `{ noteText, stop }`: `noteText()` is the mirror saying
+  // it translated the `beforeinput` of the key in flight. A page that hands its queues to a
   // Worker installs this before it starts to, so the releases of a page
   // being hidden are in the last batch.
   function installKeyboard(win, opts) {
@@ -1708,14 +1705,14 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     function keyId(e, keyCode) {
       return e.code && e.code !== 'Unidentified' ? e.code : keyCode;
     }
-    // A press and a release by the held keys' rules, each record through
-    // `send`. A press answers its record.
-    function press(id, key, modifiers, send) {
+    // A press and a release by the held keys' rules. A press answers its
+    // record; a release goes through `send`.
+    function press(id, key, modifiers) {
       const was = held.get(id);
-      if (was) send(record(KEY_KIND_UP, was, modifiers));
+      if (was) post(record(KEY_KIND_UP, was, modifiers));
       held.set(id, key);
       const rec = record(KEY_KIND_DOWN, key, modifiers);
-      send(rec);
+      post(rec);
       return rec;
     }
     function release(id, modifiers, send) {
@@ -1748,7 +1745,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       if (stop) e.preventDefault();
       const id = keyId(e, code);
       if (e.repeat && held.has(id)) return;
-      const rec = press(id, { keyCode: code, scanCode }, keyModifiers(e), post);
+      const rec = press(id, { keyCode: code, scanCode }, keyModifiers(e));
       if (pending.includes(rec)) inFlight = rec;
     }
     function onUp(e) {
@@ -1792,11 +1789,6 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     if (labels) sendLabels();
     if (layoutEvents) layoutKeys.addEventListener('layoutchange', sendLabels);
     return {
-      key(keyCode, down) {
-        const send = pending.length ? post : emit; // behind the keys before it
-        if (down) press(keyCode, { keyCode, scanCode: 0 }, 0, send);
-        else release(keyCode, 0, send);
-      },
       noteText() { if (inFlight) inFlight.flags |= KEY_FLAG_TEXT; },
       stop() {
         stopped = true;
@@ -1956,18 +1948,33 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
   // gesture, and by then the graph has not heard of the press. So the page
   // decides: a press that begins and ends in one node the application
   // published with a host action (`opts.hostActionAt`, the mirror's) runs
-  // that action before its event returns. A double click on the surface
-  // captures too, unless `opts.doubleClickCapture` is false or it was on
-  // such a node, whose two presses have each done what they ask for. While
-  // the pointer is captured motion goes out as KIND_MOVE_REL with the
-  // event's own deltas and no KIND_MOVE does; the browser lets it go on
-  // Escape, or when the page loses the focus.
+  // that action before its event returns. While the pointer is captured
+  // motion goes out as KIND_MOVE_REL with the event's own deltas and no
+  // KIND_MOVE does; the browser lets it go on Escape, or when the page
+  // loses the focus.
   // KIND_CAPTURE_START and KIND_CAPTURE_END go into the queue when the
   // browser says the pointer was captured and let go, which is after the
   // press that asked for it: that press is reported whole before the start.
   //
+  // TOUCH. iOS selects text and shows its loupe on a tap followed by a hold,
+  // whatever `user-select` says, unless the `touchstart` is cancelled. So a
+  // touch on the surface is, except where the browser's own answer to it is
+  // wanted: on a field of the mirror, which a tap focuses, and while text is
+  // being written, when a tap elsewhere ends that. The pointer events come
+  // all the same; the mouse events and the click after them do not.
+  //
   // `opts.hostActionAt(x, y)` answers the node with a host action at a
   // surface pixel, `{ id, action }`, or null. Returns `{ stop }`.
+  const FIELD_TAGS = ['INPUT', 'TEXTAREA', 'SELECT'];
+  const TEXT_INPUT_TYPES = ['text', 'search', 'password', 'number', 'email', 'url', 'tel'];
+  function isField(el) { return !!el && FIELD_TAGS.includes(el.tagName); }
+  // Whether text is being written in `el`. The mirror's field over the whole
+  // surface does not count: it keeps the focus for as long as the page runs.
+  function isWriting(el) {
+    if (!isField(el) || el.hasAttribute('data-fluxor-a11y-field')) return false;
+    return el.tagName === 'TEXTAREA'
+      || (el.tagName === 'INPUT' && TEXT_INPUT_TYPES.includes(el.getAttribute('type') || 'text'));
+  }
   function installPointer(win, el, opts) {
     opts = opts || {};
     const doc = win.document;
@@ -2044,9 +2051,8 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       pushEvent(e, POINTER_KIND_CANCEL);
       setButton(false);
     }
-    function onDoubleClick(e) {
-      const at = surfacePoint(el, e.clientX, e.clientY);
-      if (!captured() && !hostActionAt(at.x, at.y)) requestCapture(el);
+    function onTouchStart(e) {
+      if (e.cancelable && !isField(e.target) && !isWriting(doc.activeElement)) e.preventDefault();
     }
     // A right click reaches the graph as BTN_SECONDARY, not the browser's
     // menu.
@@ -2070,12 +2076,13 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       [el, 'pointermove', onMove], [el, 'pointercancel', onCancel], [el, 'contextmenu', onContextMenu],
       [doc, 'pointerlockchange', onCaptureChange],
     ];
-    if (opts.doubleClickCapture !== false) on.push([el, 'dblclick', onDoubleClick]);
     for (const [target, type, fn] of on) target.addEventListener(type, fn);
+    el.addEventListener('touchstart', onTouchStart, { passive: false });
     const wheel = installWheel(win, el);
     return {
       stop() {
         for (const [target, type, fn] of on) target.removeEventListener(type, fn);
+        el.removeEventListener('touchstart', onTouchStart);
         wheel.stop();
       },
     };

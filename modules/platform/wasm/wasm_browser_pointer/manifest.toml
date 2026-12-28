@@ -11,9 +11,8 @@ hardware_targets = ["wasm"]
 # `KIND_WHEEL` records, at most one per unit per animation frame.
 #
 # A press in a node the application publishes with
-# `accessibility::HOST_ACTION_POINTER_CAPTURE`, and a double click on
-# the surface, capture the pointer; the browser lets it go on Escape or
-# when the page loses the focus. `KIND_CAPTURE_START` and
+# `accessibility::HOST_ACTION_POINTER_CAPTURE` captures the pointer; the
+# browser lets it go on Escape or when the page loses the focus. `KIND_CAPTURE_START` and
 # `KIND_CAPTURE_END` say when, in order with the records around them,
 # and motion between them is `KIND_MOVE_REL`.
 #

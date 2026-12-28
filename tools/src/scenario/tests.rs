@@ -716,9 +716,9 @@ bindings:
         };
         let default = presentation("");
         assert_eq!(default["surfaces"][0]["role"], "display");
-        let themed = presentation("presentation:\n  theme: { bg: \"#102030\" }\n");
-        assert_eq!(themed["surfaces"], default["surfaces"]);
-        assert_eq!(themed["theme"]["bg"], "#102030");
+        let coloured = presentation("presentation:\n  page_color: \"#102030\"\n");
+        assert_eq!(coloured["surfaces"], default["surfaces"]);
+        assert_eq!(coloured["page_color"], "#102030");
         let named = presentation(
             "presentation:\n  surfaces:\n    - { id: mine, role: display, module: out }\n",
         );

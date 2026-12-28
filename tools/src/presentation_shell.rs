@@ -111,12 +111,25 @@ pub const MODALITIES: &[&str] = &[
     "physical_buttons",
 ];
 
+/// The keys of a `presentation:` block.
+pub const PRESENTATION_KEYS: &[&str] = &[
+    "browser_overlay",
+    "layout",
+    "list_data",
+    "page_color",
+    "shell",
+    "static_page",
+    "surfaces",
+];
+
+/// The keys of an entry of `presentation.surfaces`, beside [`SURFACE_OPTIONS`].
+pub const SURFACE_KEYS: &[&str] = &["id", "module", "role", "surface_input"];
+
 /// What a display surface does besides showing its picture, each on unless
-/// the surface's entry turns it off: `double_click_capture` captures the
-/// pointer on a double click, `tap_button` sends each press to the BUTTON
-/// capability, `sound_note` says over the surface that the browser is
+/// the surface's entry turns it off: `tap_button` sends each press to the
+/// BUTTON capability, `sound_note` says over the surface that the browser is
 /// holding the sound back.
-pub const SURFACE_OPTIONS: &[&str] = &["double_click_capture", "tap_button", "sound_note"];
+pub const SURFACE_OPTIONS: &[&str] = &["tap_button", "sound_note"];
 
 /// Bytes of a display surface's id at most: what a canvas sink's `surface`
 /// param holds (`SURFACE_MAX` in `modules/platform/wasm/wasm_browser_canvas`
@@ -166,6 +179,7 @@ pub fn validate(config: &Value, module_names: &[String]) -> Result<(), String> {
         Some(p) => p,
         None => return Ok(()),
     };
+    known_keys("presentation", presentation, &[PRESENTATION_KEYS])?;
     validate_surfaces(config, presentation, module_names)?;
     if let Some(page) = presentation.get("static_page") {
         crate::static_page::check(page)?;
@@ -246,6 +260,19 @@ pub fn validate(config: &Value, module_names: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuse a key of the block `value`, at `at`, that nothing reads: what it
+/// asks for would be missing from the page without a word.
+fn known_keys(at: &str, value: &Value, known: &[&[&str]]) -> Result<(), String> {
+    let known = known.concat();
+    let keys = value.as_object().into_iter().flat_map(|o| o.keys());
+    match keys.into_iter().find(|k| !known.contains(&k.as_str())) {
+        Some(key) => Err(format!(
+            "{at}: unknown key `{key}` (expected one of {known:?})"
+        )),
+        None => Ok(()),
+    }
+}
+
 /// The value of param `key` of the module instance `name`, written beside its
 /// name or under `params:`.
 fn module_param<'a>(config: &'a Value, name: &str, key: &str) -> Option<&'a Value> {
@@ -280,6 +307,7 @@ fn validate_surfaces(
     let mut inputs: Vec<u64> = Vec::new();
     for (i, surface) in surfaces.iter().enumerate() {
         let at = format!("presentation.surfaces[{i}]");
+        known_keys(&at, surface, &[SURFACE_KEYS, SURFACE_OPTIONS])?;
         let id = surface.get("id").and_then(Value::as_str);
         if let Some(id) = id {
             if ids.contains(&id) {

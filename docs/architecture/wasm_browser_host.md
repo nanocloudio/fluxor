@@ -215,13 +215,13 @@ picture. Each is on unless the entry says `false`:
 
 | Key | What it does |
 |---|---|
-| `double_click_capture` | a double click captures the pointer, except on a control with a host action (§4.9) |
 | `tap_button` | a press sends a BUTTON byte each way to `wasm_browser_button` |
 | `sound_note` | a note over the surface while the browser is holding the sound back (§6) |
 
 `fluxor build` refuses a surface whose sink does not name it when there are
 several, a `surface_input` on the top surface or used twice, and an option
-that is not a boolean.
+that is not a boolean. A key it does not know, in an entry or in
+`presentation` itself, is refused too.
 
 ### The static page
 
@@ -276,9 +276,8 @@ in `runtime.html`).
 
 The key is the browser's alone. A native window and a panel show nothing of a
 page: their picture is the size of the display, and a build for one checks
-the key and does nothing with it. A page in player mode
-(`presentation.controls`) has its own colours, and a component with a
-`host_page` reads the key from `scenario.json` and applies it itself.
+the key and does nothing with it. A component with a `host_page` reads the
+key from `scenario.json` and applies it itself.
 
 **Why it is there.** Since iOS 26, Safari and the web apps it installs blur
 the top of a page under the status bar, some way into the page itself. They
@@ -1027,13 +1026,25 @@ clamped. A wheel event with Ctrl held is the browser's zoom and a
 trackpad's pinch: it is neither forwarded nor stopped, and reaches the
 application as a ratio change.
 
+**Touch.** Each display surface cancels `touchstart` (`installPointer`, a
+listener that is not passive). iOS Safari starts a text selection, with its
+loupe, on a tap followed by a hold, which is how a player works a drawn
+button, and `user-select: none` does not stop it. The pointer events still
+come, so the graph's input is the same, and so do `touchend` and
+`pointerup`, on which the sound unlocks (§6) and host actions run (§4.8).
+The browser's mouse events, its `click` and its move of the focus do not
+follow a cancelled touch, so two touches are left to it: one on a field of
+the mirror, which focuses the field and raises the keyboard, and any while
+text is being written in a field, since a tap elsewhere is what puts the
+keyboard away. A screen reader on iOS activates a control by a simulated
+touch where the page listens for pointers; cancelled, it reaches the
+application as that press alone, with no `ACTIVATE` after it.
+
 **Capture.** Pointer capture hides the cursor and holds it on the surface,
 and motion then arrives as `KIND_MOVE_REL`, the pointer event's own
 deltas, with no `KIND_MOVE` (`installPointer`). A press on a node whose
-host action asks for it captures (§4.8), and so does a double click
-anywhere else on a display surface, unless its entry turns that off
-(`double_click_capture`): two quick presses on a control with a host action
-are two presses. The browser says later whether it did, so
+host action asks for it captures (§4.8), and nothing else does. The browser
+says later whether it did, so
 `KIND_CAPTURE_START` follows the whole press that asked, and
 `KIND_CAPTURE_END` comes when the browser lets the pointer go: on Escape,
 or when the page loses the focus. No button is held after it. A browser

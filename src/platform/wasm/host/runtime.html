@@ -212,215 +212,12 @@
     .err  { color: var(--err); }
     .info { color: var(--info); }
 
-    /* Collapsible debug panel. Collapsed by default in player mode so the
-       display gets the room; the toolbar toggle expands it on demand. */
+    /* Collapsible debug panel; the toolbar toggle expands it on demand. */
     #debug.collapsed #log { display: none; }
     #debug-toolbar .spacer { flex: 1 1 auto; }
 
-    /* A page in player mode is its body's colour, a colour of its own. */
-    html:has(> body.player-mode) { background: none; }
-
-    /* ── Player mode ──────────────────────────────────────────────────
-       Activated (body.player-mode) when the scenario declares
-       `presentation.controls`. Mirrors browser_surface.css — the same
-       canvas+controls layout the WebSocket split page uses — so the
-       full-wasm and split experiences match: full-viewport pixelated
-       canvas, orientation-driven control placement, no page chrome. */
-    body.player-mode {
-      --surface-bg: #0f1410;
-      --surface-fg: #d8e9c8;
-      --button-border: 2px solid rgba(216, 233, 200, 0.68);
-      --button-active-bg: rgba(216, 233, 200, 0.80);
-      --canvas-bg: #0f380f;
-      --canvas-aspect: 1;
-      margin: 0;
-      padding: 0;
-      max-width: none;
-      height: 100dvh;
-      overflow: hidden;
-      display: flex;
-      background: var(--surface-bg);
-      color: var(--surface-fg);
-      -webkit-touch-callout: none;
-      -webkit-tap-highlight-color: transparent;
-      -webkit-user-select: none;
-      user-select: none;
-    }
-    /* Hide the generic shell chrome — title, caption, status line, the
-       #surfaces wrapper (we build our own .stage). */
-    body.player-mode > h1,
-    body.player-mode > p,
-    body.player-mode > #status,
-    body.player-mode > #surfaces { display: none; }
-
-    body.player-mode .stage {
-      position: relative;
-      flex: 1 1 auto;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      overflow: hidden;
-      min-width: 0;
-      min-height: 0;
-      background: var(--bg-canvas);
-    }
-    /* The canvas sink (host_shims.js) sets inline `max-width:100%;
-       height:auto`, which only shrinks oversized content — a native
-       160×144 GB frame would stay tiny. Force it to fill the stage and
-       letterbox via object-fit (need !important to beat the inline
-       styles); pixelated keeps the upscale crisp. */
-    body.player-mode .stage canvas {
-      width: 100% !important;
-      height: 100% !important;
-      max-width: 100% !important;
-      max-height: 100% !important;
-      object-fit: contain;
-      image-rendering: pixelated;
-      background: var(--canvas-bg);
-      display: block;
-      touch-action: manipulation;
-      cursor: default;
-    }
-    /* Controls is a 2×2 grid in BOTH orientations: dpad + face cluster
-       share the top row, START/SELECT span the bottom. The body's
-       flex-direction (set per orientation) places this whole block below
-       the canvas in portrait and beside it in landscape; the grid itself
-       stays the same so the clusters fill their cells and never overflow
-       into each other (side-by-side) or off-screen (stacked). */
-    body.player-mode .controls {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      grid-template-rows: 1fr auto;
-      grid-template-areas: "dpad face" "menu menu";
-      place-items: center;
-      gap: 6px 4px;
-      padding: 8px 4px;
-      box-sizing: border-box;
-      touch-action: manipulation;
-    }
-    body.player-mode .dpad {
-      grid-area: dpad;
-      width: min(73%, 260px);
-      aspect-ratio: 1;
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      grid-template-rows: repeat(3, 1fr);
-      /* A thumb slides across the pad and stays: a browser that took the
-         slide for a scroll, or a double tap for a zoom, would end it. */
-      touch-action: none;
-    }
-    body.player-mode .pad-button {
-      appearance: none;
-      border: var(--button-border);
-      background: rgba(8, 16, 8, 0.34);
-      color: var(--surface-fg);
-      border-radius: 8px;
-      font: 700 clamp(20px, 5.8vmin, 40px) system-ui, sans-serif;
-      display: grid;
-      place-items: center;
-      padding: 0;
-      touch-action: manipulation;
-      text-shadow: 0 1px 2px #000;
-    }
-    body.player-mode .pad-button:focus { outline: none; }
-    body.player-mode .pad-button.active {
-      background: var(--button-active-bg);
-      color: var(--surface-bg);
-    }
-    body.player-mode .pad-up    { grid-column: 2; grid-row: 1; }
-    body.player-mode .pad-left  { grid-column: 1; grid-row: 2; }
-    body.player-mode .pad-right { grid-column: 3; grid-row: 2; }
-    body.player-mode .pad-down  { grid-column: 2; grid-row: 3; }
-    body.player-mode .face-buttons {
-      grid-area: face;
-      width: min(73%, 260px);
-      display: grid;
-      gap: 12px;
-    }
-    body.player-mode .menu-buttons { grid-area: menu; margin-bottom: 24px; }
-    body.player-mode .row-buttons { grid-area: menu; margin-bottom: 24px; }
-    /* Disable double-tap-to-zoom on every touchable surface of the
-       player (empty gaps between clusters / buttons included), so a
-       quick double-press is always input, never a page zoom. */
-    body.player-mode,
-    body.player-mode .stage,
-    body.player-mode .face-buttons,
-    body.player-mode .menu-buttons,
-    body.player-mode .row-buttons {
-      touch-action: manipulation;
-    }
-    body.player-mode .face-buttons .pad-button {
-      border-radius: 50%;
-      aspect-ratio: 1;
-      font-size: clamp(20px, 5.4vmin, 36px);
-    }
-    /* Angle the A/B cluster like a classic handheld: B sits low-left, A
-       high-right, on a gentle diagonal. The glyphs stay upright (we
-       offset, not rotate). */
-    body.player-mode .face-buttons .pad-button[data-control="a"] { transform: translateY(-26%); }
-    body.player-mode .face-buttons .pad-button[data-control="b"] { transform: translateY(26%); }
-    body.player-mode .menu-buttons {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: center;
-      gap: 14px;
-    }
-    body.player-mode .menu-buttons .pad-button {
-      width: clamp(64px, 19vmin, 96px);
-      height: clamp(26px, 8vmin, 38px);
-      font-size: clamp(13px, 4vmin, 19px);
-      border-radius: 14px;
-    }
-    body.player-mode .row-buttons { display: grid; gap: 12px; }
-    body.player-mode .row-buttons .pad-button {
-      width: clamp(48px, 13.5vmin, 78px);
-      aspect-ratio: 1;
-      font-size: clamp(19px, 5.1vmin, 27px);
-    }
-    /* In player mode the debug panel floats so it never steals display
-       space. Collapsed: a small toggle in the TOP-right corner (over the
-       canvas letterbox, clear of the bottom controls). Expanded: a
-       full-width panel pinned to the bottom so the log is readable. */
-    body.player-mode #debug {
-      position: fixed;
-      z-index: 10;
-      margin: 0;
-      opacity: 0.92;
-    }
-    body.player-mode #debug.collapsed {
-      top: 8px;
-      right: 8px;
-    }
-    body.player-mode #debug:not(.collapsed) {
-      left: 8px;
-      right: 8px;
-      bottom: 8px;
-    }
-    /* The 2×2 grid layout lives in the base `.controls` rule; each
-       orientation only sets the block's footprint (a wide row below the
-       canvas in portrait, a tall column beside it in landscape). */
-    @media (orientation: portrait) {
-      body.player-mode { flex-direction: column; }
-      body.player-mode .stage { width: 100%; }
-      body.player-mode .controls {
-        flex: 0 0 auto;
-        width: 100%;
-        height: min(52dvh, 520px);
-      }
-    }
-    @media (orientation: landscape) {
-      body.player-mode { flex-direction: row; }
-      body.player-mode .stage { height: 100%; }
-      body.player-mode .controls {
-        flex: 0 0 auto;
-        height: 100%;
-        width: min(52vw, 520px);
-      }
-    }
-
     /* ── Content-fullbleed ────────────────────────────────────────────
-       A content-primary app (a display, no player-mode control shell)
-       IS the whole UI — the canvas fills the viewport,
+       An app with a display IS the whole UI — the canvas fills the viewport,
        the page chrome (title/caption/status) is hidden, and the debug
        log demotes to a small floating dev toggle. The Fluxor UI is
        full-screen; the debug affordance no longer costs screen space. */
@@ -436,6 +233,10 @@
       -webkit-touch-callout: none;
       -webkit-tap-highlight-color: transparent;
       touch-action: none;
+    }
+    html:has(> body.content-fullbleed) {
+      -webkit-user-select: none; user-select: none;
+      -webkit-touch-callout: none;
     }
     body.content-fullbleed * {
       -webkit-user-select: none; user-select: none;
@@ -608,7 +409,7 @@
       });
     }
 
-    // ── Input: keyboard + on-screen touch controls ────────────────────
+    // ── Input: the keyboard ───────────────────────────────────────────
     //
     // Keys come from the keyboard producer in host_shims.js
     // (`installKeyboard`): it queues each key for the KEY capability driver
@@ -619,10 +420,6 @@
     window.__fluxorShimReady.then(() => {
       keyboard = window.fluxor.installKeyboard(window, {});
     });
-    // A key with no DOM event behind it: an on-screen control.
-    function pushKey(code, down) {
-      if (keyboard) keyboard.key(code, down);
-    }
 
     // The accessibility mirror (`wasm_browser_accessibility`): DOM over the
     // display surface, created when the graph's mirror module opens. What
@@ -663,100 +460,6 @@
       soundNote.textContent = 'Click, tap or press a key for sound';
       surfaceEl.appendChild(soundNote);
     }
-
-    // Player mode: when the scenario declares `presentation.controls`,
-    // build the canvas + on-screen control layout that mirrors the
-    // WebSocket split page (browser_surface.css). Returns the `.stage`
-    // element the canvas sink should mount into, or null if the scenario
-    // has no controls (the generic surface flow then applies unchanged).
-    const CONTROL_LABELS = {
-      up: '▲', down: '▼', left: '◀', right: '▶',
-      a: 'A', b: 'B', x: 'X', y: 'Y',
-      select: 'SEL', start: 'START',
-    };
-    const DPAD_ITEMS = ['up', 'left', 'right', 'down'];
-    const DPAD_POS = { up: 'pad-up', left: 'pad-left', right: 'pad-right', down: 'pad-down' };
-    const GROUP_CLASS = { dpad: 'dpad', menu: 'menu-buttons', face: 'face-buttons', row: 'row-buttons' };
-
-    function controlLabel(c) {
-      return CONTROL_LABELS[c] != null ? CONTROL_LABELS[c] : String(c).toUpperCase();
-    }
-
-    function setupPlayerMode(scenario) {
-      const pres = scenario.presentation || {};
-      const groups = pres.controls;
-      if (!Array.isArray(groups) || groups.length === 0) return null;
-      const keymap = pres.keymap || {};
-      const theme = pres.theme || {};
-
-      document.body.classList.add('player-mode');
-      const setVar = (name, val) => { if (val != null) document.body.style.setProperty(name, String(val)); };
-      setVar('--surface-bg', theme.surface_bg);
-      setVar('--surface-fg', theme.surface_fg);
-      setVar('--canvas-bg', theme.canvas_bg);
-      setVar('--canvas-aspect', theme.canvas_aspect);
-
-      const stage = document.createElement('div');
-      stage.className = 'stage';
-
-      const controls = document.createElement('div');
-      controls.className = 'controls';
-      controls.setAttribute('aria-label', 'game controls');
-
-      const press = (btn, code, down) => { btn.classList.toggle('active', down); pushKey(code, down); };
-      const bindButton = (btn, code) => {
-        if (code == null) return;
-        const release = () => press(btn, code, false);
-        btn.addEventListener('pointerdown', (ev) => {
-          btn.setPointerCapture(ev.pointerId);
-          ev.preventDefault();
-          press(btn, code, true);
-        });
-        btn.addEventListener('pointerup', release);
-        btn.addEventListener('pointercancel', release);
-        btn.addEventListener('pointerleave', (ev) => { if (ev.buttons) release(); });
-      };
-
-      for (const g of groups) {
-        const cls = GROUP_CLASS[g.kind];
-        if (!cls) continue;
-        const items = g.kind === 'dpad' ? (g.items || DPAD_ITEMS) : (g.items || []);
-        const box = document.createElement('div');
-        box.className = cls;
-        if (g.kind === 'dpad') box.setAttribute('aria-label', 'direction pad');
-        if (g.kind === 'face' && items.length) {
-          box.style.gridTemplateColumns = `repeat(${items.length}, 1fr)`;
-          box.style.aspectRatio = String(items.length);
-        } else if (g.kind === 'row' && items.length) {
-          box.style.gridTemplateColumns = `repeat(${items.length}, minmax(32px, 1fr))`;
-        }
-        const arms = {};
-        for (const control of items) {
-          const btn = document.createElement('button');
-          btn.className = 'pad-button';
-          if (g.kind === 'dpad' && DPAD_POS[control]) btn.classList.add(DPAD_POS[control]);
-          btn.type = 'button';
-          btn.setAttribute('data-control', control);
-          btn.setAttribute('aria-label', control);
-          btn.textContent = controlLabel(control);
-          if (g.kind === 'dpad') arms[control] = btn;
-          else bindButton(btn, keymap[control]);
-          box.appendChild(btn);
-        }
-        if (g.kind === 'dpad') {
-          // The four arms are one pad under one thumb.
-          window.FluxorOverlay.bindDpad(box, (dir, down) => {
-            if (arms[dir] && keymap[dir] != null) press(arms[dir], keymap[dir], down);
-          });
-        }
-        controls.appendChild(box);
-      }
-
-      document.body.appendChild(stage);
-      document.body.appendChild(controls);
-      return stage;
-    }
-    let playerStage = null;
 
     // Copy-log-to-clipboard. Uses the modern Clipboard API when
     // available (browsers permit it from a user-gesture handler),
@@ -817,8 +520,7 @@
     //       "layout": "stacked",            // future: grid, absolute
     //       "surfaces": [
     //         { "module": "display",  "role": "display",  "id": "main" },
-    //         { "module": "terminal", "role": "terminal", "id": "log",
-    //           "rows": 12 }
+    //         { "module": "terminal", "role": "terminal", "id": "log" }
     //       ]
     //     }
     //   }
@@ -848,10 +550,9 @@
     // graph can consume input from — display, player. A press in a node the
     // application published with a host action runs it: the mirror over
     // this surface says where such a node is. The surface's entry may turn
-    // off what a double click and a tap do besides.
+    // off what a tap does besides.
     function installPointerListeners(el, spec) {
       window.fluxor.installPointer(window, el, {
-        doubleClickCapture: spec.double_click_capture !== false,
         tapButton: spec.tap_button !== false,
         hostActionAt: (x, y) => (mirror && (el.contains(mirrorSurface) || mirrorSurface.contains(el))
           ? mirror.hostActionAt(x, y) : null),
@@ -1260,7 +961,7 @@
     // Where each display surface's canvas goes, bottom to top, as the host
     // takes it; `displayEl` alone on a page whose picture goes elsewhere.
     function displayPlaces(displayEl) {
-      return displays.length && !playerStage
+      return displays.length
         ? displays.map((d) => ({ id: d.id, container: d.el, input: d.input }))
         : [{ id: '', container: displayEl }];
     }
@@ -1293,9 +994,7 @@
       // surface; everything else (audio, input) doesn't need a DOM
       // mount but the shim accepts the display container as a fallback
       // for any module that decides to mount its own widget.
-      // In player mode the canvas mounts into our `.stage`; otherwise it
-      // falls back to the generic display/player surface.
-      const displayEl = playerStage || surfacesByRole.get('display') || surfacesByRole.get('player') || document.body;
+      const displayEl = surfacesByRole.get('display') || surfacesByRole.get('player') || document.body;
 
       // ?worker=1 — run the whole kernel in a Web Worker (off the main
       // thread). The real fix for a CPU-bound core: the page no longer freezes
@@ -1545,30 +1244,23 @@
       try {
         const scenario = await loadScenario();
         const surfacesByRole = composeDom(scenario);
-        // Player mode (scenarios with `presentation.controls`): build the
-        // canvas+controls layout that matches the WebSocket split page and
-        // route input. Returns the stage the canvas mounts into; null
-        // leaves the generic surface flow untouched.
-        playerStage = setupPlayerMode(scenario);
-        // Content-fullbleed: a content-primary app (a display, no player-mode
-        // control shell) IS the whole UI — go full-viewport and
-        // hide page chrome, so the canvas gets the screen and the debug log
-        // is a small dev toggle rather than a permanent strip.
-        if (!playerStage) {
-          if (displays.length > 0) {
-            document.body.classList.add('content-fullbleed');
-            // CSS can't stop everything: iOS pinch fires gesture*
-            // events regardless of user-scalable, double-tap zoom and
-            // the long-press context menu/loupe need active refusal.
-            // The debug log stays exempt so its text remains copyable.
-            const inDebug = (t) => t instanceof Node && document.getElementById('debug')?.contains(t);
-            for (const ev of ['gesturestart', 'gesturechange', 'gestureend'])
-              document.addEventListener(ev, (e) => e.preventDefault(), { passive: false });
-            document.addEventListener('dblclick', (e) => { if (!inDebug(e.target)) e.preventDefault(); }, { passive: false });
-            document.addEventListener('contextmenu', (e) => { if (!inDebug(e.target)) e.preventDefault(); });
-            document.addEventListener('selectstart', (e) => { if (!inDebug(e.target)) e.preventDefault(); });
-            document.addEventListener('dragstart', (e) => e.preventDefault());
-          }
+        // Content-fullbleed: an app with a display IS the whole UI — go
+        // full-viewport and hide page chrome, so the canvas gets the screen
+        // and the debug log is a small dev toggle rather than a permanent
+        // strip.
+        if (displays.length > 0) {
+          document.body.classList.add('content-fullbleed');
+          // CSS can't stop everything: iOS pinch fires gesture*
+          // events regardless of user-scalable, double-tap zoom and
+          // the long-press context menu/loupe need active refusal.
+          // The debug log stays exempt so its text remains copyable.
+          const inDebug = (t) => t instanceof Node && document.getElementById('debug')?.contains(t);
+          for (const ev of ['gesturestart', 'gesturechange', 'gestureend'])
+            document.addEventListener(ev, (e) => e.preventDefault(), { passive: false });
+          document.addEventListener('dblclick', (e) => { if (!inDebug(e.target)) e.preventDefault(); }, { passive: false });
+          document.addEventListener('contextmenu', (e) => { if (!inDebug(e.target)) e.preventDefault(); });
+          document.addEventListener('selectstart', (e) => { if (!inDebug(e.target)) e.preventDefault(); });
+          document.addEventListener('dragstart', (e) => e.preventDefault());
         }
         mountOverlayIfPresent(scenario, surfacesByRole);
         // Surface Traits authority: publish the
