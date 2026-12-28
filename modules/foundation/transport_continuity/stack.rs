@@ -61,15 +61,15 @@
 // - keys: never here. The secret set stays sealed by `tls`'s vault under the
 //   flow's sealing key (derived in the vault from its continuity master for
 //   the tls flow and ownership epoch), bound by AAD to the tls flow, the
-//   ownership epoch and the two epochs it was sealed at, with the record
-//   sequences at the seal inside it as floors (CT_TLS carries them): the record
-//   may resume past them — a standby's, moved on by deltas, KeyUpdates
-//   included, which `tls` derives forward at import — never before. It
-//   travels as the WRAPPED CONTINUITY OBJECT (`TcsWrapped`, below) with the
-//   sealed epochs, beside the identity the record names only by digest —
-//   ALPN, SNI, the exporter context, the peer-auth profile and the peer
-//   block (the transport peer, a client's requester tag, the peer identity,
-//   `CT_PEER_LEN`) — and
+//   ownership epoch, `tls`'s checkpoint generation and the two epochs it was
+//   sealed at, with the record sequences at the seal inside it as floors
+//   (CT_TLS carries them): the record may resume past them — a standby's,
+//   moved on by deltas, KeyUpdates included, which `tls` derives forward at
+//   import — never before. It travels as the WRAPPED CONTINUITY OBJECT
+//   (`TcsWrapped`, below) with that generation and the sealed epochs, beside
+//   the identity the record names only by digest — ALPN, SNI, the exporter
+//   context, the peer-auth profile and the peer block (the transport peer, a
+//   client's requester tag, the peer identity, `CT_PEER_LEN`) — and
 //   `wrapped_digest` binds the record to it. `read_key` / `write_key` name
 //   it: backend `TCS_VAULT_BACKEND`, object = the wrapped digest's head,
 //   generation = the ownership epoch it was sealed under, epoch = the record's
@@ -311,7 +311,7 @@ impl TcsRefuse {
     pub fn why(self) -> u8 {
         match self {
             Self::Unsupported => tcs_why::UNSUPPORTED,
-            Self::SendRange => tcs_why::SEND_RANGE,
+            Self::SendRange | Self::Overtaken => tcs_why::SEND_RANGE,
             Self::Mismatch => tcs_why::MISMATCH,
             Self::Codec(e) => tcs_why::CODEC | (e as u8 & 0x0F),
         }
@@ -419,6 +419,12 @@ const TCS_RTO_MIN: u16 = 1000;
 const TCS_RTO_MAX: u16 = 60_000;
 /// A per-layer reply that does not come within this fails the operation.
 pub const TCS_JOB_MS: u64 = 5_000;
+/// Times one operation takes the halves again because the peer acknowledged
+/// bytes between `ip`'s export and `tls`'s. The receive window is closed and
+/// nothing new is sent under a quiesce, so what is in flight only shrinks.
+const TCS_REEXPORTS: u8 = 4;
+/// The shadow slot of `tls`'s PAIR_PREPARED for a session it holds live.
+const TCS_NO_SHADOW: u16 = 0xFFFF;
 /// A quiesce's per-layer deadline (ms).
 const TCS_QUIESCE_MS: u32 = 10_000;
 
@@ -994,6 +1000,9 @@ pub struct TcsWrapped {
     pub tls_flow: [u8; 16],
     /// The ownership epoch the set was sealed under.
     pub layer_epoch: u32,
+    /// `tls`'s checkpoint generation the set was sealed at, which its AAD
+    /// binds too: each export is one, so a checkpoint taken again is another.
+    pub sealed_gen: u32,
     /// `tls`'s traffic epochs the set was sealed at.
     pub sealed_read_epoch: u32,
     pub sealed_write_epoch: u32,
@@ -1009,7 +1018,7 @@ pub struct TcsWrapped {
 }
 
 pub const TCS_WRAPPED_LEN: usize =
-    16 + 16 + 4 + 4 + 4 + 1 + 16 + 1 + 64 + 1 + CT_PEER_LEN + 48 + 2 + TCS_SEALED_LEN;
+    16 + 16 + 4 + 4 + 4 + 4 + 1 + 16 + 1 + 64 + 1 + CT_PEER_LEN + 48 + 2 + TCS_SEALED_LEN;
 
 impl TcsWrapped {
     pub const fn empty() -> Self {
@@ -1017,6 +1026,7 @@ impl TcsWrapped {
             flow_id: [0; 16],
             tls_flow: [0; 16],
             layer_epoch: 0,
+            sealed_gen: 0,
             sealed_read_epoch: 0,
             sealed_write_epoch: 0,
             alpn_len: 0,
@@ -1036,6 +1046,7 @@ impl TcsWrapped {
             w.bytes(&self.flow_id)?;
             w.bytes(&self.tls_flow)?;
             w.u32(self.layer_epoch)?;
+            w.u32(self.sealed_gen)?;
             w.u32(self.sealed_read_epoch)?;
             w.u32(self.sealed_write_epoch)?;
             w.u8(self.alpn_len)?;
@@ -1059,6 +1070,7 @@ impl TcsWrapped {
         w.flow_id = r.arr()?;
         w.tls_flow = r.arr()?;
         w.layer_epoch = r.u32()?;
+        w.sealed_gen = r.u32()?;
         w.sealed_read_epoch = r.u32()?;
         w.sealed_write_epoch = r.u32()?;
         w.alpn_len = r.u8()?;
@@ -1134,6 +1146,10 @@ pub enum TcsRefuse {
     Unsupported,
     /// The retransmit window does not cover exactly what is in flight.
     SendRange,
+    /// The window covers what is in flight past an acknowledgement `ip`'s
+    /// half does not have yet: the peer's, between the two exports. The
+    /// halves taken again agree.
+    Overtaken,
     /// The halves name different connections.
     Mismatch,
     /// The composition did not validate, or would not decompose back.
@@ -1194,6 +1210,15 @@ pub fn tcs_compose(
     } else {
         if th.retx_anchored == 0 {
             return Err(TcsRefuse::SendRange);
+        }
+        // `tls` slides the window as `ip` tells it of each acknowledgement,
+        // so a base past SND.UNA is one `ip` had after its export.
+        let ahead = th.retx_base.wrapping_sub(tcp.snd_una);
+        if ahead != 0
+            && ahead <= tcp.snd_nxt.wrapping_sub(tcp.snd_una)
+            && retx.len() == in_flight.saturating_sub(ahead as usize)
+        {
+            return Err(TcsRefuse::Overtaken);
         }
         let off = tcp.snd_una.wrapping_sub(th.retx_base) as usize;
         if off > retx.len() || retx.len() - off != in_flight {
@@ -1744,6 +1769,8 @@ pub struct TcsFlow {
     pub fence_gen: u32,
     pub token: [u8; TC_FLOW_TOKEN_LEN],
     pub drained: bool,
+    /// Times this operation has taken the halves again (`TCS_REEXPORTS`).
+    pub reexports: u8,
     /// A re-pair of a connection this host already holds: a refused
     /// PAIR_PREPARE leaves it as it was.
     pub kept: bool,
@@ -1975,6 +2002,7 @@ impl TcsFlow {
             fence_gen: 0,
             token: [0; TC_FLOW_TOKEN_LEN],
             drained: false,
+            reexports: 0,
             kept: false,
             fenced: false,
             custody_gen: 0,
@@ -2927,10 +2955,7 @@ impl TcStack {
                 };
                 self.begin(i, op, TcsStep::ExportIp, now_ms);
                 self.flows[i].arg = id;
-                self.tcp_rx = TcsLayerRx::new();
-                if !tcs_layer(out, TcsPort::Ip, sc::CMD_SC_CUT_EXPORT, &flow, e, &[]) {
-                    self.fail(i, tc_st::NOT_READY, 0, now_ms, out);
-                }
+                self.export(i, now_ms, out);
             }
             (tc_op::RETIRE, TcRole::Primary) if self.flows[i].fenced => {
                 // The cutoff already dropped the connection from both
@@ -3158,6 +3183,19 @@ impl TcStack {
         c.step = step;
         c.deadline = now_ms + TCS_JOB_MS;
         c.drained = true;
+        c.reexports = 0;
+    }
+
+    /// Take the halves of flow `i`: `ip`'s first, then (`reply`) `tls`'s.
+    fn export<O: TcsOut>(&mut self, i: usize, now_ms: u64, out: &mut O) {
+        let c = &mut self.flows[i];
+        c.step = TcsStep::ExportIp;
+        c.deadline = now_ms + TCS_JOB_MS;
+        let (flow, e) = (c.flow_id(), c.layer_epoch);
+        self.tcp_rx = TcsLayerRx::new();
+        if !tcs_layer(out, TcsPort::Ip, sc::CMD_SC_CUT_EXPORT, &flow, e, &[]) {
+            self.fail(i, tc_st::NOT_READY, 0, now_ms, out);
+        }
     }
 
     /// ABORT a half outside an operation, owing it the answer.
@@ -4334,6 +4372,7 @@ impl TcStack {
         wr.flow_id = c.flow_id();
         wr.tls_flow = c.tls_flow;
         wr.layer_epoch = c.layer_epoch;
+        wr.sealed_gen = tls_rx.gen;
         wr.sealed_read_epoch = th.sealed_read_epoch;
         wr.sealed_write_epoch = th.sealed_write_epoch;
         wr.alpn_len = th.alpn_len;
@@ -4346,12 +4385,13 @@ impl TcStack {
         wr.sealed
             .copy_from_slice(&tls_rec[th.sealed_at..th.sealed_at + TCS_SEALED_LEN]);
         if op == tc_op::CUT_EXPORT {
-            // The seal is randomised per export; the secrets it seals are
-            // fixed by the epochs and sequences the record already names.
-            // So the cut keeps the checkpoint's object, and holds only if
-            // nothing else moved.
+            // The seal is randomised and its generation new per export; the
+            // secrets it seals are fixed by the epochs and sequences the
+            // record already names. So the cut keeps the checkpoint's
+            // object, and holds only if nothing else moved.
             let mut same = c.wrapped;
             same.sealed = wr.sealed;
+            same.sealed_gen = wr.sealed_gen;
             if same != wr {
                 return self.fail(i, tc_st::NOT_READY, 0, now_ms, out);
             }
@@ -4366,8 +4406,16 @@ impl TcStack {
                 u32::from(th.retx_len),
                 u32::from(th.retx_anchored),
             ];
+            let mut status = tc_st::UNSUPPORTED;
+            if why == TcsRefuse::Overtaken {
+                if c.reexports < TCS_REEXPORTS {
+                    c.reexports += 1;
+                    return self.export(i, now_ms, out);
+                }
+                status = tc_st::NOT_READY;
+            }
             self.counters.refused_compose += 1;
-            return self.fail(i, tc_st::UNSUPPORTED, why.why(), now_ms, out);
+            return self.fail(i, status, why.why(), now_ms, out);
         }
         if op == tc_op::CUT_EXPORT {
             // The remainders run down with the clock: the checkpoint's are
@@ -4547,6 +4595,15 @@ impl TcStack {
                     let _ = self.abort_half(i, TcsPort::Ip, &flow, e, out);
                     return self.fail(i, tc_st::NOT_READY, layer_why, now_ms, out);
                 }
+                if body.len() < 4 || le::read_u16(body, 2) != TCS_NO_SHADOW {
+                    // `tls` has not been told of the connection `ip` holds
+                    // and reserved a shadow for its flow: undo both, and the
+                    // pairing is asked again once the session is up.
+                    let _ = self.abort_half(i, TcsPort::Ip, &flow, e, out);
+                    let _ = self.abort_half(i, TcsPort::Tls, &tls_flow, e, out);
+                    let why = tcs_why::LAYER_TLS | sc::STATUS_NOT_READY;
+                    return self.fail(i, tc_st::NOT_READY, why, now_ms, out);
+                }
                 self.done(i, 0, now_ms, out);
             }
             (ShadowIp, true, sc::CR_PAIR_PREPARED) => {
@@ -4718,7 +4775,8 @@ impl TcStack {
                 };
                 self.flows[i].step = ImportTls;
                 self.flows[i].deadline = now_ms + TCS_JOB_MS;
-                match tcs_send_record(out, TcsPort::Tls, &tls_flow, e, 1, &self.tls_rec[..n]) {
+                let gen = self.flows[i].wrapped.sealed_gen;
+                match tcs_send_record(out, TcsPort::Tls, &tls_flow, e, gen, &self.tls_rec[..n]) {
                     Some(d) => self.tls_rx.digest = d,
                     None => self.fail(i, tc_st::NOT_READY, 0, now_ms, out),
                 }
@@ -4727,17 +4785,19 @@ impl TcStack {
             (ImportTls, false, sc::CR_CHECKPOINT_COMMITTED) => {
                 if !ok {
                     // `tls` could not open the sealed set: this vault does
-                    // not hold the labelled key.
+                    // not hold the labelled key, or the object is not the
+                    // one the key sealed.
                     self.counters.refused_import += 1;
                     return self.fail(i, tc_st::INVALID, layer_why, now_ms, out);
                 }
                 let d = self.tls_rx.digest;
+                let gen = self.flows[i].wrapped.sealed_gen.to_le_bytes();
                 next!(
                     CutTls,
                     TcsPort::Tls,
                     sc::CMD_SC_CUT_IMPORT,
                     &tls_flow,
-                    &[&1u32.to_le_bytes(), &d]
+                    &[&gen, &d]
                 );
             }
             (CutTls, false, sc::CR_IMPORTED) => {

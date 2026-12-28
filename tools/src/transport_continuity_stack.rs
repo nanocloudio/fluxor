@@ -878,8 +878,18 @@ mod tests {
         aborts: Vec<u8>,
         /// The epoch each ABORT named.
         abort_epochs: Vec<u32>,
-        /// What ACTIVATE is answered other than `STATUS_OK`, if anything.
+        /// What PAIR_PREPARE and ACTIVATE are answered other than
+        /// `STATUS_OK`, if anything.
+        pair_refuse: Option<u8>,
         activate_refuse: Option<u8>,
+        /// The records the exports after the next one find: what an
+        /// acknowledgement arriving between two of them leaves.
+        then: VecDeque<Vec<u8>>,
+        /// Exports made: each is a checkpoint generation of its own, and what
+        /// `tls` seals into it opens under that generation alone.
+        exports: u32,
+        /// The generations a standby was given its record and its cut under.
+        import_gens: Vec<u32>,
         tombs: Vec<Vec<u8>>,
         /// What a tombstone is answered (`STATUS_*`).
         tomb_status: u8,
@@ -942,16 +952,18 @@ mod tests {
                     );
                     self.profile = p[21];
                     self.lease = Some(u32::from_le_bytes(p[54..58].try_into().expect("lease")));
-                    let body: Vec<u8> = if self.live.is_some() {
-                        let mut b = vec![p[20], p[21], 0, 0];
-                        if self.ip {
-                            b.extend_from_slice(&CONN.to_le_bytes());
+                    // A live half answers with its mirror slot and connection
+                    // (`ip`) or with no shadow slot (`tls`); any other
+                    // reserves shadow 0.
+                    let body: Vec<u8> = match (self.live.is_some(), self.ip) {
+                        (true, true) => {
+                            [&[p[20], p[21], 0, 0][..], &CONN.to_le_bytes()[..]].concat()
                         }
-                        b
-                    } else {
-                        vec![p[20], p[21], 0, 0]
+                        (true, false) => vec![p[20], p[21], 0xFF, 0xFF],
+                        (false, _) => vec![p[20], p[21], 0, 0],
                     };
-                    self.reply(flow, epoch, sc::CR_PAIR_PREPARED, sc::STATUS_OK, &body);
+                    let st = self.pair_refuse.unwrap_or(sc::STATUS_OK);
+                    self.reply(flow, epoch, sc::CR_PAIR_PREPARED, st, &body);
                 }
                 sc::CMD_SC_QUIESCE_BEGIN | sc::CMD_SC_QUIESCE_STATUS => {
                     let mut b = vec![1u8];
@@ -984,10 +996,15 @@ mod tests {
                 }
                 sc::CMD_SC_CUT_EXPORT => {
                     let rec = self.live.clone().expect("a live connection");
+                    if let Some(next) = self.then.pop_front() {
+                        self.live = Some(next);
+                    }
+                    self.exports += 1;
+                    let gen = self.exports.to_le_bytes();
                     let d = sha256(&rec);
                     let mut b = flow.to_vec();
                     b.extend_from_slice(&epoch.to_le_bytes());
-                    b.extend_from_slice(&1u32.to_le_bytes());
+                    b.extend_from_slice(&gen);
                     b.extend_from_slice(&(rec.len() as u32).to_le_bytes());
                     b.extend_from_slice(&d);
                     self.sent
@@ -995,7 +1012,7 @@ mod tests {
                     for (k, c) in rec.chunks(sc::CHECKPOINT_CHUNK_MAX).enumerate() {
                         let mut b = flow.to_vec();
                         b.extend_from_slice(&epoch.to_le_bytes());
-                        b.extend_from_slice(&1u32.to_le_bytes());
+                        b.extend_from_slice(&gen);
                         b.extend_from_slice(&((k * sc::CHECKPOINT_CHUNK_MAX) as u32).to_le_bytes());
                         b.extend_from_slice(c);
                         self.sent
@@ -1003,13 +1020,14 @@ mod tests {
                     }
                     let mut b = flow.to_vec();
                     b.extend_from_slice(&epoch.to_le_bytes());
-                    b.extend_from_slice(&1u32.to_le_bytes());
+                    b.extend_from_slice(&gen);
                     b.extend_from_slice(&crc32(&rec).to_le_bytes());
                     self.sent
                         .push_back(sc_frame(sc::CMD_SC_CHECKPOINT_COMMIT, &b));
                     self.reply(flow, epoch, sc::CR_CUT, sc::STATUS_OK, &[0; 43]);
                 }
                 sc::CMD_SC_CHECKPOINT_BEGIN => {
+                    self.import_gens.push(le::read_u32(p, 20));
                     self.shadow.clear();
                     self.reply(flow, epoch, sc::CR_CHECKPOINT_ACK, sc::STATUS_OK, &[0; 8]);
                 }
@@ -1028,6 +1046,7 @@ mod tests {
                     self.reply(flow, epoch, sc::CR_CHECKPOINT_COMMITTED, st, &[0; 36]);
                 }
                 sc::CMD_SC_CUT_IMPORT => {
+                    self.import_gens.push(le::read_u32(p, 20));
                     let ok = self.imported.as_ref().map(|r| sha256(r)[..] == p[24..56]);
                     let st = if ok == Some(true) {
                         sc::STATUS_OK
@@ -2620,6 +2639,58 @@ mod tests {
         assert!(a.p.flow(&flow()).is_none());
     }
 
+    /// The connection moved after its first checkpoint and the coordinator
+    /// took another: the standby's `tls` is given the record under the
+    /// generation its secrets were sealed at, which is not the first.
+    #[test]
+    fn a_checkpoint_taken_again_is_imported_under_its_own_generation() {
+        let mut a = Host::new(ANCHOR_A);
+        let mut b = Host::new(ANCHOR_B);
+        let mut fx = [0u8; FXTC_MAX];
+        let n = fxtc_encode(&tcp_half(5000, 5000), &mut fx).expect("fxtc");
+        a.ip.live = Some(fx[..n].to_vec());
+        a.tls.live = Some(ct_tls(&tls_layout()));
+        a.op(
+            tc_op::PAIR_PREPARE,
+            &pair(TcRole::Primary, TcMode::PlannedOnly),
+        );
+        let ha = handle_of(&a.status(tc_op::PAIR_PREPARE));
+        b.op(
+            tc_op::PAIR_PREPARE,
+            &pair(TcRole::Standby, TcMode::PlannedOnly),
+        );
+        let hb = handle_of(&b.status(tc_op::PAIR_PREPARE));
+        a.op(tc_op::QUIESCE_BEGIN, &ha);
+        let mut chunks = Vec::new();
+        for id in 1u64..=3 {
+            a.events();
+            a.out.key.clear();
+            a.op(
+                tc_op::CHECKPOINT_BEGIN,
+                &[&ha[..], &id.to_le_bytes()].concat(),
+            );
+            chunks = a.events();
+        }
+        assert_eq!(a.tls.exports, 3);
+        b.p.wrapped_in(&a.out.key.pop_front().expect("the third's object"));
+        for (_, c) in chunks.iter().filter(|(t, _)| *t == tc_evt::CHUNK) {
+            b.op(tc_op::CHECKPOINT_NEXT, &[&hb[..], &c[8..]].concat());
+        }
+        b.op(
+            tc_op::CHECKPOINT_COMMIT,
+            &[&hb[..], &3u64.to_le_bytes()].concat(),
+        );
+        // The cut exports once more, and keeps the checkpoint's object.
+        a.op(tc_op::CUT_EXPORT, &ha);
+        let evs = a.events();
+        let cut = evs.iter().find(|(t, _)| *t == tc_evt::CUT).expect("cut");
+        assert_eq!(a.tls.exports, 4);
+        b.op(tc_op::CUT_IMPORT, &[&hb[..], &cut.1[8..]].concat());
+        b.op(tc_op::EMISSION_ARM, &hb);
+        assert_eq!(b.status(tc_op::EMISSION_ARM).status, tc_st::OK);
+        assert_eq!(b.tls.import_gens, vec![3, 3]);
+    }
+
     #[test]
     fn a_cut_holds_only_if_nothing_moved_since_the_checkpoint() {
         let (mut a, _b, ha, _hb) = moved_to_armed();
@@ -2632,6 +2703,133 @@ mod tests {
         a.ip.live = Some(fx[..n].to_vec());
         a.op(tc_op::CUT_EXPORT, &ha);
         assert_eq!(a.status(tc_op::CUT_EXPORT).status, tc_st::NOT_READY);
+    }
+
+    /// `ip`'s half and `tls`'s of a connection with two records in flight, as
+    /// they stand with `acked` of those bytes acknowledged.
+    fn in_flight_halves(acked: u32) -> (Vec<u8>, Vec<u8>) {
+        let retx = [record(30, 1), record(50, 2)].concat();
+        let nxt = 9_000 + retx.len() as u32;
+        let mut fx = [0u8; FXTC_MAX];
+        let n = fxtc_encode(&tcp_half(9_000 + acked, nxt), &mut fx).expect("fxtc");
+        let mut t = tls_layout();
+        t.retx = retx[acked as usize..].to_vec();
+        t.retx_base = 9_000 + acked;
+        t.anchored = true;
+        (fx[..n].to_vec(), ct_tls(&t))
+    }
+
+    /// A primary holding those halves, paired and quiesced.
+    fn in_flight_pair() -> (Host, [u8; 8]) {
+        let mut a = Host::new(ANCHOR_A);
+        let (ip, tls) = in_flight_halves(0);
+        a.ip.live = Some(ip);
+        a.tls.live = Some(tls);
+        a.op(
+            tc_op::PAIR_PREPARE,
+            &pair(TcRole::Primary, TcMode::PlannedOnly),
+        );
+        let s = a.status(tc_op::PAIR_PREPARE);
+        assert_eq!(s.status, tc_st::OK);
+        let ha = handle_of(&s);
+        a.op(tc_op::QUIESCE_BEGIN, &ha);
+        assert_eq!(a.status(tc_op::QUIESCE_BEGIN).status, tc_st::OK);
+        (a, ha)
+    }
+
+    /// The peer's delayed acknowledgement lands once `ip` has exported its
+    /// half and before `tls` has: `tls` let the bytes go, `ip`'s record still
+    /// counts them. The move is as good as it was, so the halves are taken
+    /// again rather than the operation refused.
+    #[test]
+    fn an_acknowledgement_between_the_two_exports_does_not_fail_the_checkpoint() {
+        for acked in [35u32, 90] {
+            let (mut a, ha) = in_flight_pair();
+            let (ip, tls) = in_flight_halves(acked);
+            a.ip.then.push_back(ip);
+            a.tls.live = Some(tls);
+            a.op(
+                tc_op::CHECKPOINT_BEGIN,
+                &[&ha[..], &1u64.to_le_bytes()].concat(),
+            );
+            let evs = a.events();
+            let st = evs
+                .iter()
+                .find(|(t, p)| *t == tc_evt::STATUS && p[0] == tc_op::CHECKPOINT_BEGIN)
+                .map(|(_, p)| TcStatus::decode(p).expect("status"))
+                .expect("CHECKPOINT_BEGIN answered");
+            assert_eq!((st.status, st.reason), (tc_st::OK, 0), "{acked} bytes");
+            assert!(evs.iter().any(|(t, _)| *t == tc_evt::CHUNK));
+            let c = &a.p.flow(&flow()).expect("flow").st;
+            assert_eq!(c.snd_una, 9_000 + acked, "the later state is the one taken");
+            assert_eq!(u32::from(c.send_len), 90 - acked);
+        }
+    }
+
+    /// Taken again a bounded number of times, then the coordinator is told to
+    /// ask later; and a window that is behind, short or detached is no late
+    /// acknowledgement: it is refused at once, as a state that does not move.
+    #[test]
+    fn halves_that_never_agree_are_refused() {
+        let (mut a, ha) = in_flight_pair();
+        a.tls.live = Some(in_flight_halves(35).1);
+        a.op(
+            tc_op::CHECKPOINT_BEGIN,
+            &[&ha[..], &1u64.to_le_bytes()].concat(),
+        );
+        let s = a.status(tc_op::CHECKPOINT_BEGIN);
+        assert_eq!(
+            (s.status, s.reason),
+            (tc_st::NOT_READY, tcs_why::SEND_RANGE)
+        );
+
+        let nxt = 9_090u32;
+        for (base, len, anchored) in [
+            (9_035u32, 54usize, true),
+            (9_035, 55, false),
+            (8_990, 90, true),
+            (9_091, 0, true),
+        ] {
+            let mut t = tls_layout();
+            t.retx = vec![0; len];
+            t.retx_base = base;
+            t.anchored = anchored;
+            assert_eq!(
+                compose(&tcp_half(9_000, nxt), &t).unwrap_err(),
+                TcsRefuse::SendRange,
+                "window {base}+{len}"
+            );
+        }
+    }
+
+    /// A handshake still under way at `tls`, or a connection it has not seen
+    /// yet: the pairing is refused to be asked again, nothing is quiesced, and
+    /// neither half is left prepared.
+    #[test]
+    fn a_connection_tls_has_not_established_does_not_pair() {
+        for seen in [true, false] {
+            let mut a = Host::new(ANCHOR_A);
+            let (ip, tls) = in_flight_halves(0);
+            a.ip.live = Some(ip);
+            a.tls.live = seen.then(|| tls.clone());
+            a.tls.pair_refuse = seen.then_some(sc::STATUS_NOT_READY);
+            let primary = pair(TcRole::Primary, TcMode::PlannedOnly);
+            a.op(tc_op::PAIR_PREPARE, &primary);
+            let s = a.status(tc_op::PAIR_PREPARE);
+            assert_eq!(
+                (s.status, s.reason),
+                (tc_st::NOT_READY, tcs_why::LAYER_TLS | sc::STATUS_NOT_READY),
+                "seen {seen}"
+            );
+            assert!(a.p.flow(&flow()).is_none());
+            assert_eq!(a.ip.aborts, vec![sc::ABORT_COORDINATOR]);
+            assert_eq!(a.tls.aborts.len(), usize::from(!seen), "its shadow goes");
+            // Asked again once the handshake is done, it pairs.
+            a.tls.live = Some(tls);
+            a.tls.pair_refuse = None;
+            a.op(tc_op::PAIR_PREPARE, &primary);
+            assert_eq!(a.status(tc_op::PAIR_PREPARE).status, tc_st::OK);
+        }
     }
 
     #[test]

@@ -1559,8 +1559,10 @@ record is chunked with CRC32 and bound by a SHA-256 manifest; the standby valida
 slot (`MAX_TCP_SHADOWS`, `MAX_TLS_SHADOWS`, quic `MAX_SHADOW_SLOTS`) and
 refuses gaps, conflicting duplicates, impossible relations and unknown
 layouts before anything is mutated. Only synchronised connections and
-established TLS 1.3 sessions are admitted; a handshake in progress is
-refused `ABORT_UNSUPPORTED_STATE`.
+established TLS 1.3 sessions are admitted. A handshake in progress does not
+pair: `PAIR_PREPARE` answers `STATUS_NOT_READY` and is asked again, since the
+quiesce that follows closes the receive window the rest of the handshake
+needs.
 
 Two **profiles**. `PROFILE_PLANNED`: deltas are asynchronous and the cut
 at `CUT_EXPORT`, taken after `QUIESCE_BEGIN` closed the receive window
@@ -1904,10 +1906,11 @@ The map, field by field, is at the head of `stack.rs`. What it rests on:
   floors (in the CT_TLS record): a record may resume past them — a
   crash-continuous standby's, moved on by deltas, KeyUpdates included — and
   is refused below them. It travels as the *wrapped continuity object* —
-  with the sealed epochs and the session identity the record names only by digest
-  (ALPN, SNI, exporter context, peer-auth profile, and the peer block: the
-  transport peer, a client session's requester tag and the peer identity) —
-  on a custody path of its
+  with the epochs and the checkpoint generation it was sealed at (each export
+  is a new one, so a checkpoint taken again is imported under its own) and the
+  session identity the record names only by digest (ALPN, SNI, exporter
+  context, peer-auth profile, and the peer block: the transport peer, a client
+  session's requester tag and the peer identity) — on a custody path of its
   own (`key_out` / `key_in`); the record's `wrapped_digest` and vault
   references name it, and a standby holds the keys exactly when it holds
   that object and its vault the flow's sealing key.

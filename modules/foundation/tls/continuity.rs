@@ -3960,6 +3960,21 @@ unsafe fn handle_pair_prepare(s: &mut TlsState, p: &[u8]) {
             );
             return;
         }
+        if session_handshaking(&s.sessions[idx]) {
+            // The quiesce that follows closes `ip`'s receive window, and the
+            // rest of the handshake would be dropped at it: nothing could
+            // drain, and no cut is taken of a handshake. Asked again, it
+            // pairs once the session is up.
+            cont_reply(
+                s,
+                flow,
+                epoch,
+                sc::CR_PAIR_PREPARED,
+                sc::STATUS_NOT_READY,
+                &body,
+            );
+            return;
+        }
         if profile == sc::PROFILE_CRASH_CONTINUOUS && !s.cont_out_strict_ok {
             // The graph's `cont_out` is smaller than what a strict mirror
             // may leave on it: a delta it refused would end the pair.
@@ -6013,6 +6028,14 @@ unsafe fn redeliver_step(s: &mut TlsState) -> bool {
         s.redeliver_off = 0;
     }
     did
+}
+
+/// A session whose handshake is still to finish.
+fn session_handshaking(sess: &TlsSession) -> bool {
+    matches!(
+        sess.state,
+        SessionState::Allocated | SessionState::Handshaking
+    )
 }
 
 /// A session whose connection this module can move: an established one, or
