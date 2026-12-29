@@ -674,6 +674,10 @@ extern "C" fn fluxor_warm_boot() -> u32 {
             crate::arch::cortex_m::nop();
         }
     }
+    // The flash's fast read mode, as the cold boot set it.
+    // SAFETY: core 1 is in the boot ROM, no DMA channel runs and no
+    // interrupt is enabled yet.
+    unsafe { crate::platform::rp::xip::enter(SYS_CLK_HZ) };
     // Back to the operating point the stay began at.
     crate::platform::rp::point::restore();
     crate::platform::rp::timer::init_scheduler_alarm();

@@ -235,6 +235,7 @@ fn ladders(
         wakes: a,
         period_us: word(b, 32) as u32,
         follows: Islands::NONE,
+        min_hz: 0,
     }];
     let classes = [text(b, 2, 9)];
     some(acc, power::block_of(&classes, &blocks, text(b, 3, 9)));

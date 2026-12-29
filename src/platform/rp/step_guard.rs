@@ -148,6 +148,10 @@ mod guard {
         crate::arch::cortex_m::nvic_unmask(a.irq);
     }
 
+    #[cfg_attr(
+        all(feature = "xip", feature = "smp"),
+        link_section = ".data.ram_func.rp_step_guard_arm"
+    )]
     pub fn arm(deadline_us: u32) {
         let a = mine();
         // Quiesce first: an alarm still live from the previous step could
@@ -170,6 +174,10 @@ mod guard {
         a.timer.set_enabled(a.idx, true);
     }
 
+    #[cfg_attr(
+        all(feature = "xip", feature = "smp"),
+        link_section = ".data.ram_func.rp_step_guard_disarm"
+    )]
     pub fn disarm() {
         if !step_guard::is_armed() {
             return;
@@ -405,7 +413,12 @@ mod module_timer {
         let core = this_core();
         let period = timer::core_period_us(core);
         if period > 0 && timer::TIMER_ACTIVE.load(crate::arch::atomic::Ordering::Acquire) {
-            a.timer.set_target_from_now(a.idx, period);
+            let next = crate::platform::rp::timer::next_beat(
+                a.timer.target(a.idx),
+                a.timer.now_raw_lo(),
+                period,
+            );
+            a.timer.set_target(a.idx, next);
         } else {
             a.timer.set_enabled(a.idx, false);
             return;

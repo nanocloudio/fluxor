@@ -16,6 +16,10 @@ pub mod atomic;
 /// The barrier before a register write that hands memory to a DMA engine.
 /// Always compiled: one instruction per architecture.
 pub mod barrier;
+/// Copying bytes where a wait for flash costs more than the copy. Always
+/// compiled: the compiler's copy wherever the kernel does not share a flash
+/// cache between cores.
+pub mod copy;
 /// A lock between cores over the exclusive accesses. Compiled wherever the
 /// processor has compare-and-swap, hosts included: it is plain atomics, so a
 /// host test contends for it from two threads. A target without it

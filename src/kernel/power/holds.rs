@@ -47,6 +47,7 @@ pub const UNMAPPED: Block = Block {
     wakes: Islands::ALL,
     period_us: 0,
     follows: Islands::ALL,
+    min_hz: 0,
 };
 
 /// The target's entry for block class `class` (`[[power.blocks]]`); none
@@ -66,6 +67,7 @@ pub fn block(class: &str) -> Block {
         wakes: Islands(b.wakes.0 & all.0),
         period_us: b.period_us,
         follows: Islands(b.follows.0 & all.0),
+        min_hz: b.min_hz,
     }
 }
 
@@ -342,10 +344,10 @@ impl Table {
 
     /// What the holders of blocks whose timing follows `disturbed` (the
     /// islands a switch of operating point changes) need of the clock: each
-    /// owner's need by `need_of` (its `min_clock_hz`), folded. A need of 0
-    /// (none stated) or `graph::CLOCK_FIXED`, and any kernel service's, is
-    /// fixed: hardware that follows the clock and states no minimum keeps
-    /// the point it runs at.
+    /// owner's need by `need_of` (its `min_clock_hz`) and the block's own
+    /// minimum (`Block::min_hz`), folded. An owner's `graph::CLOCK_FIXED` is
+    /// fixed, and so is hardware for which neither states a minimum: it
+    /// keeps the point it runs at.
     pub fn clock_need(&self, disturbed: Islands, need_of: impl Fn(ModuleId) -> u32) -> ClockNeed {
         let mut need = ClockNeed::NONE;
         for e in self.entries.iter().flatten() {
@@ -357,10 +359,13 @@ impl Table {
             } else {
                 need_of(e.owner)
             };
-            need = need.merge(if hz == 0 || hz == fluxor_contracts::graph::CLOCK_FIXED {
-                ClockNeed::FIXED
-            } else {
-                ClockNeed::at_least(hz)
+            let least = e.block.min_hz;
+            need = need.merge(ClockNeed::at_least(least));
+            need = need.merge(match hz {
+                fluxor_contracts::graph::CLOCK_FIXED => ClockNeed::FIXED,
+                0 if least == 0 => ClockNeed::FIXED,
+                0 => ClockNeed::NONE,
+                hz => ClockNeed::at_least(hz),
             });
         }
         need
@@ -465,14 +470,6 @@ pub fn summary(core: usize) -> Summary {
     }
 }
 
-/// The core whose domains step `module`.
-fn core_of(module: ModuleId) -> u8 {
-    let d = crate::kernel::exec::scheduler::module_domain(usize::from(module));
-    (0..CORES)
-        .find(|&c| crate::kernel::exec::domains::core_domains(c) & (1 << d) != 0)
-        .unwrap_or(0) as u8
-}
-
 /// A module entry on `key` of class `class`, held from now as its manifest
 /// says, armed or not.
 fn module_entry(key: Key, owner: ModuleId, class: &str, armed: bool) -> Entry {
@@ -482,7 +479,7 @@ fn module_entry(key: Key, owner: ModuleId, class: &str, armed: bool) -> Entry {
     Entry {
         key,
         owner,
-        core: core_of(owner),
+        core: super::core_of(usize::from(owner)) as u8,
         block,
         base: base_holds(
             block,
@@ -664,6 +661,14 @@ pub fn service_needs(which: u8) -> Islands {
         .map_or(Islands::ALL, |c| block(c).needs)
 }
 
+/// The slowest clock at which kernel service `which` works, in Hz; 0 where
+/// its block states none.
+pub fn service_min_hz(which: u8) -> u32 {
+    service::CLASSES
+        .get(usize::from(which))
+        .map_or(0, |c| block(c).min_hz)
+}
+
 /// Every hold and source of `owner` ends: its fault, restart, teardown or
 /// finish.
 pub fn release_module(owner: ModuleId) {
@@ -702,6 +707,9 @@ pub fn islands_lost(lost: Islands) {
     });
     for &m in &owners[..n] {
         crate::kernel::exec::scheduler::bump_lost_epoch(usize::from(m));
-        let _ = crate::kernel::ipc::event::latch_module_wake(usize::from(m));
+        // An owner may be on a core this one's return wakes for nothing else.
+        if crate::kernel::ipc::event::latch_module_wake(usize::from(m)) {
+            super::wake_for(usize::from(m));
+        }
     }
 }

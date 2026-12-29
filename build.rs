@@ -97,6 +97,10 @@ struct MemoryToml {
     /// region to the first, and `flash_rp`'s data store serves blocks of it.
     flash_erase_size: Option<String>,
     flash_program_size: Option<String>,
+    /// The fastest SCK the flash's continuous quad read runs at, Hz, and
+    /// where flash reads past the cache: a silicon with a QMI has both.
+    flash_read_hz: Option<u32>,
+    flash_uncached_base: Option<String>,
     /// The bootrom's size, mapped from zero.
     rom_size: Option<String>,
 }
@@ -232,6 +236,7 @@ struct BoardFlash {
     /// The board's flash part, where it differs from the silicon's default.
     erase_size: Option<String>,
     program_size: Option<String>,
+    read_hz: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -315,6 +320,8 @@ struct PeripheralConfig {
     dma_trans_count_mode: Option<Vec<u32>>,
     dma_base: Option<String>,
     xip_ctrl_base: Option<String>,
+    /// The QSPI memory interface, where the silicon has one (RP2350).
+    qmi_base: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1051,6 +1058,9 @@ fn generate_chip_rs(
             .as_deref()
             .unwrap_or_else(|| panic!("[peripherals] xip_ctrl_base is required")),
     );
+    if let Some(qmi) = &p.qmi_base {
+        emit_hex_const(&mut g, "QMI_BASE", qmi);
+    }
 
     emit_hex_const(&mut g, "MONOTONIC_BASE", &t.monotonic_base);
     emit_hex_const(&mut g, "TIMER_INTR_OFFSET", &t.timer_intr_offset);
@@ -1817,8 +1827,8 @@ fn emit_power(g: &mut String, toml_path: &str, doc: &toml::Table) {
         writeln!(
             g,
             "    {P}::Block {{ needs: {P}::Islands({:#x}), wakes: {P}::Islands({:#x}), \
-             period_us: {}, follows: {P}::Islands({:#x}) }},",
-            b.block.needs.0, b.block.wakes.0, b.block.period_us, b.block.follows.0
+             period_us: {}, follows: {P}::Islands({:#x}), min_hz: {} }},",
+            b.block.needs.0, b.block.wakes.0, b.block.period_us, b.block.follows.0, b.block.min_hz
         )
         .unwrap();
     }
@@ -2819,6 +2829,15 @@ fn emit_rp(out: &Path, family: Rp) {
                 .expect("[memory] flash_program_size: the flash part's program page");
             emit_hex_const(&mut generated, "FLASH_ERASE_SIZE", &erase);
             emit_hex_const(&mut generated, "FLASH_PROGRAM_SIZE", &program);
+            if let Some(base) = &m.flash_uncached_base {
+                let hz = board_flash
+                    .and_then(|f| f.read_hz)
+                    .or(m.flash_read_hz)
+                    .filter(|&hz| hz > 0)
+                    .expect("[memory] flash_read_hz: the flash part's fastest quad read");
+                emit_hex_const(&mut generated, "FLASH_UNCACHED_BASE", base);
+                emit_const(&mut generated, "FLASH_READ_HZ", "u32", &hz.to_string());
+            }
         }
     }
     File::create(out.join("chip_generated.rs"))

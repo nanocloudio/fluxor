@@ -589,12 +589,15 @@ pub fn signal() {
 }
 
 /// Arm core 1's wake alarm at kernel time `at` (`platform::rp::power`), for
-/// a core its tick does not pace.
+/// a core its tick does not pace. The wait looks at the monotonic clock and
+/// this alarm is on another counter, so it is set to fire no sooner by
+/// either (`timer::across_counters`).
 pub(super) fn arm_wake(at: u64) {
+    use crate::platform::rp::timer;
     let idx = chip::SECONDARY_TIMER_ALARM_SCHEDULER;
-    let left = at.saturating_sub(crate::platform::rp::timer::now_us());
+    let left = timer::across_counters(at, timer::now_us());
     SECONDARY.ack(idx);
-    SECONDARY.set_target_from_now(idx, u32::try_from(left).unwrap_or(u32::MAX).max(1));
+    SECONDARY.set_target_from_now(idx, left);
     SECONDARY.set_enabled(idx, true);
 }
 

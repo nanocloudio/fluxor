@@ -8,13 +8,14 @@ ST7701S RGB-parallel panel, drawn from a draw list and scanned out a band at a t
 - `mod.rs`
 - `init_seq.rs`
 - `pio_programs.rs`
+- `rows.rs`
 
 ## Interface
 
 | Port | Direction | Content type | |
 |---|---|---|---|
 | `draw` | input | `VideoDraw` | retained and drawn again every refresh |
-| `surface0` | input | `VideoRaster` | placed by SURFACE records; shown scaled when `draw` is not wired |
+| `surface0` | input | `VideoRaster` | placed by SURFACE records; shown stretched or centred (`surface_fit`) when `draw` is not wired |
 
 Builds for: `rp2350`. [manifest.toml](manifest.toml) is the declaration.
 
@@ -54,6 +55,7 @@ Builds for: `rp2350`. [manifest.toml](manifest.toml) is the declaration.
 - `sda_pin`
 - `status_s`
 - `surface_bytes`
+- `surface_fit`
 - `underrun_rgb565`
 - `vsync_pin`
 - `width`

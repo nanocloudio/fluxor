@@ -1068,6 +1068,10 @@ impl Guarded {
 /// cooperative guard records a timeout only while armed), every guard flag
 /// cleared so none lingers into the next step, then the disarm (a hardware
 /// alarm stays live until told otherwise).
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.end_step_guard"
+)]
 fn end_step_guard() -> Guarded {
     step_guard::post_step_check();
     let timed_out = step_guard::check_and_clear_timeout();
@@ -1086,6 +1090,10 @@ fn end_step_guard() -> Guarded {
 /// charge to the domain's budget. The caller has found the module due.
 ///
 /// `active_count` is decremented when the module finalizes.
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.step_one_module"
+)]
 pub(crate) fn step_one_module(
     modules: &mut [ModuleSlot],
     sched: &mut SchedulerState,
@@ -1203,8 +1211,20 @@ pub(crate) fn step_one_module(
             }
         }
         Ok(StepOutcome::Done) => {
-            let _ = end_step_guard();
-            fault::done(sched, modules, module_idx, active_count, false);
+            // A module that ends in the step it went past its memory in did
+            // not end cleanly.
+            if let Some(kind) = end_step_guard().trap() {
+                fault::fault(
+                    sched,
+                    modules,
+                    module_idx,
+                    kind,
+                    active_count,
+                    FaultSite::Step,
+                );
+            } else {
+                fault::done(sched, modules, module_idx, active_count, false);
+            }
         }
         Ok(StepOutcome::Burst) => 'burst: {
             // The first call is held to the step deadline: a timeout it
@@ -1325,6 +1345,11 @@ struct Burst {
 /// A step returned `Burst`: re-step the module while it keeps bursting, up
 /// to `MAX_BURST_STEPS`, under the burst deadline and within the domain's
 /// budget. Each re-step is recorded as a step.
+#[inline(never)]
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.step_burst"
+)]
 fn step_burst(
     modules: &mut [ModuleSlot],
     sched: &mut SchedulerState,
@@ -1457,7 +1482,18 @@ fn step_burst(
                 break;
             }
             Ok(StepOutcome::Done) => {
-                fault::done(sched, modules, module_idx, active_count, true);
+                if let Some(kind) = end_step_guard().trap() {
+                    fault::fault(
+                        sched,
+                        modules,
+                        module_idx,
+                        kind,
+                        active_count,
+                        FaultSite::Burst,
+                    );
+                } else {
+                    fault::done(sched, modules, module_idx, active_count, true);
+                }
                 ended = true;
                 break;
             }
@@ -1523,15 +1559,12 @@ fn mark_ready(sched: &mut SchedulerState, modules: &[ModuleSlot], module_idx: us
     }
     sched.ready[module_idx] = true;
     crate::info!("{}: ready", modules[module_idx].type_name());
-    let mut rang = false;
     for m in 0..sched.active_module_count {
         if !sched.finished[m]
             && (sched.upstream_mask[m].test(module_idx) || sched.resume_wait[m].test(module_idx))
+            && crate::kernel::ipc::event::latch_module_wake(m)
         {
-            rang |= crate::kernel::ipc::event::latch_module_wake(m);
+            crate::kernel::power::wake_for(m);
         }
-    }
-    if rang {
-        crate::kernel::sys::hal::wake_scheduler();
     }
 }

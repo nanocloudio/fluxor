@@ -36,7 +36,9 @@ pub fn current() -> usize {
 }
 
 /// A domain's pass ended: whether its burst carries into the next pass and
-/// whether it ran past a window's `latest`. Any core, any domain.
+/// whether it ran past a window's `latest`. Any core, any domain: a core
+/// other than the primary whose pass leaves a step up owed rings the
+/// primary, which makes it and may be asleep.
 pub fn note_pass(carried_burst: bool, missed: bool) {
     if carried_burst {
         CARRIED.store(true, Ordering::Relaxed);
@@ -44,11 +46,16 @@ pub fn note_pass(carried_burst: bool, missed: bool) {
     if missed {
         MISSED.store(true, Ordering::Relaxed);
     }
+    let core = hal::core_id();
+    if core != 0 && current() != 0 && urgent() {
+        super::ring_for_work(0, core);
+    }
 }
 
 /// The primary's turn after its pass at `now`: at a window's end, choose
 /// the point for the next and switch to it if it differs. A step up for a
-/// missed window or a carried burst waits for no window's end.
+/// missed window, a carried burst or a holder's minimum the point is below
+/// waits for no window's end.
 pub fn upkeep(now: u64) {
     let points = crate::kernel::config::facts::POINTS;
     if points.len() < 2 {
@@ -59,9 +66,8 @@ pub fn upkeep(now: u64) {
         begin_window(now);
         return;
     }
-    let urgent = MISSED.load(Ordering::Relaxed) || CARRIED.load(Ordering::Relaxed);
     let elapsed = now.saturating_sub(start);
-    if elapsed < WINDOW_US && !(urgent && current() != 0) {
+    if elapsed < WINDOW_US && !(current() != 0 && urgent()) {
         return;
     }
     let mut duties = [Duty::default(); MAX_DOMAINS];
@@ -93,6 +99,28 @@ pub fn upkeep(now: u64) {
     begin_window(hal::now_micros());
 }
 
+/// Whether a step up is owed at once.
+fn urgent() -> bool {
+    let need = holds::clock_need();
+    MISSED.load(Ordering::Relaxed)
+        || CARRIED.load(Ordering::Relaxed)
+        || (!need.fixed && need.min_hz > clock_hz())
+}
+
+/// The clock of the point the chip runs at, in Hz; the fastest there is on
+/// a target without points.
+fn clock_hz() -> u32 {
+    crate::kernel::config::facts::POINTS
+        .get(current())
+        .map_or(u32::MAX, |p| p.clock_hz)
+}
+
+/// Whether kernel service `which` can have the clock its block needs: the
+/// chip runs at it, or no holder keeps the point from moving up to it.
+pub fn serves(which: u8) -> bool {
+    holds::service_min_hz(which) <= clock_hz() || !holds::clock_need().fixed
+}
+
 /// Start a window at `now`.
 fn begin_window(now: u64) {
     WINDOW_START.store(now.max(1), Ordering::Relaxed);
@@ -106,26 +134,33 @@ fn begin_window(now: u64) {
     CARRIED.store(false, Ordering::Relaxed);
 }
 
-/// Switch the chip to point `index`, every other core parked across it.
+/// How long a switch waits for the other cores to reach the end of a step:
+/// a step at the default deadline, and a millisecond over.
+const PARK_WITHIN_US: u32 = crate::kernel::config::DEFAULT_STEP_DEADLINE_US + 1_000;
+
+/// Switch the chip to point `index`, every other core parked between two
+/// steps across it. A core that does not park in time keeps the point as it
+/// is until the next window: a clock is never worth waiting on a core that
+/// may have stopped, which only this core's loop can report.
 fn switch_to(index: usize) {
-    let parked = crate::kernel::exec::domains::quiesce_peers();
-    let alone = crate::kernel::exec::domains::alone();
-    if !parked && !alone {
-        // An outer quiesce holds the cores (a rebuild): the next window
-        // asks again.
+    use crate::kernel::exec::domains;
+    let Ok(parked) = domains::quiesce_steps(PARK_WITHIN_US) else {
         return;
-    }
+    };
     let points = crate::kernel::config::facts::POINTS;
-    if hal::set_point(index, &points[index]) {
+    let switched = hal::set_point(index, &points[index]);
+    if switched {
         CURRENT.store(index as u8, Ordering::Relaxed);
+    }
+    if parked {
+        domains::release_step_quiesce();
+    }
+    if switched {
         crate::info!(
             "[power] point {} ({} MHz)",
             index,
             points[index].clock_hz / 1_000_000
         );
-    }
-    if parked {
-        crate::kernel::exec::domains::release_quiesce();
     }
 }
 

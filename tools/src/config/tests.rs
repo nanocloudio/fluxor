@@ -7926,7 +7926,7 @@ mod secondary_core_tests {
             "modules": [
                 {"name": "flash_rp", "domain": "compute"},
                 {"name": "writer", "type": "core_probe", "domain": "compute",
-                 "mode": "flash", "sector": 0x3FA000, "period_ms": 500, "count": 4, "tag": 119},
+                 "mode": "flash", "sector": 0x3F9000, "period_ms": 500, "count": 4, "tag": 119},
             ],
             "wiring": [],
         });

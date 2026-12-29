@@ -77,7 +77,7 @@ pub(crate) struct Pacer {
     pub(crate) wake: bool,
     was_idle: bool,
     hotstart: u8,
-    /// Idle, so `MON_PACER_IDLE_SLEEP` logs once per busy→idle transition.
+    /// Idle, so `MON_PACER_IDLE_SLEEP` counts each busy→idle transition once.
     idle_reported: bool,
 }
 
@@ -187,11 +187,7 @@ impl Pacer {
         if idle {
             self.hotstart = 0;
             if !reported {
-                crate::info!(
-                    "MON_PACER_IDLE_SLEEP domain={} tick={}",
-                    self.domain,
-                    pass_count(self.domain as usize)
-                );
+                mon_idle_sleep(self.domain as usize);
             }
             if (b.flags & ADAPTIVE_FLAG_CADENCE) != 0 {
                 self.force_relaxed(b.tick_max_us, now);
@@ -227,6 +223,22 @@ fn mon_hotstart(domain: usize, floor_us: u32) {
     if let Some(sup) = d.mon_throttle(MonLine::Hotstart) {
         crate::info!(
             "MON_PACER_HOTSTART domain={domain} deadline_us={floor_us} passes={PACER_HOTSTART_PASSES} tick={} suppressed={sup}",
+            d.passes()
+        );
+    }
+}
+
+/// `MON_PACER_IDLE_SLEEP`, throttled per domain as [`mon_hotstart`] is: a
+/// domain paced by a device goes idle hundreds of times a second.
+fn mon_idle_sleep(domain: usize) {
+    if domain >= MAX_DOMAINS {
+        return;
+    }
+    // SAFETY: this domain's loop is the caller; its record is its own.
+    let d = unsafe { &mut (*core::ptr::addr_of_mut!(SCHED)).domains[domain] };
+    if let Some(sup) = d.mon_throttle(MonLine::IdleSleep) {
+        crate::info!(
+            "MON_PACER_IDLE_SLEEP domain={domain} tick={} suppressed={sup}",
             d.passes()
         );
     }

@@ -7,7 +7,7 @@ use crate::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::primary_call::{Caller, PrimaryCalls};
 use super::quiesce::{self, STEP, STRUCTURAL};
-use super::{core_domains, cross, domain_core};
+use super::{core_domains, cross, domain_core, NotParked};
 use crate::kernel::exec::irq;
 use crate::kernel::exec::scheduler::{self, MAX_DOMAINS};
 use crate::kernel::exec::step_guard;
@@ -244,11 +244,6 @@ pub fn quiesce_peers() -> bool {
     true
 }
 
-/// Whether no core but the primary runs a domain loop: nothing to park.
-pub fn alone() -> bool {
-    (1..quiesce::MAX_CORES).all(|c| !STRUCTURAL.in_loop(c))
-}
-
 /// Whether core `core_id` has entered its domain loop: from here both
 /// quiesces wait for it to park. [`run`] joins the two in turn, so a core
 /// that has joined only the first is still on its way in, running code no
@@ -273,10 +268,6 @@ pub fn step_boundary() {
     }
 }
 
-/// A core did not reach a park point before the wait for it gave up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NotParked;
-
 /// Primary-only. Park every other core between module steps, waiting until
 /// `expired` gives up. `Ok(true)`: the cores are parked and the caller ends
 /// with [`release_step_quiesce`]. `Ok(false)`: no other core is in a loop,
@@ -298,6 +289,24 @@ pub fn step_quiesce(expired: impl FnMut() -> bool) -> Result<bool, NotParked> {
         release_step_quiesce();
         Err(NotParked)
     }
+}
+
+/// Primary-only. Park every other core between module steps for a change
+/// that can wait, giving up after `within_us`: `Ok(true)` is paired with
+/// [`release_step_quiesce`]; `Ok(false)` means no other core runs, or each is
+/// parked already. A core still on its way into its loop runs code no step
+/// quiesce waits for, so it counts as not parked. The wait is the kernel's
+/// time ([`step_guard::kernel_time`]).
+pub fn quiesce_steps(within_us: u32) -> Result<bool, NotParked> {
+    let Some(p) = platform() else {
+        return Ok(false);
+    };
+    if (1..quiesce::MAX_CORES).any(|c| STRUCTURAL.in_loop(c) && !in_loop(c)) {
+        return Err(NotParked);
+    }
+    let _held = step_guard::kernel_time();
+    let until = (p.counter)().saturating_add(u64::from((p.us_to_ticks)(within_us)));
+    step_quiesce(|| (p.counter)() >= until)
 }
 
 /// Primary-only. Release the cores [`step_quiesce`] parked.

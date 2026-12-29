@@ -106,6 +106,12 @@ pub struct DhcpClient {
     pub retx_wait_ms: u32,
     /// Retransmissions of the current message.
     pub retries: u8,
+    /// Uniform bytes that randomise the waits, taken in turn: drawn with
+    /// `xid`, so no message costs a draw of its own. The middle of the range,
+    /// which leaves a wait as it is, until then.
+    pub retx_rand: [u8; 4],
+    /// The offer was taken and its REQUEST has not gone out yet.
+    pub request_owed: bool,
     /// Expected DHCP server IP (0 = accept any)
     pub expected_server: u32,
     /// When the lease was bound, by `TIMER::MILLIS`.
@@ -132,6 +138,8 @@ impl DhcpClient {
             retx_at_ms: 0,
             retx_wait_ms: RETX_FIRST_MS,
             retries: 0,
+            retx_rand: [0x80; 4],
+            request_owed: false,
             expected_server: 0,
             lease_start_ms: 0,
             lease_ms: 0,

@@ -47,7 +47,7 @@ pub struct State {
     /// When the next report is due, and the clock at the last one.
     next_report_us: u64,
     last_report_us: u64,
-    /// The UART's system clock in hertz and its baud.
+    /// The UART's clock (clk_peri) in hertz and its baud.
     clock_hz: u32,
     baud: u32,
     /// The list's handle, or negative.
@@ -87,8 +87,8 @@ mod params_def {
             => |s, d, len| { s.entries = p_u16(d, len, 0, 8); };
         4, baud, u32, 1000000
             => |s, d, len| { s.baud = p_u32(d, len, 0, 1_000_000); };
-        5, clock_hz, u32, 150000000
-            => |s, d, len| { s.clock_hz = p_u32(d, len, 0, 150_000_000); };
+        5, clock_hz, u32, 48000000
+            => |s, d, len| { s.clock_hz = p_u32(d, len, 0, 48_000_000); };
     }
 }
 

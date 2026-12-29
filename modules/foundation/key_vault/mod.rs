@@ -210,6 +210,8 @@ pub struct State {
     /// since the waiters were last told to.
     waiters: u8,
     warned_unsealable: u8,
+    /// `now_ms` when `waiters` became `WAITERS_OWED`.
+    owed_since: u64,
     // ── A removal waiting on the medium ──
     /// The scope and label `DESTROY_BY_LABEL` removed from the image, and
     /// the image sequence that removal waits on: its repeat is answered
@@ -658,7 +660,12 @@ fn arm_step(s: &mut State, mark: u64) {
     // every instance; not a borrow of `s`.
     let sys: &SyscallTable = unsafe { &*s.syscalls };
     let moved = step_mark(s) != mark;
-    if (moved && s.waiters != 0) || s.waiters == WAITERS_MOVED {
+    let owed_ms = if s.waiters == 0 {
+        0
+    } else {
+        now_ms(s).saturating_sub(s.owed_since)
+    };
+    if (moved && s.waiters != 0) || s.waiters == WAITERS_MOVED || owed_ms >= kv::sign::JOB_IDLE_MS {
         s.waiters = 0;
         // SAFETY: the kernel's table, live for the instance.
         unsafe { dev_notify_waiters(sys) };
@@ -677,7 +684,7 @@ fn arm_step(s: &mut State, mark: u64) {
     let wait_ms = if st.phase == phase::BACKOFF {
         Some(st.until.saturating_sub(now_ms(s)).min(RETRY_MS) as u32)
     } else if s.waiters != 0 {
-        Some(kv::sign::JOB_IDLE_MS as u32)
+        Some((kv::sign::JOB_IDLE_MS - owed_ms) as u32)
     } else {
         None
     };
@@ -745,6 +752,7 @@ pub unsafe extern "C" fn key_vault_dispatch(
     // is owed a notice when that work moves.
     if (rc == RETRY || rc == BUSY || rc == IN_PROGRESS) && s.waiters == 0 {
         s.waiters = WAITERS_OWED;
+        s.owed_since = now_ms(s);
     }
     // SAFETY: as above.
     unsafe { dev_wake_self(s.sys()) };

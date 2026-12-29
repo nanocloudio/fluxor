@@ -87,6 +87,8 @@
 //! wakes = ["clk_usb"]
 //! held = "attached"                 # always | never | attached | sending | subscribed | window
 //! period_us = 8000                  # a service's deadline while held
+//! follows = ["clk_sys"]
+//! min_hz = 52800000                 # optional: the slowest clock of those it works at
 //! provenance = "estimate"
 //!
 //! [[power.blocks]]
@@ -449,6 +451,7 @@ const BLOCK_KEYS: &[&str] = &[
     "period_us",
     "window_us",
     "follows",
+    "min_hz",
     "provenance",
     "scenario",
 ];
@@ -1053,12 +1056,20 @@ fn blocks(
                  owes no deadline of its own"
             ));
         }
+        let follows = mask("follows")?;
+        let min_hz = opt("min_hz")?;
+        if min_hz.is_some() && follows == Islands::NONE {
+            return Err(format!(
+                "{path}: {w} min_hz is stated only beside follows: the clock it is a minimum of"
+            ));
+        }
         out.push(BlockFacts {
             block: Block {
                 needs: mask("needs")?,
                 wakes: mask("wakes")?,
                 period_us: period_us.unwrap_or(0),
-                follows: mask("follows")?,
+                follows,
+                min_hz: min_hz.unwrap_or(0),
             },
             held,
             provenance: provenance(path, &w, b)?,
@@ -1842,7 +1853,10 @@ class = "gpio""#,
         assert!(f.points.iter().all(|p| p.supply_mv.is_none()));
         let clk_sys = Islands::one(f.islands.iter().position(|i| i == "clk_sys").unwrap());
         for b in &f.blocks {
-            let follows = matches!(b.class.as_str(), "rp_raw.pio" | "rp_raw.pwm" | "rp_raw.i2c");
+            let follows = matches!(
+                b.class.as_str(),
+                "rp_raw.pio" | "rp_raw.pwm" | "rp_raw.i2c" | "console.usb"
+            );
             assert_eq!(
                 b.block.follows,
                 if follows { clk_sys } else { Islands::NONE },
@@ -1850,6 +1864,21 @@ class = "gpio""#,
                 b.class
             );
         }
+        // RP2350-E12: at least a tenth faster than the 48 MHz clk_usb.
+        let usb = f.blocks.iter().find(|b| b.class == "console.usb").unwrap();
+        assert_eq!(usb.block.min_hz, 48_000_000 / 10 * 11);
+    }
+
+    #[test]
+    fn a_block_states_a_minimum_clock_only_beside_the_clock_it_follows() {
+        let text = include_str!("../../targets/silicon/rp2350.toml");
+        let min = "follows = [\"clk_sys\"]\nmin_hz = 52800000\n";
+        assert_eq!(text.matches(min).count(), 1);
+        let parsed = |t: &str| parse("t.toml", &toml::from_str(t).unwrap(), None);
+        let e = parsed(&text.replace(min, "min_hz = 52800000\n")).unwrap_err();
+        assert!(e.contains("min_hz is stated only beside follows"), "{e}");
+        let e = parsed(&text.replace(min, "follows = [\"clk_sys\"]\nmin_hz = 0\n")).unwrap_err();
+        assert!(e.contains("min_hz must be at least 1"), "{e}");
     }
 
     #[test]

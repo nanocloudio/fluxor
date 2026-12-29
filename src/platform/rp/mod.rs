@@ -96,3 +96,6 @@ pub mod usb;
 /// RP liveness watchdog: a wedged board falls back to BOOTSEL.
 #[cfg(feature = "rp")]
 pub mod watchdog;
+/// RP2350 flash read mode for execute-in-place.
+#[cfg(not(feature = "chip-rp2040"))]
+pub mod xip;

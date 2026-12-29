@@ -175,6 +175,7 @@ pub static HAL_OPS: HalOps = HalOps {
         report_map: None,
         raw_noise: None,
         spin_backoff: yield_hint,
+        ram_copy: None,
     },
     seal: Seal {
         provenance: || crate::kernel::sys::seal_provenance::SealProvenance::None,

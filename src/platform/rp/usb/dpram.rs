@@ -43,6 +43,9 @@ pub mod reg {
     pub const BUFF_STATUS: usize = 0x58;
     /// Abort a transfer in progress.
     pub const EP_ABORT: usize = 0x60;
+    /// Let EP0's `STALL` take effect: a bit for IN, a bit for OUT, both
+    /// cleared by the controller when a SETUP arrives.
+    pub const EP_STALL_ARM: usize = 0x68;
     /// Per-endpoint stall/NAK status.
     pub const EP_STATUS_STALL_NAK: usize = 0x70;
     /// PHY muxing: which pins the controller drives.
@@ -131,6 +134,8 @@ pub mod buf_ctrl {
     pub const LAST: u32 = 1 << 14;
     /// Data toggle: DATA1 when set, DATA0 when clear.
     pub const PID_DATA1: u32 = 1 << 13;
+    /// Answer every token with STALL.
+    pub const STALL: u32 = 1 << 11;
     /// Hand the buffer to the SIE. Must be written *after* the rest.
     pub const AVAILABLE: u32 = 1 << 10;
     /// Byte count, ten bits.

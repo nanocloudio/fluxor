@@ -162,11 +162,15 @@ fn bcm_module_timer_poll() {
     }
     let now = bcm_read_counter();
     let last = BCM_MODULE_TIMER_LAST.load(Ordering::Relaxed);
-    if now.wrapping_sub(last) < period {
+    let elapsed = now.wrapping_sub(last);
+    if elapsed < period {
         return;
     }
+    // The stamp moves by whole periods, not to `now`: a poll runs late by up
+    // to a pass, and a stamp that took the lateness in would slow the timer.
+    let due = last.wrapping_add(elapsed / period * period);
     if BCM_MODULE_TIMER_LAST
-        .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+        .compare_exchange(last, due, Ordering::AcqRel, Ordering::Relaxed)
         .is_ok()
     {
         // SAFETY: interrupt-contract handler; this core won the period, so
@@ -755,6 +759,7 @@ pub(super) static BCM2712_HAL_OPS: HalOps = HalOps {
         report_map: Some(super::memmap::report),
         raw_noise: None,
         spin_backoff: yield_hint,
+        ram_copy: None,
     },
     // The sealing key derives from the OTP's device key and nothing else: a
     // key stored beside the records it seals protects nothing and would

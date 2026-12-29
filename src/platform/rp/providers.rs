@@ -939,6 +939,10 @@ fn dma_list_start(dma_handle: i32, arg: &[u8]) -> Result<i32, i32> {
     })
 }
 
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.dma_list_arm"
+)]
 fn dma_list_arm(dma_handle: i32, arg: &[u8]) -> Result<i32, i32> {
     use crate::abi::platform::rp::dma_raw::list_arm;
     owned_handle(dma_handle)?;
@@ -970,6 +974,10 @@ fn dma_list_arm(dma_handle: i32, arg: &[u8]) -> Result<i32, i32> {
     })
 }
 
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.dma_list_status"
+)]
 fn dma_list_status(dma_handle: i32, arg: &mut [u8]) -> Result<i32, i32> {
     use crate::abi::platform::rp::dma_raw::list_status;
     owned_handle(dma_handle)?;
@@ -1041,6 +1049,10 @@ pub fn dma_lists_disarm_all() {
 }
 
 /// The data-channel completion interrupt of the lists `core` owns.
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.dma_list_interrupt"
+)]
 fn dma_list_interrupt(core: usize) {
     let base = chip::DMA_BASE as usize;
     // SAFETY: this core's interrupt status of the DMA block.
@@ -1068,9 +1080,9 @@ fn dma_list_interrupt(core: usize) {
         // SAFETY: as above.
         unsafe { crate::platform::rp::regs::clear_bits(base + dma::addr::INTE[core], stray) };
     }
-    if ours != 0 {
-        crate::kernel::sys::hal::wake_scheduler();
-    }
+    // Nothing is rung: a list's owner reads what was sent on its own time,
+    // and a pass for each entry of a display's list would be thousands a
+    // second.
 }
 
 /// # Safety
@@ -1345,6 +1357,10 @@ fn rc(r: Result<i32, i32>) -> i32 {
     r.unwrap_or_else(|e| e)
 }
 
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.system_extension_dispatch"
+)]
 fn rp_system_extension_dispatch(
     handle: i32,
     opcode: u32,
@@ -1352,6 +1368,7 @@ fn rp_system_extension_dispatch(
     data: UserSpan<'_>,
 ) -> i32 {
     use crate::abi::internal::flash;
+    use crate::abi::platform::rp::dma_raw;
     // The flash ops detach execute-in-place, which parks the other core
     // between two of its steps: they run outside the cores' lock, which a
     // core waiting to park could otherwise be spinning on. Core 0 runs them
@@ -1363,7 +1380,12 @@ fn rp_system_extension_dispatch(
     ) {
         return system_extension_ops(handle, opcode, arg, data);
     }
-    exclusive(|| system_extension_ops(handle, opcode, arg, data))
+    exclusive(|| match opcode {
+        // A scan list's owner makes these for every entry it sends.
+        dma_raw::handle::LIST_ARM => rc(dma_list_arm(handle, arg)),
+        dma_raw::handle::LIST_STATUS => rc(dma_list_status(handle, arg)),
+        _ => system_extension_ops(handle, opcode, arg, data),
+    })
 }
 
 fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>) -> i32 {
@@ -1940,8 +1962,6 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         dma_raw::handle::RESTART => rc(dma_handle_restart(handle, arg)),
         dma_raw::handle::QUEUE => rc(dma_handle_queue(handle, arg)),
         dma_raw::handle::LIST_START => rc(dma_list_start(handle, arg)),
-        dma_raw::handle::LIST_ARM => rc(dma_list_arm(handle, arg)),
-        dma_raw::handle::LIST_STATUS => rc(dma_list_status(handle, arg)),
         dma_raw::handle::FREE => dma_handle_free(handle),
         // ── SYS_CLOCK_HZ ──
         SYS_CLOCK_HZ => match arg.get_mut(..4) {

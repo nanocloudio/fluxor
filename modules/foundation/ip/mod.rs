@@ -10516,13 +10516,9 @@ unsafe fn apply_static_address(s: &mut IpState) {
 /// Arm the retransmission of the message just sent: due `retx_wait_ms`
 /// from now, randomised (RFC 2131 §4.1); the next wait doubles.
 unsafe fn dhcp_arm_retx(s: &mut IpState, now: u64) {
-    let mut r = [0u8; 1];
-    // No randomness leaves the wait as it is: still on time.
-    let wait = if dev_csprng_fill(&*s.syscalls, r.as_mut_ptr(), 1) >= 0 {
-        dhcp::jittered(s.dhcp.retx_wait_ms, r[0])
-    } else {
-        s.dhcp.retx_wait_ms
-    };
+    let turn = usize::from(s.dhcp.retries) % s.dhcp.retx_rand.len();
+    let r = s.dhcp.retx_rand.get(turn).copied().unwrap_or(0x80);
+    let wait = dhcp::jittered(s.dhcp.retx_wait_ms, r);
     s.dhcp.retx_at_ms = now + wait as u64;
     s.dhcp.retx_wait_ms = dhcp::next_wait(s.dhcp.retx_wait_ms);
 }
@@ -10546,8 +10542,8 @@ unsafe fn step_dhcp(s: &mut IpState) {
             // kernel CSPRNG to avoid precomputable race attacks.
             if s.dhcp.xid == 0 {
                 let sys = &*s.syscalls;
-                let mut xid_bytes = [0u8; 4];
-                let rc = dev_csprng_fill(sys, xid_bytes.as_mut_ptr(), 4);
+                let mut drawn = [0u8; 8];
+                let rc = dev_csprng_fill(sys, drawn.as_mut_ptr(), drawn.len());
                 if rc == abi::kernel_abi::answer::RETRY {
                     // The kernel's pool is still being seeded: discover on
                     // a later step, with an XID drawn from it.
@@ -10559,11 +10555,20 @@ unsafe fn step_dhcp(s: &mut IpState) {
                     // rejects) and better than reusing the boot constant.
                     s.dhcp.xid = s.step_count.wrapping_mul(2654435761).wrapping_add(1);
                 } else {
-                    s.dhcp.xid = u32::from_le_bytes(xid_bytes);
+                    let [x0, x1, x2, x3, rand @ ..] = drawn;
+                    s.dhcp.retx_rand = rand;
+                    s.dhcp.xid = u32::from_le_bytes([x0, x1, x2, x3]);
                     if s.dhcp.xid == 0 {
                         s.dhcp.xid = 1;
                     }
                 }
+                // The draw and the message are a large part of a step each:
+                // the message goes out in the next.
+                s.gated = true;
+                return;
+            }
+            if item_gate_closed(s) {
+                return;
             }
             dhcp_reset_retx(s);
             send_dhcp_discover(s);
@@ -10573,14 +10578,21 @@ unsafe fn step_dhcp(s: &mut IpState) {
         dhcp::DhcpState::Discovering => {
             // Retransmitted for as long as no OFFER comes, the wait backing
             // off to RETX_MAX_MS.
-            if now >= s.dhcp.retx_at_ms {
+            if now >= s.dhcp.retx_at_ms && !item_gate_closed(s) {
                 s.dhcp.retries = s.dhcp.retries.saturating_add(1);
                 send_dhcp_discover(s);
                 dhcp_arm_retx(s, now);
             }
         }
+        dhcp::DhcpState::Requesting if s.dhcp.request_owed => {
+            if !item_gate_closed(s) {
+                s.dhcp.request_owed = false;
+                send_dhcp_request(s);
+                dhcp_arm_retx(s, now);
+            }
+        }
         dhcp::DhcpState::Requesting => {
-            if now >= s.dhcp.retx_at_ms {
+            if now >= s.dhcp.retx_at_ms && !item_gate_closed(s) {
                 if s.dhcp.retries < dhcp::REQUEST_RETRIES {
                     s.dhcp.retries += 1;
                     send_dhcp_request(s);
@@ -10606,7 +10618,8 @@ unsafe fn step_dhcp(s: &mut IpState) {
                     s.dhcp.state = dhcp::DhcpState::Idle;
                     s.dhcp.xid = 0;
                     s.dhcp.renew_sent = false;
-                } else if elapsed >= lease / 2 && now >= s.dhcp.renew_at_ms {
+                } else if elapsed >= lease / 2 && now >= s.dhcp.renew_at_ms && !item_gate_closed(s)
+                {
                     // RENEWING asks the lease's server alone, unicast;
                     // from T2, REBINDING asks any server, broadcast. A
                     // renewal that cannot go yet — the server's neighbour
@@ -10739,8 +10752,8 @@ unsafe fn process_dhcp_reply(s: &mut IpState, data: *const u8, len: usize) {
                 s.dhcp.lease_time = lease_time;
                 s.dhcp.state = dhcp::DhcpState::Requesting;
                 dhcp_reset_retx(s);
-                send_dhcp_request(s);
-                dhcp_arm_retx(s, dev_millis(&*s.syscalls));
+                // Sent by `step_dhcp`, in this step if it still has the time.
+                s.dhcp.request_owed = true;
             }
         }
         dhcp::DHCP_ACK => {

@@ -31,6 +31,8 @@ use fluxor_rt::*;
 /// menu is laid out at.
 const WIDTH: u16 = 256;
 const HEIGHT: u16 = 192;
+/// The time a step spends sending before it leaves the rest to the next, µs.
+const SEND_US: u64 = 500;
 /// Rows in a band of the picture.
 const BAND_ROWS: u16 = 8;
 /// The widest picture.
@@ -40,6 +42,9 @@ const ROW_BYTES_MAX: usize = PICTURE_WIDTH_MAX as usize * 2;
 const PICTURE_MS: u32 = 32;
 /// The most intervals one report covers.
 const REPORT_MAX: usize = 1024;
+/// The figures a report gives: each the smallest interval that at least so
+/// many in a hundred do not exceed.
+const PERCENTS: [usize; 3] = [50, 95, 100];
 /// One draw frame and its stream record, with room to spare.
 const STREAM_BYTES: usize = 384;
 /// Menu rows.
@@ -86,6 +91,12 @@ pub struct State {
     done_us: u64,
     intervals: [u32; REPORT_MAX],
     taken: usize,
+    /// The report being made: the figures found, which is next, and the
+    /// range it lies in.
+    figures: [u32; PERCENTS.len()],
+    figure: usize,
+    low: u32,
+    high: u32,
 }
 
 mod params_def {
@@ -236,8 +247,7 @@ fn compose_state(s: &mut State) -> bool {
 fn paint_row(frame: u32, y: u16, row: &mut [u8]) {
     let squares = (row.len() as u32 / 32).max(1);
     let bar = (frame % squares) as u16;
-    for (x, px) in row.chunks_exact_mut(2).enumerate() {
-        let square = x as u16 / 16;
+    for (square, texels) in (0u16..).zip(row.chunks_mut(32)) {
         let colour = if square == bar {
             BAR
         } else if (square + y / 16).is_multiple_of(2) {
@@ -245,58 +255,64 @@ fn paint_row(frame: u32, y: u16, row: &mut [u8]) {
         } else {
             LIGHT
         };
-        if let [lo, hi] = px {
-            [*lo, *hi] = colour.to_le_bytes();
+        let bytes = colour.to_le_bytes();
+        for texel in texels.chunks_exact_mut(2) {
+            texel.copy_from_slice(&bytes);
         }
     }
 }
 
-/// The smallest of `intervals` that at least `percent` in a hundred of them
-/// do not exceed.
-fn percentile(intervals: &[u32], percent: usize) -> u32 {
-    let (mut low, mut high) = (0u32, u32::MAX);
-    while low < high {
-        let mid = low + (high - low) / 2;
-        let within = intervals.iter().filter(|&&v| v <= mid).count();
-        if within * 100 >= intervals.len() * percent {
-            high = mid;
-        } else {
-            low = mid + 1;
-        }
-    }
-    low
-}
-
-/// Count the picture just sent, and log what the intervals came to once
-/// there are as many as `report` asks.
+/// Count the picture just sent. No interval is taken while a report is
+/// being made of those before it.
 unsafe fn count_picture(s: &mut State, sys: &SyscallTable) {
     if s.report == 0 {
         return;
     }
     let now = dev_micros(sys);
     let before = core::mem::replace(&mut s.done_us, now);
-    if before == 0 {
+    if before == 0 || s.taken >= usize::from(s.report) {
         return;
     }
     if let Some(slot) = s.intervals.get_mut(s.taken) {
         *slot = now.saturating_sub(before).min(u64::from(u32::MAX)) as u32;
         s.taken += 1;
     }
-    if s.taken < usize::from(s.report) {
-        return;
+}
+
+/// Once there are as many intervals as `report` asks, find one figure of
+/// them a call, and log them with the last: whether a figure is still to be
+/// found. A step holds one, so its length is that of one pass over them.
+unsafe fn make_report(s: &mut State, sys: &SyscallTable) -> bool {
+    if s.report == 0 || s.taken < usize::from(s.report) {
+        return false;
     }
     let taken = s.intervals.get(..s.taken).unwrap_or(&[]);
-    let figures: [(&[u8], u32); 4] = [
-        (b"[overlay_source] pictures=", taken.len() as u32),
-        (b" p50_us=", percentile(taken, 50)),
-        (b" p95_us=", percentile(taken, 95)),
-        (b" max_us=", percentile(taken, 100)),
-    ];
+    if let Some(percent) = PERCENTS.get(s.figure) {
+        // Half of the range is ruled out a step.
+        let mid = s.low + (s.high - s.low) / 2;
+        let within = taken.iter().filter(|&&v| v <= mid).count();
+        if within * 100 >= taken.len() * percent {
+            s.high = mid;
+        } else {
+            s.low = mid + 1;
+        }
+        if s.low >= s.high {
+            if let Some(slot) = s.figures.get_mut(s.figure) {
+                *slot = s.low;
+            }
+            s.figure += 1;
+            (s.low, s.high) = (0, u32::MAX);
+        }
+        return true;
+    }
+    let names: [&[u8]; 3] = [b" p50_us=", b" p95_us=", b" max_us="];
+    let count: &[u8] = b"[overlay_source] pictures=";
+    let figures = names.iter().copied().zip(s.figures.iter().copied());
     let mut line = [0u8; 128];
     let mut at = 0usize;
-    for (name, value) in figures {
+    for (name, value) in core::iter::once((count, taken.len() as u32)).chain(figures) {
         let Some(room) = line.get_mut(at..at + name.len() + 10) else {
-            return;
+            return false;
         };
         room[..name.len()].copy_from_slice(name);
         at += name.len();
@@ -304,14 +320,20 @@ unsafe fn count_picture(s: &mut State, sys: &SyscallTable) {
     }
     dev_log(sys, 3, line.as_ptr(), at);
     s.taken = 0;
+    s.figure = 0;
+    false
 }
 
-/// Send the picture's frame a band at a time: a region header, then the
-/// band's rows. Each write is whole or not made, and the frame resumes
-/// where the channel stopped taking it.
-unsafe fn send_frame(s: &mut State, sys: &SyscallTable) {
+/// Send the next band of the picture's frame, or the rest of one: a region
+/// header, then the band's rows. Each write is whole or not made, and the
+/// band resumes where the channel stopped taking it, or where the call's
+/// time ([`SEND_US`]) ran out. One band a call at most, so a step's length
+/// grows with neither the picture nor the cost of a write. Whether it
+/// stopped with the channel still taking bytes.
+unsafe fn send_band(s: &mut State, sys: &SyscallTable) -> bool {
     let row_bytes = usize::from(s.picture_width) * 2;
-    while s.painting {
+    let began = dev_micros(sys);
+    if s.painting {
         let y0 = s.band * BAND_ROWS;
         let rows = BAND_ROWS.min(s.picture_height - y0);
         if !s.header_sent {
@@ -328,26 +350,28 @@ unsafe fn send_frame(s: &mut State, sys: &SyscallTable) {
             };
             let Ok(bytes) = header.encode() else {
                 s.painting = false;
-                return;
+                return false;
             };
             if dev_channel_writable(sys, s.surface) < bytes.len() as i32
                 || (sys.channel_write)(s.surface, bytes.as_ptr(), bytes.len()) != bytes.len() as i32
             {
-                return;
+                return false;
+            }
+            // A band is half a square high, so its rows are all one.
+            let frame = s.frames;
+            if let Some(line) = s.line.get_mut(..row_bytes) {
+                paint_row(frame, y0, line);
             }
             s.header_sent = true;
         }
         while s.row < rows {
-            if dev_channel_writable(sys, s.surface) < row_bytes as i32 {
-                return;
+            if dev_micros(sys).wrapping_sub(began) >= SEND_US {
+                return true;
             }
-            let (frame, y) = (s.frames, y0 + s.row);
-            let Some(line) = s.line.get_mut(..row_bytes) else {
-                return;
-            };
-            paint_row(frame, y, line);
-            if (sys.channel_write)(s.surface, line.as_ptr(), row_bytes) != row_bytes as i32 {
-                return;
+            if (sys.channel_write)(s.surface, s.line.as_ptr(), row_bytes) != row_bytes as i32 {
+                // Asking for the room there is waits for a quarter of the
+                // ring, where a refused write waits for one row of it.
+                return dev_channel_writable(sys, s.surface) >= row_bytes as i32;
             }
             s.row += 1;
         }
@@ -359,7 +383,9 @@ unsafe fn send_frame(s: &mut State, sys: &SyscallTable) {
             s.frames = s.frames.wrapping_add(1);
             count_picture(s, sys);
         }
+        return true;
     }
+    false
 }
 
 /// # Safety
@@ -406,6 +432,7 @@ the picture is wider than 1024, or `report` is above 1024";
         return abi::answer::INVALID;
     }
     s.revision = 1;
+    s.high = u32::MAX;
     if s.draw >= 0 && !compose_state(s) {
         return abi::answer::INVALID;
     }
@@ -424,6 +451,9 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let sys = &*s.syscalls;
     let now = dev_millis(sys) as u32;
     let menu = s.draw >= 0 && s.menu_ms > 0;
+    if make_report(s, sys) {
+        dev_wake_self(sys);
+    }
     if menu && s.sent == s.len && now.wrapping_sub(s.menu_at) >= s.menu_ms {
         s.menu_at = now;
         s.revision = s.revision.wrapping_add(1).max(2);
@@ -448,14 +478,19 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     }
     if s.surface >= 0 {
         if !s.painting && now.wrapping_sub(s.frame_ms) >= s.picture_ms {
-            s.frame_ms = now;
+            // The next is due a period after this one was, not after it was
+            // begun, unless a whole period has been missed.
+            let late = now.wrapping_sub(s.frame_ms) - s.picture_ms;
+            s.frame_ms = if late < s.picture_ms { now - late } else { now };
             s.painting = true;
             s.band = 0;
             s.row = 0;
             s.header_sent = false;
         }
-        send_frame(s, sys);
-        if !s.painting && s.picture_ms == 0 {
+        let more = send_band(s, sys);
+        // The rest of the frame, or the next frame when they follow without
+        // a pause.
+        if (s.painting && more) || (!s.painting && s.picture_ms == 0) {
             return StepReturn::Burst;
         }
         if !s.painting {

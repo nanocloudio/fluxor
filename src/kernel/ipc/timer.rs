@@ -27,12 +27,18 @@ struct TimerSlot {
     generation: AtomicU16,
     /// Deadline in milliseconds (from Instant epoch), wrapping-safe comparison
     deadline_ms: AtomicU32,
-    /// The owner has been woken for THIS arming. A timer is a handle: the
+    /// Counts the timer's armings. Moved after `deadline_ms` is, so a pump
+    /// that reads the count first and the deadline after never judges an
+    /// arming by the deadline of one before it.
+    arming: AtomicU32,
+    /// The arming the owner was last woken for. A timer is a handle: the
     /// kernel steps its owner once when it fires (`timer_pump`), and the
     /// owner reads `POLL_IN` and re-arms or cancels. Without the latch an
     /// expired-but-unconsumed timer would wake its owner every pass — a
-    /// level, where a fire is an edge. Cleared by SET / CANCEL / DESTROY.
-    woken: AtomicBool,
+    /// level, where a fire is an edge. It names the arming because any core
+    /// pumps every timer: a pump that judged the arming before while the
+    /// owner made this one marks the one it judged, and this one still fires.
+    fired: AtomicU32,
 }
 
 impl TimerSlot {
@@ -43,7 +49,8 @@ impl TimerSlot {
             owner: AtomicU16::new(NO_MODULE),
             generation: AtomicU16::new(0),
             deadline_ms: AtomicU32::new(0),
-            woken: AtomicBool::new(false),
+            arming: AtomicU32::new(0),
+            fired: AtomicU32::new(0),
         }
     }
 }
@@ -100,7 +107,6 @@ pub fn timer_create() -> i32 {
             timer.active.store(false, Ordering::Release);
             timer.owner.store(owner, Ordering::Release);
             timer.deadline_ms.store(0, Ordering::Release);
-            timer.woken.store(false, Ordering::Release);
             let generation = timer.generation.load(Ordering::Relaxed).wrapping_add(1)
                 & crate::abi::kernel_abi::handle::GEN_MASK;
             timer.generation.store(generation, Ordering::Release);
@@ -142,7 +148,7 @@ pub fn timer_set(handle: i32, delay_ms: u32) -> i32 {
     };
     let deadline = now_ms().wrapping_add(delay_ms);
     timer.deadline_ms.store(deadline, Ordering::Release);
-    timer.woken.store(false, Ordering::Release);
+    timer.arming.fetch_add(1, Ordering::AcqRel);
     timer.active.store(true, Ordering::Release);
     0
 }
@@ -154,7 +160,6 @@ pub fn timer_cancel(handle: i32) -> i32 {
         Err(e) => return e,
     };
     timer.active.store(false, Ordering::Release);
-    timer.woken.store(false, Ordering::Release);
     0
 }
 
@@ -165,7 +170,6 @@ pub fn timer_destroy(handle: i32) -> i32 {
         Err(e) => return e,
     };
     timer.active.store(false, Ordering::Release);
-    timer.woken.store(false, Ordering::Release);
     timer.owner.store(NO_MODULE, Ordering::Release);
     timer.allocated.store(false, Ordering::Release);
     0
@@ -175,8 +179,11 @@ pub fn timer_destroy(handle: i32) -> i32 {
 /// per pacing pass. An expired timer whose owner has not yet been woken for
 /// this arming latches the owner's wake bit — exactly what `event_signal`
 /// does for an event — so a wake pass runs it and it finds
-/// `POLL_IN`. Bounded scan of `MAX_TIMERS` slots; the woken latch makes a
-/// fire an edge, not a level.
+/// `POLL_IN`. The scheduler is rung with it: the pump runs as a pass ends,
+/// so without the ring the core sleeps past the wake it has just latched,
+/// and an owner in another domain is on a core that was told nothing.
+/// Bounded scan of `MAX_TIMERS` slots; the mark of the arming that fired
+/// makes a fire an edge, not a level.
 ///
 /// Returns the milliseconds until the earliest armed timer OWNED BY
 /// `domain_id` that has not yet fired, so that domain's pacer can bound its
@@ -197,11 +204,14 @@ pub fn timer_pump(domain_id: u8) -> Option<u32> {
         if owner == usize::from(NO_MODULE) {
             continue;
         }
+        let arming = timer.arming.load(Ordering::Acquire);
         let deadline = timer.deadline_ms.load(Ordering::Acquire);
         let delta = deadline.wrapping_sub(now) as i32;
         if delta <= 0 {
-            if !timer.woken.swap(true, Ordering::AcqRel) {
-                let _ = event::latch_module_wake(owner);
+            if timer.fired.swap(arming, Ordering::AcqRel) != arming
+                && event::latch_module_wake_new(owner)
+            {
+                crate::kernel::power::wake_for(owner);
             }
             continue;
         }
@@ -256,7 +266,6 @@ pub fn release_timers_owned_by(module_idx: ModuleId) {
             continue;
         }
         timer.active.store(false, Ordering::Release);
-        timer.woken.store(false, Ordering::Release);
         timer.owner.store(NO_MODULE, Ordering::Release);
         timer.allocated.store(false, Ordering::Release);
     }

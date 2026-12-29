@@ -13,7 +13,7 @@ MEMORY {
      *               `ram_static_max_kb`), growing down to the region's start
      *   0x2000D800  the kernel's fixed statics: .data, .uninit (core 1's
      *               stack, the crash and boot records), .bss
-     *   0x2002A000  the kernel pool (`__kernel_pool_base`, `kernel_pool_kb`):
+     *   0x2002D000  the kernel pool (`__kernel_pool_base`, `kernel_pool_kb`):
      *               its retained zone to the end of SRAM0, its cold zone all
      *               of SRAM1 (`[[power.pool_zones]]`)
      *   0x20082000  the end of RAM and of the pool
@@ -26,7 +26,7 @@ MEMORY {
 
 /* Where the kernel pool starts: the retained zone's base in
  * `[[power.pool_zones]]`, which build.rs holds this to. */
-__kernel_pool_base = 0x2002A000;
+__kernel_pool_base = 0x2002D000;
 
 /* Core 0's stack opens RAM, below every static: an overflow runs into the
  * stack limit (MSPLIM) and the bottom of SRAM, never into a static. */

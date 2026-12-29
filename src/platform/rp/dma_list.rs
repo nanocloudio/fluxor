@@ -205,6 +205,10 @@ impl List {
     /// the position moves on by their number. Called with the owner's
     /// interrupts masked, from the data channel's interrupt and before any
     /// rule that depends on where the scan is.
+    #[cfg_attr(
+        all(feature = "xip", feature = "smp"),
+        link_section = ".data.ram_func.dma_list_advance"
+    )]
     pub fn advance(&mut self, bus: &mut impl Bus) {
         let now = self.scan_at(bus.control_offset());
         let entries = self.shape.entries;

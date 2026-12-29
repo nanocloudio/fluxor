@@ -494,11 +494,9 @@ pub fn owner_resume(handle: OwnerHandle) -> Result<(), PauseError> {
     // orders of a racing signal deliver — none are lost, a duplicate
     // event-wake step is benign (level-triggered semantics).
     let deferred = crate::kernel::ipc::event::unpause_mask_modules(&mask);
-    if !deferred.is_empty() {
-        for idx in deferred.iter_set() {
-            crate::kernel::ipc::event::relatch_module_wake(idx);
-        }
-        crate::kernel::sys::hal::wake_scheduler();
+    for idx in deferred.iter_set() {
+        crate::kernel::ipc::event::relatch_module_wake(idx);
+        crate::kernel::power::wake_for(idx);
     }
     Ok(())
 }

@@ -283,6 +283,12 @@ mod _pic_intrinsics {
             core::ptr::write_volatile(dest.add(i), byte);
             i += 1;
         }
+        #[cfg(all(target_arch = "arm", target_has_atomic = "32"))]
+        if n - i >= 8 * WORD {
+            let blocks = (n - i) / (8 * WORD);
+            fill_blocks(dest.add(i), word, blocks);
+            i += blocks * 8 * WORD;
+        }
         while i + WORD <= n {
             core::ptr::write_volatile(dest.add(i).cast::<usize>(), word);
             i += WORD;
@@ -293,6 +299,52 @@ mod _pic_intrinsics {
         }
     }
 
+    /// Set `blocks` (at least one) of eight words at `dest`, on a word, to
+    /// `word`: four instructions a block, as [`move_blocks`].
+    #[cfg(all(target_arch = "arm", target_has_atomic = "32"))]
+    #[inline(always)]
+    unsafe fn fill_blocks(dest: *mut u8, word: usize, blocks: usize) {
+        core::arch::asm!(
+            "mov r4, r3",
+            "mov r5, r3",
+            "mov r12, r3",
+            "2:",
+            "stmia {dest}!, {{r3, r4, r5, r12}}",
+            "stmia {dest}!, {{r3, r4, r5, r12}}",
+            "subs {left}, {left}, #1",
+            "bne 2b",
+            dest = inout(reg) dest => _,
+            left = inout(reg) blocks => _,
+            in("r3") word,
+            out("r4") _, out("r5") _, out("r12") _,
+            options(nostack),
+        );
+    }
+
+    /// Copy `blocks` (at least one) of eight words upwards between two
+    /// word-aligned ends. Four instructions move a block, so a long copy
+    /// neither fetches nor caches more than a few lines of the flash it runs
+    /// from. For the cores with wide register lists, which are those with
+    /// exclusive accesses.
+    #[cfg(all(target_arch = "arm", target_has_atomic = "32"))]
+    #[inline(always)]
+    unsafe fn move_blocks(dest: *mut u8, src: *const u8, blocks: usize) {
+        core::arch::asm!(
+            "2:",
+            "ldmia {src}!, {{r3, r4, r5, r12}}",
+            "stmia {dest}!, {{r3, r4, r5, r12}}",
+            "ldmia {src}!, {{r3, r4, r5, r12}}",
+            "stmia {dest}!, {{r3, r4, r5, r12}}",
+            "subs {left}, {left}, #1",
+            "bne 2b",
+            src = inout(reg) src => _,
+            dest = inout(reg) dest => _,
+            left = inout(reg) blocks => _,
+            out("r3") _, out("r4") _, out("r5") _, out("r12") _,
+            options(nostack),
+        );
+    }
+
     /// Copy `n` bytes upwards, for non-overlapping ranges or `dest` below `src`.
     #[inline(never)]
     unsafe fn copy_up(dest: *mut u8, src: *const u8, n: usize) {
@@ -301,6 +353,23 @@ mod _pic_intrinsics {
             while i < n && !(dest as usize + i).is_multiple_of(WORD) {
                 core::ptr::write_volatile(dest.add(i), core::ptr::read_volatile(src.add(i)));
                 i += 1;
+            }
+            #[cfg(all(target_arch = "arm", target_has_atomic = "32"))]
+            if n - i >= 8 * WORD {
+                let blocks = (n - i) / (8 * WORD);
+                move_blocks(dest.add(i), src.add(i), blocks);
+                i += blocks * 8 * WORD;
+            }
+            // Four words to a test of the count: over a long run the tests
+            // cost more than the moves.
+            while i + 4 * WORD <= n {
+                let from = src.add(i).cast::<usize>();
+                let to = dest.add(i).cast::<usize>();
+                core::ptr::write_volatile(to, core::ptr::read_volatile(from));
+                core::ptr::write_volatile(to.add(1), core::ptr::read_volatile(from.add(1)));
+                core::ptr::write_volatile(to.add(2), core::ptr::read_volatile(from.add(2)));
+                core::ptr::write_volatile(to.add(3), core::ptr::read_volatile(from.add(3)));
+                i += 4 * WORD;
             }
             while i + WORD <= n {
                 core::ptr::write_volatile(

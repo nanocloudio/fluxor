@@ -10,6 +10,7 @@
     reason = "a FIFO, the ids, and the sandboxes the proofs end are system calls"
 )]
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use fluxor_abi::answer;
@@ -108,37 +109,54 @@ fn a_missing_source_is_refused_not_created() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Beneath a source root — where workloads write — no symbolic link on the
-/// way to a source is followed: a workload that swapped a directory of its
-/// volume for a link cannot have the next spawn bind what the link names.
+/// Beneath a source root — where workloads write — no symbolic link a
+/// workload could have made is followed on the way to a source: one that
+/// swapped a directory of its volume for a link cannot have the next spawn
+/// bind what the link names. A link of the provider's own is, in a
+/// directory nobody else can write.
 #[test]
-fn no_symlink_beneath_a_root_reaches_a_source() {
+fn no_symlink_a_workload_could_make_reaches_a_source() {
     let d = scratch("beneath");
     let root = d.join("vols");
     std::fs::create_dir_all(root.join("vol/sub")).unwrap();
+    std::fs::create_dir_all(root.join("own/sub")).unwrap();
     std::fs::create_dir_all(d.join("host-secret")).unwrap();
     std::os::unix::fs::symlink(d.join("host-secret"), root.join("vol/escape")).unwrap();
     std::os::unix::fs::symlink("sub", root.join("vol/inner")).unwrap();
+    std::os::unix::fs::symlink(d.join("host-secret"), root.join("own/escape")).unwrap();
+    std::os::unix::fs::symlink("sub", root.join("own/inner")).unwrap();
+    let mode = |dir: &str, mode| {
+        std::fs::set_permissions(root.join(dir), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode("vol", 0o777);
+    mode("own", 0o755);
     let roots = [root.clone()];
-    let plan = |src: &Path| {
+    let plan = |src: &str| {
         plan_binds_in(
             Some("/rootfs"),
-            &[bind(src.to_str().unwrap(), "/data")],
+            &[bind(root.join(src).to_str().unwrap(), "/data")],
             &roots,
         )
+        .map(drop)
     };
-    assert!(plan(&root.join("vol/sub")).is_ok(), "a plain directory");
-    assert!(plan(&root).is_ok(), "the root itself");
-    assert_eq!(plan(&root.join("vol/escape")).err(), Some(answer::INVALID));
+    assert_eq!(plan("vol/sub"), Ok(()), "a plain directory");
+    assert_eq!(plan(""), Ok(()), "the root itself");
+    assert_eq!(plan("vol/escape"), Err(answer::DENIED));
     assert_eq!(
-        plan(&root.join("vol/escape/x")).err(),
-        Some(answer::INVALID),
+        plan("vol/escape/x"),
+        Err(answer::DENIED),
         "through a link out"
     );
     assert_eq!(
-        plan(&root.join("vol/inner")).err(),
-        Some(answer::INVALID),
+        plan("vol/inner"),
+        Err(answer::DENIED),
         "even a link that stays inside"
+    );
+    assert_eq!(plan("own/inner"), Ok(()), "the provider's own link");
+    assert_eq!(
+        plan("own/escape"),
+        Err(answer::DENIED),
+        "the provider's own link out"
     );
     let _ = std::fs::remove_dir_all(&d);
 }

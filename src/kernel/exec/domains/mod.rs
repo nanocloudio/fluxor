@@ -27,7 +27,9 @@ pub mod primary_call;
 #[cfg(any(feature = "smp", feature = "process-host"))]
 pub mod quiesce;
 
-#[cfg(feature = "smp")]
+/// Compiled as [`quiesce`] is: a process host's tests drive a bridge's two
+/// halves.
+#[cfg(any(feature = "smp", feature = "process-host"))]
 pub mod cross;
 
 #[cfg(feature = "smp")]
@@ -65,12 +67,19 @@ pub fn quiesce_peers() -> bool {
 #[cfg(not(feature = "smp"))]
 pub fn release_quiesce() {}
 
-/// Whether no core but the primary runs a domain loop: always, on a
-/// one-core kernel.
+/// Park every other core between steps: none on a one-core kernel.
 #[cfg(not(feature = "smp"))]
-pub fn alone() -> bool {
-    true
+pub fn quiesce_steps(_within_us: u32) -> Result<bool, NotParked> {
+    Ok(false)
 }
+
+/// Release the cores [`quiesce_steps`] parked: none on a one-core kernel.
+#[cfg(not(feature = "smp"))]
+pub fn release_step_quiesce() {}
+
+/// A core did not reach a park point before the wait for it gave up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotParked;
 
 /// Whether domain `domain_id`'s time is counted: on a one-core kernel the
 /// primary's one loop passes every domain, and its time is domain 0's.

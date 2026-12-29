@@ -210,6 +210,7 @@ pub static WASM_HAL_OPS: HalOps = HalOps {
         report_map: None,
         raw_noise: None,
         spin_backoff: || {},
+        ram_copy: None,
     },
     // A browser holds no key it could protect: no sealing key, and a
     // provenance that says so.

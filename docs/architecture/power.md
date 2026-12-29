@@ -435,6 +435,8 @@ provenance = "datasheet"
 class = "console.usb"
 needs = ["clk_usb", "pll_usb", "xosc"]
 wakes = ["clk_usb"]
+follows = ["clk_sys"]
+min_hz = 52800000
 held = "attached"
 period_us = 8000
 provenance = "estimate"
@@ -447,6 +449,7 @@ provenance = "estimate"
 | `wakes` | The islands its armed events sit on |
 | `held` | A kernel service only: when the kernel holds it. `always`; `never` (it holds nothing, and the deadline it owes lapses with its islands: a watchdog on a stopped clock); `attached` (its bus configured and not suspended; a debug probe while a debugger asks for power); `sending` (bytes queued); `subscribed` (a sink hears it); `window` (for `window_us` at boot, and again when a wake finds its clock's error past the calibrated bound) |
 | `follows` | The islands its timing follows: while it is held, a change of operating point that disturbs one of them changes its timing (§14) |
+| `min_hz` | Stated only beside `follows`: the slowest clock of those islands at which it works, whoever holds it (a bus controller whose events cross into the core clock) |
 | `period_us` | A kernel service only: the deadline it owes while held and its islands run (`0`: none). The kernel reads its service periods from the map (`Block::period_us`) |
 | `window_us` | Required of `held = "window"`, stated for no other |
 | `provenance`, `scenario` | Where the facts come from (§4) |
@@ -459,7 +462,7 @@ one state is a wait for an interrupt) states no map; any other states one,
 and the tools refuse a class the registry does not know.
 
 The kernel build compiles the map in as `BLOCKS` (`power::Block`: `needs`,
-`wakes`, `period_us`, `follows`) and
+`wakes`, `period_us`, `follows`, `min_hz`) and
 `BLOCK_CLASSES`, in the same order; `power::block_of` looks a class up.
 
 ## 10) Driver facts in the module manifest
@@ -498,8 +501,8 @@ the grants and protection reports:
 ```text
 Power (pico2w-battery):
   power: domain 0 floor dormant; 59 timed wakes an hour (`temp_sensor` cadence 53, watchdog 6)
-  power:   power_down granted: retained data 22 KiB fits sram0's retained zone (88 KiB)
-  power:   power_down_low granted: retained data 22 KiB fits sram0's retained zone (88 KiB)
+  power:   power_down granted: retained data 22 KiB fits sram0's retained zone (76 KiB)
+  power:   power_down_low granted: retained data 22 KiB fits sram0's retained zone (76 KiB)
   power:   power_down_cold not granted: retained data 22 KiB is held in sram0, which it does not keep
   power:   not counted: `console.usb` holds clk_usb, pll_usb, xosc through `console.usb` while its bus is attached (a kernel service); while it lasts the floor is sleep
   power:   no current estimate: a state it waits in states no current_ua against a budget of 50 uA
@@ -881,21 +884,33 @@ empty `POINTS`.
 
 A block whose timing follows a clock says so in the block map (`follows`,
 §9), and a driver holding such a block states what it needs of the clock
-(`clock`, §10). The kernel folds the needs of the drivers holding handles
+(`clock`, §10). A block that works only above some clock states it
+(`min_hz`), which binds every holder and is all a kernel service asks. The
+kernel folds the needs of the handles and services held
 (`point::ClockNeed`: any fixed holder keeps the current point; otherwise the
 highest minimum) and, once per window, picks the point the load asks for
 (`point::choose`): the slowest point every need allows at which each
 domain's duty, scaled to that clock, stays under the headroom (default one
 half) and whose current at that duty beats racing to idle at the current
 point. A missed window or a burst carried across passes steps up to the
-first point at once. A point without a stated `run_ua` is never chosen over
+first point at once, and a minimum above the current clock to the slowest
+point that meets it. A point without a stated `run_ua` is never chosen over
 the current one.
+
+The primary switches with every other core parked between two module steps.
+It waits for them no longer than a step at the default deadline and a
+millisecond over; if a core has not parked by then the point stays as it is
+and the next window asks again, so a core that has stopped cannot hold the
+primary, whose loop is what reports it.
 
 **RP2350.** Four points, 150, 75, 48 and 24 MHz, each disturbing only
 `clk_sys`: the kernel moves `clk_peri` onto `pll_usb` at boot, and `clk_ref`
 and the microsecond timer run from the crystal, so the UART and SPI keep
 their rates and time is unaffected. I2C, PIO and PWM are clocked by
-`clk_sys` and follow it. No point states a supply: the
+`clk_sys` and follow it. The USB controller needs `clk_sys` at least a tenth
+faster than its own 48 MHz (RP2350-E12), so while the USB console is attached
+the chip runs at 75 MHz or more; where a driver holds the clock fixed below
+that, the console leaves its pull-up down. No point states a supply: the
 datasheet calls a core supply other than 1.1 V possibly unreliable. The
 150 MHz current is the datasheet's CoreMark figure; the slower points' and
 every switch time are estimates.

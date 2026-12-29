@@ -1238,13 +1238,15 @@ fn primary_op(opcode: u32) -> bool {
         || opcode == crate::abi::kernel_abi::SIGNING_ROOT
         || opcode == crate::abi::kernel_abi::COMPOSITION_RECORD
         || opcode == crate::abi::kernel_abi::SEAL_KEY_DERIVE
+        || opcode == crate::abi::kernel_abi::POWER_BATTERY
 }
 
 /// The kernel's primary-core ops: the `reconfigure` contract (a change of
 /// the graph, a staged update), the signing root, which reads and checks
 /// the image's layout, the composition record, which reads the loader's
-/// table and the graph, and the sealing-key derivation, which reads the
-/// platform key. They run the kernel's deepest frames (a signature
+/// table and the graph, the sealing-key derivation, which reads the
+/// platform key, and a gauge's battery report, which may change the node's
+/// operating state. They run the kernel's deepest frames (a signature
 /// check, the loader, a hash over every loaded blob) and assume one call at
 /// a time on the primary: a change of the graph parks the other cores from
 /// there. So they run on the primary core alone.
@@ -1269,6 +1271,22 @@ fn primary_dispatch(opcode: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
         });
     }
     match opcode {
+        // `arg` = one `contracts::battery` report, from the graph's gauge.
+        crate::abi::kernel_abi::POWER_BATTERY => {
+            match crate::abi::contracts::battery::decode(arg) {
+                Some(report) => {
+                    if crate::kernel::power::policy::battery(
+                        scheduler::current_module_index(),
+                        &report,
+                    ) {
+                        0
+                    } else {
+                        answer::DENIED
+                    }
+                }
+                None => answer::INVALID,
+            }
+        }
         // The caller's own sealing key; the gateway checked `seal_key`.
         crate::abi::kernel_abi::SEAL_KEY_DERIVE => {
             let idx = scheduler::current_module_index();
@@ -1424,22 +1442,6 @@ fn system_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: User
                 Some(out) => {
                     out.copy_from_slice(&crate::kernel::power::state_record(me));
                     0
-                }
-                None => answer::INVALID,
-            }
-        }
-        // `arg` = one `contracts::battery` report, from the graph's gauge.
-        crate::abi::kernel_abi::POWER_BATTERY => {
-            match crate::abi::contracts::battery::decode(arg) {
-                Some(report) => {
-                    if crate::kernel::power::policy::battery(
-                        scheduler::current_module_index(),
-                        &report,
-                    ) {
-                        0
-                    } else {
-                        answer::DENIED
-                    }
                 }
                 None => answer::INVALID,
             }

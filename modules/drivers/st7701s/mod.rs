@@ -29,9 +29,13 @@
 //!
 //! # A step
 //!
-//! Read how far the scan has run, read what the inputs hold, then do one
-//! piece of drawing: draw the next band into the scratch, or convert the
-//! scratch into a free ring slot and arm its entry. Nothing waits.
+//! A step does pieces of work in turn until there is none, or until it has
+//! run for [`STEP_US`]. One piece reads how far the scan has run, then
+//! draws the next bands into the scratch, converts each into a free ring
+//! slot and arms its entry, starting none past [`DRAW_US`]; the next reads
+//! what the inputs hold, `surface0` for [`INPUT_US`] at most. So drawing
+//! and input take turns however long either has work, a step ends within one
+//! piece of its time, and nothing waits inside it.
 //!
 //! A picture shown for more than one refresh is kept: from its second
 //! refresh each band the driver draws is also encoded into the band cache
@@ -42,7 +46,9 @@
 //! always drawn.
 //!
 //! The panel starts over several steps, a few kernel calls each: no step
-//! of the start does more than a fraction of the work, and none draws.
+//! of the start does more than a fraction of the work, and none draws. The
+//! next steps draw the first bands until the ring is full, and only then do
+//! the sync machines start, so the scan never begins behind the renderer.
 //!
 //! A band can be armed while the scan is two or more entries short of it.
 //! The renderer works ahead of the scan by up to the ring; when the scan
@@ -86,14 +92,15 @@ use fluxor_abi as abi;
 
 pub mod init_seq;
 mod pio_programs;
+mod rows;
 
 use fluxor_rt::asset::{self, Asset};
 use fluxor_rt::*;
 #[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
 use fluxor_sdk::video::raster::GROUP_BPP;
 use fluxor_sdk::video::raster::{
-    self, Band, BandCache, Entry, Event, Held, Index, Ingest, Input, Painter, Shape, Short, Slot,
-    Store, Surfaces, Texels, BAND_BPP,
+    self, Band, BandCache, Direct, Entry, Event, Held, Index, Ingest, Input, Painter, Picture,
+    Rows, Shape, Short, Slot, Store, Surfaces, TexelFormat, Texels, BAND_BPP,
 };
 
 // ============================================================================
@@ -127,8 +134,42 @@ const _: () = assert!(MIN_SLOTS as u16 >= dma_raw::list_start::MIN_ENTRIES);
 const ARENA_BASE: u32 = 128;
 /// Bytes of the held byte strings hashed in one step.
 const HASH_BYTES_PER_STEP: usize = 2048;
-/// Bytes of `surface0` read in one step.
-const INPUT_BYTES_PER_STEP: usize = 4096;
+/// The slowest system clock the scan runs at: the manifest's `clock`. The
+/// pixel clock is divided from it and the bands are drawn on it.
+const MIN_SYS_HZ: u32 = 150_000_000;
+/// How long the start waits for that clock once it holds a block that needs
+/// it, in looks a millisecond apart.
+const CLOCK_WAITS: u16 = 1000;
+/// The time after which a step starts no further piece of work, µs. A step
+/// costs the kernel hundreds of microseconds of code fetched from flash
+/// around the module's own, so one that did a single piece would spend most
+/// of a band period between steps; a step's deadline still has room for the
+/// longest piece past it.
+const STEP_US: u64 = 500;
+/// The time one piece reads `surface0` for, µs: well inside a band period,
+/// and a step's deadline, whatever a read costs. It is looked at between
+/// reads of [`INPUT_CHUNK`] bytes.
+const INPUT_US: u64 = 200;
+/// Bytes of `surface0` read between two looks at the time.
+const INPUT_CHUNK: usize = 512;
+/// Pieces of drawing that may follow each other before input has its turn,
+/// while the scan is close behind the renderer.
+const DRAWS_PER_INPUT: u8 = 4;
+/// The time after which a piece of drawing starts no further band, µs: a
+/// band that is copied costs a fraction of it, so a few go out in a row
+/// from code the first left in the flash's cache, and one that takes longer
+/// than this to draw is a piece of its own.
+const DRAW_US: u64 = 400;
+/// Refreshes of one picture after which a drawn band is cached whether or
+/// not the ring has the time to spare.
+const CACHE_PATIENCE: u8 = 30;
+/// Bands the driver keeps the cost of: the most the kernel's scan-list table
+/// holds.
+const ENTRIES_MAX: usize = 64;
+/// The unit a band's cost is kept in, µs.
+const COST_US: u32 = 32;
+/// No band.
+const NO_ENTRY: u8 = u8::MAX;
 /// The frame the driver draws when `draw` is not wired: FRAME, one SURFACE
 /// and COMMIT.
 const OWN_FRAME_BYTES: usize = 3 * vd::HEADER + vd::FRAME_LEN + vd::SURFACE_LEN + vd::COMMIT_LEN;
@@ -165,6 +206,10 @@ const FRAME_BYTES_DEFAULT: u32 = 8192;
 const RESOURCE_BYTES_DEFAULT: u32 = 16_384;
 const RECORD_BYTES_DEFAULT: u32 = 1024;
 const PATH_BYTES_DEFAULT: u32 = 7680;
+/// `surface_fit`: with no `draw` edge, `surface0` stretched over the panel,
+/// or centred at the largest whole-number scale the panel holds.
+const FIT_STRETCH: u8 = 0;
+const FIT_WHOLE: u8 = 1;
 /// The most commands, and flattened segments, of a path drawn
 /// (`path_commands` and `path_edges` on the `draw` port).
 const PATH_COMMANDS: u32 = 1024;
@@ -296,9 +341,11 @@ enum Phase {
     SleepOut,
     /// DISPLAY_ON has been sent; its 120 ms run.
     DisplayOn,
-    /// Configure the state machines and start the scan, one part a step
+    /// Configure the state machines and the scan list, one part a step
     /// (`State::start_part`).
     Start,
+    /// Draw into the ring until it is full, then start the sync machines.
+    Fill,
     Run,
     Failed,
 }
@@ -322,8 +369,14 @@ enum Part {
     DataMachines,
     /// The 16 data pins.
     DataPins,
-    /// The machines' first words, the scan list, the sync machines.
-    Scan,
+    /// The machines' first words.
+    Words,
+    /// The data machines running, the scan list's handle and its ring.
+    Ring,
+    /// The scan list, which waits for the sync machines.
+    List,
+    /// The line that says what is scanning.
+    Report,
 }
 
 impl Part {
@@ -335,8 +388,11 @@ impl Part {
             Part::DeProgram => Some(Part::PixelProgram),
             Part::PixelProgram => Some(Part::DataMachines),
             Part::DataMachines => Some(Part::DataPins),
-            Part::DataPins => Some(Part::Scan),
-            Part::Scan => None,
+            Part::DataPins => Some(Part::Words),
+            Part::Words => Some(Part::Ring),
+            Part::Ring => Some(Part::List),
+            Part::List => Some(Part::Report),
+            Part::Report => None,
         }
     }
 }
@@ -353,7 +409,11 @@ pub struct State {
     pio_handles: [i32; 2],
     phase: Phase,
     start_part: Part,
+    /// Looks at the clock the start has made (`clock_ready`).
+    clock_waits: u16,
     spi9: Spi9,
+    /// The loops that write a copied band's rows.
+    rows: rows::RamRows,
     /// Program origins: HSYNC, VSYNC, DE, pixels.
     origins: [u8; 4],
 
@@ -400,6 +460,8 @@ pub struct State {
     filter_bytes: u32,
     /// 1: bands are ordered-dithered at the RGB565 conversion.
     dither: u8,
+    /// How `surface0` is shown when `draw` is not wired: a `FIT_*`.
+    surface_fit: u8,
     pack_params: [[u8; PACK_PARAM]; PACKS],
     pack_lens: [u8; PACKS],
 
@@ -433,6 +495,10 @@ pub struct State {
     surface: Option<Input>,
     own_frame: [u8; OWN_FRAME_BYTES],
     own_frame_len: usize,
+    /// The bands of the picture shown that are copied from `surface0`
+    /// undrawn, and the extent and format of the surface it was planned for.
+    direct: Option<Direct>,
+    planned: Option<(u16, u16, TexelFormat)>,
     scratch: *mut u8,
     scratch_bytes: usize,
     ring: *mut u8,
@@ -440,6 +506,18 @@ pub struct State {
     cache: Option<BandCache<'static>>,
     /// Refreshes the picture shown has begun, up to 255.
     picture_refreshes: u8,
+    /// The scan caught the renderer in the refresh being drawn, and in the
+    /// one before it.
+    late: bool,
+    was_late: bool,
+    /// The band of the picture shown each slot was last filled with, while
+    /// it is not cached; [`NO_ENTRY`] for none.
+    slot_entry: [u8; MAX_SLOTS],
+    /// What each band last cost to draw and convert, in units of
+    /// [`COST_US`], and the most a band of the picture has cost to encode,
+    /// µs.
+    entry_cost: [u8; ENTRIES_MAX],
+    encode_us: u32,
 
     // The scan, as `LIST_STATUS` last answered. Band counts wrap.
     /// Bands sent since the list started.
@@ -462,12 +540,20 @@ pub struct State {
     /// been sent.
     slot_free_at: [u32; MAX_SLOTS],
     slot_armed: u32,
+    /// The next piece reads the inputs; otherwise it draws.
+    input_turn: bool,
+    /// Pieces of drawing since input's last turn that took its place.
+    draws_in_a_row: u8,
+    /// The last piece of drawing left another to do.
+    drawing: bool,
     /// The scratch holds band `next`, drawn and waiting for a slot.
     drawn: bool,
     /// Band `next` is black: nothing is retained to draw.
     black: bool,
     /// Band `next` is in the cache, not drawn.
     cached: bool,
+    /// Band `next` is copied from `surface0` when its slot is filled.
+    copied: bool,
     /// Band `next` is the first drawn of its refresh.
     first_of_refresh: bool,
     /// A frame committed and waits for the next refresh.
@@ -537,6 +623,8 @@ macro_rules! params_with {
         31, path_bytes, u32, PATH_BYTES_DEFAULT
             => |s, d, len| { s.path_bytes = p_u32(d, len, 0, PATH_BYTES_DEFAULT); };
         35, dither, u8, 0, max 1 => |s, d, len| { s.dither = p_u8(d, len, 0, 0); };
+        39, surface_fit, u8, 0, enum { stretch = 0, whole = 1 }
+            => |s, d, len| { s.surface_fit = p_u8(d, len, 0, FIT_STRETCH); };
         $($extra)*
     }
     };
@@ -1320,6 +1408,9 @@ pub unsafe extern "C" fn module_new(
     if s.dither > 1 {
         return refuse(sys, b"dither is 0 or 1");
     }
+    if s.surface_fit > FIT_WHOLE {
+        return refuse(sys, b"surface_fit is stretch or whole");
+    }
     if s.filter_results > vd::filter::RESULTS_MAX || (s.filter_results != 0 && s.layer_depth == 0) {
         return refuse(
             sys,
@@ -1367,7 +1458,7 @@ pub unsafe extern "C" fn module_new(
     s.gpio_base = gpio_base;
 
     // Timing.
-    let sys_hz = dev_sys_clock_hz(sys);
+    let sys_hz = dev_sys_clock_hz(sys).max(MIN_SYS_HZ);
     let Some(t) = timing(sys_hz, s.refresh_mhz, s.width, s.height, s.band_rows) else {
         return refuse(sys, b"refresh_mhz is outside what the sync divider reaches");
     };
@@ -1386,9 +1477,7 @@ pub unsafe extern "C" fn module_new(
             .send(sys, 1);
         return abi::answer::INVALID;
     }
-    s.divider_256 = t.divider_256;
-    s.achieved_mhz = t.achieved_mhz;
-    s.band_us = t.band_us;
+    set_timing(s, &t);
 
     // The byte strings RES_REF records resolve against: each `pack` param
     // names a program of this instance, read where the node image holds it.
@@ -1529,8 +1618,11 @@ pub unsafe extern "C" fn module_new(
         )),
     );
     core::ptr::write(&raw mut s.painter, Some(painter));
+    // Zeroed state is not `None` for every option.
+    core::ptr::write(&raw mut s.direct, None);
+    core::ptr::write(&raw mut s.planned, None);
     if s.draw < 0 {
-        write_own_frame(s);
+        write_own_frame(s, None);
     }
 
     // The panel: its timer and backlight, then its register interface; the
@@ -1556,15 +1648,43 @@ pub unsafe extern "C" fn module_new(
         return rc;
     }
     timer_set(sys, s.timer_handle, 20);
+    s.rows.load();
     s.phase = Phase::ResetHigh;
     0
 }
 
-/// The frame drawn when `draw` is not wired: `surface0`, whole, scaled to
-/// the panel. A source reaching past the surface is cut to it, so the
-/// largest source there is names whatever the surface's extent turns out
-/// to be.
-fn write_own_frame(s: &mut State) {
+/// The whole-number scale and first pixel of `extent` texels centred on
+/// `panel` pixels at `scale`; a surface larger than the panel is cut evenly
+/// at both edges, the odd pixel off the first.
+fn centred(extent: u16, panel: u16, scale: i32) -> (i32, i32) {
+    let size = i32::from(extent) * scale;
+    ((i32::from(panel) - size) >> 1, size)
+}
+
+/// The frame drawn when `draw` is not wired: `surface0`, whole. Stretched,
+/// it covers the panel: a source reaching past the surface is cut to it, so
+/// the largest source there is names whatever the surface's extent turns
+/// out to be. Under `FIT_WHOLE` a surface of `extent` is centred at the
+/// largest whole-number scale the panel holds, at least 1, over black.
+fn write_own_frame(s: &mut State, extent: Option<(u16, u16)>) {
+    let mut dst = vd::Rect {
+        x: 0,
+        y: 0,
+        w: i32::from(s.width) * vd::FX_ONE,
+        h: i32::from(s.height) * vd::FX_ONE,
+    };
+    if let Some((w, h)) = extent.filter(|_| s.surface_fit == FIT_WHOLE) {
+        let across = s.width.checked_div(w).unwrap_or(0);
+        let down = s.height.checked_div(h).unwrap_or(0);
+        let scale = i32::from(across.min(down).max(1));
+        let ((x, w), (y, h)) = (centred(w, s.width, scale), centred(h, s.height, scale));
+        dst = vd::Rect {
+            x: x * vd::FX_ONE,
+            y: y * vd::FX_ONE,
+            w: w * vd::FX_ONE,
+            h: h * vd::FX_ONE,
+        };
+    }
     let panel = vd::PRect {
         x: 0,
         y: 0,
@@ -1586,12 +1706,7 @@ fn write_own_frame(s: &mut State) {
                 w: u16::MAX,
                 h: u16::MAX,
             },
-            dst: vd::Rect {
-                x: 0,
-                y: 0,
-                w: i32::from(s.width) * vd::FX_ONE,
-                h: i32::from(s.height) * vd::FX_ONE,
-            },
+            dst,
         },
         vd::Record::Commit { revision: 1 },
     ];
@@ -1684,6 +1799,27 @@ unsafe fn load_into(s: &mut State, pio: Pio, which: usize, program: &[u16]) -> R
     Ok(())
 }
 
+/// Take `t` as the scan's timing.
+fn set_timing(s: &mut State, t: &Timing) {
+    s.divider_256 = t.divider_256;
+    s.achieved_mhz = t.achieved_mhz;
+    s.band_us = t.band_us;
+}
+
+/// Whether the system clock is the one the scan needs (a measurement of it
+/// may read a little low): the timing is then taken from it.
+unsafe fn clock_ready(s: &mut State) -> bool {
+    let sys_hz = dev_sys_clock_hz(&*s.syscalls);
+    if sys_hz < MIN_SYS_HZ - MIN_SYS_HZ / 100 {
+        return false;
+    }
+    let sys_hz = sys_hz.max(MIN_SYS_HZ);
+    if let Some(t) = timing(sys_hz, s.refresh_mhz, s.width, s.height, s.band_rows) {
+        set_timing(s, &t);
+    }
+    true
+}
+
 /// One part of the start: whether it was the last. The kernel's answer
 /// when a call fails.
 unsafe fn start_part(s: &mut State, part: Part) -> Result<bool, i32> {
@@ -1770,17 +1906,19 @@ unsafe fn start_part(s: &mut State, part: Part) -> Result<bool, i32> {
             }
             pio_outputs(sys, data, 1, pins.rgb.out_base, 16, pins.rgb);
         }
-        Part::Scan => {
-            start_scan(s)?;
+        Part::Words => first_words(s),
+        Part::Ring => lend_ring(s)?,
+        Part::List => start_list(s)?,
+        Part::Report => {
+            say_scanning(s);
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Give each machine its first word, start the scan list and release the
-/// sync machines. The kernel's answer when a call fails.
-unsafe fn start_scan(s: &mut State) -> Result<(), i32> {
+/// Give each machine its first word.
+unsafe fn first_words(s: &mut State) {
     let sys = &*s.syscalls;
     let (sync, data) = (pio_of(s, SYNC), pio_of(s, DATA));
     let [hsync_origin, vsync_origin, de_origin, rgb_origin] = s.origins;
@@ -1799,11 +1937,16 @@ unsafe fn start_scan(s: &mut State) -> Result<(), i32> {
     pio_push(sys, sync, 1, u32::from(s.height) - 1);
     pio_push(sys, data, 0, u32::from(s.height) - 1);
     pio_push(sys, data, 1, u32::from(s.width) - 1);
+}
 
-    // The data machines run first and take their words, so the FIFO the
-    // list fills holds pixels only; then the list, every entry fill; then
-    // the sync machines, whose first frame the list is waiting for.
-    pio_enable(sys, data, 0x03, true);
+/// Start the data machines, open the scan list and lend it the ring. The
+/// kernel's answer when a call fails.
+///
+/// The data machines run first and take their words, so the FIFO the list
+/// fills holds pixels only.
+unsafe fn lend_ring(s: &mut State) -> Result<(), i32> {
+    let sys = &*s.syscalls;
+    pio_enable(sys, pio_of(s, DATA), 0x03, true);
     let handle = (sys.provider_open)(
         abi::registry::platform_dma_handle::ID as u32,
         dma_handle::CREATE,
@@ -1819,6 +1962,15 @@ unsafe fn start_scan(s: &mut State) -> Result<(), i32> {
     if lent < 0 {
         return Err(lent);
     }
+    Ok(())
+}
+
+/// Start the scan list, every entry fill. It fills the pixel machine's
+/// FIFO and waits there: nothing moves until the sync machines run. The
+/// kernel's answer when a call fails.
+unsafe fn start_list(s: &mut State) -> Result<(), i32> {
+    let sys = &*s.syscalls;
+    let data = pio_of(s, DATA);
     // The pixel machine's TX FIFO: machine 1 of the data block.
     let dreq = data.num * 8 + 1;
     let mut arg = dma_raw::list_start::encode(
@@ -1830,7 +1982,7 @@ unsafe fn start_scan(s: &mut State) -> Result<(), i32> {
         s.slot_bytes / 2,
     );
     let rc = (sys.provider_call)(
-        handle,
+        s.dma_handle,
         dma_handle::LIST_START,
         arg.as_mut_ptr(),
         arg.len(),
@@ -1840,15 +1992,26 @@ unsafe fn start_scan(s: &mut State) -> Result<(), i32> {
     if rc < 0 {
         return Err(rc);
     }
-    pio_enable(sys, sync, 0x03, true);
-    if s.bl_handle >= 0 {
-        gpio_set(sys, s.bl_handle, 0);
-    }
-
     s.next = UNARMABLE_AT_START;
     s.next_entry = UNARMABLE_AT_START as u16;
     s.first_of_refresh = true;
+    Ok(())
+}
+
+/// Start the sync machines, whose first frame the list is waiting for, and
+/// light the panel.
+unsafe fn start_sync(s: &mut State) {
+    let sys = &*s.syscalls;
+    pio_enable(sys, pio_of(s, SYNC), 0x03, true);
+    if s.bl_handle >= 0 {
+        gpio_set(sys, s.bl_handle, 0);
+    }
     s.status_at_us = dev_micros(sys);
+}
+
+/// Say what is scanning.
+unsafe fn say_scanning(s: &mut State) {
+    let sys = &*s.syscalls;
     Line::new(b"[st7701s] scanning ")
         .number(u32::from(s.width))
         .text(b"x")
@@ -1868,7 +2031,6 @@ unsafe fn start_scan(s: &mut State) -> Result<(), i32> {
         .text(b" gpio_base=")
         .number(u32::from(s.gpio_base))
         .send(sys, 3);
-    Ok(())
 }
 
 // ============================================================================
@@ -1917,6 +2079,22 @@ fn underruns(s: &State) -> u32 {
         s.sent.min(UNARMABLE_AT_START).min(s.list_underruns)
     };
     s.list_underruns.wrapping_sub(unarmable)
+}
+
+/// Read `surface0` until it has nothing more, its picture is complete, or
+/// the step's time for it is spent: whether it may hold more.
+unsafe fn read_surface(s: &mut State) -> bool {
+    let sys = &*s.syscalls;
+    let Some(surface) = s.surface.as_mut() else {
+        return false;
+    };
+    let began = dev_micros(sys);
+    while surface.pump(sys, INPUT_CHUNK) {
+        if dev_micros(sys).wrapping_sub(began) >= INPUT_US {
+            return true;
+        }
+    }
+    false
 }
 
 /// Take records from `draw` until the buffered bytes end or a frame
@@ -1982,10 +2160,13 @@ unsafe fn begin_refresh(s: &mut State) {
     }
     s.refresh_cost_us = 0;
     s.refresh_bands = 0;
+    s.was_late = core::mem::take(&mut s.late);
     let mut changed = false;
+    let mut framed = false;
     if s.frame_waiting {
         s.frame_waiting = false;
         changed = true;
+        framed = true;
         if s.next.wrapping_sub(s.committed_at) > u32::from(s.bands) {
             s.late_frames = s.late_frames.wrapping_add(1);
         }
@@ -1997,12 +2178,59 @@ unsafe fn begin_refresh(s: &mut State) {
         changed |= surface.commit();
     }
     if changed {
+        plan_copies(s, framed);
         s.picture_refreshes = 0;
+        s.slot_entry = [NO_ENTRY; MAX_SLOTS];
+        s.encode_us = 0;
         if let Some(cache) = s.cache.as_mut() {
             cache.clear();
         }
     }
     s.picture_refreshes = s.picture_refreshes.saturating_add(1);
+}
+
+/// Find the bands of the picture shown that `surface0` is copied into,
+/// when its frame is new (`framed`) or the surface has another extent or
+/// format than the last plan was made for.
+fn plan_copies(s: &mut State, framed: bool) {
+    let surfaces = Rasters(s.surface.as_ref());
+    let shown = surfaces
+        .surface(0)
+        .map(|t| (t.width(), t.height(), t.format()));
+    if !framed && shown == s.planned {
+        return;
+    }
+    s.planned = shown;
+    s.direct = None;
+    let Some((w, h, _)) = shown else {
+        return;
+    };
+    if s.draw < 0 {
+        write_own_frame(s, Some((w, h)));
+    }
+    if s.dither == 1 {
+        // The dither is the conversion's, which a copied band never meets.
+        return;
+    }
+    let surfaces = Rasters(s.surface.as_ref());
+    let (Some(ingest), Some(painter)) = (s.ingest.as_ref(), s.painter.as_mut()) else {
+        return;
+    };
+    let frame = if s.draw < 0 {
+        s.own_frame.get(..s.own_frame_len)
+    } else {
+        ingest.frame().map(|(frame, _)| frame)
+    };
+    s.direct = frame.and_then(|frame| {
+        Direct::plan(
+            frame,
+            painter,
+            ingest.store(),
+            &surfaces,
+            (s.width, s.height),
+            s.band_rows,
+        )
+    });
 }
 
 /// Draw band `next` into the scratch.
@@ -2049,19 +2277,100 @@ unsafe fn draw_band(s: &mut State) {
     raster::replay(frame, index, painter, &mut band, ingest.store(), &surfaces);
 }
 
-/// Write band `next` into ring slot `slot`: black, from the cache, or
-/// converted from the scratch. A converted band of a picture past its
-/// first refresh is cached while the cache has room.
+/// Whether the band in hand is cached as it is converted, whatever that
+/// costs: a picture that is late anyway, since that is what brings it back in
+/// time, and one the ring has given no time to for [`CACHE_PATIENCE`]
+/// refreshes. Any other band is cached by [`cache_a_slot`].
+fn cache_at_once(s: &State) -> bool {
+    s.picture_refreshes >= 2 && (s.was_late || s.picture_refreshes > CACHE_PATIENCE)
+}
+
+/// With no slot free to draw into, cache a band a slot still holds, if there
+/// is one and the time for it: whether one was. Encoding a band costs about
+/// what drawing it did, so what the ring is ahead by, less the band part
+/// sent, has to cover it and the next band after it.
+unsafe fn cache_a_slot(s: &mut State) -> bool {
+    let sys = &*s.syscalls;
+    let Some(cache) = s.cache.as_mut() else {
+        return false;
+    };
+    if s.picture_refreshes < 2 {
+        return false;
+    }
+    let cost_of = |entry: u16| {
+        s.entry_cost
+            .get(usize::from(entry))
+            .map_or(s.band_us, |cost| (u32::from(*cost) + 1) * COST_US)
+    };
+    let next_us = if cache.holds(s.next_entry) {
+        s.band_us / 2
+    } else {
+        cost_of(s.next_entry)
+    };
+    let ahead = (s.next.wrapping_sub(s.sent) as i32 - ARM_LEAD - 1).max(0) as u32;
+    let spare = ahead.saturating_mul(s.band_us).saturating_sub(next_us);
+    let found = s.slot_entry.iter().position(|&entry| {
+        entry != NO_ENTRY
+            && !cache.holds(u16::from(entry))
+            && s.encode_us.max(cost_of(u16::from(entry))) <= spare
+    });
+    let Some(slot) = found else {
+        return false;
+    };
+    let entry = core::mem::replace(&mut s.slot_entry[slot], NO_ENTRY);
+    let bytes = s.slot_bytes as usize;
+    let sent = core::slice::from_raw_parts(s.ring.add(slot * bytes), bytes);
+    let began = dev_micros(sys);
+    cache.encode(u16::from(entry), sent);
+    let cost = dev_micros(sys).wrapping_sub(began) as u32;
+    s.encode_us = s.encode_us.max(cost);
+    true
+}
+
+/// Write band `next` into ring slot `slot`: black, from the cache, copied
+/// from `surface0`, or converted from the scratch. A copied band is not
+/// cached: keeping it would cost more than the copy. A converted band of a
+/// picture past its first refresh is cached while the cache has room, from
+/// its slot when there is time ([`cache_a_slot`]).
 unsafe fn fill_slot(s: &mut State, slot: usize) {
     let bytes = s.slot_bytes as usize;
     let out = core::slice::from_raw_parts_mut(s.ring.add(slot * bytes), bytes);
+    s.slot_entry[slot % MAX_SLOTS] = NO_ENTRY;
     if s.black {
-        out.fill(0);
+        let rows = usize::from(s.band_rows);
+        let black = Picture {
+            stride: usize::from(s.width) * 2,
+            from_stride: 0,
+            left: usize::from(s.width),
+            texels: 0,
+            right: 0,
+            kx: 1,
+            ky: rows,
+            first: rows,
+            count: rows,
+            border: 0,
+        };
+        if !s.rows.picture(&black, &[], out) {
+            out.fill(0);
+        }
         return;
     }
     if s.cached {
         if let Some(cache) = s.cache.as_ref() {
             cache.decode(s.next_entry, out);
+        }
+        return;
+    }
+    if s.copied {
+        let surfaces = Rasters(s.surface.as_ref());
+        let done = s.direct.as_ref().is_some_and(|direct| {
+            surfaces.surface(direct.input()).is_some_and(|texels| {
+                direct.band_rgb565(&texels, s.width, s.next_entry * s.band_rows, out, &s.rows)
+            })
+        });
+        if !done {
+            // Unreachable: the plan is made for the surface shown.
+            out.fill(0);
         }
         return;
     }
@@ -2071,6 +2380,7 @@ unsafe fn fill_slot(s: &mut State, slot: usize) {
         w: s.width,
         h: s.band_rows,
     };
+    let began = dev_micros(&*s.syscalls);
     let pixels = core::slice::from_raw_parts_mut(s.scratch, s.scratch_bytes);
     let Some(mut band) = Band::new(pixels, region) else {
         out.fill(0);
@@ -2083,9 +2393,18 @@ unsafe fn fill_slot(s: &mut State, slot: usize) {
             band.row_rgb565(i32::from(region.y) + i as i32, row);
         }
     }
-    if s.picture_refreshes >= 2 {
-        if let Some(cache) = s.cache.as_mut() {
+    let cost = s
+        .band_cost_us
+        .saturating_add(dev_micros(&*s.syscalls).wrapping_sub(began) as u32);
+    if let Some(held) = s.entry_cost.get_mut(usize::from(s.next_entry)) {
+        *held = (cost / COST_US).min(u32::from(u8::MAX)) as u8;
+    }
+    let at_once = cache_at_once(s);
+    if let Some(cache) = s.cache.as_mut() {
+        if at_once {
             cache.encode(s.next_entry, out);
+        } else {
+            s.slot_entry[slot % MAX_SLOTS] = u8::try_from(s.next_entry).unwrap_or(NO_ENTRY);
         }
     }
 }
@@ -2102,25 +2421,34 @@ unsafe fn render(s: &mut State) -> Result<bool, i32> {
             // costing.
             let lead = 1 + s.last_band_us / s.band_us.max(1);
             let lead = lead.min(u32::from(s.bands)) as i32;
+            s.late = true;
             advance(s, (ARM_LEAD + lead - ahead) as u32);
         }
+        let began_refresh = s.first_of_refresh;
         if s.first_of_refresh {
             s.first_of_refresh = false;
             begin_refresh(s);
         }
-        let began = dev_micros(sys);
         s.cached = s.cache.as_ref().is_some_and(|c| c.holds(s.next_entry));
-        if s.cached {
+        s.copied = s.direct.as_ref().is_some_and(|d| d.takes(s.next_entry));
+        s.band_cost_us = 0;
+        if s.cached || s.copied {
             s.black = false;
         } else {
+            let began = dev_micros(sys);
             draw_band(s);
+            s.band_cost_us = dev_micros(sys).wrapping_sub(began) as u32;
         }
-        s.band_cost_us = dev_micros(sys).wrapping_sub(began) as u32;
         s.drawn = true;
-        return Ok(true);
+        // A band that is copied needs no drawing: it goes into its slot in
+        // this piece, unless the piece began a refresh.
+        if began_refresh || !(s.cached || s.copied) {
+            return Ok(true);
+        }
     }
     if ahead < ARM_LEAD {
         // Drawn too late to arm: it goes out as fill.
+        s.late = true;
         s.last_band_us = s.band_cost_us.max(s.band_us);
         s.drawn = false;
         return Ok(true);
@@ -2166,6 +2494,49 @@ unsafe fn render(s: &mut State) -> Result<bool, i32> {
     s.drawn = false;
     advance(s, 1);
     Ok(true)
+}
+
+/// One piece of drawing: read how far the scan has run, then draw and arm
+/// bands until no slot is free or [`DRAW_US`] has passed. Whether there may
+/// be more to draw.
+unsafe fn draw(s: &mut State) -> Result<bool, i32> {
+    let sys = &*s.syscalls;
+    read_scan(s);
+    let began = dev_micros(sys);
+    while render(s)? {
+        if dev_micros(sys).wrapping_sub(began) >= DRAW_US {
+            return Ok(true);
+        }
+    }
+    Ok(cache_a_slot(s))
+}
+
+/// Whether, after a piece of drawing, the next is another rather than
+/// input's: less than half the ring is ahead of the scan, and the bands it
+/// would lose to input show as fill while input can wait. At most
+/// [`DRAWS_PER_INPUT`] pieces follow each other so, so a renderer that never
+/// gains on the scan still takes input.
+fn draws_again(s: &mut State) -> bool {
+    let ahead = s.next.wrapping_sub(s.sent) as i32 - ARM_LEAD;
+    let short = ahead < i32::from(s.slots) / 2;
+    if s.drawing && short && s.draws_in_a_row + 1 < DRAWS_PER_INPUT {
+        s.draws_in_a_row += 1;
+        return true;
+    }
+    s.draws_in_a_row = 0;
+    false
+}
+
+/// Ask for the step that finds the next free slot. The list raises no event
+/// the step can wait on: the scan frees a ring slot each band period, so
+/// look again within an eighth of what the full ring can spare. The rest is
+/// for the wake itself, which takes as long as the wait where the other core
+/// has the flash cache, and for a stretch of bands that take longer than the
+/// scan does.
+unsafe fn look_again(s: &State) {
+    let spare = u32::from(s.slots).saturating_sub(ARM_LEAD as u32).max(1);
+    let within = (s.band_us.max(1) * spare / 8).max(1);
+    dev_wake_at(&*s.syscalls, within / 2, within);
 }
 
 /// Emit the counters once a second, and the status line every `status_s`.
@@ -2240,6 +2611,10 @@ unsafe fn fail(s: &mut State, what: &[u8], rc: i32) -> StepReturn {
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut State);
     let sys = &*s.syscalls;
+    // The block the start claims first says what clock the scan needs, and
+    // the chip may have been running slower until then.
+    let clock_settled =
+        s.phase != Phase::Start || s.start_part != Part::VsyncProgram || clock_ready(s);
     match s.phase {
         Phase::ResetHigh => {
             if timer_expired(sys, s.timer_handle) {
@@ -2260,6 +2635,8 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         Phase::ResetRelease => {
             if timer_expired(sys, s.timer_handle) {
                 s.phase = Phase::Registers;
+                // No timer runs into the next phase: ask for its step.
+                dev_wake_self(sys);
             }
             StepReturn::Continue
         }
@@ -2288,18 +2665,31 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 gpio_set(sys, s.spi9.cs, 1);
                 s.phase = Phase::Start;
                 s.start_part = Part::HsyncProgram;
+                dev_wake_self(sys);
             }
             StepReturn::Continue
         }
         // One part a step, each step its own: no burst carries the start
         // into the next part or into the first band.
+        Phase::Start if !clock_settled => {
+            s.clock_waits += 1;
+            if s.clock_waits > CLOCK_WAITS {
+                return fail(
+                    s,
+                    b"starting the scan (the system clock stays below 150 MHz: another module holds it)",
+                    abi::answer::IO_FAILED,
+                );
+            }
+            dev_wake_in(sys, 1000);
+            StepReturn::Continue
+        }
         Phase::Start => match start_part(s, s.start_part) {
             Ok(last) => {
                 match s.start_part.next() {
                     Some(next) if !last => s.start_part = next,
-                    _ => s.phase = Phase::Run,
+                    _ => s.phase = Phase::Fill,
                 }
-                // The next part, or the first band, in the next step.
+                // The next part, or the first bands, in the next step.
                 dev_wake_self(sys);
                 StepReturn::Continue
             }
@@ -2310,25 +2700,48 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             ),
             Err(rc) => fail(s, b"starting the scan", rc),
         },
-        Phase::Run => {
-            read_scan(s);
-            if let Some(surface) = s.surface.as_mut() {
-                surface.pump(sys, INPUT_BYTES_PER_STEP);
-            }
-            read_draw(s);
-            let more = match render(s) {
-                Ok(more) => more,
-                Err(rc) => return fail(s, b"arming a band", rc),
-            };
-            report(s);
-            if more {
-                StepReturn::Burst
-            } else {
-                // The list raises no event the step can wait on: the scan
-                // frees a ring slot each band period, so look again then.
-                dev_wake_in(sys, s.band_us.max(1));
+        // The ring full before the first frame leaves: the scan starts with
+        // every slot ahead of it, not chasing the first band.
+        Phase::Fill => match draw(s) {
+            Ok(more) => {
+                if more {
+                    dev_wake_self(sys);
+                } else {
+                    start_sync(s);
+                    s.phase = Phase::Run;
+                    // The scan runs from here: the next step is due by the
+                    // ring, not at the domain's next pass.
+                    look_again(s);
+                }
                 StepReturn::Continue
             }
+            Err(rc) => fail(s, b"arming a band", rc),
+        },
+        Phase::Run => {
+            let began = dev_micros(sys);
+            loop {
+                let more = if s.input_turn {
+                    read_draw(s);
+                    read_surface(s) || s.drawing
+                } else {
+                    s.drawing = match draw(s) {
+                        Ok(drawing) => drawing,
+                        Err(rc) => return fail(s, b"arming a band", rc),
+                    };
+                    true
+                };
+                s.input_turn = !s.input_turn && !draws_again(s);
+                if !more {
+                    break;
+                }
+                if dev_micros(sys).wrapping_sub(began) >= STEP_US {
+                    report(s);
+                    return StepReturn::Burst;
+                }
+            }
+            report(s);
+            look_again(s);
+            StepReturn::Continue
         }
         Phase::Failed => StepReturn::error(abi::answer::IO_FAILED),
     }

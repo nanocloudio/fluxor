@@ -332,7 +332,7 @@ pub extern "C" fn kernel_power_counts() -> u32 {
 #[no_mangle]
 pub extern "C" fn kernel_host_event(module_index: u32) {
     if crate::kernel::ipc::event::latch_module_wake(module_index as usize) {
-        crate::kernel::power::wake_for(module_index as u16);
+        crate::kernel::power::wake_for(module_index as usize);
     }
 }
 

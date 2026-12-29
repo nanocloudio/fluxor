@@ -125,6 +125,10 @@ fn rp_disable_interrupts() -> u32 {
     was
 }
 
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.rp_restore_interrupts"
+)]
 fn rp_restore_interrupts(saved: u32) {
     if saved == 0 {
         // SAFETY: interrupts were enabled when the matching disable read
@@ -365,6 +369,7 @@ pub(super) static RP_HAL_OPS: HalOps = HalOps {
         #[cfg(not(fluxor_raw_noise))]
         raw_noise: None,
         spin_backoff: || {},
+        ram_copy: crate::arch::copy::RAM_COPY,
     },
     // The RP2350's OTP seal key (`otp_seal`), when the page holds one: read
     // once, then soft-locked for the rest of the boot. An RP2040 has no OTP

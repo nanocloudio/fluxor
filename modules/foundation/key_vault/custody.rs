@@ -108,12 +108,18 @@ fn token_call(s: &mut State, jk: &JobKey, stage: u8, op: u32, handle: i32, arg: 
         return cc.rc[st];
     }
     if stage > cc.stage || cc.issued != 0 {
+        // Held back only for this call's token call: the next makes it.
+        s.waiters = WAITERS_MOVED;
         return RETRY;
     }
     cc.issued = 1;
     let rc = kcall(s, handle, op, arg, &mut []);
     let rc = match rc {
-        RETRY | BUSY => return RETRY,
+        // The repeat asks the token again.
+        RETRY | BUSY => {
+            s.waiters = WAITERS_MOVED;
+            return RETRY;
+        }
         // No provider: refused, and the job is over.
         UNKNOWN_OP | NO_DEVICE => {
             s.custody_call = CustodyCall::idle();
@@ -152,6 +158,8 @@ fn token_done(s: &mut State, jk: &JobKey) {
         zeroize(&mut s.custody_call.answer[1]);
         s.custody_call = CustodyCall::idle();
         s.custody_call.issued = issued;
+        // A caller refused for this job may now take its place.
+        waiters_moved(s);
     }
 }
 

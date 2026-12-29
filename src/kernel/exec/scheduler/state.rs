@@ -459,8 +459,9 @@ pub(crate) enum MonLine {
     BudgetOverrun = 1,
     BurstAbort = 2,
     Hotstart = 3,
+    IdleSleep = 4,
 }
-const MON_LINES: usize = 4;
+const MON_LINES: usize = 5;
 
 /// The least time between two lines of one monitor kind in one domain (ms).
 /// On a coarse-timer host (the browser's `now_micros` floor is ~1–2 ms) every

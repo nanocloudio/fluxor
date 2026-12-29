@@ -217,7 +217,6 @@ pub fn notify_waiters(provider: usize) {
         return;
     }
     let p = provider as ModuleId;
-    let mut rang = false;
     let slots = crate::kernel::exec::scheduler::committed_module_slots();
     for (caller, row) in WAITING_ON.iter().enumerate().take(slots) {
         let mut waited = false;
@@ -228,12 +227,9 @@ pub fn notify_waiters(provider: usize) {
                 waited = true;
             }
         }
-        if waited {
-            rang |= latch_module_wake(caller);
+        if waited && latch_module_wake(caller) {
+            crate::kernel::power::wake_for(caller);
         }
-    }
-    if rang {
-        hal::wake_scheduler();
     }
 }
 
@@ -305,7 +301,10 @@ pub fn undertake_wake(caller: usize) {
 }
 
 /// Take the undertaking a kernel provider gave for `caller`'s call, if any.
-#[inline]
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.take_wake_undertaken"
+)]
 pub fn take_wake_undertaken(caller: usize) -> bool {
     let Some(word) = WAKE_UNDERTAKEN.get(caller / 64) else {
         return false;
@@ -517,14 +516,13 @@ pub fn event_signal(handle: i32) -> i32 {
 #[inline(never)]
 fn raise(slot: &EventSlot) {
     slot.signaled.store(true, Ordering::Release);
-    let owner = slot.owner.load(Ordering::Relaxed);
-    if (owner as usize) < crate::kernel::exec::scheduler::committed_module_slots()
-        && !latch_module_wake(owner as usize)
-    {
-        // Owner paused: wake deferred, doorbell suppressed.
-        return;
+    let owner = usize::from(slot.owner.load(Ordering::Relaxed));
+    if owner >= crate::kernel::exec::scheduler::committed_module_slots() {
+        hal::wake_scheduler();
+    } else if latch_module_wake(owner) {
+        crate::kernel::power::wake_for(owner);
     }
-    hal::wake_scheduler();
+    // Else the owner is paused: its wake is deferred, and nothing rings.
 }
 
 /// Signal the event `handle` names from interrupt context (an IRQ bound with
@@ -789,7 +787,7 @@ fn owe_pass_by(module_idx: usize, within_us: u64) {
     while cur == 0 || cur > at {
         match due.compare_exchange_weak(cur, at, Ordering::AcqRel, Ordering::Relaxed) {
             Ok(_) => {
-                hal::wake_scheduler();
+                crate::kernel::power::wake_for(module_idx);
                 return;
             }
             Err(seen) => cur = seen,
@@ -827,7 +825,10 @@ pub fn clear_latency_due(module_idx: usize) {
 
 /// Take `module_idx`'s wake bit if it is latched: a plain load first, so a
 /// module with no wake costs no read-modify-write.
-#[inline]
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.take_module_wake"
+)]
 pub fn take_module_wake(module_idx: usize) -> bool {
     let Some(word) = EVENT_WAKE_PENDING.get(module_idx / 64) else {
         return false;

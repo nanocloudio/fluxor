@@ -2078,18 +2078,50 @@ fn call_module_admitting(
         note_answer(caller, midx as usize, rc);
         return rc;
     }
+    let rc = primary_admitting(midx, f, state, handle, opcode, arg, data);
+    note_answer(caller, midx as usize, rc);
+    rc
+}
+
+/// Admit the owner `arg` begins with, and make the call for it.
+///
+/// The owners and the admissions are the primary core's, and an admission
+/// refused releases an owner there: called on another core, the call is
+/// handed to the primary as the caller and this core waits for the answer
+/// (`domains::delegate`), which is the function's first act, so a secondary
+/// core's stack carries this frame and no deeper. An interrupt handler is
+/// refused `WRONG_MODE`: it would wait on a pass.
+#[inline(never)]
+fn primary_admitting(
+    midx: ModuleId,
+    f: ModuleProviderDispatchFn,
+    state: *mut u8,
+    handle: i32,
+    opcode: u32,
+    arg: &mut [u8],
+    data: UserSpan<'_>,
+) -> i32 {
+    if crate::kernel::sys::hal::in_handler_mode() {
+        return answer::WRONG_MODE;
+    }
+    #[cfg(all(feature = "smp", not(feature = "process-host")))]
+    if crate::kernel::sys::hal::core_id() != 0 {
+        let mut call = Some((arg, data));
+        return crate::kernel::exec::domains::delegate(&mut || match call.take() {
+            Some((arg, data)) => primary_admitting(midx, f, state, handle, opcode, arg, data),
+            None => answer::BUSY,
+        });
+    }
     // The identity the record begins with, copied before the provider may
     // answer over it.
     let mut identity = [0u8; 16];
     let n = arg.len().min(16);
     identity[..n].copy_from_slice(&arg[..n]);
-    let rc = crate::kernel::workload::admission::deliver(&identity[..n], midx as usize, || {
+    crate::kernel::workload::admission::deliver(&identity[..n], midx as usize, || {
         in_provider_frame(midx as usize, || {
             call_module(f, state, handle, opcode, arg, data)
         })
-    });
-    note_answer(caller, midx as usize, rc);
-    rc
+    })
 }
 
 /// What module provider `provider` answered `caller`: "call again" makes the

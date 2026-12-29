@@ -150,6 +150,23 @@ impl<'a> Band<'a> {
         Some((x0, self.pixels.get_mut(at..at + len)?))
     }
 
+    /// Copy columns `x0..x1`, clamped to the band, of the row above into row
+    /// `py`: whether the band holds both rows.
+    pub(super) fn repeat(&mut self, py: i32, x0: i32, x1: i32) -> bool {
+        if py <= self.y || py >= self.y + self.rows {
+            return false;
+        }
+        let x0 = x0.max(self.x);
+        let x1 = x1.min(self.x + self.width);
+        if x0 >= x1 {
+            return false;
+        }
+        let stride = self.width as usize * self.bpp;
+        let at = (py - self.y) as usize * stride + (x0 - self.x) as usize * self.bpp;
+        let len = (x1 - x0) as usize * self.bpp;
+        super::copy_down(self.pixels, at - stride, len, at)
+    }
+
     /// Row `py` as RGB565, little-endian, into the front of `out` (under
     /// the ordered dither when `set_dither` turned it on): the bytes
     /// written, or `None` when the band does not hold the row, `out` is

@@ -318,6 +318,8 @@ fn job_for(
     job.handle = handle;
     job.request = request;
     job.touched = now;
+    // The job is there to advance: the call that advances it is the next.
+    s.waiters = WAITERS_MOVED;
     Ok(None)
 }
 

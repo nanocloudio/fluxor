@@ -17,7 +17,7 @@
 //!
 //! So the pull-up is last, and deliberately separate from [`init`].
 
-use crate::platform::rp::regs::{clear_w1c, modify32, read32, set_bits, wait_until, write32};
+use crate::platform::rp::regs::{clear_w1c, read32, set_bits, wait_until, write32};
 use crate::platform::rp::usb::control;
 use crate::platform::rp::usb::descriptor::{Endpoint, Transfer};
 use crate::platform::rp::usb::dpram::{layout, reg, DPRAM_BASE, REGS_BASE};
@@ -346,12 +346,26 @@ pub unsafe fn configure_endpoint(
     Ok(())
 }
 
-/// Stall an endpoint.
+/// Stall an endpoint: its buffer-control word says STALL, in place of any
+/// buffer it held.
+///
+/// EP0's word takes effect only with the direction's bit in `EP_STALL_ARM`,
+/// which the controller clears at the next SETUP: that is how a refused
+/// request leaves the endpoint able to take the one after it. The next
+/// buffer armed replaces the word.
 pub fn stall(endpoint: usize, is_in: bool) {
-    let bit = 1u32 << (endpoint * 2 + usize::from(is_in));
-    // SAFETY: the controller's own register; a read-modify-write is correct
-    // here because this register is not write-one-to-clear.
-    unsafe { modify32(REGS_BASE + reg::EP_STATUS_STALL_NAK, |v| v | bit) };
+    let Some(offset) = layout::ep_buffer_control(endpoint, is_in) else {
+        return;
+    };
+    // SAFETY: the controller's own register, and a buffer-control word
+    // inside DPRAM.
+    unsafe {
+        if endpoint == 0 {
+            // Bit 0 is IN, bit 1 OUT.
+            set_bits(REGS_BASE + reg::EP_STALL_ARM, 1 << u32::from(!is_in));
+        }
+        write32(DPRAM_BASE + offset, buf_ctrl::STALL);
+    }
 }
 
 // ============================================================================
@@ -446,6 +460,11 @@ impl Default for RpDeviceController {
 }
 
 impl RpDeviceController {
+    /// The wait between a buffer-control word and its `AVAILABLE`, in
+    /// `clk_sys` cycles: one period of the 48 MHz `clk_usb` at any `clk_sys`
+    /// up to 576 MHz.
+    const HANDOVER_CYCLES: u32 = 12;
+
     /// A controller with DPRAM unallocated.
     pub const fn new() -> Self {
         Self {
@@ -575,13 +594,18 @@ impl RpDeviceController {
     /// **Two writes, deliberately.** `AVAILABLE` transfers ownership of the
     /// buffer-control word to the hardware, so setting it in the same write
     /// as the length and toggle lets the SIE act before the rest of the word
-    /// is visible. The barrier between them is what makes that ordering real
-    /// rather than a hope about the compiler.
+    /// is visible. The SIE reads the word in `clk_usb`'s domain, so ordering
+    /// the writes is not enough: the second must follow the first by at
+    /// least one `clk_usb` period, which [`Self::HANDOVER_CYCLES`] of
+    /// `clk_sys` cover.
     fn arm(offset: usize, control: u32) {
         // SAFETY: `offset` is a buffer-control word inside DPRAM.
         unsafe {
             write32(DPRAM + offset, control);
             crate::arch::cortex_m::dmb();
+            for _ in 0..Self::HANDOVER_CYCLES {
+                crate::arch::cortex_m::nop();
+            }
             write32(DPRAM + offset, control | buf_ctrl::AVAILABLE);
         }
     }

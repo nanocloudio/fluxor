@@ -361,6 +361,7 @@ pub(super) static LINUX_HAL_OPS: HalOps = HalOps {
         spin_backoff: linux_yield,
         #[cfg(not(target_arch = "aarch64"))]
         spin_backoff: || {},
+        ram_copy: None,
     },
     seal: Seal {
         provenance: linux_seal_provenance,

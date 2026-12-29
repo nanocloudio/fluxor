@@ -42,7 +42,9 @@
 //! module runs per alias chain. See `docs/architecture/pipeline.md`
 //! §FIFO→Mailbox for mixing the modes in a pipeline.
 
-use crate::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicU16, AtomicU32, AtomicU8, Ordering};
+use crate::atomic::{
+    fence, AtomicBool, AtomicI16, AtomicI32, AtomicU16, AtomicU32, AtomicU8, Ordering,
+};
 use core::cell::UnsafeCell;
 
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
@@ -698,6 +700,10 @@ fn publish(slot: &ChannelSlot, len: u32, caller: ModuleId) -> i32 {
 /// # Safety
 /// `buf` must be valid for writes of `len` bytes (or null, which is
 /// rejected).
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.channel_read_as"
+)]
 pub unsafe fn read_as(handle: i32, caller: ModuleId, buf: *mut u8, len: usize) -> i32 {
     if buf.is_null() {
         return CHAN_EINVAL;
@@ -885,7 +891,7 @@ pub unsafe fn write_as(handle: i32, caller: ModuleId, data: *const u8, len: usiz
     if slot.mailbox.load(Ordering::Acquire) {
         let buf_slot = slot.buf();
         let Some((rec, cap)) = buffer_pool::acquire_write(buf_slot, caller) else {
-            writer_refused(slot, 1);
+            mailbox_refused(slot);
             return CHAN_EAGAIN;
         };
         if len > cap as usize {
@@ -910,6 +916,9 @@ pub unsafe fn write_as(handle: i32, caller: ModuleId, data: *const u8, len: usiz
     let took = slot.with_lock(|fifo, storage| match storage {
         Some(storage) => {
             let landed = land(slot, fifo, storage, input);
+            if !landed {
+                writer_refused(slot, len);
+            }
             (i32::from(landed), fifo.len())
         }
         None => (answer::INVALID, 0),
@@ -921,12 +930,84 @@ pub unsafe fn write_as(handle: i32, caller: ModuleId, data: *const u8, len: usiz
             committed(slot, input, unread, || {});
             len as i32
         }
-        (0, _) => {
-            writer_refused(slot, len);
-            CHAN_EAGAIN
-        }
+        (0, _) => CHAN_EAGAIN,
         _ => CHAN_EINVAL,
     }
+}
+
+/// The kernel's read of the whole records `handle`'s ring holds, packed into
+/// `out` ([`RingBufState::read_records`]) under one hold of its lock: the
+/// bytes they take, 0 when nothing is buffered, for a mailbox and for a
+/// handle that names no channel.
+///
+/// [`RingBufState::read_records`]: crate::kernel::ipc::ringbuf::RingBufState::read_records
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.channel_read_records"
+)]
+pub fn channel_read_records(handle: i32, out: &mut [u8]) -> usize {
+    let Some((_, slot)) = resolve(handle) else {
+        return 0;
+    };
+    if slot.mailbox.load(Ordering::Acquire) {
+        return 0;
+    }
+    let (read, space, left) = slot.with_lock(|fifo, storage| {
+        let read = storage.map_or(0, |s| fifo.read_records(s, out));
+        (read, fifo.space(), fifo.len())
+    });
+    if read > 0 {
+        wake_writer(slot, space, left);
+    }
+    read
+}
+
+/// The kernel's write of `packed` records ([`channel_read_records`]) to
+/// `handle`'s ring, each whole and in order while they fit, under one hold
+/// of its lock: the bytes of `packed` taken. The rest is for when the reader
+/// has made room.
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.channel_write_records"
+)]
+pub fn channel_write_records(handle: i32, packed: &[u8]) -> usize {
+    use crate::kernel::ipc::ringbuf::first_record;
+    let Some((_, slot)) = resolve(handle) else {
+        return 0;
+    };
+    if slot.mailbox.load(Ordering::Acquire) {
+        return 0;
+    }
+    let gone = slot.reader_gone.load(Ordering::Acquire);
+    let (taken, unread) = if gone {
+        (packed.len(), 0)
+    } else {
+        slot.with_lock(|fifo, storage| {
+            let Some(storage) = storage else {
+                return (0, 0);
+            };
+            let mut at = 0;
+            while let Some((record, bytes)) = first_record(&packed[at..]) {
+                if !land(slot, fifo, storage, record) {
+                    break;
+                }
+                at += bytes;
+            }
+            (at, fifo.len())
+        })
+    };
+    if taken > 0 {
+        slot.ever_written.store(true, Ordering::Release);
+        if slot.mirror.load(Ordering::Acquire) >= 0 {
+            let mut rest = &packed[..taken];
+            while let Some((record, bytes)) = first_record(rest) {
+                mirror_write(slot, record);
+                rest = &rest[bytes..];
+            }
+        }
+        wake_consumer(slot, unread);
+    }
+    taken
 }
 
 /// The kernel's write to `handle`. See [`write_as`].
@@ -1027,14 +1108,14 @@ pub fn channel_set_wake(handle: i32, module_idx: i32, wake_bytes: u32, latency_u
     slot.wake_module.store(clamped, Ordering::Release);
 }
 
-/// Wake `m` (a module index), ringing the scheduler only when its bit was
+/// Wake `m` (a module index), ringing its core only when its bit was
 /// newly latched. `latch_module_wake` returns false when `m`'s owner is
 /// paused: the wake is deferred (re-latched on `owner_resume`) and nothing
 /// rings, so a write into a paused owner never leaks a cross-domain wake.
 #[inline]
 fn wake_module(m: usize) {
     if crate::kernel::ipc::event::latch_module_wake_new(m) {
-        crate::kernel::sys::hal::wake_scheduler();
+        crate::kernel::power::wake_for(m);
     }
 }
 
@@ -1071,11 +1152,41 @@ pub fn wakes_module(module_idx: usize) -> bool {
 }
 
 /// The producer was refused room for `want` payload bytes: a read that
-/// leaves room for a write that long wakes it.
+/// leaves room for a write that long wakes it. For a ring this is recorded
+/// under its lock, with the look that found no room: a read on another core
+/// is then either before the look, which sees the room, or after the record,
+/// which it wakes by.
 #[inline]
 fn writer_refused(slot: &ChannelSlot, want: usize) {
     let want = u32::try_from(want).unwrap_or(u32::MAX).max(1);
-    slot.writer_waits.store(want, Ordering::Release);
+    slot.writer_waits.store(want, Ordering::SeqCst);
+    fence(Ordering::SeqCst);
+    if slot.reader_gone.load(Ordering::SeqCst) {
+        room_came(slot);
+    }
+}
+
+/// The producer found the mailbox's record taken. The record has no lock to
+/// hold across the look and the wait it records, so the look is taken again
+/// after it: a record given back between the two is the producer's next pass.
+#[inline]
+fn mailbox_refused(slot: &ChannelSlot) {
+    writer_refused(slot, 1);
+    if buffer_pool::mailbox_can_write(slot.buf()) {
+        room_came(slot);
+    }
+}
+
+/// Room came while the producer was recording that it waits for some: step
+/// it again, if nothing has woken it for it yet.
+#[inline]
+fn room_came(slot: &ChannelSlot) {
+    if slot.writer_waits.swap(0, Ordering::AcqRel) != 0 {
+        let p = slot.producer.load(Ordering::Relaxed);
+        if p != NO_MODULE {
+            crate::kernel::ipc::event::wake_next_pass(usize::from(p));
+        }
+    }
 }
 
 /// A read or discard took data and left `space` ring bytes free and `left`
@@ -1084,7 +1195,10 @@ fn writer_refused(slot: &ChannelSlot, want: usize) {
 /// latency below it) or for the stream's end it has yet to read.
 #[inline]
 fn wake_writer(slot: &ChannelSlot, space: usize, left: usize) {
-    let want = slot.writer_waits.load(Ordering::Acquire);
+    // Pairs with the fence of `writer_refused`: the room is seen there, or
+    // the wait is seen here.
+    fence(Ordering::SeqCst);
+    let want = slot.writer_waits.load(Ordering::SeqCst);
     if want != 0
         && crate::kernel::ipc::ringbuf::payload_fits(space) >= want as usize
         && slot.writer_waits.swap(0, Ordering::AcqRel) != 0
@@ -1140,21 +1254,22 @@ pub fn poll_as(handle: i32, caller: ModuleId, events: u32) -> i32 {
             if gone || buffer_pool::mailbox_can_write(buf_slot) {
                 ready |= POLL_OUT;
             } else {
-                writer_refused(slot, 1);
+                mailbox_refused(slot);
             }
         }
     } else if events & (POLL_IN | POLL_OUT) != 0 {
-        let (readable, writable) =
-            slot.with_lock(|fifo, _storage| (fifo.is_readable(), fifo.is_writable()));
+        let (readable, writable) = slot.with_lock(|fifo, _storage| {
+            let writable = gone || fifo.is_writable();
+            if events & POLL_OUT != 0 && !writable {
+                writer_refused(slot, 1);
+            }
+            (fifo.is_readable(), writable)
+        });
         if events & POLL_IN != 0 && readable {
             ready |= POLL_IN;
         }
-        if events & POLL_OUT != 0 {
-            if gone || writable {
-                ready |= POLL_OUT;
-            } else {
-                writer_refused(slot, 1);
-            }
+        if events & POLL_OUT != 0 && writable {
+            ready |= POLL_OUT;
         }
     }
     let ev = slot.events.load(Ordering::Acquire);
@@ -1294,19 +1409,21 @@ pub fn writable_as(handle: i32, caller: ModuleId) -> Result<usize, i32> {
     }
     if slot.mailbox.load(Ordering::Acquire) {
         if caller != NO_MODULE {
-            writer_refused(slot, 1);
+            mailbox_refused(slot);
         }
         return Ok(0);
     }
-    let (writable, capacity) = slot.with_lock(|fifo, _| (fifo.writable(), fifo.capacity()));
-    // A producer that sizes its write by this answer and finds it short of
-    // what an empty ring takes is waiting for room: a read that frees a
-    // quarter of the ring, or more than it has now, wakes it.
-    let most = crate::kernel::ipc::ringbuf::payload_fits(capacity);
-    if caller != NO_MODULE && writable < most {
-        writer_refused(slot, (writable + 1).max(capacity / 4).min(capacity));
-    }
-    Ok(writable)
+    Ok(slot.with_lock(|fifo, _| {
+        let (writable, capacity) = (fifo.writable(), fifo.capacity());
+        // A producer that sizes its write by this answer and finds it short
+        // of what an empty ring takes is waiting for room: a read that frees
+        // a quarter of the ring, or more than it has now, wakes it.
+        let most = crate::kernel::ipc::ringbuf::payload_fits(capacity);
+        if caller != NO_MODULE && writable < most {
+            writer_refused(slot, (writable + 1).max(capacity / 4).min(capacity));
+        }
+        writable
+    }))
 }
 
 /// The ring `handle` was opened with, in bytes: 0 for a handle that names
@@ -1315,11 +1432,6 @@ pub fn channel_ring_bytes(handle: i32) -> u32 {
     resolve(handle).map_or(0, |(_, slot)| {
         slot.with_lock(|fifo, _| fifo.capacity()) as u32
     })
-}
-
-/// The kernel's [`writable_as`]: 0 for a handle that names no channel.
-pub fn channel_writable_bytes(handle: i32) -> usize {
-    writable_as(handle, NO_MODULE).unwrap_or(0)
 }
 
 /// Enable mailbox mode on a channel (`buffer_group != 0`, the scheduler's
@@ -1392,6 +1504,7 @@ pub fn channel_set_reader_gone(handle: i32) {
             buffer_pool::flush(slot.buf());
         }
         // Every write fits from here on: a producer waiting for room has it.
+        fence(Ordering::SeqCst);
         if slot.writer_waits.swap(0, Ordering::AcqRel) != 0 {
             let p = slot.producer.load(Ordering::Relaxed);
             if p != NO_MODULE {
@@ -1535,7 +1648,7 @@ pub fn buffer_acquire_write(chan: i32, caller: ModuleId) -> Acquired {
         // back to a ring write, which would corrupt the pending record.
         None => {
             if let Ok((slot, _)) = mailbox_of(chan, caller, End::Producer) {
-                writer_refused(slot, 1);
+                mailbox_refused(slot);
             }
             Acquired::refused(answer::RETRY, buffer_pool::get_capacity(buf_slot))
         }

@@ -40,6 +40,23 @@ pub const fn assemble(hi1: u32, lo: u32, hi2: u32) -> Option<u64> {
     }
 }
 
+/// Ticks to set an alarm ahead on one counter for it to fire no sooner than
+/// `at` on another that reads `now`.
+///
+/// Two instances count at one rate but not in step: each reading drops the
+/// part of a tick its counter is into, so the same difference on the other
+/// can pass up to a tick before `at` does. A wait that then finds its time
+/// not come has spent its one alarm, and sleeps until something else ends
+/// it. One tick more covers it.
+pub const fn across_counters(at: u64, now: u64) -> u32 {
+    let ahead = at.saturating_sub(now).saturating_add(1);
+    if ahead > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        ahead as u32
+    }
+}
+
 /// Microseconds until `deadline_us`, saturating at zero for a deadline that
 /// has already passed.
 ///
@@ -68,6 +85,30 @@ pub const fn alarm_value(now_us: u64, deadline_us: u64) -> (u32, bool) {
     } else {
         ((now_us as u32).wrapping_add(delta as u32), false)
     }
+}
+
+/// Shortest distance ahead of the counter an alarm of a cadence is set. An
+/// alarm fires when the counter equals its target, so one written behind
+/// the counter fires a whole wrap late.
+const CADENCE_LEAD_US: u32 = 16;
+
+/// The next target of a cadence of `period_us` whose alarm fired for
+/// `target`, on a counter that reads `now`.
+///
+/// Counted from the last target and not from `now`: a cadence counted from
+/// when its handler runs is late by the interrupt's delay on every beat, and
+/// the delays add up. A handler too late for the next beat skips to the
+/// first it can meet, so the beats it does make stay in step. A target the
+/// counter has not reached, or a period no longer than the lead, starts the
+/// cadence again from `now`.
+pub const fn next_beat(target: u32, now: u32, period_us: u32) -> u32 {
+    let late = now.wrapping_sub(target);
+    if late > i32::MAX as u32 || period_us <= CADENCE_LEAD_US {
+        return now.wrapping_add(period_us);
+    }
+    // Beats passed, counting one closer than the lead as passed.
+    let beats = (late + CADENCE_LEAD_US) / period_us + 1;
+    target.wrapping_add(beats.wrapping_mul(period_us))
 }
 
 /// Read the 64-bit monotonic microsecond counter.

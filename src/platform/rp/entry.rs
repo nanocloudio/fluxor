@@ -363,6 +363,14 @@ pub unsafe extern "C" fn fluxor_rp_main() -> ! {
         }
     }
 
+    // The flash's fast read mode, from the one the boot ROM left. Core 1 is
+    // in the boot ROM and no DMA channel runs yet.
+    #[cfg(not(feature = "chip-rp2040"))]
+    crate::arch::cortex_m::interrupt_free(|| {
+        // SAFETY: interrupts are masked and nothing else reads flash.
+        unsafe { crate::platform::rp::xip::enter(crate::platform::chip::SYS_CLK_HZ) }
+    });
+
     crate::platform::rp::timer::init_scheduler_alarm();
     // From here to the domain loop nothing feeds the liveness watchdog, so it
     // is armed for the whole boot: whatever the bootloader left it doing is

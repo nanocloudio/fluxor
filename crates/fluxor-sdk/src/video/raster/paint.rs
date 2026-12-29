@@ -50,6 +50,7 @@ use super::round::{div255, Euclid};
 use super::shade::{Inverse, Sample, Shader};
 use super::source::{glyph_coverage, Resources, Surfaces, Texels};
 use super::source::{GlyphPictures, Strike, TexelFormat};
+use super::whole::{self, Shown, Whole};
 use fluxor_abi::contracts::glyph_pack::{row_bytes, FORMAT_A8, FORMAT_RGBA8};
 use fluxor_abi::contracts::picture_pack::{
     self, Entry, MODE_CLIP, MODE_EVENODD, MODE_GROUP_BEGIN, MODE_GROUP_END, MODE_STROKE,
@@ -1924,12 +1925,12 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
         self.depth
     }
 
-    /// Whether `record` paints every pixel of `region` with one opaque
-    /// colour in the current state: an opaque FILL_RECT that, inside the
+    /// The colour `record` paints every pixel of `region` with, when it is
+    /// one opaque colour in the current state: an opaque FILL_RECT that, inside the
     /// clip rectangle, reaches every edge of the region, with no rounded
     /// clip or clip path set, no group open, full alpha and a translation
     /// matrix. What those pixels held before does not show.
-    pub(super) fn covers(&self, record: &Record<'_>, region: PRect) -> bool {
+    pub(super) fn cover(&self, record: &Record<'_>, region: PRect) -> Option<Colour> {
         let Record::FillRect {
             rect,
             colour,
@@ -1937,7 +1938,7 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             paint: false,
         } = record
         else {
-            return false;
+            return None;
         };
         let colour = if *current { self.current } else { *colour };
         if colour[3] != 255
@@ -1947,15 +1948,71 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             || self.alpha != 255
             || self.under_matrix()
         {
-            return false;
+            return None;
         }
         let shape = self.placed(rect);
         let x0 = i64::from(region.x) * PIXEL;
         let y0 = i64::from(region.y) * PIXEL;
-        i64::from(shape.x0) <= x0
+        let whole = i64::from(shape.x0) <= x0
             && i64::from(shape.y0) <= y0
             && i64::from(shape.x1) >= x0 + i64::from(region.w) * PIXEL
-            && i64::from(shape.y1) >= y0 + i64::from(region.h) * PIXEL
+            && i64::from(shape.y1) >= y0 + i64::from(region.h) * PIXEL;
+        whole.then_some(colour)
+    }
+
+    /// Where a SURFACE of `texels` shows whole texels of an RGB565 surface,
+    /// each pixel it paints covered whole and opaque, in the current state;
+    /// `None` when any pixel of it is something else, or it paints none.
+    pub(super) fn shown_whole(
+        &self,
+        texels: &Texels<'_>,
+        filter: u8,
+        src: &PRect,
+        dst: &Rect,
+    ) -> Option<Shown> {
+        let m = &self.matrix;
+        if texels.format() != TexelFormat::Rgb565
+            || self.alpha != 255
+            || self.rounded != 0
+            || self.clip_paths != 0
+            || self.groups != 0
+            || m.b != 0
+            || m.c != 0
+            || m.a <= 0
+            || m.d <= 0
+            || dst.w <= 0
+            || dst.h <= 0
+        {
+            return None;
+        }
+        let from = [u32::from(src.x), u32::from(src.y)];
+        let sx1 = (from[0] + u32::from(src.w)).min(u32::from(texels.width()));
+        let sy1 = (from[1] + u32::from(src.h)).min(u32::from(texels.height()));
+        if from[0] >= sx1 || from[1] >= sy1 {
+            return None;
+        }
+        let [dx0, dy0, dw, dh] = self.device_rect(dst)?;
+        let place = [
+            i64::from(sx1 - from[0]),
+            i64::from(sy1 - from[1]),
+            dx0,
+            dy0,
+            dw,
+            dh,
+        ];
+        let whole = Whole::of(place, filter != FILTER_NEAREST)?;
+        let shape = Shape::edges(dx0, dy0, dx0 + dw, dy0 + dh).clipped(&self.clip);
+        if shape.is_empty() || (shape.x0 | shape.y0 | shape.x1 | shape.y1) & 63 != 0 {
+            return None;
+        }
+        Some(Shown {
+            whole,
+            from,
+            x0: shape.x0 >> 6,
+            y0: shape.y0 >> 6,
+            x1: shape.x1 >> 6,
+            y1: shape.y1 >> 6,
+        })
     }
 
     /// The rows a drawing record can paint in the current state:
@@ -3546,12 +3603,31 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             }
         }
         let bpp = band.bpp();
+        // Opaque texels at a whole-number scale: a row covered whole is
+        // filled, not sampled.
+        let whole = if bpp == BAND_BPP && texels.opaque() && state_alpha == 255 {
+            Whole::of([sw, sh, dx0, dy0, dw, dh], bilinear)
+        } else {
+            None
+        };
+        let columns = band.columns();
+        let mut filled = None;
         let mut reaches = Reaches::of(shape);
         let mut clips = self.clip_rows(true);
         for py in first..end {
             let reach = reaches.at(py);
             let clip = clips.at(py);
             let both = reach.meet(&clip);
+            if let Some(whole) = &whole {
+                let run = (both.lo.max(columns.0), both.hi.min(columns.1));
+                if run.0 < run.1
+                    && both.full_lo <= run.0
+                    && both.full_hi >= run.1
+                    && whole::fill(band, texels, [sx0, sy0], whole, py, run, &mut filled)
+                {
+                    continue;
+                }
+            }
             let Some((x0, run)) = band.span(py, both.lo, both.hi) else {
                 continue;
             };

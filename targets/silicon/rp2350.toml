@@ -62,6 +62,7 @@ dma_chan_abort_offset = "0x464"
 # Absent on RP2040, where the register is a plain 32-bit count.
 dma_trans_count_mode = [28, 4]
 xip_ctrl_base = "0x400c8000"
+qmi_base = "0x400d0000"
 
 # SPI valid pin combinations: [miso, mosi, sck]
 
@@ -224,6 +225,13 @@ flash_size = "0x400000"
 # part says so in `[hardware.flash]` (`erase_size`, `program_size`).
 flash_erase_size = "0x1000"
 flash_program_size = "0x100"
+# The fastest SCK the kernel reads flash at, in continuous quad read
+# (`platform/rp/xip.rs`): clk_sys over a whole divisor, so 75 MHz at
+# 150 MHz. A W25Q-class part takes 104 MHz or more. A board whose part takes
+# less, or whose traces do, says so in `[hardware.flash] read_hz`.
+flash_read_hz = 75000000
+# The same flash read past the cache, allocating nothing.
+flash_uncached_base = "0x14000000"
 # Flash the kernel keeps at the bottom, which the graph-slot partition
 # (`flash_layout::graph_flash`) leaves it before it splits the rest three
 # ways: two slots and the firmware region's own graph. The gate holds every
@@ -300,15 +308,15 @@ code_region_kb = 0
 # channels, events, timers, tracked handles, the state free list), the
 # buffer arena and the state arena. A graph whose plan it cannot hold is
 # refused at boot naming the pool that did not fit. The pool is the two
-# zones of `[[power.pool_zones]]` together: 88 KiB at the top of SRAM0 and
+# zones of `[[power.pool_zones]]` together: 76 KiB at the top of SRAM0 and
 # all of SRAM1 with banks 8-9 (264 KiB), so it ends where RAM does. The link
 # (`linker/memory-rp2350.x`) places it there whatever the graph: core 0's
-# stack at the bottom of SRAM0, then the kernel's fixed statics (~104 KiB,
-# core 1's stack among them), then the pool at `__kernel_pool_base`, ~10 KiB
+# stack at the bottom of SRAM0, then the kernel's fixed statics (~119 KiB,
+# core 1's stack and the code that runs from RAM among them), then the pool at `__kernel_pool_base`, ~4 KiB
 # of slack between the two. A full graph's tables (32 module slots, 128
 # channels) take some 33 KiB, so the pool leaves every graph the composer
 # admits its 240 KiB of state beside the 64 KiB buffer arena.
-kernel_pool_kb = 352
+kernel_pool_kb = 340
 # The most a graph's plan carves for the kernel's tables: a full graph's.
 # The build counts the tables at this bound when it places a graph's
 # retained data in the pool's retained zone, so a graph the build places
@@ -492,7 +500,7 @@ domain_cores = [0, 1, 0, 0]
 # measures that sum in the linked image and refuses an image where it is
 # over the reserve. A module that is not gated is admitted against the
 # rest, 11 KiB; a gated one runs on the stack in its private region.
-secondary_stack = { size_kb = 16, reserve_kb = 5 }
+secondary_stack = { size_kb = 17, reserve_kb = 6 }
 
 # What the hardware counters a module reads through the `counters` contract
 # count: the facts of the target capabilities `counter.cycles` and
@@ -736,14 +744,14 @@ len = 0x42000
 provenance = "datasheet"
 
 # The kernel pool's two zones, fixed by the link: the retained zone, the top
-# 88 KiB of SRAM0 beside the kernel's statics and both stacks, and the cold
+# 76 KiB of SRAM0 beside the kernel's statics and both stacks, and the cold
 # zone, all of SRAM1. A graph whose tables and retained data fit the
 # retained zone keeps only SRAM0 across a reboot state.
 [[power.pool_zones]]
 retention = "retained"
 island = "sram0"
-base = 0x2002A000
-len = 0x16000
+base = 0x2002D000
+len = 0x13000
 
 [[power.pool_zones]]
 retention = "cold"
@@ -827,11 +835,16 @@ wakes = ["clk_sys", "clk_peri"]
 provenance = "estimate"
 
 # The USB device console, held while a host has configured the bus and not
-# suspended it; addressed, it is serviced every eight frames.
+# suspended it; addressed, it is serviced every eight frames. The
+# controller's setup and handshake events cross from clk_usb to clk_sys
+# unsynchronised and are lost unless clk_sys is at least a tenth faster than
+# clk_usb's 48 MHz (RP2350-E12).
 [[power.blocks]]
 class = "console.usb"
 needs = ["clk_usb", "pll_usb", "xosc"]
 wakes = ["clk_usb"]
+follows = ["clk_sys"]
+min_hz = 52800000
 held = "attached"
 period_us = 8000
 provenance = "estimate"

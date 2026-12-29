@@ -5,6 +5,7 @@
                           [--leaf <symbol substring>]...
                           [--refuse <symbol substring>]...
                           [--reaches <caller substring>=<callee substring>]...
+                          [--excludes <caller substring>=<callee substring>]...
                           [--dispatch-from <symbol substring>]...
                           [--dispatch-table <symbol substring>]...
                           [--dispatch-depth <n>]
@@ -18,7 +19,8 @@ Walks the image's disassembly from `--root` along calls and reports the
 deepest path. Each function's frame is the sum of its stack-pointer
 decrements (pushes, `sub sp`, `vpush`); a call stacks the callee's depth on
 the caller's frame; a branch to another function is a tail call, whose depth
-stands alone.
+stands alone. The linker's long-branch thunks, which join code in flash to
+code in RAM, are followed as the jumps they are.
 
 Calls through registers
 -----------------------
@@ -46,7 +48,12 @@ walk is told where the kernel's own tables lead:
     extension). A cycle that closes only through dispatch edges ends at
     that depth; a cycle of direct calls is recursion and fails.
 
-What neither rule covers is counted and reported (`--report` lists the
+  - `--excludes A=B`: below a function whose name contains `A`, no function
+    whose name contains `B` runs. The walk follows every handler at every
+    dispatch; this states an op the calls below `A` never carry. A name that
+    matches nothing fails the walk.
+
+What no rule covers is counted and reported (`--report` lists the
 functions with register calls no rule leads out of): the platform's HAL
 hooks, formatters of single values, and a module's own code, which runs on
 the stack the composer admitted it against. `--allowance` is the caller's
@@ -101,6 +108,7 @@ import sys
 HEAD = re.compile(r"^([0-9a-f]{8}) <(.+)>:$")
 INSN = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$")
 TARGET = re.compile(r"^([0-9a-f]+) <(.+)>$")
+THUNK = re.compile(r"^__Thumb\w*Thunk_")
 # Mnemonics that begin with `b` and are not branches.
 NOT_BRANCH = ("bic", "bfi", "bfc", "bkpt", "bfx")
 
@@ -193,6 +201,14 @@ def load(elf, objdump):
                 addr = int(target.group(1), 16)
                 if addr != current.addr:
                     current.tails.add(addr)
+    for fn in functions.values():
+        # The linker's long-branch thunk, between flash and code in RAM: it
+        # builds the one address it jumps to and has no frame of its own.
+        if THUNK.match(fn.name):
+            targets = {c - 1 for c in fn.constants if c & 1 and (c - 1) in functions}
+            if len(targets) == 1:
+                fn.tails |= targets
+                fn.indirect = 0
     return functions
 
 
@@ -200,7 +216,9 @@ class Rules:
     """Where calls lead: the direct calls of each function, and the register
     calls the caller of this script named a destination for."""
 
-    def __init__(self, functions, leaves, reaches, dispatch_from, handlers, dispatch_depth):
+    def __init__(
+        self, functions, leaves, reaches, dispatch_from, handlers, dispatch_depth, excludes=()
+    ):
         self.functions = functions
         self.leaves = leaves
         self.reaches = [
@@ -209,7 +227,10 @@ class Rules:
         ]
         self.dispatch_from = dispatch_from
         self.handlers = sorted(handlers)
-        self.dispatch_depth = dispatch_depth
+        # What a path carries: the dispatch levels left, and the callees an
+        # `--excludes` rule has barred below a function already on it.
+        self.start = (dispatch_depth, frozenset())
+        self.excludes = excludes
 
     def is_leaf(self, fn):
         return any(leaf in fn.name for leaf in self.leaves)
@@ -221,24 +242,34 @@ class Rules:
         """Whether a rule leads out of `fn`'s register calls."""
         return self.dispatches(fn) or any(caller in fn.name for caller, _ in self.reaches)
 
-    def edges(self, addr, budget):
-        """`(callee, callee's dispatch budget, is a tail call)` for every call
-        out of `addr` walked with `budget` dispatch levels left."""
+    def edges(self, addr, carried):
+        """`(callee, what the path carries into it, is a tail call)` for every
+        call out of `addr` on a path that carries `carried`."""
         fn = self.functions[addr]
-        out = [(c, budget, False) for c in sorted(fn.calls)]
-        out += [(c, budget, True) for c in sorted(fn.tails)]
+        levels, barred = carried
+        barred |= {callee for caller, callee in self.excludes if caller in fn.name}
+        same = (levels, barred)
+        out = [(c, same, False) for c in sorted(fn.calls)]
+        out += [(c, same, True) for c in sorted(fn.tails)]
         if fn.indirect:
             for caller, callees in self.reaches:
                 if caller in fn.name:
-                    out += [(c, budget, False) for c in callees if c != addr]
-            if budget > 0 and self.dispatches(fn):
-                out += [(c, budget - 1, False) for c in self.handlers]
+                    out += [(c, same, False) for c in callees if c != addr]
+            if levels > 0 and self.dispatches(fn):
+                out += [(c, (levels - 1, barred), False) for c in self.handlers]
+        if barred:
+            out = [
+                edge
+                for edge in out
+                if edge[0] not in self.functions
+                or not any(callee in self.functions[edge[0]].name for callee in barred)
+            ]
         return out
 
 
 def walk(rules, root):
     """(depth, path) of the deepest path from `root`, the depth of every
-    `(function, dispatch budget)` reached, and the recursive functions."""
+    `(function, what the path carries)` reached, and the recursive functions."""
     functions = rules.functions
     memo = {}
     stack = []
@@ -274,7 +305,7 @@ def walk(rules, root):
         memo[key] = deepest
         return deepest
 
-    result = depth(root, rules.dispatch_depth)
+    result = depth(root, rules.start)
     return result, memo, recursive
 
 
@@ -282,7 +313,7 @@ def depth_at(rules, memo, root, goal_name):
     """The most stack in use from `root` down to and including a function
     whose name contains `goal_name`, and that function's name."""
     functions = rules.functions
-    start = (root, rules.dispatch_depth)
+    start = (root, rules.start)
     used = {start: functions[root].frame}
     # Longest path by relaxation; the walk has already refused cycles.
     for _ in range(len(memo) + 1):
@@ -311,7 +342,7 @@ def depth_at(rules, memo, root, goal_name):
 
 def chain_to(rules, memo, root, goal):
     """A path from `root` to `goal`, for a refusal's message."""
-    start = (root, rules.dispatch_depth)
+    start = (root, rules.start)
     parent = {start: None}
     queue = [start]
     found = None
@@ -431,6 +462,7 @@ def main():
     parser.add_argument("--refuse", action="append", default=[])
     parser.add_argument("--leaf", action="append", default=[])
     parser.add_argument("--reaches", action="append", default=[], type=pair)
+    parser.add_argument("--excludes", action="append", default=[], type=pair)
     parser.add_argument("--dispatch-from", action="append", default=[])
     parser.add_argument("--dispatch-table", action="append", default=[])
     parser.add_argument("--dispatch-depth", type=number, default=3)
@@ -461,8 +493,13 @@ def main():
         for pattern in stale:
             failures.append("--dispatch-table %r names no function in the image" % pattern)
     rules = Rules(
-        functions, args.leaf, args.reaches, args.dispatch_from, handlers, args.dispatch_depth
+        functions, args.leaf, args.reaches, args.dispatch_from, handlers, args.dispatch_depth,
+        args.excludes,
     )
+    for caller, callee in args.excludes:
+        for name in (caller, callee):
+            if not any(name in f.name for f in functions.values()):
+                failures.append("--excludes %r names no function in the image" % name)
 
     (depth, path), memo, recursive = walk(rules, root)
     reached = {addr for addr, _ in memo}

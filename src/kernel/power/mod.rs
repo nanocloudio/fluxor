@@ -210,12 +210,21 @@ pub fn wake() {
     }
 }
 
-/// The wake of `module` was latched by a source outside the kernel (a host
-/// completion): every core passes again, and a sleep it ends names it.
-pub fn wake_for(module: u16) {
-    for core in 0..MAX_CORES {
-        mark_and_ring(core, KIND_SOURCE | u32::from(module));
-    }
+/// The wake of `module` was latched, or a pass is owed it: the core that
+/// steps it passes again before it sleeps, and a sleep this ends names it.
+/// No other core has work for it, so none is rung. Interrupt-safe, and out
+/// of line, as [`wake`] is.
+#[inline(never)]
+pub fn wake_for(module: usize) {
+    let named = u32::try_from(module).map_or(0xFFFF, |m| m.min(0xFFFF));
+    mark_and_ring(core_of(module), KIND_SOURCE | named);
+}
+
+/// The core whose loop steps `module`.
+pub(crate) fn core_of(module: usize) -> usize {
+    crate::kernel::exec::domains::domain_core(usize::from(
+        crate::kernel::exec::scheduler::module_domain(module),
+    ))
 }
 
 /// Ring `core` from core `from`, whether or not it is inside `enter`: a

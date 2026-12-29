@@ -19,6 +19,8 @@
 //! - `layers` answers where a display puts the raster inputs it shows
 //!   itself, on layers under the picture (`Surfaces::placed`): the band is
 //!   then premultiplied (`Band::group`), and a SURFACE clears its box.
+//! - `Direct` names the bands of a picture that are one RGB565 raster input
+//!   at a whole-number scale, and writes them from its texels undrawn.
 //! - `BandCache` keeps finished RGB565 bands of a picture shown for many
 //!   refreshes, encoded as runs and literals, and writes them back byte for
 //!   byte.
@@ -51,6 +53,7 @@ pub mod resources;
 pub mod round;
 pub mod shade;
 pub mod source;
+pub mod whole;
 
 /// Move `len` bytes of `buf` from `from` down to `to` (`to <= from`).
 /// Nothing moves when either range leaves the buffer.
@@ -67,6 +70,22 @@ fn shift_down(buf: &mut [u8], from: usize, len: usize, to: usize) {
     }
 }
 
+/// Copy `len` bytes of `buf` from `from` up to `to`, the two ranges apart:
+/// whether they were, inside the buffer.
+fn copy_down(buf: &mut [u8], from: usize, len: usize, to: usize) -> bool {
+    let apart = from.checked_add(len).is_some_and(|end| end <= to);
+    if !apart || to.checked_add(len).is_none_or(|end| end > buf.len()) {
+        return false;
+    }
+    // SAFETY: `from + len <= to` and `to + len` is within `buf`, so both
+    // ranges lie inside it and do not overlap.
+    unsafe {
+        let base = buf.as_mut_ptr();
+        core::ptr::copy_nonoverlapping(base.add(from), base.add(to), len);
+    }
+    true
+}
+
 pub use band::{Band, BAND_BPP, GROUP_BPP};
 pub use band_cache::BandCache;
 pub use coverage::Shape;
@@ -77,3 +96,4 @@ pub use replay::{intersect, layers, replay, surface_reach, Entry, Index, Layers}
 pub use resources::{Held, Slot, Store};
 pub use shade::{Inverse, Param, Sample, Shader};
 pub use source::{GlyphPictures, NoSurfaces, Resources, Strike, Surfaces, TexelFormat, Texels};
+pub use whole::{Direct, Picture, Plain, Rows};

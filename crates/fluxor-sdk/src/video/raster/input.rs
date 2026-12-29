@@ -157,30 +157,30 @@ impl Input {
     }
 
     /// Read up to `budget` bytes of the stream. Stops when a frame is
-    /// ready: nothing more is read until `commit`.
+    /// ready: nothing more is read until `commit`. Whether the budget is
+    /// what stopped it, so the stream may hold more.
     ///
     /// # Safety
     /// `sys` is the kernel's syscall table, as the module was given it.
-    pub unsafe fn pump(&mut self, sys: &SyscallTable, mut budget: usize) {
+    pub unsafe fn pump(&mut self, sys: &SyscallTable, mut budget: usize) -> bool {
         if self.chan < 0 {
-            return;
+            return false;
         }
         while budget > 0 && !self.ready {
             let read = match self.phase {
                 PIXELS => {
                     let h = &self.region;
                     let bpp = vr::bytes_per_pixel(h.format).unwrap_or(2) as u64;
-                    let row_bytes = u64::from(h.w) * bpp;
-                    let row = self.done.checked_div(row_bytes).unwrap_or(0);
-                    let col = self.done - row * row_bytes;
-                    let at = ((u64::from(h.y) + row) * u64::from(h.surface_w) + u64::from(h.x))
-                        * bpp
-                        + col;
+                    let first = (u64::from(h.y) * u64::from(h.surface_w) + u64::from(h.x)) * bpp;
                     // A full-width region is one run; otherwise a row is.
-                    let run = if h.w == h.surface_w {
-                        h.pixel_len() - self.done
+                    let (at, run) = if h.w == h.surface_w {
+                        (first + self.done, h.pixel_len() - self.done)
                     } else {
-                        row_bytes - col
+                        let row_bytes = u64::from(h.w) * bpp;
+                        let row = self.done.checked_div(row_bytes).unwrap_or(0);
+                        let col = self.done - row * row_bytes;
+                        let at = first + row * u64::from(h.surface_w) * bpp + col;
+                        (at, row_bytes - col)
                     };
                     let want = run.min(budget as u64) as usize;
                     if at as usize + want > self.cap {
@@ -192,7 +192,7 @@ impl Input {
                     let dst = self.buffers[1 - self.front].add(at as usize);
                     let n = (sys.channel_read)(self.chan, dst, want);
                     if n <= 0 {
-                        return;
+                        return false;
                     }
                     self.done += n as u64;
                     if self.done == h.pixel_len() {
@@ -205,7 +205,7 @@ impl Input {
                     let want = self.skip.min(budget as u64) as usize;
                     let n = (sys.channel_discard)(self.chan, want);
                     if n <= 0 {
-                        return;
+                        return false;
                     }
                     self.skip -= n as u64;
                     if self.skip == 0 {
@@ -218,7 +218,7 @@ impl Input {
                     let dst = self.head.as_mut_ptr().add(self.head_len);
                     let n = (sys.channel_read)(self.chan, dst, want);
                     if n <= 0 {
-                        return;
+                        return false;
                     }
                     self.head_len += n as usize;
                     if self.head_len == vr::HEADER {
@@ -229,5 +229,6 @@ impl Input {
             };
             budget = budget.saturating_sub(read);
         }
+        !self.ready
     }
 }

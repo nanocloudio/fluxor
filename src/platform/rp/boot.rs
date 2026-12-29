@@ -224,6 +224,10 @@ fn this_stack() -> (usize, usize, usize, usize) {
 /// the graph against — and holds [`STACK_PAINT`], so it is invisible to
 /// [`stack_peak`].
 #[cfg(feature = "rp")]
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.stack_fence_arm"
+)]
 pub fn stack_fence_arm(depth: usize) {
     let (core, floor, top, reserve) = this_stack();
     let sp: usize;
@@ -265,6 +269,10 @@ pub fn stack_fence_arm(depth: usize) {
 /// Whether the calling core's stack stayed above its armed fence since it
 /// was armed.
 #[cfg(feature = "rp")]
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.stack_fence_intact"
+)]
 pub fn stack_fence_intact() -> bool {
     let (core, ..) = this_stack();
     // SAFETY: this core's entry.

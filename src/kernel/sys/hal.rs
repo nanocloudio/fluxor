@@ -225,7 +225,14 @@ pub struct Mem {
     /// A pause in a lock's spin, after many failed tries, that lets a
     /// sibling hardware thread or core run.
     pub spin_backoff: fn(),
+    /// A copy of `(to, from, bytes)` that waits for no flash, for the paths
+    /// that must not: `None` where the compiler's own does as well. The two
+    /// runs are valid for `bytes` and do not overlap.
+    pub ram_copy: Option<RamCopy>,
 }
+
+/// See [`Mem::ram_copy`].
+pub type RamCopy = unsafe extern "C" fn(to: *mut u8, from: *const u8, bytes: usize);
 
 /// A reading of a host's calendar clock: Unix milliseconds, and
 /// `(synchronised, max_error_us)` or `None` when the host cannot tell.
@@ -824,6 +831,19 @@ pub fn in_handler_mode() -> bool {
 /// See [`Mem::raw_noise`].
 pub fn raw_noise() -> Option<RawNoise> {
     ops().mem.raw_noise
+}
+
+/// Copy `from` into `to`, as many bytes as the shorter of the two holds,
+/// by [`Mem::ram_copy`] where the platform has one.
+#[inline]
+pub fn copy(to: &mut [u8], from: &[u8]) {
+    let n = to.len().min(from.len());
+    match ops().mem.ram_copy {
+        // SAFETY: `n` bytes of each, which cannot overlap: one is borrowed
+        // mutably.
+        Some(copy) => unsafe { copy(to.as_mut_ptr(), from.as_ptr(), n) },
+        None => to[..n].copy_from_slice(&from[..n]),
+    }
 }
 
 /// See [`Mem::spin_backoff`].

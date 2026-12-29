@@ -873,12 +873,14 @@ fn a_class_the_map_does_not_name_has_no_block() {
             wakes: isl(&[GPIO]),
             period_us: 0,
             follows: Islands::NONE,
+            min_hz: 0,
         },
         Block {
             needs: isl(&[USB, OSC]),
             wakes: isl(&[USB]),
             period_us: 8000,
             follows: Islands::NONE,
+            min_hz: 0,
         },
     ];
     assert_eq!(

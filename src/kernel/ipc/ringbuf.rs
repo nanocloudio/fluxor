@@ -7,6 +7,8 @@
 //! headers sees what it always saw, and one that frames by records asks
 //! [`RingBufState::record_len`].
 
+use crate::kernel::sys::hal::copy;
+
 /// Bytes of ring a record's length prefix takes.
 pub const RECORD_PREFIX: usize = fluxor_contracts::ring_size::RECORD_PREFIX_BYTES as usize;
 /// The longest record one prefix states; a longer write is several records.
@@ -24,6 +26,17 @@ pub const fn payload_fits(space: usize) -> usize {
     let whole = space / (RECORD_MAX + RECORD_PREFIX);
     let rest = space % (RECORD_MAX + RECORD_PREFIX);
     whole * RECORD_MAX + rest.saturating_sub(RECORD_PREFIX)
+}
+
+/// The first record of `packed`, a run of `[len u16 LE][payload]`, and the
+/// bytes it takes with its prefix; `None` past the last, and for a run cut
+/// short.
+#[inline]
+pub fn first_record(packed: &[u8]) -> Option<(&[u8], usize)> {
+    let (prefix, rest) = packed.split_first_chunk::<RECORD_PREFIX>()?;
+    let len = u16::from_le_bytes(*prefix) as usize;
+    let record = rest.get(..len).filter(|r| !r.is_empty())?;
+    Some((record, RECORD_PREFIX + len))
 }
 
 /// Tracks head/tail and the records of a circular byte buffer.
@@ -59,10 +72,10 @@ impl Default for RingBufState {
 #[inline]
 fn copy_out(storage: &[u8], cap: usize, at: usize, out: &mut [u8]) {
     let first = out.len().min(cap - at);
-    out[..first].copy_from_slice(&storage[at..at + first]);
+    copy(&mut out[..first], &storage[at..at + first]);
     if first < out.len() {
         let rest = out.len() - first;
-        out[first..].copy_from_slice(&storage[..rest]);
+        copy(&mut out[first..], &storage[..rest]);
     }
 }
 
@@ -70,10 +83,10 @@ fn copy_out(storage: &[u8], cap: usize, at: usize, out: &mut [u8]) {
 #[inline]
 fn copy_in(storage: &mut [u8], cap: usize, at: usize, bytes: &[u8]) {
     let first = bytes.len().min(cap - at);
-    storage[at..at + first].copy_from_slice(&bytes[..first]);
+    copy(&mut storage[at..at + first], &bytes[..first]);
     if first < bytes.len() {
         let rest = bytes.len() - first;
-        storage[..rest].copy_from_slice(&bytes[first..]);
+        copy(&mut storage[..rest], &bytes[first..]);
     }
 }
 
@@ -141,6 +154,10 @@ impl RingBufState {
     /// [`RECORD_MAX`]), whole or not at all: returns `data.len()`, or 0 when
     /// it does not fit (a partial write would corrupt the stream's framing)
     /// or is empty.
+    #[cfg_attr(
+        all(feature = "xip", feature = "smp"),
+        link_section = ".data.ram_func.ringbuf_write"
+    )]
     pub fn write(&mut self, storage: &mut [u8], data: &[u8]) -> usize {
         if data.is_empty() || !self.sound() {
             return 0;
@@ -195,6 +212,10 @@ impl RingBufState {
     }
 
     /// Read into `out` from `storage`, returning payload bytes read.
+    #[cfg_attr(
+        all(feature = "xip", feature = "smp"),
+        link_section = ".data.ram_func.ringbuf_read"
+    )]
     pub fn read(&mut self, storage: &[u8], out: &mut [u8]) -> usize {
         if !self.sound() {
             return 0;
@@ -212,6 +233,35 @@ impl RingBufState {
         self.data -= total;
         self.settle();
         total
+    }
+
+    /// Read whole records into `out` as the ring holds them,
+    /// `[len u16 LE][payload]` one behind another, while the next fits:
+    /// the bytes of `out` they take, 0 when nothing is buffered. A first
+    /// record longer than `out` holds is taken in part, as a record of that
+    /// length.
+    #[cfg_attr(
+        all(feature = "xip", feature = "smp"),
+        link_section = ".data.ram_func.ringbuf_read_records"
+    )]
+    pub fn read_records(&mut self, storage: &[u8], out: &mut [u8]) -> usize {
+        let mut at = 0;
+        loop {
+            let left = (out.len() - at).saturating_sub(RECORD_PREFIX);
+            let mut len = self.record_len(storage);
+            if at == 0 {
+                len = len.min(left);
+            }
+            if len == 0 || len > left {
+                return at;
+            }
+            let (prefix, rest) = out[at..].split_at_mut(RECORD_PREFIX);
+            prefix.copy_from_slice(&(len as u16).to_le_bytes());
+            if self.read(storage, &mut rest[..len]) != len {
+                return at;
+            }
+            at += RECORD_PREFIX + len;
+        }
     }
 
     /// Copy up to `out.len()` payload bytes from the head of the ring into
@@ -265,6 +315,10 @@ impl RingBufState {
 
     /// The unread payload bytes of the record at the head, or 0 when nothing
     /// is buffered.
+    #[cfg_attr(
+        all(feature = "xip", feature = "smp"),
+        link_section = ".data.ram_func.ringbuf_record_len"
+    )]
     pub fn record_len(&self, storage: &[u8]) -> usize {
         if !self.sound() || self.data == 0 {
             return 0;

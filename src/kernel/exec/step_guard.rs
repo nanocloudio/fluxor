@@ -932,7 +932,10 @@ pub fn init() {
 /// guarded module index on the current core's slot so the timer ISR
 /// / MPU fault handler can identify which module timed out without
 /// stepping on another core's guarded module.
-#[inline]
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.step_guard_arm"
+)]
 pub fn arm(deadline_us: u32) {
     STEP_FORCED_OUT[cur_core()].store(false, Ordering::Release);
     GUARDED_MODULE[cur_core()].store(

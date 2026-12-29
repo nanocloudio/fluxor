@@ -453,6 +453,10 @@ fn report_interrupt_mode_denial(module_idx: usize, op: &'static str) {
 /// and never a channel (`op` names the call for the log). One lookup of the
 /// stepping module serves both questions on the channel's hot path.
 #[inline(never)]
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.channel_caller"
+)]
 pub fn channel_caller(op: &'static str) -> Result<ModuleId, i32> {
     let module_idx = current_module_index();
     if module_idx >= module_slots() {
@@ -570,6 +574,10 @@ fn step_bucket(elapsed_us: u32) -> usize {
 }
 
 /// Record a step's elapsed time into per-module and global histograms.
+#[cfg_attr(
+    all(feature = "xip", feature = "smp"),
+    link_section = ".data.ram_func.record_step_time"
+)]
 pub fn record_step_time(module_idx: usize, elapsed_us: u32) {
     if module_idx >= module_slots() {
         return;

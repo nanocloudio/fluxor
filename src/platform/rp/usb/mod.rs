@@ -32,5 +32,7 @@ pub mod dpram;
 pub mod events;
 /// The device's identity: its serial number and string descriptors.
 pub mod identity;
+/// The console's link: when the pull-up is up, and its hold on the bus.
+pub mod link;
 /// The reset interface picotool drives, and its request codes.
 pub mod reset_interface;

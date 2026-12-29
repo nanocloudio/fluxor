@@ -67,6 +67,11 @@ pub const INDIRECT: &[IndirectSite] = &[
         what: "HAL `power.ring`",
         targets: &["fluxor::arch::aarch64::power::ring"],
     },
+    IndirectSite {
+        function: "fluxor::kernel::power::wake_for",
+        what: "HAL `power.ring`",
+        targets: &["fluxor::arch::aarch64::power::ring"],
+    },
 ];
 
 /// The panic path: it never returns to the interrupted code, so what it

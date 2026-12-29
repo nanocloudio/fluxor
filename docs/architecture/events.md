@@ -286,7 +286,8 @@ decides how long to sleep:
   `event_signal` would, once per arming, so the next pass steps
   that module and it finds `POLL_IN`. The latch is what makes a fire an
   edge rather than a level — an expired-but-unread timer does not wake its
-  owner again on every pass. `SET`, `CANCEL` and `DESTROY` clear it.
+  owner again on every pass. It names the arming
+  it fired for: a timer set again while another core pumps still fires.
 - **Bound the sleep.** The earliest armed timer that has not yet fired
   bounds the domain's deadline, down to the domain's worst-step floor and
   no further. So a module that arms 5 ms is stepped at ~5 ms on a domain

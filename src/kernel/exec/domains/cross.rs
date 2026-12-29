@@ -12,14 +12,24 @@
 //! producer-side mailbox can hold also fits a slot. The head index is the
 //! producer's, the tail the consumer's, each on its own cache line.
 //!
+//! A slot carries a mailbox's record, or the whole records of a channel's
+//! ring as that holds them, one behind another and as many as fit
+//! (`channel::channel_read_records`): a producer of short records crosses a
+//! slotful at a time, and the consumer still gets each as it was written.
+//!
 //! ## Signalling
 //!
 //! The producer writes the slot, publishes the head with Release, then
 //! rings the other cores for work (`power::ring_others_for_work`): a
 //! sleeping consumer core passes again at once, and a running one sees the
 //! mark before it sleeps, so a frame never waits out a sleep.
+//!
+//! A producer that finds no free slot says so ([`CrossDomainChannel::full_waits`]),
+//! and the consumer that frees one rings it back: what waits behind a full
+//! ring moves on when the consumer does, not at the producer core's next
+//! deadline.
 
-use crate::atomic::{AtomicU32, Ordering};
+use crate::atomic::{fence, AtomicU32, Ordering};
 
 use crate::kernel::boot::config::EdgeClass;
 use crate::kernel::exec::scheduler::{self, MAX_DOMAINS};
@@ -157,6 +167,11 @@ pub struct CrossDomainChannel {
     /// Core ID of the producer (set on first send, checked thereafter).
     /// PRODUCER_NONE means unclaimed.
     producer_core: AtomicU32,
+    /// The producer holds a frame it found no slot for: the consumer's next
+    /// freed slot rings its core.
+    waiting: AtomicU32,
+    /// Bytes of the oldest slot already taken. The consumer's.
+    taken: AtomicU32,
     /// Ring buffer slots.
     slots: [RingSlot; RING_SLOTS],
 }
@@ -188,6 +203,8 @@ impl CrossDomainChannel {
             head: CacheAlignedU32::new(0),
             tail: CacheAlignedU32::new(0),
             producer_core: AtomicU32::new(PRODUCER_NONE),
+            waiting: AtomicU32::new(0),
+            taken: AtomicU32::new(0),
             slots: [const { RingSlot::new() }; RING_SLOTS],
         }
     }
@@ -254,14 +271,13 @@ impl CrossDomainChannel {
         }
     }
 
-    /// Enqueue one frame the caller writes in place (producer side): `fill`
+    /// Enqueue one slot the caller writes in place (producer side): `fill`
     /// is handed the next free slot's payload and returns the bytes it wrote,
-    /// or `None` to enqueue nothing. Returns the frame's length, `None` when
-    /// the ring is full, another core owns the producer side, or `fill`
-    /// declined.
+    /// 0 to enqueue nothing. Returns those bytes, `None` when the ring is
+    /// full or another core owns the producer side.
     pub fn send_with(
         &self,
-        fill: impl FnOnce(&mut [u8; SLOT_DATA_SIZE]) -> Option<usize>,
+        fill: impl FnOnce(&mut [u8; SLOT_DATA_SIZE]) -> usize,
     ) -> Option<usize> {
         if !self.claim_producer() {
             return None;
@@ -276,7 +292,10 @@ impl CrossDomainChannel {
         // until it publishes the new head; `slot_idx < RING_SLOTS`.
         let len = unsafe {
             let slot_ptr = &self.slots[slot_idx] as *const RingSlot as *mut RingSlot;
-            let len = fill(&mut *core::ptr::addr_of_mut!((*slot_ptr).data))?.min(SLOT_DATA_SIZE);
+            let len = fill(&mut *core::ptr::addr_of_mut!((*slot_ptr).data)).min(SLOT_DATA_SIZE);
+            if len == 0 {
+                return Some(0);
+            }
             core::ptr::write_volatile(core::ptr::addr_of_mut!((*slot_ptr).len), len as u32);
             len
         };
@@ -285,45 +304,44 @@ impl CrossDomainChannel {
         Some(len)
     }
 
-    /// Dequeue the oldest frame, read in place (consumer side): `take` is
-    /// handed the frame and the frame leaves the ring when it returns.
-    /// `None` when the ring is empty.
-    pub fn recv_with<R>(&self, take: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    /// Hand `take` what is left of the oldest slot, in place (consumer
+    /// side); it returns the bytes it took, and the slot is free once they
+    /// are all taken. Returns whether it is; `None` when the ring is empty.
+    pub fn recv_with(&self, take: impl FnOnce(&[u8]) -> usize) -> Option<bool> {
         let tail = self.tail.val.load(Ordering::Relaxed);
         let head = self.head.val.load(Ordering::Acquire);
         if tail == head {
             return None;
         }
-        let slot_idx = (tail & RING_MASK) as usize;
+        let slot_ptr = &raw const self.slots[(tail & RING_MASK) as usize];
         // SAFETY: SPSC consumer: the slot at `tail` was published by the
         // producer with Release and is not rewritten until the tail moves.
-        let r = unsafe {
-            let slot_ptr = &self.slots[slot_idx] as *const RingSlot;
-            let len = (core::ptr::read_volatile(core::ptr::addr_of!((*slot_ptr).len)) as usize)
-                .min(SLOT_DATA_SIZE);
-            take(&(&*core::ptr::addr_of!((*slot_ptr).data))[..len])
+        let (data, len) = unsafe {
+            (
+                &*core::ptr::addr_of!((*slot_ptr).data),
+                core::ptr::read_volatile(core::ptr::addr_of!((*slot_ptr).len)) as usize,
+            )
         };
-        self.tail.val.store(tail.wrapping_add(1), Ordering::Release);
-        Some(r)
-    }
-
-    /// The length of the oldest frame, without consuming it; `None` when the
-    /// ring is empty. The consumer pump delivers a frame only when the
-    /// consumer's channel has room for all of it.
-    pub fn try_peek_len(&self) -> Option<usize> {
-        let tail = self.tail.val.load(Ordering::Relaxed);
-        let head = self.head.val.load(Ordering::Acquire);
-        if tail == head {
-            return None;
+        let before = self.taken.load(Ordering::Relaxed) as usize;
+        let rest = data.get(before..len).unwrap_or(&[]);
+        let took = take(rest);
+        if took < rest.len() {
+            self.taken.store((before + took) as u32, Ordering::Relaxed);
+            return Some(false);
         }
-        let slot_idx = (tail & RING_MASK) as usize;
-        // SAFETY: head>tail invariant means the slot at `tail` was just
-        // published by the producer with Release ordering.
-        let len = unsafe {
-            let slot_ptr = &self.slots[slot_idx] as *const RingSlot;
-            core::ptr::read_volatile(core::ptr::addr_of!((*slot_ptr).len)) as usize
-        };
-        Some(len)
+        self.taken.store(0, Ordering::Relaxed);
+        self.tail.val.store(tail.wrapping_add(1), Ordering::Release);
+        // Pairs with the fence of `full_waits`: the freed slot is seen
+        // there, or the wait is seen here.
+        fence(Ordering::SeqCst);
+        if self.waiting.load(Ordering::Relaxed) != 0 && self.waiting.swap(0, Ordering::AcqRel) != 0
+        {
+            crate::kernel::power::ring_for_work(
+                self.producer_core.load(Ordering::Relaxed) as usize,
+                crate::kernel::sys::hal::core_id(),
+            );
+        }
+        Some(true)
     }
 
     /// Whether the ring has no free slot.
@@ -331,6 +349,23 @@ impl CrossDomainChannel {
         let head = self.head.val.load(Ordering::Relaxed);
         let tail = self.tail.val.load(Ordering::Acquire);
         head.wrapping_sub(tail) >= RING_SLOTS as u32
+    }
+
+    /// Whether the ring has no free slot for a frame the producer holds
+    /// (producer side). When it has none, the consumer rings the producer's
+    /// core as it frees one.
+    pub fn full_waits(&self) -> bool {
+        if !self.is_full() || !self.claim_producer() {
+            return self.is_full();
+        }
+        self.waiting.store(1, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        // Freed since the first look: there is room, and no ring is owed.
+        if !self.is_full() {
+            self.waiting.store(0, Ordering::Relaxed);
+            return false;
+        }
+        true
     }
 
     /// Number of messages currently in the ring.
@@ -344,6 +379,8 @@ impl CrossDomainChannel {
     pub fn reset(&self) {
         self.head.val.store(0, Ordering::Relaxed);
         self.tail.val.store(0, Ordering::Relaxed);
+        self.waiting.store(0, Ordering::Relaxed);
+        self.taken.store(0, Ordering::Relaxed);
         self.producer_core.store(PRODUCER_NONE, Ordering::Release);
     }
 }
@@ -626,11 +663,6 @@ pub fn bridge_edges() -> Result<usize, &'static str> {
     Ok(bridged)
 }
 
-/// Max frames a single [`pump`] pass moves per edge per direction: a whole
-/// ring, so a burst (a TLS flight of many records) crosses in one pass rather
-/// than one frame per tick.
-const CROSS_PUMP_BURST: u32 = RING_SLOTS as u32;
-
 // Per-domain-pair flow, indexed by `flow_index(from, to)`. PROD counts frames
 // the producer arm pushed into the SPSC ring; CONS counts frames the consumer
 // arm delivered into the local consumer channel. A pair where PROD>0 but
@@ -640,12 +672,19 @@ static XPUMP_PROD: [AtomicU32; MAX_DOMAINS * MAX_DOMAINS] =
 static XPUMP_CONS: [AtomicU32; MAX_DOMAINS * MAX_DOMAINS] =
     [const { AtomicU32::new(0) }; MAX_DOMAINS * MAX_DOMAINS];
 
+/// The most of its core's time one [`pump`] takes, µs: well within what a
+/// module paced by hardware on that core can wait between two steps.
+const PUMP_US: u64 = 200;
+
+/// The edge each domain's next [`pump`] starts with.
+static PUMP_NEXT: [AtomicU32; MAX_DOMAINS] = [const { AtomicU32::new(0) }; MAX_DOMAINS];
+
 fn flow_index(from: usize, to: usize) -> usize {
     (from.min(MAX_DOMAINS - 1)) * MAX_DOMAINS + to.min(MAX_DOMAINS - 1)
 }
 
-/// Frames moved from domain `from` toward domain `to`: `(pushed into the
-/// ring, delivered to the consumer)`.
+/// Slots moved from domain `from` toward domain `to`: `(pushed into the
+/// ring, delivered whole to the consumer)`.
 pub fn flow(from: usize, to: usize) -> (u32, u32) {
     let i = flow_index(from, to);
     (
@@ -654,138 +693,117 @@ pub fn flow(from: usize, to: usize) -> (u32, u32) {
     )
 }
 
-/// Move up to [`CROSS_PUMP_BURST`] frames per edge in each direction between
-/// local pipe channels and their cross-domain SPSC ring. Called from the
+/// Move what each edge has in each direction between its local channels and
+/// its cross-domain SPSC ring, as far as there is room. Called from the
 /// domain run loop every pass; producer and consumer sides of each edge each
 /// fire on the pass of their owning domain.
 ///
-/// On the consumer side, a frame leaves the ring only when the consumer's
-/// channel has room for all of it (`channel_writable_bytes`):
-/// `channel_write` writes what fits, so a frame written into too little room
-/// would lose its tail.
+/// A record reaches the consumer's channel whole and as the producer wrote
+/// it, or stays in the ring: the slot's records are delivered while they
+/// fit, and the slot is freed with the last.
 ///
-/// A frame is one record of the producer's channel: the producer side reads
-/// record by record (`channel_record_len`), so the consumer's channel gets
-/// the producer's writes with their boundaries.
+/// Runs between two passes, on the core's own time, so it takes no more than
+/// [`PUMP_US`] of it: past that it stops between two slots and owes the
+/// core another pass, whose pump starts with the edge this one stopped at.
 pub fn pump(domain_id: usize) {
     let n_cross = cross_edge_count();
-    let mut ei = 0;
-    while ei < n_cross {
-        let Some(edge) = get_cross_edge(ei) else {
-            ei += 1;
-            continue;
-        };
-        let Some(ch) = get_cross_channel(edge.channel_idx as usize) else {
-            ei += 1;
-            continue;
-        };
-
-        // Producer side. Check remote SPSC space first — `channel_read`
-        // consumes the producer's record, so consuming the producer's
-        // frame before knowing the SPSC ring has room would be a real
-        // drop. If the ring is full we leave the frame in the producer
-        // mailbox; the producer module sees back-pressure on its output
-        // and the pump retries next tick.
-        if edge.from_domain == domain_id as u8 && edge.local_out_handle >= 0 {
-            // Drain up to a ring's worth of frames from the producer mailbox,
-            // stopping when the ring is full (back-pressure) or the mailbox is
-            // empty.
-            let mut moved = 0u32;
-            while moved < CROSS_PUMP_BURST {
-                if ch.is_full() {
-                    CROSS_DOMAIN_BACKPRESSURE.fetch_add(1, Ordering::Relaxed);
-                    break;
-                }
-                let rec = crate::kernel::ipc::channel::channel_record_len(edge.local_out_handle);
-                if rec <= 0 {
-                    break; // nothing buffered
-                }
-                // The record is read straight into the ring's next slot. The
-                // ring had room, so a refusal is a ring another core claimed
-                // the producer side of: the record stays in the producer's
-                // channel and the refusal is counted.
-                let mut read = 0i32;
-                let sent = ch.send_with(|slot| {
-                    let want = (rec as usize).min(slot.len());
-                    // SAFETY: `slot` is `SLOT_DATA_SIZE` writable bytes;
-                    // channel_read writes at most `want` of them.
-                    read = unsafe {
-                        crate::kernel::ipc::channel::channel_read(
-                            edge.local_out_handle,
-                            slot.as_mut_ptr(),
-                            want,
-                        )
-                    };
-                    usize::try_from(read).ok().filter(|&n| n > 0)
-                });
-                if sent.is_none() {
-                    if read == 0 {
-                        // The slot was never offered: the ring refused this
-                        // core as its producer.
-                        CROSS_DOMAIN_DROPS.fetch_add(1, Ordering::Relaxed);
-                    }
-                    break;
-                }
-                let mi = flow_index(edge.from_domain as usize, edge.to_domain as usize);
-                XPUMP_PROD[mi].fetch_add(1, Ordering::Relaxed);
-                moved += 1;
-            }
+    let Some(resume) = PUMP_NEXT.get(domain_id).filter(|_| n_cross > 0) else {
+        return;
+    };
+    let began = crate::kernel::sys::hal::now_micros();
+    let spent = || crate::kernel::sys::hal::now_micros().wrapping_sub(began) >= PUMP_US;
+    let first = resume.load(Ordering::Relaxed) as usize % n_cross;
+    for turn in 0..n_cross {
+        let ei = (first + turn) % n_cross;
+        if pump_edge(domain_id, ei, &spent) {
+            resume.store(ei as u32, Ordering::Relaxed);
+            let core = crate::kernel::sys::hal::core_id();
+            crate::kernel::power::ring_for_work(core, core);
+            return;
         }
-
-        // Consumer side.
-        if edge.to_domain == domain_id as u8 && edge.local_in_handle >= 0 {
-            // Drain up to a full ring's worth of frames from the SPSC ring
-            // into the local consumer channel this pass, re-checking POLL_OUT
-            // each iteration (the FIFO can fill mid-drain). Matches the
-            // multi-frame producer drain above so a burst clears in one pump.
-            let mut moved = 0u32;
-            while moved < CROSS_PUMP_BURST {
-                // A frame is delivered whole or not at all. The consumer's
-                // channel is a FIFO whose `channel_write` writes what fits, so
-                // a frame written into too little room loses its tail and
-                // desyncs a framed stream (`[type][len][payload]` read with a
-                // bogus length). Peek the frame's length and take it from the
-                // ring only when the channel has room for all of it;
-                // otherwise leave it queued and back-pressure.
-                let Some(slot_len) = ch.try_peek_len() else {
-                    break; // ring empty
-                };
-                let room = if crate::kernel::ipc::channel::channel_is_mailbox(edge.local_in_handle)
-                {
-                    // A mailbox takes the next record once its last is read.
-                    crate::kernel::ipc::channel::channel_poll(
-                        edge.local_in_handle,
-                        crate::kernel::ipc::channel::POLL_OUT,
-                    ) > 0
-                } else {
-                    crate::kernel::ipc::channel::channel_writable_bytes(edge.local_in_handle)
-                        >= slot_len
-                };
-                if !room {
-                    CROSS_DOMAIN_BACKPRESSURE.fetch_add(1, Ordering::Relaxed);
-                    break;
-                }
-                // The frame is written straight from its slot; the channel
-                // was just confirmed to have room for all of it, so the
-                // write is complete.
-                let delivered = ch.recv_with(|frame| {
-                    // SAFETY: `frame` is the slot's valid bytes.
-                    unsafe {
-                        crate::kernel::ipc::channel::channel_write(
-                            edge.local_in_handle,
-                            frame.as_ptr(),
-                            frame.len(),
-                        );
-                    }
-                });
-                if delivered.is_none() {
-                    break; // ring drained between peek and recv
-                }
-                let mi = flow_index(edge.from_domain as usize, edge.to_domain as usize);
-                XPUMP_CONS[mi].fetch_add(1, Ordering::Relaxed);
-                moved += 1;
-            }
-        }
-        ei += 1;
     }
+}
+
+/// One edge's turn of [`pump`]: whether the time ran out with more to move.
+fn pump_edge(domain_id: usize, ei: usize, spent: &impl Fn() -> bool) -> bool {
+    let Some(edge) = get_cross_edge(ei) else {
+        return false;
+    };
+    let Some(ch) = get_cross_channel(edge.channel_idx as usize) else {
+        return false;
+    };
+
+    use crate::kernel::ipc::channel;
+
+    // Producer side. The ring's room comes first: reading the producer's
+    // channel consumes, so nothing is read that has no slot. What waits
+    // behind a full ring stays in the channel, the producer sees the
+    // back-pressure on its output, and the consumer's core rings this one
+    // when it frees a slot. The producer is not running, so the loop ends.
+    if edge.from_domain == domain_id as u8 && edge.local_out_handle >= 0 {
+        let mailbox = channel::channel_is_mailbox(edge.local_out_handle);
+        while channel::channel_record_len(edge.local_out_handle) > 0 {
+            if spent() {
+                return true;
+            }
+            if ch.full_waits() {
+                CROSS_DOMAIN_BACKPRESSURE.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+            let sent = ch.send_with(|slot| {
+                if !mailbox {
+                    return channel::channel_read_records(edge.local_out_handle, slot);
+                }
+                // SAFETY: `slot` is as many writable bytes as it says.
+                let read = unsafe {
+                    channel::channel_read(edge.local_out_handle, slot.as_mut_ptr(), slot.len())
+                };
+                usize::try_from(read).unwrap_or(0)
+            });
+            match sent {
+                // The ring had room, so a refusal is a ring another core
+                // claimed the producer side of: the record stays where it
+                // was and the refusal is counted.
+                None => {
+                    CROSS_DOMAIN_DROPS.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                Some(0) => break,
+                Some(_) => {}
+            }
+            let mi = flow_index(edge.from_domain as usize, edge.to_domain as usize);
+            XPUMP_PROD[mi].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // Consumer side, until the ring is empty or the consumer's channel has
+    // no room for the next record. The consumer is not running, so there is
+    // an end; it runs on this core, and the pump after its next step finds
+    // the room it made.
+    if edge.to_domain == domain_id as u8 && edge.local_in_handle >= 0 {
+        let mailbox = channel::channel_is_mailbox(edge.local_in_handle);
+        while ch.count() > 0 {
+            if spent() {
+                return true;
+            }
+            let whole = ch.recv_with(|slot| {
+                if !mailbox {
+                    return channel::channel_write_records(edge.local_in_handle, slot);
+                }
+                // A mailbox takes the next record once its last is read.
+                // SAFETY: `slot` is the slot's valid bytes.
+                let wrote = unsafe {
+                    channel::channel_write(edge.local_in_handle, slot.as_ptr(), slot.len())
+                };
+                usize::try_from(wrote).unwrap_or(0)
+            });
+            if whole != Some(true) {
+                CROSS_DOMAIN_BACKPRESSURE.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+            let mi = flow_index(edge.from_domain as usize, edge.to_domain as usize);
+            XPUMP_CONS[mi].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    false
 }

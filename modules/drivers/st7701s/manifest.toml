@@ -4,6 +4,10 @@ hardware_targets = ["rp2350"]
 # The PIO blocks are reached through the raw bridge: the driver claims the
 # two PIO blocks it is given. The register SPI pins are GPIO claims.
 grants = ["rp_raw"]
+# The pixel clock is divided from the system clock, and each band is drawn
+# within the time the scan takes over one: the chip stays at its first
+# operating point while the scan holds the blocks.
+clock = { min_hz = 150000000 }
 # A panel scanned out by PIO and a DMA scan list: it owns the display's
 # refresh timeline, so it qualifies as a `presentation.clock` for solo
 # display groups.
@@ -33,7 +37,16 @@ deferred_ready = true
 #
 # `surface0` is a raster input a SURFACE record places, held whole at its
 # own resolution, double-buffered. With no `draw` edge the driver shows
-# `surface0` scaled to the panel (nearest texel).
+# `surface0` scaled to the panel (nearest texel), or under
+# `surface_fit = whole` centred over black at the largest whole-number
+# scale the panel holds, at least 1.
+#
+# An RGB565 surface shown at a whole-number scale on whole pixels is copied
+# into its slots, not drawn: its texels repeated, byte for byte what
+# drawing them gives. That holds band by band: a band something else is
+# drawn in is drawn, and so is every band of a frame that places the
+# surface at another scale, off the pixel grid, translucent, under a
+# rounded clip, or with `dither` on. `basic` copies as the others do.
 #
 # The refresh rate is the graph's: `refresh_mhz`, from which the driver
 # sets the sync divider against the system clock. It refuses a rate whose
@@ -57,7 +70,9 @@ deferred_ready = true
 # on a cached band is copied into its slot instead of being drawn, byte for
 # byte what drawing it gives. A COMMIT or a new raster on `surface0` drops
 # the cache, so a picture's first refresh is always drawn and a stream that
-# commits every refresh never fills it. `cache_bytes = 0`: no cache.
+# commits every refresh never fills it. A band copied from `surface0` is
+# not kept: the copy costs about what the cache's would. `cache_bytes = 0`:
+# no cache.
 #
 # A faulted stream is logged with the fault and the byte offset, the frame
 # in progress is discarded, the retained frame keeps showing, and records
@@ -85,7 +100,10 @@ deferred_ready = true
 # keeps the dithered bytes.
 #
 # Placement: a `poll` domain on a core of its own draws without regard to a
-# tick. In a `tick` domain the tick must be shorter than the scan takes
+# tick. A ring of N slots lets the scan run N - 2 bands with no band drawn:
+# with a producer on the other core it has to cover that core's longest
+# step and the read of a whole surface, so give it eight slots, not three.
+# In a `tick` domain the tick must be shorter than the scan takes
 # over `ring_rows - band_rows` rows, and the domain's other members must
 # leave the core time to draw a refresh; on a shared core that means a
 # lower `refresh_mhz`.
@@ -128,6 +146,7 @@ deferred_ready = true
 # | 36  | filter_reach    | u16  | 0       | `full` only: the farthest a filter program reads, whole pixels, at most 1024 (the `filter_reach` fact). |
 # | 37  | filter_results  | u8   | 0       | `full` only: result slots a filter program writes, at most 8 (the `filter_results` fact); 0 admits no filter. |
 # | 38  | filter_bytes    | u32  | 0       | `full` only: the heap filters take, which the instance names when short: the program (4,096), `filter_results` + 2 images of `band_rows × width` widened by `filter_reach` on every side (four bytes a pixel), and each group, mask and clip-path level's growth to that widened band. |
+# | 39  | surface_fit     | enum | stretch | With no `draw` edge, `surface0` over the whole panel (`stretch`) or centred at the largest whole-number scale that fits (`whole`). |
 
 [[params]]
 name = "pack0"

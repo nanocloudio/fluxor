@@ -219,7 +219,7 @@ impl<'m> Index<'m> {
                     if !painter.state(&record) {
                         // The record straight after FRAME.
                         if i == 1 {
-                            self.backdrop = damage.filter(|d| painter.covers(&record, *d));
+                            self.backdrop = damage.filter(|d| painter.cover(&record, *d).is_some());
                         }
                         let (first, end) = painter.rows_of(&record, resources).unwrap_or((0, 0));
                         // Inside a filter group a record reaches every band

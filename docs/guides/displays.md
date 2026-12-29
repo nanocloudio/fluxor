@@ -127,7 +127,7 @@ a display refused a region, the old pixels stay until a frame repaints them.
 | Port | Content type | |
 |---|---|---|
 | `draw` | `VideoDraw` | The draw list. The last committed frame is retained and drawn again every refresh. Every frame's damage is the whole surface. |
-| `surface0` | `VideoRaster` | A raster a `SURFACE` record places, held whole at its own resolution. With no `draw` edge the driver shows it scaled to the panel. |
+| `surface0` | `VideoRaster` | A raster a `SURFACE` record places, held whole at its own resolution. With no `draw` edge the driver shows it stretched over the panel, or with `surface_fit: whole` centred over black at the largest whole-number scale that fits. |
 
 ### What it draws
 
@@ -182,7 +182,15 @@ stop. No software sits in the panel's timing.
 A band can be armed until the scan is two entries short of it: the entry
 being sent and the one after it are the scan's. The driver draws ahead of
 the scan by up to the ring, and a slot is free again once its band has been
-sent.
+sent. The scan starts once the ring is full, so the first refresh is not
+drawn against it.
+
+So a ring of N slots covers N − 2 band periods in which nothing is drawn:
+the driver's own sleep, its input, the rest of its domain, and the slower
+passes a core makes while the other fills the flash cache they share. A
+moving picture sent from the other core needs more of it than a still one:
+eight 8-row slots (`band_rows: 8`, `ring_rows: 64`) held 30 Hz without a
+band lost where six lost one in some 160,000.
 
 A new frame takes effect whole, at the first band of the first refresh
 drawn after its `COMMIT`; a refresh never shows parts of two frames. Until
@@ -255,6 +263,9 @@ together, in instructions per surface pixel:
 | A background and 1,800 a8 glyphs | 52.6 |
 | A background and an 8-pixel stroke of the disc | 101.6 |
 | A background and the 20 icons stroked a pixel wide | 308.4 |
+| A 160 × 160 RGB565 surface at three times its size, copied | 2.4 |
+| The same surface, drawn | 31.0 |
+| The same surface at a scale that is not a whole number | 172.5 |
 
 Paths cost by their edges more than by their area, and a stroke costs
 more again: it covers the union of its outline, so where the pieces of
@@ -285,16 +296,60 @@ more for code running from flash with a cold cache. By that measure the
 first two rows are inside the 40 Hz budget; a panel of cards and text is
 not, on one core, and shows part of its bands each refresh.
 
+On a Pico 2 W the cold cache is most of it. A background, one rounded
+rectangle and 32 glyphs draw in 0.7 ms a 16-row band in the mean and 2 ms
+where the text is, and show whole at 30 Hz, not at 40. Every band also costs the driver
+and the kernel a visit, so 8-row bands draw the same frame dearer: at 30 Hz
+they do not fit. Three params go with a drawn frame:
+
+- `ring_rows`: enough slots past the first three to cover the bands that
+  cost more than their time (six 16-row slots there).
+- the module's `step_deadline_us`: one of its dearest bands past a
+  millisecond (6000 there; the default 2000 ends the driver).
+- the domain's `tick_us`: what one burst of drawing may take (8000 there).
+
+### A picture at a whole-number scale
+
+An RGB565 surface shown at a whole-number scale with its corner on a whole
+pixel is copied to the panel, not drawn: a 160 × 160 picture on the 480 ×
+480 panel is each texel three pixels each way. What the panel gets is
+byte for byte what drawing it gives. There is nothing to turn on; the
+driver finds the bands it can copy when a frame commits, or when the
+surface changes its extent or format.
+
+It goes band by band. Around the surface a band may show black, or the one
+opaque colour a rectangle over the whole panel was filled with. A band
+anything else is drawn in is drawn whole, and every band of the surface is
+drawn when it is translucent, under a rounded clip, bilinear at a scale
+above one, or shown with `dither` on.
+
+So a picture alone fits a refresh that the same picture under a menu may
+not. On the model above, a translucent menu over ten of the thirty bands
+costs about 38 instructions a pixel in those ten: more than twice what a
+30 Hz refresh leaves a band. Keep what is drawn over a moving picture off
+the bands of the picture, or lower `refresh_mhz`.
+
+A picture that does not divide the panel, 160 × 144 say, is stretched when
+`draw` is not wired, and every pixel of it sampled. `surface_fit: whole`
+shows it centred at three times its size instead, with a black border, and
+copies it.
+
 ### The band cache
 
 A picture that stays up for more than one refresh need not be drawn every
 refresh. With `cache_bytes` set, from a picture's second refresh each band
 the driver draws is also kept, as the RGB565 bytes it sent, encoded as runs
 of one colour and literal pixels, while it fits; a kept band is copied into
-its slot instead of being drawn, byte for byte what drawing it gives. A
+its slot instead of being drawn, byte for byte what drawing it gives.
+Encoding a band costs about what drawing it does, so the driver encodes in
+the time the full ring leaves it, over as many refreshes as that takes, and
+loses no band to it. A picture that is late without the cache, and one whose
+ring leaves no such time (three slots never do) after 30 refreshes, is
+encoded at once, which may cost it bands in that one refresh. A
 `COMMIT`, or a new raster on `surface0`, drops every kept band, so a
 picture's first refresh is always drawn, and a stream that commits a frame
-every refresh keeps nothing and costs what it costs without a cache.
+every refresh keeps nothing and costs what it costs without a cache. A band
+copied from a surface is not kept.
 
 On the same Cortex-M33 model, the 480 × 480 panel of cards and text above
 (43 instructions a pixel to draw) costs 3.9 a pixel from the cache, and

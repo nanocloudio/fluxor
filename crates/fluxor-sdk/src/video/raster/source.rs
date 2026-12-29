@@ -139,6 +139,33 @@ impl<'a> Texels<'a> {
         self.height
     }
 
+    pub fn format(&self) -> TexelFormat {
+        self.format
+    }
+
+    /// The bytes from texel `(x, y)` of an RGB565 picture to its last.
+    pub(super) fn from(&self, x: u32, y: u32) -> Option<&'a [u8]> {
+        let width = u32::from(self.width);
+        if x >= width || y >= u32::from(self.height) || self.format != TexelFormat::Rgb565 {
+            return None;
+        }
+        self.data.get((y * width + x) as usize * 2..)
+    }
+
+    /// The bytes of row `y` from column `x` to its end.
+    pub(super) fn row(&self, x: u32, y: u32) -> Option<&'a [u8]> {
+        if x >= u32::from(self.width) || y >= u32::from(self.height) {
+            return None;
+        }
+        let bpp = match self.format {
+            TexelFormat::Rgba8 | TexelFormat::Rgbx8 => 4,
+            TexelFormat::Rgb565 => 2,
+        };
+        let stride = usize::from(self.width) * bpp;
+        let row = y as usize * stride;
+        self.data.get(row + x as usize * bpp..row + stride)
+    }
+
     /// Whether every texel is opaque by its format.
     pub fn opaque(&self) -> bool {
         self.format != TexelFormat::Rgba8

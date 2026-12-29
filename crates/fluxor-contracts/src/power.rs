@@ -354,6 +354,9 @@ pub struct Block {
     /// The islands its timing follows: a switch of operating point that
     /// disturbs one of them changes its timing (`point::Point::disturbs`).
     pub follows: Islands,
+    /// The slowest clock of the islands it follows at which it works, in
+    /// Hz; 0 where it states none.
+    pub min_hz: u32,
 }
 
 /// A device's power control on a board (`[[power.devices]]`): the pin that

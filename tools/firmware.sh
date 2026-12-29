@@ -321,6 +321,22 @@ case "$SILICON" in
         --dispatch-table "kernel::module::syscalls::init_providers"
         --dispatch-table "platform::rp::providers::init"
         --dispatch-depth 1
+        # An open carries a record and no data, so no graph to add: an add
+        # it named is refused as undecodable.
+        --excludes "module::provider::provider_open=scheduler::splice::admit_decoded"
+        # Releasing a module or an owner, closing a route and refusing one a
+        # table has no room for send handlers closes and release notices:
+        # none admits an owner or splices a module in.
+        --excludes "scheduler::live::free_owner=workload::admission::"
+        --excludes "scheduler::live::free_owner=scheduler::splice::"
+        --excludes "scheduler::ownership::free_module_state=workload::admission::"
+        --excludes "scheduler::ownership::free_module_state=scheduler::splice::"
+        --excludes "module::syscalls::release_module_handles=workload::admission::"
+        --excludes "module::syscalls::release_module_handles=scheduler::splice::"
+        --excludes "module::provider::mint=workload::admission::"
+        --excludes "module::provider::mint=scheduler::splice::"
+        --excludes "module::provider::close_route=workload::admission::"
+        --excludes "module::provider::close_route=scheduler::splice::"
     )
     SYSCALL_ENTRIES=(
         --entry syscall_channel_read --entry syscall_channel_write
@@ -360,6 +376,7 @@ case "$SILICON" in
             --limit $((STACK_KB * 1024 - KERNEL_HEADROOM)) \
             "${WHERE_CALLS_LEAD[@]}" \
             --leaf "kernel::module::syscalls::primary_" \
+            --leaf "kernel::module::provider::primary_" \
             --depth-at "scheduler::pass::step_burst" \
             --depth-at-limit $((RESERVE_KB * 1024)) \
             "${SYSCALL_ENTRIES[@]}" \

@@ -83,7 +83,7 @@ pub(crate) fn note_module_finished(module_idx: usize) {
         return;
     }
     if crate::kernel::ipc::event::latch_module_wake(usize::from(orchestrator)) {
-        crate::kernel::sys::hal::wake_scheduler();
+        crate::kernel::power::wake_for(usize::from(orchestrator));
     }
 }
 

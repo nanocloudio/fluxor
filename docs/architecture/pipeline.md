@@ -354,8 +354,8 @@ bytes of the record at the head (`RETRY` when nothing is buffered). The
 prefix costs ring space — a ring of N bytes takes a write of at most
 N − 2, and a write of the ring's whole capacity is refused —
 and `WRITABLE` answers the largest single write that fits now. The
-cross-domain pump moves a producer's channel record by record, so the
-consumer's channel keeps the same boundaries.
+cross-domain pump moves whole records, as many at a time as a slot of the
+bridge's ring holds, so the consumer's channel keeps the same boundaries.
 
 ### Mailbox Mode (Zero-Copy)
 

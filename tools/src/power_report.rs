@@ -453,11 +453,28 @@ pub fn point_lines(facts: &PowerFacts, holders: &[ClockHolder]) -> Vec<String> {
             None
         };
         out.push(match why {
-            None => format!("  power:   point {name} ({mhz}) eligible"),
+            None => format!(
+                "  power:   point {name} ({mhz}) eligible{}",
+                kept_out_by(facts, p)
+            ),
             Some(w) => format!("  power:   point {name} ({mhz}) not eligible: {w}"),
         });
     }
     out
+}
+
+/// The kernel services that keep `point` out while they hold, being below
+/// their block's minimum, as the end of its line; empty where none does.
+fn kept_out_by(facts: &PowerFacts, point: &fluxor_contracts::power::point::Point) -> String {
+    facts
+        .blocks
+        .iter()
+        .filter(|b| b.block.follows.intersects(point.disturbs) && point.clock_hz < b.block.min_hz)
+        .filter_map(|b| {
+            b.held
+                .map(|h| format!(", not {} ({})", h.condition(), b.class))
+        })
+        .collect()
 }
 
 /// Where the hour's wakes come from.
@@ -1714,7 +1731,7 @@ provenance = "estimate"
     }
 
     /// The RP2350 silicon description's facts: its two pool zones (sram0's
-    /// 88 KiB retained zone, sram1's 264 KiB cold zone) and its three reboot
+    /// 76 KiB retained zone, sram1's 264 KiB cold zone) and its three reboot
     /// states.
     fn rp2350() -> PowerFacts {
         let text = include_str!("../../targets/silicon/rp2350.toml");
@@ -1775,7 +1792,7 @@ provenance = "estimate"
     fn a_graph_too_big_for_sram0_keeps_both_banks_and_misses_power_down_low() {
         let f = rp2350();
         let tables = 34 * 1024;
-        // 60 KiB of retained state: with the tables, past sram0's 88 KiB
+        // 60 KiB of retained state: with the tables, past sram0's 76 KiB
         // retained zone, though the pool holds it.
         let instances = [Resident {
             bytes: 60 * 1024,
@@ -1795,7 +1812,7 @@ provenance = "estimate"
         let low = line_of(&lines, "power_down_low");
         assert!(
             low.contains("not granted")
-                && low.contains("the graph's retained data is 94 KiB, past the 88 KiB")
+                && low.contains("the graph's retained data is 94 KiB, past the 76 KiB")
                 && low.contains("retained zone in sram0"),
             "{low}"
         );
@@ -1812,7 +1829,7 @@ provenance = "estimate"
             cold: false,
         }];
         let e = grant(&f, tables, 0, 0, &huge).unwrap_err();
-        assert!(e.contains("434 KiB") && e.contains("352 KiB"), "{e}");
+        assert!(e.contains("434 KiB") && e.contains("340 KiB"), "{e}");
     }
 
     #[test]
@@ -1843,7 +1860,10 @@ provenance = "estimate"
         let lines = point_lines(&f, &[]);
         assert_eq!(lines.len(), 4, "{lines:?}");
         assert!(lines[0].contains("150mhz (150 MHz) eligible: the clock it boots at"));
-        assert!(lines[3].ends_with("24mhz (24 MHz) eligible"), "{lines:?}");
+        assert!(lines[1].ends_with("75mhz (75 MHz) eligible"), "{lines:?}");
+        let usb = "eligible, not while its bus is attached (console.usb)";
+        assert!(lines[2].ends_with(usb), "{lines:?}");
+        assert!(lines[3].ends_with(usb), "{lines:?}");
         // A PIO driver stating no clock keeps the clock fixed.
         let pio = ClockHolder {
             who: "ws2812".into(),
@@ -1867,7 +1887,7 @@ provenance = "estimate"
             defaulted: false,
         };
         let lines = point_lines(&f, &[i2c]);
-        assert!(lines[2].ends_with("48mhz (48 MHz) eligible"), "{lines:?}");
+        assert!(lines[2].contains("48mhz (48 MHz) eligible"), "{lines:?}");
         assert!(
             lines[3].contains("`bme280` needs at least 48 MHz"),
             "{lines:?}"

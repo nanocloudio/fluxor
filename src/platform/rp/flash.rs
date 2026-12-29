@@ -651,6 +651,21 @@ pub mod store {
         core::mem::transmute(fn_ptr)
     }
 
+    /// The kernel's own read mode, over the one the boot ROM's setup function
+    /// restored. RP2040's boot2 is the kernel's own already.
+    ///
+    /// # Safety
+    /// As [`flash_erase_sector`], once XIP is back.
+    #[inline(always)]
+    unsafe fn read_mode() {
+        #[cfg(not(feature = "chip-rp2040"))]
+        // SAFETY: within `with_xip_detached` nothing else reads flash, and
+        // the boot ROM's setup function has just run.
+        unsafe {
+            crate::platform::rp::xip::enter(crate::platform::chip::SYS_CLK_HZ);
+        }
+    }
+
     /// Erase one 4KB sector at the given flash offset.
     ///
     /// # Safety
@@ -679,6 +694,7 @@ pub mod store {
             );
             (rom.flush_cache)();
             boot2_fn();
+            read_mode();
         }
     }
 
@@ -710,6 +726,7 @@ pub mod store {
             program(offset, data, PAGE_SIZE);
             (rom.flush_cache)();
             boot2_fn();
+            read_mode();
         }
     }
 

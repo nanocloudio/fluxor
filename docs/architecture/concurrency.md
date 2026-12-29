@@ -240,7 +240,7 @@ run over their deadlines by one refill of that cache in the passes that
 follow (`rp/step_charge.rs`). Before an erase or a program every DMA scan
 list's armed entries return to fill.
 
-**Core 1's stack.** Core 1 steps on a stack of its own, 16 KiB
+**Core 1's stack.** Core 1 steps on a stack of its own, 17 KiB
 (`[smp] secondary_stack` in the target file), linked among the kernel's
 statics so the static-RAM ceiling counts it. A gated module runs on the
 stack in its private region; a module that is not gated runs on core 1's,
