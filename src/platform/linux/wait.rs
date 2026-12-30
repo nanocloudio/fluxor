@@ -16,7 +16,11 @@
 //     step (level-triggered: a descriptor left readable wakes it again);
 //   * one-shot watches ([`watch_once`]): a command's output or process
 //     descriptor that a caller told IN_PROGRESS waits on, spent when it
-//     fires.
+//     fires;
+//   * the same `eventfd`, written by a flush thread (`linux::flush`) that
+//     has left what its flush came to: the wait latches the modules that
+//     waited on it. A flush takes no place in the wait set, whose size a
+//     module may exceed in files.
 //
 // The sleep's wake time is the timeout and a timer descriptor the power
 // table arms (`linux::power`); `None` waits for one of the sources alone.
@@ -109,11 +113,12 @@ pub(crate) fn watch_once(key: u32, fd: RawFd, module: usize) -> bool {
     true
 }
 
-/// Whether a descriptor in the wait wakes `module`: one it bound, or a
-/// one-shot watch still armed for it. A module waiting on one is waiting,
-/// not stranded.
-pub(crate) fn wakes(module: crate::kernel::exec::scheduler::ModuleId) -> bool {
-    watches().iter().any(|x| x.module == usize::from(module))
+/// Whether something in the wait wakes `module`: a descriptor it bound, a
+/// one-shot watch still armed for it, or a flush it was told is under way. A
+/// module waiting on one is waiting, not stranded.
+pub fn wakes(module: crate::kernel::exec::scheduler::ModuleId) -> bool {
+    let module = usize::from(module);
+    watches().iter().any(|x| x.module == module) || super::providers::awaits_flush(module)
 }
 
 /// Drop the watch `key` holds, before its descriptor closes.
@@ -199,13 +204,14 @@ pub(super) struct Woken {
     pub rung: bool,
     /// The timer descriptor fired.
     pub timer: bool,
-    /// The first module a ready watch latched.
+    /// The first module a ready watch or an ended flush latched.
     pub source: Option<u16>,
 }
 
 /// Block until a source fires, `timer` (a timer descriptor; -1 for none)
 /// fires, or `timeout` passes (`None`: no timeout). A watched descriptor
-/// that is ready latches its module's wake.
+/// that is ready latches its module's wake, and so does a flush that ended
+/// for the module waiting on it.
 pub(super) fn wait(timeout: Option<Duration>, timer: RawFd) -> Woken {
     let wake_fd = WAKE_FD.load(crate::arch::atomic::Ordering::Acquire);
     let plan_fd = PLAN_FD.load(crate::arch::atomic::Ordering::Acquire);
@@ -287,11 +293,13 @@ pub(super) fn wait(timeout: Option<Duration>, timer: RawFd) -> Woken {
         };
         watches().retain(|x| !ready(x));
     }
+    // After the ring was taken: a flush that ends later rings again.
+    let flushed = super::providers::collect_flushes();
     Woken {
         plan_changed,
         rung,
         timer: timer_fired,
-        source,
+        source: source.or(flushed),
     }
 }
 
@@ -323,11 +331,11 @@ fn plan_named(fd: RawFd) -> bool {
     }
 }
 
-/// Take what the wait set holds now without waiting: each ready watch
-/// latches its module, as the domain loop's wait does. For the domain loop
-/// after a pass that left a wake latched, so it did not wait, and for a
-/// caller that drives passes itself (a test standing in for the domain
-/// loop).
+/// Take what the wait set holds now without waiting: each ready watch and
+/// each ended flush latches its module, as the domain loop's wait does. For
+/// the domain loop after a pass that left a wake latched, so it did not
+/// wait, and for a caller that drives passes itself (a test standing in for
+/// the domain loop).
 pub fn poll_ready() {
     let _ = wait(Some(Duration::ZERO), -1);
 }

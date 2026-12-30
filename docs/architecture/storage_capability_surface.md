@@ -642,9 +642,10 @@ two remain equivalent operations achieving the same fence.
 
 ### Provider semantics in that vocabulary
 
-**Process host.** Byte durability is the host's sync of the open file.
-Name durability is a sync of the parent directory (`FSYNC_NAME`) or, for
-`RENAME`, the host's rename followed by a sync of the destination parent
+**Process host.** Byte durability is the host's sync of the open file,
+inside the call (`FSYNC`) or on a thread of the provider's
+(`FSYNC_SUBMIT`/`FSYNC_POLL`). Name durability is a sync of the parent
+directory (`FSYNC_NAME`) or, for `RENAME`, the host's rename followed by a sync of the destination parent
 and, when it differs, the source parent. `RENAME` replaces an existing
 destination atomically. Achieved fence: `LocalDurable`. The host docs
 ([host docs](../hosts/)) name the calls each host makes.

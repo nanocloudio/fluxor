@@ -17,6 +17,8 @@ mod depfile;
 mod entry;
 mod spawner;
 pub use entry::main;
+/// The `fs` provider's flushes, made on threads of their own.
+mod flush;
 /// The HAL table: time, wake, entropy, code protection, provider bring-up.
 mod hal;
 

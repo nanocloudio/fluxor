@@ -12,6 +12,9 @@
 //! - log records reach the owner-attribution tee, which reads the module
 //!   owner table only on the scheduler thread (`SCHED_TID`) and returns
 //!   before it on any other;
+//! - the flush threads (`flush.rs`) leave what each `fsync(2)` came to in
+//!   the `fs` provider's own state and ring the loop, which latches the
+//!   waiting modules itself;
 //! - the stop-signal handler (`stop.rs`) stores atomics, or restores the
 //!   terminal and re-raises; it reads no kernel table.
 //!
@@ -170,6 +173,11 @@ fn build_graph_linux() -> usize {
             refuse(format_args!("graph refused at preparation (rc={rc})"));
         }
     };
+
+    // The preparation dropped every handle of the graph before, so the files
+    // they named go too, before a module of this one opens any.
+    // SAFETY: the scheduler thread, between graphs.
+    unsafe { super::providers::close_all_files() };
 
     // Ownership must be live before any module runs: `module_new` opens
     // provider handles under the module's owner at open time, and the

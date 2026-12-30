@@ -114,6 +114,27 @@ pub(super) fn install_stop_signals() {
     }
 }
 
+/// Run `f` with the stop signals held back on this thread. A thread `f`
+/// starts inherits that and never takes one, so no system call it makes is
+/// cut short by a stop.
+pub(super) fn without_stop_signals<R>(f: impl FnOnce() -> R) -> R {
+    // SAFETY: plain libc calls on live locals; the mask changed is this
+    // thread's own, and is put back below.
+    let before = unsafe {
+        let mut stops: libc::sigset_t = core::mem::zeroed();
+        let mut before: libc::sigset_t = core::mem::zeroed();
+        libc::sigemptyset(&mut stops);
+        libc::sigaddset(&mut stops, libc::SIGINT);
+        libc::sigaddset(&mut stops, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &stops, &mut before);
+        before
+    };
+    let r = f();
+    // SAFETY: as above; `before` is the mask read there.
+    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &before, core::ptr::null_mut()) };
+    r
+}
+
 pub(super) fn stop_requested() -> bool {
     STOP_REQUESTED.load(crate::arch::atomic::Ordering::Acquire)
 }

@@ -96,12 +96,12 @@ On a process host the runtime reads its tables from one thread. The scheduler,
 every module step and every call a module makes run on the main thread,
 which takes a rebuild between passes, when no pass holds a slice. The
 runtime's other threads (the process executor's and the CLI's pipe pumps, the
-resolver, GPU and display threads, the `net_route`
-prober and announcer, the audio callback) exchange with the scheduler through
-bridges, channels and their own locked state, never a kernel table. Their log
-records reach the owner-attribution tee, which reads the module owner table
-only on the scheduler thread. The stop-signal handler stores atomics, or
-restores the terminal and re-raises.
+resolver, the host filesystem's flush threads, GPU and display threads, the
+`net_route` prober and announcer, the audio callback) exchange with the
+scheduler through bridges, channels and their own locked state, never a kernel
+table. Their log records reach the owner-attribution tee, which reads the module
+owner table only on the scheduler thread. The stop-signal handler stores
+atomics, or restores the terminal and re-raises.
 
 RP keeps a moved block until the next plan, which replans the whole pool with
 interrupts masked (`carve::begin_plan`).

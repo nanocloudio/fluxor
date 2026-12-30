@@ -404,8 +404,13 @@ pub use super::super::super::registry::fs::FSYNC_SUBMIT;
 ///
 /// A negative return latches: the covered writes are unprovable, the file
 /// does not become `LocalDurable`, and the caller must treat the fence
-/// as failed and recover through checked [`WRITE`] + [`FSYNC`]. An
-/// `IN_PROGRESS` return may mean either "device writes outstanding" or
+/// as failed. A later fence of the same open file proves nothing about
+/// them: the bytes may be gone from the provider's memory as well as
+/// missing from media. To recover, the caller reopens the file, writes
+/// again everything since the last fence that answered 0, and fences
+/// that.
+///
+/// An `IN_PROGRESS` return may mean either "device writes outstanding" or
 /// "metadata publication is queued behind a full ring"; both clear by
 /// asking again once woken, and neither consumes the ticket.
 ///

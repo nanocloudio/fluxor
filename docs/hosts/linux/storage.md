@@ -17,15 +17,37 @@ of `owner_fs` (a host path) and the `fs` beneath `fs_namespace`,
 filesystem.
 
 It records a per-handle `Fence` on every successful op: durability-achieving
-ops (`FSYNC`, durable `PREALLOCATE`) record
+ops (`FSYNC`, durable `PREALLOCATE`, and an `FSYNC_POLL` that answers 0 with
+nothing written since its submit) record
 `Fence::LocalDurable { device_id: LINUX_FS_DEVICE_ID }`; every other op
 (`READ` / `WRITE` / `SEEK` / `STAT` / `OPEN` / `OPENDIR` / `READDIR`)
 records `Fence::Volatile`.
 
-Byte durability is `fsync(2)` on the file descriptor. Name durability is
-`fsync(2)` on the parent directory (`FSYNC_NAME`) or, for `RENAME`,
-`rename(2)` followed by an fsync of the destination parent and, when it
-differs, the source parent. `RENAME` replaces an existing destination
+Byte durability is `fsync(2)` on the file descriptor. `FSYNC` and
+`PREALLOCATE` call it inside the call, which holds every module of the node
+until the device answers. `FSYNC_SUBMIT` queues it to threads of the
+provider's own (`src/platform/linux/flush.rs`, `FLUSH_THREADS` of them,
+started by the first submit), and `FSYNC_POLL` answers `IN_PROGRESS` until
+it ends, which wakes the module that polled. `WRITE_ASYNC` is `WRITE`: both
+copy the bytes to the page cache.
+
+- An open file has one `fsync(2)` under way at most. Linux reports a
+  write-back error once per open file, so of two that overlap one could
+  answer 0 for bytes that were lost.
+- A submit is covered only by an `fsync(2)` that begins after it. Every
+  submit made while one runs is covered by the next.
+- A failure stays with the open file until `CLOSE`. Every ticket not
+  already durable, and every later `FSYNC`, `FSYNC_SUBMIT` and
+  `PREALLOCATE`, answers `NO_SPACE` (a full disk) or `IO_FAILED`.
+  Linux may drop the pages it could not write, so a second `fsync(2)`
+  answering 0 would prove nothing. The caller opens the file again, writes
+  everything since its last good fence, and fences that.
+- `CLOSE` never waits. An `fsync(2)` under way keeps the descriptor until it
+  ends, and then wakes nobody.
+
+Name durability is `fsync(2)` on the parent directory (`FSYNC_NAME`) or, for
+`RENAME`, `rename(2)` followed by an fsync of the destination parent and, when
+it differs, the source parent. `RENAME` replaces an existing destination
 atomically. Achieved fence: `LocalDurable`.
 
 A node graph that admits workloads with storage roots `owner_fs` in a host

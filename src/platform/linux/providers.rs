@@ -4,12 +4,22 @@
 
 use crate::abi::fence::{DeviceId, Fence};
 use crate::kernel::module::user_span::UserSpan;
+use crate::platform::linux::flush::{self, OpenFile, Polled};
 use crate::platform::linux::state_cell::StateCell;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::sync::Arc;
 
 /// Stable device id for the Linux host's local filesystem. One
 /// logical backing store from Fluxor's point of view, so a single
 /// constant suffices.
 const LINUX_FS_DEVICE_ID: DeviceId = 0x6c69_6e75_785f_6673; // "linux_fs"
+
+/// The fence a successful `fsync(2)` achieves: bytes and metadata are on the
+/// host's device. Durability across hosts needs a replicating provider
+/// layered on top.
+const LOCAL_DURABLE: Fence = Fence::LocalDurable {
+    device_id: LINUX_FS_DEVICE_ID,
+};
 
 /// File handle table mapping Fluxor handles to host file descriptors (for
 /// files) or directory streams (for OPENDIR'd directories). Slot index is
@@ -26,7 +36,7 @@ const LINUX_FS_DEVICE_ID: DeviceId = 0x6c69_6e75_785f_6673; // "linux_fs"
 /// ahead log open per group plus a couple of metadata slots, so roughly
 /// three handles per group — and 256 leaves room for sixty-odd groups
 /// alongside everything else a node has open. The cost is the static
-/// table below: 256 `LinuxFileSlot`s at 96 bytes each, 24 KiB of BSS on
+/// table below: 256 `LinuxFileSlot`s at 128 bytes each, 32 KiB of data on
 /// a platform that already maps a 96 MiB state arena.
 const MAX_OPEN_FILES: usize = 256;
 
@@ -43,7 +53,15 @@ pub fn handle_slots() -> usize {
 }
 
 struct LinuxFileSlot {
-    fd: i32,
+    /// The open file; `None` in a directory's slot. A flush under way shares
+    /// it, so its descriptor outlives a close until the flush ends.
+    file: Option<Arc<OpenFile>>,
+    /// The last flush asked for when the file was last written: a fence of
+    /// that one or an earlier one does not cover the write.
+    written_after: u64,
+    /// Who was told a flush of this file is under way, and is woken as it
+    /// ends.
+    waiter: Option<FlushWaiter>,
     /// `*mut libc::DIR` cast to a usize so the static can be initialized
     /// in `const` context (raw pointers aren't const-defaultable). 0
     /// when the slot is a file slot; non-zero when it's a dir slot
@@ -61,6 +79,24 @@ struct LinuxFileSlot {
     owner: crate::kernel::workload::owner::OwnerHandle,
 }
 
+/// The module waiting on a file's flush.
+#[derive(Clone, Copy)]
+struct FlushWaiter {
+    module: usize,
+    /// The earliest submit it asked after.
+    number: u64,
+}
+
+const EMPTY_SLOT: LinuxFileSlot = LinuxFileSlot {
+    file: None,
+    written_after: 0,
+    waiter: None,
+    dir_ptr: 0,
+    in_use: false,
+    last_fence: Fence::Volatile,
+    owner: crate::kernel::workload::owner::OWNER_NODE,
+};
+
 /// The slot an index names; an index past the table otherwise, which every
 /// arm refuses. The index is the provider's own: the kernel's handle around
 /// it carries the generation that keeps a closed handle from naming the
@@ -69,25 +105,27 @@ fn slot_index(handle: i32) -> usize {
     usize::try_from(handle).unwrap_or(usize::MAX)
 }
 
-static LINUX_FILES: StateCell<[LinuxFileSlot; MAX_OPEN_FILES]> = StateCell::new("LINUX_FILES", {
-    const EMPTY: LinuxFileSlot = LinuxFileSlot {
-        fd: -1,
-        dir_ptr: 0,
-        in_use: false,
-        last_fence: Fence::Volatile,
-        owner: crate::kernel::workload::owner::OWNER_NODE,
-    };
-    [EMPTY; MAX_OPEN_FILES]
-});
+static LINUX_FILES: StateCell<[LinuxFileSlot; MAX_OPEN_FILES]> =
+    StateCell::new("LINUX_FILES", [EMPTY_SLOT; MAX_OPEN_FILES]);
 
-/// The open slot `slot` names, if its caller's: what it holds, copied out so
-/// no reference to the table outlives the look.
+/// The open slot `slot` names, if its caller's: its descriptor (-1 for a
+/// directory) and directory stream, copied out so no reference to the table
+/// outlives the look.
 fn open_slot(slot: usize) -> Option<(i32, usize)> {
     let files = LINUX_FILES.lock();
     files
         .get(slot)
         .filter(|f| owned(f))
-        .map(|f| (f.fd, f.dir_ptr))
+        .map(|f| (f.file.as_ref().map_or(-1, |o| o.fd()), f.dir_ptr))
+}
+
+/// The open file `slot` names, if its caller's and no directory.
+fn open_file(slot: usize) -> Option<Arc<OpenFile>> {
+    let files = LINUX_FILES.lock();
+    files
+        .get(slot)
+        .filter(|f| owned(f))
+        .and_then(|f| f.file.clone())
 }
 
 /// Whether the table has a free slot.
@@ -102,19 +140,21 @@ fn owned(slot: &LinuxFileSlot) -> bool {
 
 /// Claim a file slot for `fd` on behalf of `owner`. The slot's index, or
 /// `NO_MEMORY` with `fd` closed when the table is full.
+///
+/// # Safety
+/// `fd` is open, and nothing else closes it.
 unsafe fn claim_file_slot(fd: i32, owner: crate::kernel::workload::owner::OwnerHandle) -> i32 {
     use crate::kernel::sys::answer;
+    let fd = OwnedFd::from_raw_fd(fd);
     let mut files = LINUX_FILES.lock();
     let Some(slot_idx) = files.iter().position(|s| !s.in_use) else {
-        libc::close(fd);
         return answer::NO_MEMORY;
     };
     files[slot_idx] = LinuxFileSlot {
-        fd,
-        dir_ptr: 0,
+        file: Some(OpenFile::new(fd, slot_idx)),
         in_use: true,
-        last_fence: Fence::Volatile,
         owner,
+        ..EMPTY_SLOT
     };
     slot_idx as i32
 }
@@ -131,19 +171,24 @@ unsafe fn claim_dir_slot(
         return answer::NO_MEMORY;
     };
     files[slot_idx] = LinuxFileSlot {
-        fd: -1,
         dir_ptr: dir as usize,
         in_use: true,
-        last_fence: Fence::Volatile,
         owner,
+        ..EMPTY_SLOT
     };
     slot_idx as i32
 }
 
-/// Close a file slot's descriptor.
-unsafe fn close_file_slot(slot: &mut LinuxFileSlot) {
-    libc::close(slot.fd);
-    slot.fd = -1;
+/// Close what `slot` holds and free it. It never waits: a flush under way
+/// keeps the file until it ends, and then wakes nobody.
+unsafe fn vacate(slot: &mut LinuxFileSlot) {
+    let was = core::mem::replace(slot, EMPTY_SLOT);
+    if was.dir_ptr != 0 {
+        libc::closedir(was.dir_ptr as *mut libc::DIR);
+    }
+    if let Some(file) = was.file {
+        file.close();
+    }
 }
 
 /// Close every slot `owner` holds: what an owner acting with the node's
@@ -154,15 +199,104 @@ unsafe fn close_file_slot(slot: &mut LinuxFileSlot) {
 pub unsafe fn release_owner_files(owner: crate::kernel::workload::owner::OwnerHandle) {
     let mut files = LINUX_FILES.lock();
     for slot in files.iter_mut().filter(|s| s.in_use && s.owner == owner) {
-        if slot.dir_ptr != 0 {
-            libc::closedir(slot.dir_ptr as *mut libc::DIR);
-            slot.dir_ptr = 0;
-        } else if slot.fd >= 0 {
-            libc::close(slot.fd);
-            slot.fd = -1;
+        vacate(slot);
+    }
+}
+
+/// Close every slot. A graph's preparation drops every handle of the graph
+/// before it, so nothing names what those opened, and a flush one of them
+/// waited on must not wake whatever module takes its place.
+///
+/// # Safety
+/// Single-threaded platform dispatch only, with no handle left to a slot.
+pub unsafe fn close_all_files() {
+    for slot in LINUX_FILES.lock().iter_mut().filter(|s| s.in_use) {
+        vacate(slot);
+    }
+}
+
+/// `slot` was written: no flush asked for so far covers it.
+fn note_written(slot: usize) {
+    if let Some(s) = LINUX_FILES.lock().get_mut(slot) {
+        s.written_after = s.file.as_ref().map_or(0, |f| f.submitted());
+    }
+}
+
+/// Wake the calling module when submit `number` of `slot`'s file has its
+/// answer. False when it cannot be promised (no module calls, or another
+/// waits on the file): the caller then falls back to a retry pass.
+///
+/// No end is missed: the scheduler thread both records the waiter here and
+/// collects what ended ([`collect_flushes`]), so a flush that ends after the
+/// poll that found it under way is collected after this.
+fn await_flush(slot: usize, number: u64) -> bool {
+    let module = crate::kernel::exec::scheduler::current_module_index();
+    if module >= crate::kernel::exec::scheduler::committed_module_slots() {
+        return false;
+    }
+    let mut files = LINUX_FILES.lock();
+    let Some(s) = files.get_mut(slot) else {
+        return false;
+    };
+    match &mut s.waiter {
+        Some(w) if w.module != module => return false,
+        Some(w) => w.number = w.number.min(number),
+        none => *none = Some(FlushWaiter { module, number }),
+    }
+    true
+}
+
+/// Whether `module` waits on a flush, which wakes it as it ends.
+pub(super) fn awaits_flush(module: usize) -> bool {
+    LINUX_FILES
+        .lock()
+        .iter()
+        .any(|s| s.waiter.is_some_and(|w| w.module == module))
+}
+
+/// Latch each module whose flush ended since the last call; the first of
+/// them. For the domain loop, after its wait. A file closed meanwhile wakes
+/// nobody, whatever its slot holds now.
+pub(super) fn collect_flushes() -> Option<u16> {
+    let ended = flush::take_ended();
+    if ended.is_empty() {
+        return None;
+    }
+    let mut first = None;
+    let mut files = LINUX_FILES.lock();
+    for (slot, id) in ended {
+        let Some(s) = files.get_mut(slot) else {
+            continue;
+        };
+        let (Some(file), Some(w)) = (&s.file, s.waiter) else {
+            continue;
+        };
+        if file.id() == id && file.settled(w.number) {
+            s.waiter = None;
+            crate::kernel::ipc::event::latch_module_wake(w.module);
+            first = first.or(u16::try_from(w.module).ok());
         }
-        slot.in_use = false;
-        slot.last_fence = Fence::Volatile;
+    }
+    first
+}
+
+/// A poll of `slot`'s file was answered: its caller no longer waits for a
+/// submit that is settled. `good` is the submit found durable, if one was,
+/// and that is the slot's fence while nothing was written after the submit.
+fn note_polled(slot: usize, file: &OpenFile, good: Option<u64>) {
+    let mut files = LINUX_FILES.lock();
+    let Some(s) = files.get_mut(slot) else {
+        return;
+    };
+    if s.waiter.is_some_and(|w| file.settled(w.number)) {
+        s.waiter = None;
+    }
+    if let Some(number) = good {
+        s.last_fence = if number > s.written_after {
+            LOCAL_DURABLE
+        } else {
+            Fence::Volatile
+        };
     }
 }
 
@@ -381,9 +515,10 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
 
     // FS capability bitmap (crates/fluxor-abi/src/contracts/storage/fs.rs::CAPS).
     // Linux implements the full read surface, the write surface, both
-    // name-publication ops (RENAME, FSYNC_NAME) and TRUNCATE.
-    // FSYNC_ASYNC stays clear: this provider fences with a blocking
-    // `fsync(2)`.
+    // name-publication ops (RENAME, FSYNC_NAME), TRUNCATE, and fences that
+    // do not hold the caller (FSYNC_ASYNC: threads of the provider's own
+    // call `fsync(2)`, `linux::flush`). FSYNC, FSYNC_NAME, RENAME and
+    // PREALLOCATE decide inside the call, on a blocking `fsync(2)`.
     if opcode == dev_fs::CAPS {
         let caps: u32 = dev_fs::caps::OPEN
             | dev_fs::caps::OPENDIR
@@ -396,6 +531,7 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             | dev_fs::caps::RENAME
             | dev_fs::caps::TRUNCATE
             | dev_fs::caps::FSYNC_NAME
+            | dev_fs::caps::FSYNC_ASYNC
             // The host filesystem has `rmdir(2)`, `link(2)` and
             // `readlink(2)`.
             | dev_fs::caps::RMDIR
@@ -675,15 +811,19 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
         }
         dev_fs::PREALLOCATE => {
             let slot_idx = slot_index(handle);
-            let Some((fd, _)) = open_slot(slot_idx) else {
+            let Some(file) = open_file(slot_idx) else {
                 return answer::INVALID;
             };
+            let fd = file.fd();
             if arg_len < 4 {
                 return answer::INVALID;
             }
             let capacity = u32::from_le_bytes([arg[0], arg[1], arg[2], arg[3]]);
             if capacity == 0 {
                 return answer::INVALID;
+            }
+            if let Some(refused) = file.failure() {
+                return refused;
             }
             let mut st = core::mem::zeroed::<libc::stat>();
             if libc::fstat(fd, &mut st) != 0 {
@@ -692,6 +832,7 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             // Reserving never shrinks: a file already past the capacity keeps
             // its bytes.
             let size = (st.st_size as u64).max(u64::from(capacity));
+            note_written(slot_idx);
             let rc = libc::posix_fallocate(fd, 0, capacity as libc::off_t);
             let grew = rc == 0 && libc::ftruncate(fd, size as libc::off_t) == 0;
             let err = if rc != 0 {
@@ -711,15 +852,10 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             // blocks and set the size, but neither is durable until the inode
             // metadata is flushed — fsync it so the fence matches fat32's
             // durable PREALLOCATE rather than reporting a false `Volatile`.
-            if libc::fsync(fd) < 0 {
-                return fluxor_host_lane::answer::last_answer();
+            if let Err(refused) = file.flush_now() {
+                return refused;
             }
-            record_slot_fence(
-                slot_idx,
-                Fence::LocalDurable {
-                    device_id: LINUX_FS_DEVICE_ID,
-                },
-            );
+            record_slot_fence(slot_idx, LOCAL_DURABLE);
             answer::OK
         }
         dev_fs::READ => {
@@ -741,7 +877,9 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
                 n as i32
             }
         }
-        dev_fs::WRITE => {
+        // Both hand the bytes to the page cache, which copies them: the
+        // caller's buffer is its own again as the call returns.
+        dev_fs::WRITE | dev_fs::WRITE_ASYNC => {
             let slot_idx = slot_index(handle);
             let Some((fd, _)) = open_slot(slot_idx) else {
                 return answer::INVALID;
@@ -750,6 +888,7 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
                 return answer::INVALID;
             }
             let n = libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+            note_written(slot_idx);
             if n < 0 {
                 answer::FAILED
             } else {
@@ -784,17 +923,9 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
                 // The fs contract's CLOSE answers 0 or BAD_HANDLE.
                 return answer::BAD_HANDLE;
             }
-            // Dispatch on whether this slot is a file (fd >= 0) or a
-            // directory (dir_ptr != 0). They share the slot table so
-            // a single CLOSE op works for both.
-            if files[slot_idx].dir_ptr != 0 {
-                libc::closedir(files[slot_idx].dir_ptr as *mut libc::DIR);
-                files[slot_idx].dir_ptr = 0;
-            } else if files[slot_idx].fd >= 0 {
-                close_file_slot(&mut files[slot_idx]);
-            }
-            files[slot_idx].in_use = false;
-            files[slot_idx].last_fence = Fence::Volatile;
+            // Files and directories share the slot table, so a single
+            // CLOSE op works for both.
+            vacate(&mut files[slot_idx]);
             answer::OK
         }
         dev_fs::STAT => {
@@ -822,25 +953,57 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
         }
         dev_fs::FSYNC => {
             let slot_idx = slot_index(handle);
-            let Some((fd, _)) = open_slot(slot_idx) else {
+            let Some(file) = open_file(slot_idx) else {
                 return answer::INVALID;
             };
-            let ret = libc::fsync(fd);
-            if ret < 0 {
-                answer::FAILED
-            } else {
-                // `fsync(2)` has flushed bytes + metadata to the
-                // host device, so the strongest honest fence is
-                // `LocalDurable` against the FS device id.
-                // Cross-host durability needs a replicating
-                // provider layered on top.
-                record_slot_fence(
-                    slot_idx,
-                    Fence::LocalDurable {
-                        device_id: LINUX_FS_DEVICE_ID,
-                    },
-                );
-                answer::OK
+            match file.flush_now() {
+                Ok(()) => {
+                    record_slot_fence(slot_idx, LOCAL_DURABLE);
+                    answer::OK
+                }
+                Err(refused) => refused,
+            }
+        }
+        dev_fs::FSYNC_SUBMIT => {
+            let Some(file) = open_file(slot_index(handle)) else {
+                return answer::INVALID;
+            };
+            let Some(out) = arg.get_mut(..8) else {
+                return answer::INVALID;
+            };
+            match file.submit() {
+                Ok(ticket) => {
+                    out.copy_from_slice(&ticket.to_le_bytes());
+                    answer::OK
+                }
+                Err(refused) => refused,
+            }
+        }
+        dev_fs::FSYNC_POLL => {
+            let slot_idx = slot_index(handle);
+            let Some(file) = open_file(slot_idx) else {
+                return answer::INVALID;
+            };
+            let Some(ticket) = arg.first_chunk::<8>() else {
+                return answer::INVALID;
+            };
+            match file.poll(u64::from_le_bytes(*ticket)) {
+                Polled::Durable(number) => {
+                    note_polled(slot_idx, &file, Some(number));
+                    answer::OK
+                }
+                Polled::Pending(number) => {
+                    if await_flush(slot_idx, number) {
+                        crate::kernel::ipc::event::undertake_wake(
+                            crate::kernel::exec::scheduler::current_module_index(),
+                        );
+                    }
+                    answer::IN_PROGRESS
+                }
+                Polled::Refused(refused) => {
+                    note_polled(slot_idx, &file, None);
+                    refused
+                }
             }
         }
         dev_fs::OPENDIR => {
