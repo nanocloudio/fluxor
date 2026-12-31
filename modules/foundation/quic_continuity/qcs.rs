@@ -1150,7 +1150,15 @@ impl QcStack {
             }
             (QcsStep::Export, sc::CR_CUT) => {
                 if !ok {
-                    return self.done(i, tc_st::UNSUPPORTED, status, 0, out);
+                    // A connection with bytes past a gap, a path not yet
+                    // proven or more bytes than a record holds has no
+                    // record now and will have one: the anchor asks again.
+                    let st = if status == sc::STATUS_NOT_READY {
+                        tc_st::NOT_READY
+                    } else {
+                        tc_st::UNSUPPORTED
+                    };
+                    return self.done(i, st, status, 0, out);
                 }
                 self.export(i, now, out);
             }

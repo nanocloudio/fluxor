@@ -196,6 +196,7 @@ struct Candidate {
     dir: PathBuf,
     entry: PathBuf,
     manifest: PathBuf,
+    /// The module's, or the variant's own where its row states some.
     hardware_targets: Vec<String>,
     /// 1 (Source) / 2 (Transformer) / 3 (Sink) / 4 (EventHandler), from
     /// the manifest's `type`; Transformer when it names none.
@@ -279,6 +280,10 @@ struct VariantRaw {
     features: Vec<String>,
     #[serde(default)]
     default: bool,
+    /// The targets this variant is built for, a part of the module's; the
+    /// module's where the key is left out.
+    #[serde(default)]
+    hardware_targets: Option<Vec<String>>,
     /// `omit_ports` and `omit_capabilities`, checked against the declared
     /// ports and capabilities by `Manifest::from_toml_for_target`;
     /// discovery only admits the keys.
@@ -412,6 +417,23 @@ fn discover_all(project_root: &Path) -> Result<Vec<Candidate>> {
                     all.sort();
                     all.dedup();
                     for v in &variants {
+                        // A variant's own targets decide which shelves it is
+                        // on: an empty or a wrong list is refused here, by the
+                        // manifest's own rule, before anything is built.
+                        if v.hardware_targets.is_some() {
+                            crate::manifest::module_hardware_targets(&hardware_targets)
+                                .and_then(|module| {
+                                    crate::manifest::variant_hardware_targets(
+                                        &v.name,
+                                        v.default,
+                                        v.hardware_targets.as_deref(),
+                                        module,
+                                    )
+                                })
+                                .map_err(|e| {
+                                    Error::Module(format!("{}: {e}", manifest.display()))
+                                })?;
+                        }
                         let artifact = crate::module_resolver::artifact_name(
                             &name,
                             (!v.default).then_some(v.name.as_str()),
@@ -422,7 +444,10 @@ fn discover_all(project_root: &Path) -> Result<Vec<Candidate>> {
                             dir: dir.clone(),
                             entry: entry.clone(),
                             manifest: manifest.clone(),
-                            hardware_targets: hardware_targets.clone(),
+                            hardware_targets: v
+                                .hardware_targets
+                                .clone()
+                                .unwrap_or_else(|| hardware_targets.clone()),
                             type_id,
                             edition: edition.clone(),
                             variant: Some(v.name.clone()),
@@ -871,6 +896,7 @@ pub fn clippy_check_modules(project_root: &Path, verbose: bool) -> Result<Module
             .args(cfg_abi_args(spec))
             .args(cfg_feature_args(cand))
             .args(sdks[spec.abi_id].extern_args())
+            .envs([sdks[spec.abi_id].env()])
             .arg("-D")
             .arg("warnings")
             .arg("--emit=metadata")
@@ -1374,6 +1400,9 @@ fn compile_key(spec: &AbiSpec) -> String {
         key.push(' ');
         key.push_str(flag);
     }
+    // What makes the text a module includes; what it is made of is the crates'
+    // sources, which the build compares by time.
+    key.push_str(&format!(" generator={}", sdk_rlibs::generator()));
     for flag in spec.extra_rustflags {
         key.push(' ');
         key.push_str(flag);
@@ -1655,7 +1684,8 @@ fn compile_module_pic(
         .args(spec.extra_rustflags)
         .args(cfg_abi_args(spec))
         .args(cfg_feature_args(cand))
-        .args(sdk.extern_args());
+        .args(sdk.extern_args())
+        .envs([sdk.env()]);
     if opts.strict {
         // `-D warnings` upgrades unfulfilled `#[expect(...)]` and
         // every other warning into a hard error, which is what a
@@ -2480,7 +2510,8 @@ fn compile_module_wasm(
     rustc
         .args(cfg_abi_args(spec))
         .args(cfg_feature_args(cand))
-        .args(sdk.extern_args());
+        .args(sdk.extern_args())
+        .envs([sdk.env()]);
     if opts.strict {
         rustc.arg("-D").arg("warnings");
     } else {
@@ -3380,6 +3411,90 @@ pub static TICKS_ATOMIC: AtomicU32 = AtomicU32::new(3);
         assert!(failed[0].1.contains("not found"), "{}", failed[0].1);
     }
 
+    /// A module with a variant, `web`, for one of its three targets.
+    fn manifest_with_a_web_variant(root: &Path, web_targets: &str) {
+        let m = root.join("modules/app/scene");
+        std::fs::create_dir_all(&m).unwrap();
+        std::fs::write(
+            m.join("manifest.toml"),
+            format!(
+                "version = \"1.0.0\"\nhardware_targets = [\"bcm2712\", \"rp2350\", \"wasm\"]\n\n\
+                 [[variant]]\nname = \"full\"\nfeatures = []\ndefault = true\n\n\
+                 [[variant]]\nname = \"web\"\nfeatures = [\"web\"]\n\
+                 hardware_targets = [{web_targets}]\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// A variant is a candidate on the shelves of its own targets alone, as
+    /// a module is on those of its: elsewhere the build neither fails nor
+    /// skips it, whatever an earlier build left there, and the inventory a
+    /// publish reads lists it with its own targets.
+    #[test]
+    fn a_variant_is_built_for_its_own_targets_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = targeted_project(dir.path());
+        manifest_with_a_web_variant(dir.path(), "\"wasm\"");
+        let shelf = dir.path().join("target/fluxor/aarch64/modules");
+        std::fs::create_dir_all(&shelf).unwrap();
+        std::fs::write(shelf.join("scene-web.fmod"), b"left over").unwrap();
+
+        // The module has no entry file, so each candidate is a failure.
+        let report = run(&opts).unwrap();
+        let aarch64 = &report.per_target[0];
+        let failed: Vec<&str> = aarch64.failed.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(failed, ["scene"]);
+        assert!(aarch64.skipped.is_empty() && aarch64.up_to_date.is_empty());
+
+        let on = |abi: &str| -> Vec<String> {
+            list(dir.path())
+                .unwrap()
+                .into_iter()
+                .filter(|m| crate::runtime_abi::module_on_abi(&m.hardware_targets, abi))
+                .map(|m| m.name)
+                .collect()
+        };
+        assert_eq!(on("wasm32"), ["scene", "scene-web"]);
+        assert_eq!(on("aarch64"), ["scene"]);
+        assert_eq!(on("thumbv8m"), ["scene"]);
+    }
+
+    /// Discovery refuses a variant's targets by the manifest's rule: an
+    /// empty list, which would read as a portable module's, and a target the
+    /// module does not name.
+    #[test]
+    fn a_variant_s_targets_are_checked_before_anything_is_built() {
+        for (targets, why) in [("", "empty"), ("\"wasm\", \"rp2040\"", "`rp2040`")] {
+            let dir = tempfile::tempdir().unwrap();
+            manifest_with_a_web_variant(dir.path(), targets);
+            let e = discover_all(dir.path()).expect_err("refused").to_string();
+            assert!(
+                e.contains("scene/manifest.toml") && e.contains("'web'") && e.contains(why),
+                "{e}"
+            );
+        }
+    }
+
+    /// `draw_raster`'s GPU build is for the targets with a provider that
+    /// draws, and is on no Thumb shelf, where its image has no room.
+    #[test]
+    fn the_rasteriser_s_gpu_build_is_where_a_gpu_is() {
+        let all = discover(&repo_root()).expect("discovery");
+        let gpu = all
+            .iter()
+            .find(|c| c.name == "draw_raster-gpu")
+            .expect("draw_raster's `gpu` variant");
+        for (abi, built) in [
+            ("aarch64", true),
+            ("wasm32", true),
+            ("thumbv8m", false),
+            ("thumbv6m", false),
+        ] {
+            assert_eq!(matches_abi(gpu, abi), built, "{abi}");
+        }
+    }
+
     /// `--module` builds the modules it names and leaves the rest; a name
     /// no module has is refused before anything builds.
     #[test]
@@ -3688,8 +3803,8 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
         }
     }
 
-    /// The reference rasteriser built for size on Thumb: every build of
-    /// `draw_raster` at `opt_level = "z"`, as a consumer that instantiates
+    /// The reference rasteriser built for size on Thumb: every build
+    /// `draw_raster` has there at `opt_level = "z"`, as a consumer that instantiates
     /// the generic painter in its own crate builds it. At `z` LLVM calls a
     /// helper used three times in a block through a register; the helpers
     /// are the SDK's, and each such call must still reach its callee
@@ -3706,7 +3821,7 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
             let spec = abi_spec(abi).expect("recipe");
             let sdk = test_rlibs(spec);
             let region = module_image_region_bytes(abi, &repo_root()).expect("a region");
-            for build in &builds {
+            for build in builds.iter().filter(|b| matches_abi(b, abi)) {
                 let dir = tempfile::tempdir().unwrap();
                 let mut cand = (*build).clone();
                 cand.opt_level = Some("z".into());

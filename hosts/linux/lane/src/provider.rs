@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use fluxor_contracts::channel_table::{self, Entry};
 use fluxor_contracts::host_lane::call::Span;
+use fluxor_contracts::host_provider::MAX_CHANNELS;
 
 use crate::control::{
     self, dir, handles, wants, Control, Gate, Hello, ItemMsg, LaneEntry, LaneMsg, OwnerEvent,
@@ -39,6 +40,11 @@ pub enum ServeError {
     /// The runtime broke the protocol, handed over rings this side cannot
     /// trust, or went away before accepting.
     Protocol(&'static str),
+    /// The peer at this place of this provider's list sent what this side
+    /// cannot take, and why.
+    Link(u8, &'static str),
+    /// The handler cannot go on, and why ([`Handler::failed`]).
+    Failed(String),
 }
 
 impl std::fmt::Display for ServeError {
@@ -48,6 +54,8 @@ impl std::fmt::Display for ServeError {
             ServeError::Refused(r) => write!(f, "the runtime refused this provider (reason {r})"),
             ServeError::Unable(why) => write!(f, "cannot serve: {why}"),
             ServeError::Protocol(why) => write!(f, "lane protocol: {why}"),
+            ServeError::Link(at, why) => write!(f, "the link at {at}: {why}"),
+            ServeError::Failed(why) => write!(f, "{why}"),
         }
     }
 }
@@ -108,12 +116,13 @@ pub struct Reading {
     pub taken: u64,
 }
 
-/// Where a handler sends port and lane records.
+/// Where a handler sends port and lane records, and messages to its peers.
 pub struct Outbox<'a> {
     up: &'a mut [Option<Producer>],
     ports: usize,
     lanes: &'a mut [DynLane],
     ctl: &'a Control,
+    link: Option<&'a crate::link::Link>,
 }
 
 impl Outbox<'_> {
@@ -275,6 +284,25 @@ impl Outbox<'_> {
             .ctl
             .send(&ItemMsg { key, item }.encode(control::LETGO), &[]);
     }
+
+    /// Send `msg` to the peer at `at` of this provider's list, with `handle`
+    /// attached: on the link last told by [`Handler::linked`], and
+    /// `NotConnected` from [`Handler::unlinked`] on, that call included. An
+    /// error leaves the message unsent. One because the peer has gone comes
+    /// ahead of its [`Handler::unlinked`]. A peer that does not read its
+    /// end holds the call once the link is full, so what is sent unanswered
+    /// is bounded by the two sides' own protocol.
+    pub fn peer_send(
+        &self,
+        at: u8,
+        msg: &[u8],
+        handle: Option<BorrowedFd<'_>>,
+    ) -> std::io::Result<()> {
+        match self.link {
+            Some(l) => l.send(at, msg, handle),
+            None => Err(std::io::ErrorKind::NotConnected.into()),
+        }
+    }
 }
 
 /// What a handler's [`Handler::poll`] did.
@@ -352,13 +380,38 @@ pub trait Handler {
     /// The caller `(slot, generation)` is gone: free what it holds.
     fn released(&mut self, _slot: u16, _generation: u32) {}
 
-    /// An owner's host process, from the peer on this provider's link
-    /// ([`Provider::receive_link`]): its facts, and a `NETLINK_ROUTE` socket
-    /// inside its network namespace when the peer could open one.
+    /// An owner's host process, from the peer on one of this provider's
+    /// links ([`Provider::receive_link`]): its facts, and a `NETLINK_ROUTE`
+    /// socket inside its network namespace when the peer could open one.
     fn owner(&mut self, _fact: OwnerFact, _netlink: Option<OwnedFd>) {}
 
-    /// That owner's process is gone (the link's peer says so).
+    /// That owner's process is gone: the link's peer says so, or the link
+    /// it was told on has ended.
     fn owner_gone(&mut self, _slot: u16, _generation: u32) {}
+
+    /// The spawner linked this provider to the peer at `at` of its list:
+    /// the peer runs, and knows nothing of what an earlier link carried.
+    /// Told before anything the peer sends on the link.
+    fn linked(&mut self, _at: u8, _out: &mut Outbox<'_>) {}
+
+    /// The link to the peer at `at` has ended: the peer has gone, or has
+    /// started again, and is then told [`Handler::linked`] next. What it
+    /// said on the link no longer holds, and what was sent to it may not
+    /// have been read. Told once for each [`Handler::linked`].
+    fn unlinked(&mut self, _at: u8, _out: &mut Outbox<'_>) {}
+
+    /// A message from the peer at `at`, `handle` the one attached to it,
+    /// other than the owner facts ([`Handler::owner`]). The peer's word is
+    /// checked like any other. An error ends [`Provider::serve`] with it.
+    fn peer_record(
+        &mut self,
+        _at: u8,
+        _msg: &[u8],
+        _handle: Option<OwnedFd>,
+        _out: &mut Outbox<'_>,
+    ) -> Result<(), &'static str> {
+        Err("a message on a link that carries none")
+    }
 
     /// A dynamic lane changed ([`wants::LANES`]): `op` is a
     /// [`control::lane`] op. Records on an added lane arrive at
@@ -423,6 +476,13 @@ pub trait Handler {
     /// a retry of what it holds (a record a full ring refused).
     fn poll(&mut self, _out: &mut Outbox<'_>) -> Poll {
         Poll::Idle
+    }
+
+    /// Why the handler cannot go on, once it cannot: what it serves is lost,
+    /// and only a new start has it again. Asked after each [`Handler::poll`]
+    /// of a pass; [`Provider::serve`] ends with it.
+    fn failed(&mut self) -> Option<String> {
+        None
     }
 }
 
@@ -509,13 +569,16 @@ pub struct Provider {
     ending: Vec<Option<u8>>,
     /// `READY` has been said.
     ready: bool,
-    /// The provider-to-provider link this provider receives owner facts
-    /// on, when the spawner gave it one.
+    /// This provider's links to its peers, when the spawner gave it a link
+    /// channel.
     link: Option<crate::link::Link>,
-    /// The owners the link's peer has told and not yet said gone: gone
-    /// with the link, when its peer's end closes or the spawner hands a
-    /// fresh one.
-    link_owners: Vec<(u16, u32)>,
+    /// The places [`Handler::linked`] was told of and [`Handler::unlinked`]
+    /// not yet: bit `at` for each.
+    linked: u8,
+    /// The owners told on each link, `(at, slot, generation)`, and not yet
+    /// said gone: gone with that link, when its peer's end closes or the
+    /// spawner hands a fresh one.
+    link_owners: Vec<(u8, u16, u32)>,
     /// The runtime said `STOP`: the lane ended by its ordered stop, not by
     /// the runtime vanishing.
     stop_asked: bool,
@@ -751,7 +814,7 @@ impl Provider {
             let _ = ctl.send(&p, &[]);
             return Err(ServeError::Unable(why));
         }
-        let mut ports = [Entry::EMPTY; 16];
+        let mut ports = [Entry::EMPTY; MAX_CHANNELS];
         let n = if id.ports.trim().is_empty() {
             0
         } else {
@@ -851,6 +914,7 @@ impl Provider {
             ending: vec![None; n],
             ready: false,
             link: None,
+            linked: 0,
             link_owners: Vec::new(),
             stop_asked: false,
         })
@@ -989,7 +1053,8 @@ impl Provider {
     }
 
     /// Serve until the runtime says `STOP` or goes away. `Ok` either way;
-    /// `Err` when the runtime broke the protocol or a ring.
+    /// `Err` when the runtime broke the protocol or a ring, a peer its link,
+    /// or when the handler cannot go on ([`Handler::failed`]).
     pub fn serve(&mut self, h: &mut impl Handler) -> Result<(), ServeError> {
         let max = self
             .table
@@ -1008,6 +1073,7 @@ impl Provider {
                 ports: self.ports,
                 lanes: &mut self.lanes,
                 ctl: &self.ctl,
+                link: self.link.as_ref(),
             };
             h.start(&mut ob);
             self.ctl
@@ -1031,7 +1097,7 @@ impl Provider {
                     Err(_) => return Err(ServeError::Protocol("the control socket failed")),
                 }
             }
-            progressed |= self.take_link(h);
+            progressed |= self.take_links(h)?;
             progressed |= self.flush_owed()?;
             // Port records, then calls.
             for i in 0..self.table.len() {
@@ -1058,6 +1124,7 @@ impl Provider {
                             ports: self.ports,
                             lanes: &mut self.lanes,
                             ctl: &self.ctl,
+                            link: self.link.as_ref(),
                         };
                         h.record(i, &rec[..n], &mut ob);
                     }
@@ -1078,6 +1145,7 @@ impl Provider {
                                 ports: self.ports,
                                 lanes: &mut self.lanes,
                                 ctl: &self.ctl,
+                                link: self.link.as_ref(),
                             };
                             h.ended(i, how == control::end::CUT, &mut ob);
                         }
@@ -1124,6 +1192,7 @@ impl Provider {
                         ports: self.ports,
                         lanes: &mut self.lanes,
                         ctl: &self.ctl,
+                        link: self.link.as_ref(),
                     };
                     h.lane_record(key, &lane_rec[..n], item.as_ref(), &mut ob);
                 }
@@ -1134,9 +1203,13 @@ impl Provider {
                     ports: self.ports,
                     lanes: &mut self.lanes,
                     ctl: &self.ctl,
+                    link: self.link.as_ref(),
                 };
                 h.poll(&mut ob)
             };
+            if let Some(why) = h.failed() {
+                return Err(ServeError::Failed(why));
+            }
             if progressed || polled == Poll::Busy {
                 continue;
             }
@@ -1211,6 +1284,7 @@ impl Provider {
                         ports: self.ports,
                         lanes: &mut self.lanes,
                         ctl: &self.ctl,
+                        link: self.link.as_ref(),
                     };
                     h.poll(&mut ob)
                 };
@@ -1226,15 +1300,9 @@ impl Provider {
                 } else {
                     wake.within
                 };
-                control::wait_any(
-                    &[
-                        Some(self.ctl.raw()),
-                        wake.fd,
-                        self.link.as_ref().map(crate::link::Link::channel_fd),
-                        self.link.as_ref().and_then(crate::link::Link::peer_fd),
-                    ],
-                    beat,
-                );
+                let mut fds = vec![Some(self.ctl.raw()), wake.fd];
+                fds.extend(self.link.iter().flat_map(crate::link::Link::fds).map(Some));
+                control::wait_any(&fds, beat);
             }
             for c in self.down.iter().flatten() {
                 c.clear_waiting();
@@ -1279,6 +1347,7 @@ impl Provider {
                     ports: self.ports,
                     lanes: &mut self.lanes,
                     ctl: &self.ctl,
+                    link: self.link.as_ref(),
                 };
                 h.record(i, &rec[..n], &mut ob);
             }
@@ -1411,89 +1480,153 @@ impl Provider {
         self.stop_asked
     }
 
-    /// Receive owner facts on `link`, the provider-to-provider link the
-    /// spawner hands this provider ([`crate::link::Link::given`]): its
-    /// peer's `OWNER` and `OWNER_GONE` reach [`Handler::owner`] and
-    /// [`Handler::owner_gone`]. A link that ends — its peer's end closed,
-    /// or the spawner handed a fresh one because the peer started again —
-    /// takes every owner its peer told with it: each reaches
-    /// [`Handler::owner_gone`].
+    /// Receive on `link`, the links the spawner hands this provider
+    /// ([`crate::link::Link::given`]). Each reaches [`Handler::linked`], and
+    /// then what its peer sends: `OWNER` and `OWNER_GONE` at
+    /// [`Handler::owner`] and [`Handler::owner_gone`], the rest at
+    /// [`Handler::peer_record`]. A link that ends, its peer's end closed or
+    /// the spawner having handed a fresh one because the peer started
+    /// again, takes every owner told on it with it, each reaching
+    /// [`Handler::owner_gone`], and then reaches [`Handler::unlinked`].
     pub fn receive_link(&mut self, link: crate::link::Link) {
         self.link = Some(link);
     }
 
-    /// Every owner the ended link's peer told is gone.
-    fn link_ended(&mut self, h: &mut impl Handler) {
-        for (s, g) in std::mem::take(&mut self.link_owners) {
-            h.owner_gone(s, g);
+    /// The link at `at` that the handler was told of has ended, and is
+    /// held no more.
+    fn unlink(&mut self, at: u8, h: &mut impl Handler) {
+        let bit = 1u8 << at;
+        if self.linked & bit == 0 {
+            return;
         }
+        self.linked &= !bit;
+        self.link_owners.retain(|&(on, s, g)| {
+            if on == at {
+                h.owner_gone(s, g);
+            }
+            on != at
+        });
+        let mut ob = Outbox {
+            up: &mut self.up,
+            ports: self.ports,
+            lanes: &mut self.lanes,
+            ctl: &self.ctl,
+            link: self.link.as_ref(),
+        };
+        h.unlinked(at, &mut ob);
     }
 
-    /// Take what the spawner and the link's peer have sent. A malformed
-    /// message is dropped with a log line (the peer's word is checked like
-    /// any other). `true` when anything arrived.
-    fn take_link(&mut self, h: &mut impl Handler) -> bool {
-        use fluxor_contracts::host_lane::link;
+    /// Take the links the spawner has handed, then what each link's peer
+    /// has sent. `true` when anything arrived.
+    fn take_links(&mut self, h: &mut impl Handler) -> Result<bool, ServeError> {
         let Some(l) = self.link.as_mut() else {
-            return false;
+            return Ok(false);
         };
-        let mut any = false;
-        let held = l.peer().is_some() || !self.link_owners.is_empty();
-        if l.renew() {
-            any = true;
-            if held {
-                crate::info!("[link] the spawner handed a fresh link: the peer started again");
-            } else {
-                crate::info!("[link] linked to its peer");
-            }
-            self.link_ended(h);
+        let fresh = l.renew() | (l.held() & !self.linked);
+        if l.broken() {
+            return Err(ServeError::Protocol(
+                "a link from the spawner could not be taken",
+            ));
         }
-        let mut buf = [0u8; control::PACKET_MAX];
-        loop {
-            let Some(peer) = self.link.as_ref().and_then(crate::link::Link::peer) else {
-                return any;
+        // Every fresh link stays out of the handler's reach until it has
+        // heard the end of the one before: what it sends on that news is
+        // for no peer.
+        let ends: Vec<(u8, Control)> = crate::link::places(fresh)
+            .filter_map(|at| l.take(at).map(|end| (at, end)))
+            .collect();
+        for &(at, _) in &ends {
+            if self.linked & (1u8 << at) != 0 {
+                crate::info!("[link] the peer at {at} started again");
+            }
+            self.unlink(at, h);
+        }
+        for (at, end) in ends {
+            if let Some(l) = self.link.as_mut() {
+                l.put(at, end);
+            }
+            self.linked |= 1u8 << at;
+            crate::info!("[link] linked to the peer at {at}");
+            let mut ob = Outbox {
+                up: &mut self.up,
+                ports: self.ports,
+                lanes: &mut self.lanes,
+                ctl: &self.ctl,
+                link: self.link.as_ref(),
             };
-            match peer.try_recv(&mut buf) {
-                Ok(Recv::Packet(n, mut fds)) => {
-                    any = true;
-                    let pkt = &buf[..n];
-                    match pkt.first() {
-                        Some(&link::OWNER) if fds.len() <= link::OWNER_HANDLES_MAX => {
-                            match OwnerFact::parse(pkt) {
-                                Some(fact) => {
-                                    let key = (fact.slot, fact.generation);
-                                    if !self.link_owners.contains(&key) {
-                                        self.link_owners.push(key);
-                                    }
-                                    h.owner(fact, fds.pop());
-                                }
-                                None => crate::warn!("[link] a malformed OWNER dropped"),
-                            }
-                        }
-                        Some(&link::OWNER_GONE) => match link::parse_owner_gone(pkt) {
-                            Some((s, g)) => {
-                                self.link_owners.retain(|o| *o != (s, g));
-                                h.owner_gone(s, g);
-                            }
-                            None => crate::warn!("[link] a malformed OWNER_GONE dropped"),
-                        },
-                        _ => crate::warn!("[link] an unexpected message dropped"),
-                    }
-                }
-                Ok(Recv::Empty) => return any,
-                Ok(Recv::Closed) | Err(_) => {
+            h.linked(at, &mut ob);
+        }
+        let mut any = fresh != 0;
+        for at in crate::link::places(self.linked) {
+            any |= self.take_from(at, h)?;
+        }
+        Ok(any)
+    }
+
+    /// Take what the peer at `at` has sent, at most [`RECORD_BURST`]
+    /// messages. A malformed owner fact is dropped with a log line; any
+    /// other message this side cannot take ends the serve, since the two
+    /// sides no longer agree on what was said, and only another start brings
+    /// a fresh link. `true` when anything arrived.
+    fn take_from(&mut self, at: u8, h: &mut impl Handler) -> Result<bool, ServeError> {
+        use fluxor_contracts::host_lane::link;
+        let mut buf = [0u8; control::PACKET_MAX];
+        for taken in 0..RECORD_BURST {
+            let Some(peer) = self.link.as_ref().and_then(|l| l.peer(at)) else {
+                return Ok(taken > 0);
+            };
+            let (n, mut fds) = match peer.try_recv(&mut buf) {
+                Ok(Recv::Packet(n, fds)) => (n, fds),
+                Ok(Recv::Empty) => return Ok(taken > 0),
+                Ok(Recv::Closed) => {
                     crate::warn!(
-                        "[link] the peer is gone: the owners it told are gone with it until the \
+                        "[link] the peer at {at} is gone, and what it told with it, until the \
                          spawner links it again"
                     );
                     if let Some(l) = self.link.as_mut() {
-                        l.drop_peer();
+                        l.drop_peer(at);
                     }
-                    self.link_ended(h);
-                    return true;
+                    self.unlink(at, h);
+                    return Ok(true);
+                }
+                Err(_) => return Err(ServeError::Link(at, "a message could not be taken whole")),
+            };
+            let pkt = &buf[..n];
+            match pkt.first() {
+                Some(&link::OWNER) => match OwnerFact::parse(pkt) {
+                    Some(fact) if fds.len() <= link::OWNER_HANDLES_MAX => {
+                        let key = (at, fact.slot, fact.generation);
+                        if !self.link_owners.contains(&key) {
+                            self.link_owners.push(key);
+                        }
+                        h.owner(fact, fds.pop());
+                    }
+                    _ => crate::warn!("[link] a malformed OWNER dropped"),
+                },
+                Some(&link::OWNER_GONE) => match link::parse_owner_gone(pkt) {
+                    Some((s, g)) => {
+                        self.link_owners.retain(|o| *o != (at, s, g));
+                        h.owner_gone(s, g);
+                    }
+                    None => crate::warn!("[link] a malformed OWNER_GONE dropped"),
+                },
+                _ => {
+                    let handle = fds.pop();
+                    if !fds.is_empty() {
+                        return Err(ServeError::Link(at, "a message with more than one handle"));
+                    }
+                    let mut ob = Outbox {
+                        up: &mut self.up,
+                        ports: self.ports,
+                        lanes: &mut self.lanes,
+                        ctl: &self.ctl,
+                        link: self.link.as_ref(),
+                    };
+                    h.peer_record(at, pkt, handle, &mut ob)
+                        .map_err(|why| ServeError::Link(at, why))?;
                 }
             }
         }
+        Ok(true)
     }
 
     /// Send records to the runtime outside a handler.
@@ -1503,6 +1636,7 @@ impl Provider {
             ports: self.ports,
             lanes: &mut self.lanes,
             ctl: &self.ctl,
+            link: self.link.as_ref(),
         }
     }
 }

@@ -3,7 +3,9 @@
 
 use fluxor_contracts::channel_table::Entry;
 use fluxor_contracts::host_lane::call::{CallHead, Caller, Span, CALL_HDR};
-use fluxor_contracts::host_lane::link::{self, OwnerFact};
+use fluxor_contracts::host_lane::link::{
+    self, refused, Filled, Free, OwnerFact, Peer, Picture, Refused,
+};
 use fluxor_contracts::host_lane::note::{self, Note};
 use fluxor_contracts::host_lane::{
     dir, gate, handles, lane, owner_event, parse_slot_gen, ring, slot_gen, wants, Accept, Gate,
@@ -46,7 +48,21 @@ fn the_kinds_are_locked() {
         (link::OWNER, link::OWNER_GONE, link::OWNER_HANDLES_MAX),
         (1, 2, 1)
     );
-    assert_eq!((link::PEER, link::PEER_HANDLES), (3, 1));
+    assert_eq!((link::PEER, link::PEER_HANDLES, link::PEERS_MAX), (3, 1, 8));
+    assert_eq!(
+        (link::PICTURE, link::FILLED, link::FREE, link::REFUSED),
+        (4, 5, 6, 7)
+    );
+    assert_eq!((link::PICTURE_HANDLES, link::PICTURES_MAX), (1, 3));
+    assert_eq!(
+        [
+            refused::OTHER_DEVICE,
+            refused::CANNOT_SHARE,
+            refused::SHAPE,
+            refused::PIXELS
+        ],
+        [1, 2, 3, 4]
+    );
     assert_eq!((lane::ADD, lane::DEL, lane::DRAIN), (1, 2, 3));
     assert_eq!((dir::DOWN, dir::UP, dir::BOTH), (1, 2, 3));
     assert_eq!((gate::PORT, gate::LANE, gate::OPEN), (0, 1, 1));
@@ -203,15 +219,83 @@ fn link_owner_bytes_are_locked() {
     );
 }
 
-/// The spawner's `PEER` on a provider's link channel: its kind alone, the
-/// link end its one handle.
+/// The spawner's `PEER` on a provider's link channel: which peer, the link
+/// end its one handle.
 #[test]
 fn link_peer_bytes_are_locked() {
-    assert_eq!(link::peer(), [0x03]);
-    assert!(link::is_peer(&[0x03]));
-    assert!(!link::is_peer(&[0x03, 0x00]), "PEER carries no body");
-    assert!(!link::is_peer(&[link::OWNER]));
-    assert!(!link::is_peer(&[]));
+    assert_eq!(Peer { at: 5 }.encode(), [0x03, 0x05]);
+    assert_eq!(Peer::parse(&[0x03, 0x07]), Some(Peer { at: 7 }));
+    assert_eq!(Peer::parse(&[0x03, 0x08]), None, "a place past the list");
+    for p in [&[0x03][..], &[0x03, 0, 0], &[link::OWNER, 0], &[]] {
+        assert_eq!(Peer::parse(p), None, "{p:?}");
+    }
+}
+
+/// The messages of a link that carries pictures: each names one of the
+/// link's slots, and one cut short, longer, of another kind, of a slot the
+/// link lacks or with a reserved byte set is none.
+#[test]
+fn link_picture_bytes_are_locked() {
+    fn refuses<T: PartialEq + std::fmt::Debug>(want: &[u8], parse: fn(&[u8]) -> Option<T>) {
+        assert!(parse(want).is_some());
+        assert_eq!(parse(&want[..want.len() - 1]), None, "cut short");
+        assert_eq!(parse(&[want, &[0]].concat()), None, "longer");
+        let mut kind = want.to_vec();
+        kind[0] ^= 0x10;
+        assert_eq!(parse(&kind), None, "another kind");
+        let mut slot = want.to_vec();
+        slot[1] = 3;
+        assert_eq!(parse(&slot), None, "a fourth slot");
+    }
+    let picture = Picture {
+        slot: 2,
+        width: 0x0102_0304,
+        height: 0x0506_0708,
+        format: 0x090A_0B0C,
+        bytes: 0x1112_1314_1516_1718,
+        device: [0x77; 16],
+        driver: [0x88; 16],
+    };
+    let mut want = vec![0x04, 2, 0, 0, 4, 3, 2, 1, 8, 7, 6, 5, 0x0C, 0x0B, 0x0A, 9];
+    want.extend_from_slice(&[0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11]);
+    want.extend_from_slice(&[0x77; 16]);
+    want.extend_from_slice(&[0x88; 16]);
+    assert_eq!(want.len(), 56);
+    assert_eq!(picture.encode().to_vec(), want);
+    assert_eq!(Picture::parse(&want), Some(picture));
+    refuses(&want, Picture::parse);
+
+    let filled = Filled {
+        slot: 1,
+        lease: 0x0102_0304_0506_0708,
+    };
+    let lease = [0x05, 1, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1];
+    assert_eq!(filled.encode(), lease);
+    assert_eq!(Filled::parse(&lease), Some(filled));
+    refuses(&lease, Filled::parse);
+
+    assert_eq!(Free { slot: 2 }.encode(), [0x06, 2]);
+    assert_eq!(Free::parse(&[0x06, 2]), Some(Free { slot: 2 }));
+    refuses(&[0x06, 2], Free::parse);
+
+    let shape = Refused {
+        slot: 0,
+        why: refused::SHAPE,
+    };
+    assert_eq!(shape.encode(), [0x07, 0, 3]);
+    assert_eq!(Refused::parse(&[0x07, 0, 3]), Some(shape));
+    refuses(&[0x07, 0, 3], Refused::parse);
+    for why in [0, 5] {
+        assert_eq!(Refused::parse(&[0x07, 0, why]), None, "no such reason");
+    }
+    for at in [2, 3] {
+        let mut set = want.clone();
+        set[at] = 1;
+        assert_eq!(Picture::parse(&set), None, "a reserved byte");
+        let mut set = lease;
+        set[at] = 1;
+        assert_eq!(Filled::parse(&set), None, "a reserved byte");
+    }
 }
 
 #[test]

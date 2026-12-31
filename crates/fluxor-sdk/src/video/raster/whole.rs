@@ -53,6 +53,20 @@ impl Whole {
         })
     }
 
+    /// Whether pixel row `py` and the columns `x0..x1` lie inside the
+    /// destination of `sw × sh` texels. Past it a layer shows the picture's
+    /// edge, which is not the texel that follows.
+    pub(super) fn holds(&self, [sw, sh]: [i64; 2], py: i32, (x0, x1): (i32, i32)) -> bool {
+        let inside = |v: i32, from: i32, texels: i64, k: u32| {
+            let at = i64::from(v) - i64::from(from);
+            at >= 0 && at <= texels * i64::from(k)
+        };
+        inside(x0, self.x, sw, self.kx)
+            && inside(x1, self.x, sw, self.kx)
+            && inside(py, self.y, sh, self.ky)
+            && inside(py.saturating_add(1), self.y, sh, self.ky)
+    }
+
     /// The source row pixel row `py` shows; `py` is inside the destination.
     fn row(&self, py: i32) -> u32 {
         (py.saturating_sub(self.y).max(0) as u32)

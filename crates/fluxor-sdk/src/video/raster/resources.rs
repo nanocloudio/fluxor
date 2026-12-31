@@ -3,7 +3,7 @@
 //! its form) that makes them usable, and the byte strings the consumer
 //! already holds that RES_REF names by digest.
 
-use super::source::{GlyphPictures, Resources, Strike, Texels};
+use super::source::{GlyphPictures, Origin, Resources, Strike, Texels};
 
 /// The matrix entry a picture glyph pack draws at `ppem` with: `(ppem <<
 /// 16) / units_per_em`, truncated (`video_draw` COLOUR GLYPHS).
@@ -68,6 +68,8 @@ pub struct Slot {
     height: u16,
     offset: u32,
     len: u32,
+    /// The number no other resource of the store has had (`Origin`).
+    stamp: u32,
     digest: [u8; 32],
 }
 
@@ -81,6 +83,7 @@ impl Slot {
         height: 0,
         offset: 0,
         len: 0,
+        stamp: 0,
         digest: [0; 32],
     };
 }
@@ -93,6 +96,8 @@ pub struct Store<'m> {
     arena: &'m mut [u8],
     used: usize,
     held: &'m mut [Held<'m>],
+    /// The last stamp given.
+    stamp: u32,
 }
 
 impl<'m> Store<'m> {
@@ -104,7 +109,14 @@ impl<'m> Store<'m> {
             arena,
             used: 0,
             held,
+            stamp: 0,
         }
+    }
+
+    /// The next resource's stamp.
+    fn stamp(&mut self) -> u32 {
+        self.stamp = self.stamp.wrapping_add(1).max(1);
+        self.stamp
     }
 
     /// Ids the store holds.
@@ -197,6 +209,7 @@ impl<'m> Store<'m> {
                 return false;
             }
         }
+        let stamp = self.stamp();
         self.slots[usize::from(def.id)] = Slot {
             place: Place::Arena,
             kind: def.kind,
@@ -205,6 +218,7 @@ impl<'m> Store<'m> {
             height: def.height,
             offset: self.used as u32,
             len: def.total_len,
+            stamp,
             digest: def.digest,
         };
         self.used += len;
@@ -336,6 +350,7 @@ impl<'m> Store<'m> {
             height: 0,
             offset: u32::try_from(offset).ok()?,
             len: u32::try_from(entry.len()).ok()?,
+            stamp: 0,
             digest: r.digest,
         };
         Some(header)
@@ -385,6 +400,7 @@ impl<'m> Store<'m> {
             height: 0,
             offset: 0,
             len: u32::try_from(bytes.len()).ok()?,
+            stamp: 0,
             digest: r.digest,
         };
         Some(summary)
@@ -422,6 +438,7 @@ impl<'m> Store<'m> {
             }
             _ => return None,
         };
+        let stamp = self.stamp();
         let slot = self.slots.get_mut(usize::from(r.id))?;
         if slot.place != Place::Free {
             return None;
@@ -434,6 +451,7 @@ impl<'m> Store<'m> {
             height: 0,
             offset: u32::try_from(offset).ok()?,
             len: u32::try_from(len).ok()?,
+            stamp,
             digest: r.digest,
         };
         u32::try_from(glyphs).ok()
@@ -446,7 +464,7 @@ impl Resources for Store<'_> {
         if slot.kind != RES_GLYPH_STRIKE {
             return None;
         }
-        Strike::parse(self.bytes(slot)?, slot.format)
+        Some(Strike::parse(self.bytes(slot)?, slot.format)?.stamped(slot.stamp))
     }
 
     fn pixmap(&self, id: u16) -> Option<Texels<'_>> {
@@ -454,7 +472,8 @@ impl Resources for Store<'_> {
         if slot.kind != RES_PIXMAP {
             return None;
         }
-        Texels::pixmap(self.bytes(slot)?, slot.width, slot.height, slot.format)
+        let texels = Texels::pixmap(self.bytes(slot)?, slot.width, slot.height, slot.format)?;
+        Some(texels.from_origin(Origin::Resource(slot.stamp)))
     }
 
     fn path(&self, id: u16) -> Option<Path<'_>> {

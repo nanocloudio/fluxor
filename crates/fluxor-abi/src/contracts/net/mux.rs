@@ -239,11 +239,22 @@ pub use super::super::super::registry::msg::mux::CMD_MUX_STREAM_ACK;
 
 /// Send an unreliable datagram on the session (RFC 9221 QUIC DATAGRAM).
 /// Session-scoped, not stream-scoped: there is no stream_id and no
-/// retransmission. Payload: [session_id: u32 LE] [data: ...]. A datagram
-/// larger than the peer's advertised max is dropped by the provider.
+/// retransmission. Payload: [session_id: u32 LE] [key: u8] [data: ...].
 ///
-/// Available on every session. The provider never inspects the payload
-/// and never gates this on the negotiated protocol.
+/// The provider holds a datagram until the transport has room to send it,
+/// and holds only what is still worth sending: a datagram replaces the
+/// unsent one of the same session with the same `key`. `key` is a number
+/// the sender chooses — one per flow whose newest datagram is the one that
+/// counts — and is not sent to the peer. A session whose datagrams are all
+/// under different keys loses its oldest unsent one when the provider holds
+/// as many as it can.
+///
+/// `data` is at most the `max_datagram` of the session's
+/// MSG_MUX_SESSION_OPENED: a larger datagram, and any on a session whose
+/// `max_datagram` is 0, is dropped. Nothing answers this command. The
+/// provider counts every datagram it drops or replaces; a sender that needs
+/// to know what arrived numbers its own data. The provider never inspects
+/// `data` and never gates this on the negotiated protocol.
 pub use super::super::super::registry::msg::mux::CMD_MUX_DATAGRAM_SEND;
 
 /// Abruptly terminate the LOCAL SEND HALF of a stream (QUIC
@@ -268,7 +279,7 @@ pub use super::super::super::registry::msg::mux::CMD_MUX_STREAM_STOP_SENDING;
 /// Session established and ready to carry streams.
 /// Payload:
 /// `[session_id: u32 LE] [status: u8] [flags: u8] [alpn_len: u8]
-///  [alpn: alpn_len bytes]`
+///  [alpn: alpn_len bytes] [max_datagram: u16 LE]`
 ///
 /// Emitted exactly once per session, before any stream event for that
 /// session, and retried under backpressure rather than dropped. This is
@@ -281,6 +292,11 @@ pub use super::super::super::registry::msg::mux::CMD_MUX_STREAM_STOP_SENDING;
 /// `alpn_len == 0` meaning no ALPN was negotiated. The provider performs
 /// the negotiation but assigns the token no meaning: selecting behaviour
 /// from it is the consumer's job.
+///
+/// `max_datagram` is the most `data` bytes one CMD_MUX_DATAGRAM_SEND may
+/// carry on this session, whatever the size of the path's packets, and 0
+/// when the peer takes no datagrams. It does not change while the session
+/// lasts.
 pub use super::super::super::registry::msg::mux::MSG_MUX_SESSION_OPENED;
 
 /// Session closed (peer-initiated, drain timeout, or local close).
@@ -334,8 +350,9 @@ pub use super::super::super::registry::msg::mux::MSG_MUX_STREAM_RX;
 ///
 /// Delivered on every session that negotiated DATAGRAM support. The
 /// provider enforces the negotiated size and preserves unreliable
-/// semantics; it never interprets the payload and never gates delivery
-/// on the negotiated protocol.
+/// semantics: datagrams may be lost, repeated by the network or reordered,
+/// against each other and against the session's streams. It never interprets
+/// the payload and never gates delivery on the negotiated protocol.
 pub use super::super::super::registry::msg::mux::MSG_MUX_DATAGRAM_RX;
 
 /// Peer-identity sideband for the session: a one-shot event a transport
@@ -449,6 +466,18 @@ pub fn session_credit_parts(p: &[u8]) -> Option<(u32, u32)> {
     Some((session_id(p), le::read_u32(p, 4)))
 }
 
+/// Byte offset of the first data byte of a `CMD_MUX_DATAGRAM_SEND`:
+/// `[session_id:4][key:1] = 5 bytes`.
+pub const DATAGRAM_SEND_PREFIX: usize = SESSION_ID_BYTES + 1;
+
+/// `(session_id, key, data)` of a `CMD_MUX_DATAGRAM_SEND` payload, or `None`
+/// for one too short to name its session and key.
+#[inline]
+pub fn datagram_send_parts(p: &[u8]) -> Option<(u32, u8, &[u8])> {
+    let key = *p.get(SESSION_ID_BYTES)?;
+    Some((session_id(p), key, p.get(DATAGRAM_SEND_PREFIX..)?))
+}
+
 /// `(session_id, reason, app_error)` of a `CMD_MUX_SESSION_CLOSE` payload,
 /// `app_error` 0 when it carries none, or `None` unless it is exactly one.
 #[inline]
@@ -492,8 +521,62 @@ pub fn stream_accepted_parts(body: &[u8]) -> (u8, u64) {
 pub const STREAM_APP_ERROR_BODY: usize = APP_ERROR_BYTES;
 
 /// Minimum payload length of `MSG_MUX_SESSION_OPENED` after the session
-/// id: `[status:1][flags:1][alpn_len:1]`, plus `alpn_len` opaque bytes.
-pub const SESSION_OPENED_BODY_MIN: usize = 1 + 1 + 1;
+/// id: `[status:1][flags:1][alpn_len:1][max_datagram:2]`, plus `alpn_len`
+/// opaque bytes before `max_datagram`.
+pub const SESSION_OPENED_BODY_MIN: usize = SESSION_OPENED_ALPN + 2;
+/// Byte offset of the ALPN token after the session id.
+const SESSION_OPENED_ALPN: usize = 1 + 1 + 1;
+
+/// One `MSG_MUX_SESSION_OPENED`, by field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionOpened<'a> {
+    pub session: u32,
+    /// `STATUS_OK`, or why no session was opened.
+    pub status: u8,
+    pub flags: u8,
+    /// The negotiated ALPN token, empty when none was.
+    pub alpn: &'a [u8],
+    /// The most data bytes one datagram may carry; 0 for none.
+    pub max_datagram: u16,
+}
+
+/// The fields of a `MSG_MUX_SESSION_OPENED` payload, or `None` unless it is
+/// exactly one.
+#[inline]
+pub fn session_opened_parts(p: &[u8]) -> Option<SessionOpened<'_>> {
+    let body = p.get(SESSION_ID_BYTES..)?;
+    let [status, flags, alpn_len, rest @ ..] = body else {
+        return None;
+    };
+    let alpn = rest.get(..usize::from(*alpn_len))?;
+    let [lo, hi] = rest.get(alpn.len()..)? else {
+        return None;
+    };
+    Some(SessionOpened {
+        session: session_id(p),
+        status: *status,
+        flags: *flags,
+        alpn,
+        max_datagram: u16::from_le_bytes([*lo, *hi]),
+    })
+}
+
+/// Write the payload of a `MSG_MUX_SESSION_OPENED` into `out`; its length,
+/// or `None` when `out` or the token's length byte cannot hold it.
+#[inline]
+pub fn put_session_opened(out: &mut [u8], o: &SessionOpened<'_>) -> Option<usize> {
+    let alpn_len = u8::try_from(o.alpn.len()).ok()?;
+    let len = SESSION_ID_BYTES + SESSION_OPENED_BODY_MIN + o.alpn.len();
+    let out = out.get_mut(..len)?;
+    let (session, body) = out.split_at_mut(SESSION_ID_BYTES);
+    session.copy_from_slice(&o.session.to_le_bytes());
+    let (fixed, rest) = body.split_at_mut(SESSION_OPENED_ALPN);
+    fixed.copy_from_slice(&[o.status, o.flags, alpn_len]);
+    let (alpn, max) = rest.split_at_mut(o.alpn.len());
+    alpn.copy_from_slice(o.alpn);
+    max.copy_from_slice(&o.max_datagram.to_le_bytes());
+    Some(len)
+}
 
 /// Maximum data bytes the QUIC provider accepts in one
 /// `CMD_MUX_STREAM_SEND`: one packet's worth of stream data. A reliable

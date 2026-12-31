@@ -4442,6 +4442,7 @@ access = "read"
                 args: Vec::new(),
                 overload: "block".into(),
                 privileges: Vec::new(),
+                links: Vec::new(),
             }),
             ..Manifest::default()
         };
@@ -4480,6 +4481,7 @@ access = "read"
                 args: Vec::new(),
                 overload: "block".into(),
                 privileges: Vec::new(),
+                links: Vec::new(),
             }),
             ..Manifest::default()
         };
@@ -5131,6 +5133,7 @@ access = "read"
                     args: Vec::new(),
                     overload: "block".into(),
                     privileges: Vec::new(),
+                    links: Vec::new(),
                 }),
                 ..Manifest::default()
             };
@@ -8229,6 +8232,45 @@ mod port_fact_tests {
         .unwrap_err()
         .to_string();
         assert!(e.contains("`one_producer`") && e.contains("output"), "{e}");
+    }
+
+    /// A GPU provider serves one client: a second wired to its `commands` is
+    /// refused, and to a provider of its own it is taken.
+    #[test]
+    fn a_gpu_provider_takes_one_client() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let client =
+            "[[ports]]\nname = \"p\"\ndirection = \"output\"\ncontent_type = \"GpuCommand\"\n";
+        for provider in [
+            crate::test_host::sub("modules/platform/$HOST/$HOST_gpu"),
+            "modules/platform/wasm/wasm_browser_compute".to_string(),
+            "modules/foundation/gpu_replay".to_string(),
+        ] {
+            let gpu =
+                Manifest::from_toml_for_target(&root.join(&provider).join("manifest.toml"), None)
+                    .unwrap_or_else(|e| panic!("{provider}: {e}"));
+            let check = |second: &str| {
+                let (cfg, m) = graph(
+                    &[
+                        ("scene", manifest(client)),
+                        ("chart", manifest(client)),
+                        ("gpu", gpu.clone()),
+                        ("gpu_chart", gpu.clone()),
+                    ],
+                    json!([
+                        {"from": "scene.p", "to": "gpu.commands"},
+                        {"from": "chart.p", "to": second}
+                    ]),
+                );
+                validate_port_facts(&cfg, &m, &no_bound_params).map_err(|e| e.to_string())
+            };
+            let e = check("gpu.commands").unwrap_err();
+            assert!(
+                e.contains("`gpu.commands` takes one producer"),
+                "{provider}: {e}"
+            );
+            check("gpu_chart.commands").unwrap_or_else(|e| panic!("{provider}: {e}"));
+        }
     }
 
     /// A fact bound to a param takes each instance's value: the graph's, or
@@ -11772,6 +11814,407 @@ mod boot_composition_tests {
         assert_eq!(record.pin, None, "a check pins nothing");
     }
 
+    /// The manifest of a module of `inputs` and `outputs`; with `links`, one
+    /// a host provider realises, each port a channel of its own and those
+    /// outputs its `[host_provider] links` (the key left out for none).
+    fn ports_manifest(inputs: &[&str], outputs: &[&str], links: Option<&[&str]>) -> String {
+        let mut toml = "version = \"1.0.0\"\n".to_string();
+        if let Some(links) = links {
+            let channels: Vec<String> = [("input", inputs), ("output", outputs)]
+                .into_iter()
+                .flat_map(|(dir, ports)| ports.iter().map(move |p| (dir, p)))
+                .map(|(dir, p)| format!("{{ {dir} = \"{p}\", entry = \"OctetStream:bytes:16\" }}"))
+                .collect();
+            toml.push_str(&format!(
+                "[host_provider]\nruntime = \"fluxor-provider-probe\"\nchannels = [{}]\n",
+                channels.join(", ")
+            ));
+            if !links.is_empty() {
+                toml.push_str(&format!("links = {links:?}\n"));
+            }
+        }
+        for (dir, ports) in [("input", inputs), ("output", outputs)] {
+            for p in ports {
+                toml.push_str(&format!(
+                    "[[ports]]\nname = \"{p}\"\ndirection = \"{dir}\"\n\
+                     content_type = \"OctetStream\"\n"
+                ));
+            }
+        }
+        toml
+    }
+
+    /// A module whose host provider draws: `scanout` is a link, and the
+    /// answers to what it sends there come back beside it.
+    fn draws() -> String {
+        ports_manifest(&["answers"], &["scanout"], Some(&["scanout"]))
+    }
+
+    /// A module whose host provider shows what others draw, on two inputs.
+    fn shows() -> String {
+        ports_manifest(
+            &["pixels", "frames", "frames0"],
+            &["outcomes", "outcomes0"],
+            Some(&[]),
+        )
+    }
+
+    /// Realise the graph of `modules`, each `(name, type, manifest)`, wired as
+    /// `wires` say (`module.port` to `module.port`), composed as a check.
+    fn realize_graph(
+        modules: &[(&str, &str, String)],
+        wires: &[(&str, &str)],
+    ) -> Result<Vec<ModuleEntry>> {
+        let r = crate::module_resolver::ModuleResolver::for_project(
+            &root(),
+            crate::module_resolver::Abi::Module("aarch64".into()),
+            None,
+        )?;
+        let names: Vec<String> = modules.iter().map(|m| m.0.to_string()).collect();
+        let types: Vec<String> = modules.iter().map(|m| m.1.to_string()).collect();
+        let mut manifests = HashMap::new();
+        for (name, _, toml) in modules {
+            let manifest = Manifest::from_toml_str_for_target(toml, None)?;
+            manifests.insert((*name).to_string(), manifest);
+        }
+        let index = |name: &str| names.iter().position(|n| n == name).expect(name) as u16;
+        let mut edges = Vec::new();
+        for (from, to) in wires {
+            let (f, _, out) =
+                resolve_port_spec(from, true, &manifests, &names).map_err(Error::Config)?;
+            let (t, dir, input) =
+                resolve_port_spec(to, false, &manifests, &names).map_err(Error::Config)?;
+            edges.push((index(f), index(t), u8::from(dir == 2), out, input));
+        }
+        let mut entries: Vec<ModuleEntry> = (0u16..)
+            .zip(&types)
+            .map(|(id, ty)| ModuleEntry {
+                name_hash: fnv1a_hash(ty.as_bytes()),
+                id,
+                params: vec![0xFE, 0x01, 0, 0, 0xFF, 0x00],
+                ..ModuleEntry::default()
+            })
+            .collect();
+        compose_as_check(|| {
+            realize_host_providers(
+                &mut entries,
+                &names,
+                &types,
+                &manifests,
+                &Wiring {
+                    edges: &edges,
+                    is_lane: &vec![false; edges.len()],
+                },
+                ("host", true),
+                &r,
+            )
+        })?;
+        Ok(entries)
+    }
+
+    /// The implementation record's bytes of a realised entry.
+    fn record_of(e: &ModuleEntry) -> &[u8] {
+        fluxor_contracts::host_provider::find_in_params(&e.params).expect("the record")
+    }
+
+    /// The argument of a realised entry's host provider.
+    fn args_of(e: &ModuleEntry) -> &str {
+        fluxor_contracts::host_provider::decode(record_of(e))
+            .expect("the record decodes")
+            .args
+    }
+
+    /// Two equal pairs of equal modules: each host provider is told its own
+    /// instance and the one the wiring leads it to, so none is linked to the
+    /// other pair's, and two instances of one module have records of their
+    /// own, by which the host starts each.
+    #[test]
+    fn linked_host_providers_are_named_to_each_other_by_the_wiring() {
+        let entries = realize_graph(
+            &[
+                ("left_gpu", "draws", draws()),
+                ("right_gpu", "draws", draws()),
+                ("right", "shows", shows()),
+                ("left", "shows", shows()),
+            ],
+            &[
+                ("left_gpu.scanout", "left.frames"),
+                ("left.outcomes", "left_gpu.answers"),
+                ("right_gpu.scanout", "right.frames"),
+                ("right.outcomes", "right_gpu.answers"),
+            ],
+        )
+        .expect("two pairs compose");
+        let args: Vec<&str> = entries.iter().map(args_of).collect();
+        assert_eq!(
+            args,
+            [
+                "module_type=draws wired=scanout,answers instance=left_gpu peers=scanout:left",
+                "module_type=draws wired=scanout,answers instance=right_gpu peers=scanout:right",
+                "module_type=shows wired=frames,outcomes instance=right peers=frames:right_gpu",
+                "module_type=shows wired=frames,outcomes instance=left peers=frames:left_gpu",
+            ]
+        );
+        assert_ne!(record_of(&entries[0]), record_of(&entries[1]));
+        assert_ne!(record_of(&entries[2]), record_of(&entries[3]));
+    }
+
+    /// One display shows what two others draw: it is told both, each by the
+    /// input it leads to and in the order of its inputs, whichever module and
+    /// wire the graph states first; what it is told is what the host reads.
+    #[test]
+    fn a_host_provider_is_told_every_peer_by_its_own_port() {
+        let entries = realize_graph(
+            &[
+                ("scene", "draws", draws()),
+                ("ui", "draws", draws()),
+                ("display", "shows", shows()),
+            ],
+            &[
+                ("scene.scanout", "display.frames0"),
+                ("ui.scanout", "display.frames"),
+            ],
+        )
+        .expect("two providers and one display compose");
+        let words = fluxor_contracts::provider_args::parse(args_of(&entries[2])).unwrap();
+        let word = |k: &str| {
+            words
+                .iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.as_str())
+                .expect(k)
+        };
+        assert_eq!(
+            word(fluxor_contracts::provider_args::INSTANCE),
+            "display",
+            "its peers' name for it"
+        );
+        assert_eq!(
+            fluxor_contracts::provider_args::peers(word(fluxor_contracts::provider_args::PEERS)),
+            Ok(vec![
+                ("frames".into(), "ui".into()),
+                ("frames0".into(), "scene".into())
+            ])
+        );
+        assert!(args_of(&entries[0]).ends_with(" instance=scene peers=scanout:display"));
+        assert!(args_of(&entries[1]).ends_with(" instance=ui peers=scanout:display"));
+    }
+
+    /// A graph that links nothing is composed to the bytes it has without the
+    /// link declared: with the output unwired, and for a host provider that
+    /// stands beside a linked pair and is none of it.
+    #[test]
+    fn a_host_provider_with_no_link_is_told_nothing_of_links() {
+        let plain = || ports_manifest(&["answers"], &["scanout"], Some(&[]));
+        let wires = [("shows.outcomes", "draws.answers")];
+        let compose = |draws: String| {
+            realize_graph(
+                &[("draws", "draws", draws), ("shows", "shows", shows())],
+                &wires,
+            )
+            .expect("composes")
+        };
+        let entries = compose(draws());
+        assert_eq!(entries, compose(plain()));
+        assert_eq!(args_of(&entries[0]), "module_type=draws wired=answers");
+
+        let beside = realize_graph(
+            &[
+                ("gpu", "draws", draws()),
+                ("display", "shows", shows()),
+                ("other", "draws", draws()),
+            ],
+            &[
+                ("gpu.scanout", "display.frames"),
+                ("display.outcomes0", "other.answers"),
+            ],
+        )
+        .expect("composes");
+        assert_eq!(args_of(&beside[2]), "module_type=draws wired=answers");
+    }
+
+    /// An output that is a link leads straight to one input of one other
+    /// module a host provider realises, with nothing else on that input and no
+    /// second link between the two. Every other wiring is refused, naming the
+    /// output and what stands in its way.
+    #[test]
+    fn a_link_that_no_host_could_make_is_refused_by_name() {
+        let code = || ports_manifest(&["data_in"], &["data_out"], None);
+        let two = || {
+            ports_manifest(
+                &["answers"],
+                &["scanout", "more"],
+                Some(&["scanout", "more"]),
+            )
+        };
+        let both = || ports_manifest(&["frames"], &["scanout"], Some(&["scanout"]));
+        let modules = [
+            ("gpu", "draws", draws()),
+            ("gpu2", "draws", draws()),
+            ("twice", "draws_two", two()),
+            ("loop", "both", both()),
+            ("back", "both", both()),
+            ("display", "shows", shows()),
+            ("display2", "shows", shows()),
+            ("fan", "tee", code()),
+            ("app", "code", code()),
+            ("a:b", "shows", shows()),
+        ];
+        let refused = |wires: &[(&str, &str)], says: &[&str]| {
+            let e = realize_graph(&modules, wires)
+                .expect_err(&format!("{wires:?}"))
+                .to_string();
+            for s in says {
+                assert!(e.contains(s), "{wires:?} says `{s}`: {e}");
+            }
+        };
+        refused(
+            &[("gpu.scanout", "fan.data_in")],
+            &["module 'gpu'", "`scanout`", "'fan' (`tee`)"],
+        );
+        refused(
+            &[("gpu.scanout", "app.data_in")],
+            &["module 'gpu'", "`scanout`", "'app' (`code`)"],
+        );
+        // Wired to two inputs, the output is given a tee: to two displays, and
+        // to a display and a module beside it.
+        refused(
+            &[
+                ("gpu.scanout", "display.frames"),
+                ("gpu.scanout", "display2.frames"),
+            ],
+            &["module 'gpu'", "`display.frames` and `display2.frames`"],
+        );
+        refused(
+            &[
+                ("gpu.scanout", "display.frames"),
+                ("gpu.scanout", "app.data_in"),
+            ],
+            &["module 'gpu'", "`display.frames` and `app.data_in`"],
+        );
+        // Two producers of one input are merged, whichever of them is linked.
+        refused(
+            &[
+                ("gpu.scanout", "display.frames"),
+                ("gpu2.scanout", "display.frames"),
+            ],
+            &["`display.frames`", "`gpu.scanout` and `gpu2.scanout`"],
+        );
+        refused(
+            &[
+                ("app.data_out", "display.frames"),
+                ("gpu.scanout", "display.frames"),
+            ],
+            &["`display.frames`", "`app.data_out` and `gpu.scanout`"],
+        );
+        // Two links between the same two: neither end could tell them apart.
+        refused(
+            &[
+                ("twice.scanout", "display.frames"),
+                ("twice.more", "display.frames0"),
+            ],
+            &["`more`", "a second link between 'twice' and 'display'"],
+        );
+        refused(
+            &[
+                ("loop.scanout", "back.frames"),
+                ("back.scanout", "loop.frames"),
+            ],
+            &["`scanout`", "a second link between 'back' and 'loop'"],
+        );
+        refused(
+            &[("loop.scanout", "loop.frames")],
+            &["module 'loop'", "leads back to its own `frames`"],
+        );
+        refused(&[("gpu.scanout", "a:b.frames")], &["`a:b` holds a `:`"]);
+        // The modules compose with each of these outputs led to one display.
+        realize_graph(
+            &modules,
+            &[
+                ("gpu.scanout", "display.frames"),
+                ("twice.scanout", "display.frames0"),
+                ("twice.more", "display2.frames"),
+            ],
+        )
+        .expect("one display each");
+    }
+
+    /// A host provider has no more links than the host makes for one.
+    #[test]
+    fn a_host_provider_with_too_many_links_is_refused() {
+        use fluxor_contracts::host_lane::link::PEERS_MAX;
+        let compose = |n: usize| {
+            let gpus: Vec<String> = (0..n).map(|i| format!("gpu{i}")).collect();
+            let inputs: Vec<String> = (0..n).map(|i| format!("frames{i}")).collect();
+            let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+            let mut modules: Vec<(&str, &str, String)> = gpus
+                .iter()
+                .map(|g| (g.as_str(), "draws", draws()))
+                .collect();
+            modules.push(("display", "shows", ports_manifest(&inputs, &[], Some(&[]))));
+            let wires: Vec<(String, String)> = gpus
+                .iter()
+                .zip(&inputs)
+                .map(|(g, i)| (format!("{g}.scanout"), format!("display.{i}")))
+                .collect();
+            let wires: Vec<(&str, &str)> = wires
+                .iter()
+                .map(|(f, t)| (f.as_str(), t.as_str()))
+                .collect();
+            realize_graph(&modules, &wires)
+        };
+        compose(PEERS_MAX).expect("as many as a host makes");
+        let e = compose(PEERS_MAX + 1).unwrap_err().to_string();
+        assert!(
+            e.contains("module 'display'") && e.contains(&format!("{} others", PEERS_MAX + 1)),
+            "{e}"
+        );
+    }
+
+    /// What the host reads of a provider's peers is what the composer writes:
+    /// anything else is refused, and so is a list in which a port or an
+    /// instance stands twice, whose links could not be told apart.
+    #[test]
+    fn a_malformed_list_of_peers_is_refused() {
+        use fluxor_contracts::provider_args::peers;
+        assert_eq!(
+            peers("scanout:display"),
+            Ok(vec![("scanout".into(), "display".into())])
+        );
+        for bad in [
+            "", "scanout", ":display", "scanout:", "a:b:c", "a:b,", "a:b,a:c", "a:c,b:c",
+        ] {
+            assert!(peers(bad).is_err(), "`{bad}`");
+        }
+        let many = |n: usize| {
+            let pairs: Vec<String> = (0..n).map(|i| format!("p{i}:m{i}")).collect();
+            peers(&pairs.join(",")).map(|p| p.len())
+        };
+        let most = fluxor_contracts::host_lane::link::PEERS_MAX;
+        assert_eq!(many(most), Ok(most));
+        assert!(many(most + 1).is_err());
+    }
+
+    /// A module with every input and every output a graph edge can name has a
+    /// channel for each.
+    #[test]
+    fn a_host_provider_carries_every_port_an_edge_can_name() {
+        use fluxor_contracts::host_provider::{decode, MAX_CHANNELS};
+        let ports = |dir: &str| -> Vec<String> {
+            (0..=fluxor_contracts::graph::MAX_PORT_INDEX)
+                .map(|i| format!("{dir}{i}"))
+                .collect()
+        };
+        let (inputs, outputs) = (ports("i"), ports("o"));
+        let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+        let outputs: Vec<&str> = outputs.iter().map(String::as_str).collect();
+        let all = ports_manifest(&inputs, &outputs, Some(&[]));
+        let entries = realize_graph(&[("all", "all", all)], &[]).expect("every port composes");
+        let record = decode(record_of(&entries[0])).expect("the record decodes");
+        assert_eq!(record.channel_count(), inputs.len() + outputs.len());
+        assert_eq!(record.channel_count(), MAX_CHANNELS);
+    }
+
     /// A target whose descriptor states no `host_providers` refuses a
     /// host-provider module, naming the module and the target.
     #[test]
@@ -11820,6 +12263,7 @@ mod boot_composition_tests {
                 args: vec!["mode".into(), (*word).into()],
                 overload: "block".into(),
                 privileges: Vec::new(),
+                links: Vec::new(),
             };
             let e = check_provider_args("display", &hp).unwrap_err().to_string();
             assert!(e.contains(&format!("names `{word}`")), "{e}");
@@ -11831,6 +12275,7 @@ mod boot_composition_tests {
             args: vec!["mode".into(), "path".into()],
             overload: "block".into(),
             privileges: Vec::new(),
+            links: Vec::new(),
         };
         assert!(check_provider_args("display", &fine).is_ok());
     }
@@ -11919,17 +12364,28 @@ mod boot_composition_tests {
         assert_eq!(
             t.channels().collect::<Vec<_>>(),
             vec![
+                entry("VideoPlacement:bytes:48", 2, NO_PORT),
                 entry("VideoRaster:bytes:262144", 0, NO_PORT),
                 entry("AccessibilityTree:bytes:65536", 1, NO_PORT),
                 entry("PointerEvents:bytes:16", NO_PORT, 0),
                 entry("KeyEvents:bytes:8", NO_PORT, 1),
                 entry("TextEvents:bytes:1036", NO_PORT, 2),
                 entry("SurfaceTraits:bytes:24", NO_PORT, 3),
-                entry("VideoPlacement:bytes:48", 2, NO_PORT),
                 entry("VideoRaster:bytes:262144", 3, NO_PORT),
                 entry("VideoRaster:bytes:262144", 4, NO_PORT),
                 entry("VideoRaster:bytes:262144", 5, NO_PORT),
                 entry("VideoRaster:bytes:262144", 6, NO_PORT),
+                entry("VideoScanout:len32@4+80:800", 7, NO_PORT),
+                entry("VideoScanout:len32@4+80:800", 8, NO_PORT),
+                entry("VideoScanout:len32@4+80:800", 9, NO_PORT),
+                entry("VideoScanout:len32@4+80:800", 10, NO_PORT),
+                entry("VideoScanout:len32@4+80:800", 11, NO_PORT),
+                entry("VideoScanoutOutcome:bytes:48", NO_PORT, 4),
+                entry("VideoScanoutOutcome:bytes:48", NO_PORT, 5),
+                entry("VideoScanoutOutcome:bytes:48", NO_PORT, 6),
+                entry("VideoScanoutOutcome:bytes:48", NO_PORT, 7),
+                entry("VideoScanoutOutcome:bytes:48", NO_PORT, 8),
+                entry("OctetStream:bytes:4", NO_PORT, 9),
             ]
         );
         let edges: Vec<_> = g.edges().collect();
@@ -11952,6 +12408,42 @@ mod boot_composition_tests {
         assert_eq!(arg("wired"), Some("pixels,traits"));
         assert_eq!(arg("serves"), None, "the display serves no contract");
         assert_eq!(t.serves_count(), 0);
+    }
+
+    /// A host provider is no module the kernel holds, so what its ports
+    /// declare reaches the kernel on their edges: the channel is as large as
+    /// one between two modules would be.
+    #[test]
+    fn an_edge_of_a_host_provider_carries_what_its_port_declares() {
+        let gpu = crate::test_host::sub("$HOST_gpu");
+        let config = json!({
+            "target": crate::test_host::host(),
+            "scheduler": {"accept_cycles": true},
+            "modules": [
+                {"name": "asks", "type": "gpu_conformance"},
+                {"name": "gpu", "type": gpu},
+            ],
+            "wiring": [
+                {"from": "asks.commands", "to": "gpu.commands", "buffer_bytes": 65536},
+                {"from": "gpu.outcomes", "to": "asks.outcomes"},
+            ],
+        });
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let dir = root.join("modules/platform").join(crate::test_host::host());
+        let manifest = Manifest::from_toml(&dir.join(&gpu).join("manifest.toml")).unwrap();
+        let outcomes = manifest.find_port_spec(1, 0).expect("its first output");
+        assert!(outcomes.buffer_size > outcomes.max_record);
+        let commands = manifest.find_port_spec(0, 0).expect("its first input");
+        assert!(commands.buffer_size > 65536);
+        let blob = compose_as_check(|| generate(&config)).expect("composes");
+        let cfg = boot_config::decode(&blob).expect("decodes");
+        let edges: Vec<_> = cfg.graph().composed().edges().collect();
+        assert_eq!(edges[1].from, graph::Endpoint::New(1));
+        assert_eq!(edges[1].buffer_bytes, outcomes.buffer_size);
+        assert_eq!(
+            edges[0].buffer_bytes, commands.buffer_size,
+            "its input's own, where the edge asks for less"
+        );
     }
 
     /// The node graph arrives composed: an output wired to two inputs gets a

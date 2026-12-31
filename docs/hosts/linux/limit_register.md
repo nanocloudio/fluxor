@@ -58,6 +58,7 @@ bare integer; a row whose value cannot be evaluated from its own file reads
 | Host lane calls out | `CALLS_IN_FLIGHT` | hosts/linux/lane/src/runtime.rs | 16 | Policy: calls of one contract a host lane holds unanswered or uncollected, over every module; a module has one a contract. A call past it is not started and is refused in the contract's own word for asking again (`RETRY` for `fs`, `BUSY` for the rest); the module keeps its place, and slots go to whoever has asked longest |
 | Gamepad states waiting | `WAITING_MAX` | hosts/linux/evdev/src/gamepad.rs | 64 | Policy: states and records of one pad the Linux gamepad provider holds for a full lane before it reads no more of that pad's events. A newer state takes the place of one that waits unless a press or a release would be lost, so only taps add to it. Past it the kernel keeps the events, and after it has dropped some the pad is asked how it stands |
 | Keyboard records waiting | `WAITING_MAX` | hosts/linux/evdev/src/keyboard.rs | 256 | Policy: key records the Linux keyboard provider holds for a full lane before it reads no more events. Past it the kernel keeps them, and after it has dropped some each keyboard is asked which keys it holds, so none stays down |
+| Surface visibility changes waiting | `WAITING_MAX` | hosts/linux/evdev/src/surface.rs | 64 | Policy: changes of a window's visibility the Linux surface-traits provider holds for a full lane. Changes of extent join the one that waits. Past it the oldest goes, so a consumer that read nothing for that long still ends with what the window is |
 | Host lane records per pass | `RECORD_BURST` | hosts/linux/lane/src/provider.rs | 64 | Policy: records a provider's serve loop takes off one port or lane ring in one pass before going round the others, so one busy ring cannot hold up the rest |
 | Host lane sockets held | `HELD_MAX` | hosts/linux/lane/src/open_set.rs | 1024 | Policy: listening and datagram sockets the runtime holds a descriptor of for its providers at once, over every lane, and never more than half of what its `RLIMIT_NOFILE` allows, so the node keeps descriptors for itself. A service past them is served as any other but ends with its provider, its consumer told |
 | Host lane open items | `ITEMS_MAX` | hosts/linux/lane/src/runtime.rs | 131072 | Sanity bound: items the open sets of one provider's lanes hold together, twice the connections the largest provider serves (`MAX_CONNS_CAP`). A provider that states more is not keeping its word, and its lane is closed |
@@ -106,6 +107,7 @@ GRANTS_MAX | src/platform/linux/host_lane.rs | 512 | *
 PORT_RECORD_MAX | src/platform/linux/host_lane.rs | 16 << 20 | *
 WAITING_MAX | hosts/linux/evdev/src/gamepad.rs | 64 | *
 WAITING_MAX | hosts/linux/evdev/src/keyboard.rs | 256 | *
+WAITING_MAX | hosts/linux/evdev/src/surface.rs | 64 | *
 RECORD_BURST | hosts/linux/lane/src/provider.rs | 64 | *
 HELD_MAX | hosts/linux/lane/src/open_set.rs | 1024 | *
 ITEMS_MAX | hosts/linux/lane/src/runtime.rs | 1 << 17 | *

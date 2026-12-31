@@ -84,7 +84,7 @@ needs of the host.
 
 | Place | Uses |
 |-------|------|
-| Module `hardware_targets` | runtimes; any other token is refused |
+| Module `hardware_targets`, and a `[[variant]]`'s own | runtimes; any other token is refused |
 | Graph `target:`, workload package `[[implementation]] target` | a target, which resolves to one runtime |
 | Target files (`targets/*/*.toml`) | `runtime` and `module_abi` |
 | Shelf `target/fluxor/<abi>/modules` | module ABI |
@@ -101,6 +101,30 @@ needs of the host.
   `[ci].targets` maps to. Publish requires exactly the same set, and
   retires any module tag outside it: after a publish, a project's tags
   are the shelves it declares and the modules built for them.
+- A `[[variant]]` may be for fewer targets than its module: its row states
+  its own `hardware_targets`, a part of the module's, and it is then on the
+  shelves of those alone, with their mask in its manifest. Left out, they are
+  the module's. An empty list, a target the module does not name, and a list
+  on the default variant that leaves one of the module's out are refused:
+  the default variant is the plain `<module>.fmod`, on every shelf the module
+  is on. Elsewhere there is no such variant: the build counts none, publish
+  misses none, its `[variant.capacities]` need no value there, the composer
+  does not choose it, and a graph that names it is refused with the variants
+  that do run there.
+
+  ```toml
+  hardware_targets = ["rp2350", "bcm2712", "process"]
+
+  [[variant]]
+  name = "full"
+  features = []
+  default = true
+
+  [[variant]]
+  name = "wide"
+  features = ["wide"]
+  hardware_targets = ["bcm2712", "process"]
+  ```
 - `fluxor modules build` exits non-zero on anything it cannot build: a
   module that does not compile, a manifest whose entry file is missing, and
   a `manifest.toml` under `modules/` outside the layers, which no build would

@@ -752,9 +752,10 @@ manifest's `capabilities`); the composer keeps no list of them.
 For each module type whose values require anything, the composer chooses
 the build the image carries. A build is a `[[variant]]`: its capabilities
 are the module's `capabilities` less its `omit_capabilities`, and its ports
-the module's less its `omit_ports`. A build is a candidate when it provides
-every capability the type's outputs require and every capability a wired
-peer's port claims of it (`requires_capability`), and omits no port the
+the module's less its `omit_ports`. A build is a candidate when it is built
+for the graph's target (its own `hardware_targets`, where it states some),
+provides every capability the type's outputs require and every capability a
+wired peer's port claims of it (`requires_capability`), and omits no port the
 graph wires. A declared capability provides itself and each of its
 parents.
 
@@ -768,7 +769,8 @@ parents.
   differs from another only in its `features` cannot be told apart until it
   declares what it omits.
 - **No candidate.** The build fails, naming the capability and the output
-  (`<instance>.<param>`) or the port that asks for it.
+  (`<instance>.<param>`) or the port that asks for it, and a variant that
+  would do on the targets it is built for.
 - **A named variant.** A module entry that names `variant:` is checked
   against the same requirements instead.
 - **One build per type.** An image carries one build of a module type, so

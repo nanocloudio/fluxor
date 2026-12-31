@@ -11,7 +11,9 @@
 // answer that is not coming.
 //
 // Frames use the `[msg_type:1][len:2 LE][payload]` header the net contracts
-// share, in a range disjoint from them and from `mesh::capability`.
+// share. Their values, 0xD8..=0xDC, are `net::secure_session`'s too: the two
+// surfaces run on channels of their own and share no channel pair, so a
+// frame is read by the channel it arrives on.
 //
 // Every frame carries the session's ordinal: 1 for the first session the
 // instance opened, counting up, so two `UP` frames with different ordinals
@@ -44,6 +46,13 @@
 //
 // Records and frames arrive on different channels, so a consumer takes what
 // waits on its record inputs before it acts on a PEER_DOWN.
+//
+// FORM. An instance whose channel table marks a channel `lossy` says, once
+// for each `UP` it writes and right after it, how that session sends the
+// records of those channels: as datagrams, which the network may lose, or in
+// order on the session's stream, where a lost packet delays what follows it.
+// The form is this end's alone and lasts as long as the session. An instance
+// with no lossy channel never writes the frame.
 
 use crate::contracts::net::peer_identity;
 use crate::wire::le;
@@ -65,10 +74,19 @@ pub const MSG_PEER_UP: u8 = 0xDA;
 /// session's.
 pub const MSG_PEER_DOWN: u8 = 0xDB;
 
+/// How a session sends its lossy records: `[session:4 LE][form:1]`, the
+/// ordinal of the [`MSG_SESSION_UP`] it follows and a [`Form`].
+pub const MSG_SESSION_FORM: u8 = 0xDC;
+
 /// Payload bytes of a session frame.
 pub const PAYLOAD_LEN: usize = 4;
 /// Whole-frame bytes of a session frame.
 pub const FRAME_LEN: usize = FRAME_HDR + PAYLOAD_LEN;
+
+/// Payload bytes of a form frame.
+pub const FORM_PAYLOAD_LEN: usize = PAYLOAD_LEN + 1;
+/// Whole-frame bytes of a form frame.
+pub const FORM_FRAME_LEN: usize = FRAME_HDR + FORM_PAYLOAD_LEN;
 
 /// Bytes of the fingerprint that names a peer.
 pub const PEER_LEN: usize = peer_identity::MAX_FINGERPRINT;
@@ -108,6 +126,48 @@ pub fn decode(frame: &[u8]) -> Option<(bool, u32)> {
         up,
         u32::from_le_bytes([frame[3], frame[4], frame[5], frame[6]]),
     ))
+}
+
+/// How a session sends the records of its lossy channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Form {
+    /// In order, on the session's reliable stream.
+    Ordered = 1,
+    /// Each in a datagram of its own.
+    Datagrams = 2,
+}
+
+/// Encode a form frame.
+pub const fn encode_form(session: u32, form: Form) -> [u8; FORM_FRAME_LEN] {
+    let s = session.to_le_bytes();
+    [
+        MSG_SESSION_FORM,
+        FORM_PAYLOAD_LEN as u8,
+        0,
+        s[0],
+        s[1],
+        s[2],
+        s[3],
+        form as u8,
+    ]
+}
+
+/// Decode a form frame: `Some((session, form))`, or `None` for a frame that
+/// is not one or names no form.
+pub fn decode_form(frame: &[u8]) -> Option<(u32, Form)> {
+    let [MSG_SESSION_FORM, lo, hi, s0, s1, s2, s3, form] = *frame else {
+        return None;
+    };
+    if usize::from(u16::from_le_bytes([lo, hi])) != FORM_PAYLOAD_LEN {
+        return None;
+    }
+    let form = match form {
+        1 => Form::Ordered,
+        2 => Form::Datagrams,
+        _ => return None,
+    };
+    Some((u32::from_le_bytes([s0, s1, s2, s3]), form))
 }
 
 /// One peer frame, by field.
@@ -154,5 +214,6 @@ pub fn decode_peer(frame: &[u8]) -> Option<Peer> {
     })
 }
 
+const _: () = assert!(FORM_FRAME_LEN <= PEER_FRAME_LEN);
 const _: () = assert!(PEER_PAYLOAD_LEN <= u8::MAX as usize);
 const _: () = assert!(OFF_PEER_SESSION + 4 == PEER_PAYLOAD_LEN);

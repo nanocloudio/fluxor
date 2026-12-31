@@ -10,9 +10,12 @@
 //! rows (widened by a stroke's reach) is taken as its chord: every segment
 //! either gives misses those rows, so no cell changes.
 
+use super::atlas::{Digest, Kind};
 use super::coverage::isqrt;
 use super::round::{mul_add_div, Euclid};
-use fluxor_abi::contracts::video_draw::path::{Command, Header, Path};
+use fluxor_abi::contracts::video_draw::path::{
+    Command, Header, Path, CLOSE, CUBIC, LINE, MOVE, QUAD,
+};
 use fluxor_abi::contracts::video_draw::{
     unit_circle, Transform, CAP_ROUND, CAP_SQUARE, CURVE_SEGMENTS_MAX, JOIN_MITER, JOIN_ROUND,
     MATRIX_MAX, MITER_MAX, MITER_MIN, PATH_COORD_MAX, PLACE_MAX, STROKE_ROW_SEGMENTS,
@@ -145,6 +148,16 @@ impl<'c> Cells<'c> {
             top,
             rows,
         })
+    }
+
+    /// The rows it holds: `first..end`.
+    pub fn rows(&self) -> (i32, i32) {
+        (self.top, self.top + self.rows)
+    }
+
+    /// The columns it holds: `first..end`.
+    pub fn columns(&self) -> (i32, i32) {
+        (self.lo, self.lo + self.width)
     }
 
     /// The cells of row `py`.
@@ -808,6 +821,71 @@ fn cubic(
 /// chords' shortfall from the curve's arc length about fourfold.
 pub const DASH_FINE: u32 = 2;
 
+/// The name of the marks of a path: of the `size` pixels from `origin` on of
+/// `path` placed by `place`, filled by the rule `evenodd` names or stroked by a
+/// pen, dashed when it has a pattern.
+///
+/// It is a digest of everything that decides those marks, and of nothing else:
+///
+/// - `size`, and where `path` lies from `origin`, its fraction of a pixel
+///   included: so a path moved by whole pixels keeps its name, and one that a
+///   clip cuts has another for each part that shows;
+/// - the four entries of the linear part;
+/// - the rule; the pen's width, join and cap, with the miter limit where the
+///   join is a miter; the dashes, with where in their period they begin;
+/// - every command, with its points.
+///
+/// The path's stated box and counts are left out: they decide what part is
+/// asked for, which is said. So are the colour, which is laid through the marks
+/// later, and the cells they are worked out in: a target's painter is lent as
+/// many for every frame.
+///
+/// No resource's id is in it. A resource defined again under one id is other
+/// commands, so another name; the same commands under another id are the same
+/// marks.
+pub(super) fn name_of(
+    path: &Path<'_>,
+    place: &Place,
+    evenodd: bool,
+    pen: Option<(&Pen, Option<dash::Pattern<'_>>)>,
+    [x, y]: [i32; 2],
+    size: (u16, u16),
+) -> [u32; 4] {
+    let mut to = Digest::new(Kind::Path, size);
+    to.numbers([place.a, place.b, place.c, place.d]);
+    to.numbers([
+        place.tx - i64::from(x) * 64,
+        place.ty - i64::from(y) * 64,
+        i64::from(evenodd),
+        i64::from(pen.is_some()),
+    ]);
+    if let Some((pen, pattern)) = pen {
+        let miter = if pen.join == JOIN_MITER { pen.miter } else { 0 };
+        to.numbers([pen.width, i64::from(pen.join), i64::from(pen.cap), miter]);
+        match pattern {
+            Some(pattern) => pattern.describe(&mut to),
+            None => to.numbers([0]),
+        }
+    }
+    // Last, and each as long as its verb says: no two paths say the same.
+    for command in path.commands() {
+        let verb = match command {
+            Command::Move(_) => MOVE,
+            Command::Line(_) => LINE,
+            Command::Quad(..) => QUAD,
+            Command::Cubic(..) => CUBIC,
+            Command::Close => CLOSE,
+        };
+        to.bytes(&[verb]);
+        let (points, count) = command.points();
+        for [x, y] in points.iter().take(count) {
+            to.bytes(&x.to_le_bytes());
+            to.bytes(&y.to_le_bytes());
+        }
+    }
+    to.name()
+}
+
 /// Flatten `path` through `place` into `out`. A curve whose points all lie
 /// above `rows.0` or below `rows.1` (device fx) is taken as its chord.
 pub fn flatten(path: &Path<'_>, place: &Place, rows: (i32, i32), out: &mut impl Outline) {
@@ -1370,7 +1448,7 @@ impl Outline for Stroke<'_, '_> {
 /// it. Lengths are measured in 1/2^[`dash::SUB`] fx, so what a segment's
 /// rounding leaves over carries into the next rather than accumulating.
 pub mod dash {
-    use super::{direction, isqrt, mul_add_div, Euclid, Outline, Path, Place};
+    use super::{direction, isqrt, mul_add_div, Digest, Euclid, Outline, Path, Place};
     use fluxor_abi::contracts::video_draw::DASH_LENGTH;
 
     /// The fraction bits below an fx a dash measurement keeps.
@@ -1413,6 +1491,17 @@ pub mod dash {
         /// lengths), drawn exactly as STROKE_PATH.
         pub fn solid(&self) -> bool {
             self.period() == 0
+        }
+
+        /// Say which pattern this is: how many lengths it has, where in its
+        /// period a subpath starts, and each length.
+        pub(super) fn describe(&self, to: &mut Digest) {
+            let count = self.count();
+            let from = i64::from(self.offset).rem_by(self.period());
+            to.numbers([count as i64, from]);
+            for i in 0..count {
+                to.numbers([self.length(i)]);
+            }
         }
 
         /// Where a subpath starts in the pattern: the entry and what is

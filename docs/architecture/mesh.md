@@ -385,6 +385,14 @@ routing each record by its peer's key fingerprint).
 - **Per-channel credit.** Every channel has its own credit, so a large
   or stalled record holds up only its own channel, and nothing is
   dropped under backpressure.
+- **Lossy channels.** A channel marked `:lossy` carries state of which only
+  the newest record counts. Its records, at most 1000 bytes each, are sent
+  once and never wait for an older one: each in a QUIC datagram where the
+  session's datagrams hold the table's longest lossy record, in order on
+  the session's stream otherwise. The receiver delivers
+  only a record newer than the last, both ends keep at most the newest one
+  waiting for each session, and what is lost is counted. The producer is read
+  even with no session open.
 - **Authenticated transport.** The transport authenticates and the
   channel module does not. Remote channels ride the clear side of
   mutual TLS, with the session used only once a `peer_identity` record
@@ -397,7 +405,9 @@ routing each record by its peer's key fingerprint).
   counted; one not yet begun waits for the next session. A consumer
   that must not wait for a member that is down refuses its requests
   toward that member on `MSG_SESSION_DOWN` rather than waiting out its
-  own deadline. With `peer_tag` the output also names the peer of every
+  own deadline. With a lossy channel, `MSG_SESSION_FORM` after a session's
+  opening says whether that session sends lossy records as datagrams or in
+  order. With `peer_tag` the output also names the peer of every
   session that opens (`MSG_PEER_UP`) and ends (`MSG_PEER_DOWN`), the end
   after the session's last record, so a consumer that keeps state for each
   peer lets one peer's go and keeps the others'.

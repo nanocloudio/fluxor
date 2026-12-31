@@ -4,7 +4,7 @@
 //! as transparent.
 
 use super::coverage::{cdf, isqrt};
-use super::round::{div255, Euclid};
+use super::round::{div255, unpremultiplied, Euclid};
 use fluxor_abi::contracts::video_draw::filter::{
     self as f, blur_cells, blur_scale, pixels, whole, Primitive, Program,
 };
@@ -36,22 +36,13 @@ impl Area {
     }
 }
 
-/// A premultiplied channel unpremultiplied: `(c × 255 + a / 2) / a`, at
-/// most 255, 0 for `a = 0`.
-pub fn unpremultiply(c: u8, a: u8) -> u8 {
-    let a = u32::from(a);
-    (u32::from(c) * 255 + a / 2)
-        .checked_div(a)
-        .map_or(0, |v| v.min(255) as u8)
-}
-
 /// Each pixel of `image` through `table` (`TO_LINEAR` or `TO_SRGB`):
 /// unpremultiplied, mapped, premultiplied `div255(t × a)`.
 fn through(image: &mut [u8], table: &[u8; 256]) {
     for px in image.chunks_exact_mut(BPP) {
         let a = px[3];
         for c in &mut px[..3] {
-            let t = table[usize::from(unpremultiply(*c, a))];
+            let t = table[usize::from(unpremultiplied(*c, a))];
             *c = div255(u32::from(t) * u32::from(a)) as u8;
         }
     }
@@ -286,9 +277,9 @@ fn primitive(images: &mut Images<'_>, p: &Primitive<'_>, boxes: &[Rect], current
             for px in a.chunks_exact_mut(BPP) {
                 let al = px[3];
                 let c = [
-                    i64::from(unpremultiply(px[0], al)),
-                    i64::from(unpremultiply(px[1], al)),
-                    i64::from(unpremultiply(px[2], al)),
+                    i64::from(unpremultiplied(px[0], al)),
+                    i64::from(unpremultiplied(px[1], al)),
+                    i64::from(unpremultiplied(px[2], al)),
                     i64::from(al),
                 ];
                 let mut o = [0u32; 4];
@@ -345,7 +336,7 @@ fn primitive(images: &mut Images<'_>, p: &Primitive<'_>, boxes: &[Rect], current
                 let al = px[3];
                 let na = u32::from(t(3, al));
                 for (c, ch) in px.iter_mut().take(3).enumerate() {
-                    let v = t(c, unpremultiply(*ch, al));
+                    let v = t(c, unpremultiplied(*ch, al));
                     *ch = div255(u32::from(v) * na) as u8;
                 }
                 px[3] = na as u8;
@@ -579,8 +570,8 @@ fn separable(mode: u8, cb: i32, cs: i32) -> i32 {
 /// alpha.
 pub fn blend(mode: u8, s: [u8; 4], b: [u8; 4]) -> [u8; 4] {
     let (sa, ba) = (s[3], b[3]);
-    let cs = [0, 1, 2].map(|c| i32::from(unpremultiply(s[c], sa)));
-    let cb = [0, 1, 2].map(|c| i32::from(unpremultiply(b[c], ba)));
+    let cs = [0, 1, 2].map(|c| i32::from(unpremultiplied(s[c], sa)));
+    let cb = [0, 1, 2].map(|c| i32::from(unpremultiplied(b[c], ba)));
     let mixed = match mode {
         f::BLEND_HUE => set_lum(set_sat(cs, sat(cb)), lum(cb)),
         f::BLEND_SATURATION => set_lum(set_sat(cb, sat(cs)), lum(cb)),

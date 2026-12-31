@@ -6,6 +6,12 @@
 //!
 //! - geometry, orientation and size class: the viewport of the last record
 //!   on `display` (the display's `traits`), else the configured extent;
+//! - visibility: as the display's records say it, hidden, visible or
+//!   focused. Each change of it goes out in a record of its own, in the
+//!   order the display made them, however many arrive together: a consumer
+//!   draws again at the change from hidden to seen, which the last state
+//!   alone does not show. Focused, as of a surface that cannot tell, until
+//!   the display has said;
 //! - input modalities and the gamepad count: [`scan_devices`] over
 //!   `/proc/bus/input/devices`, read again every [`RESCAN`], so a device
 //!   plugged in or out moves the epoch;
@@ -24,6 +30,7 @@
 //! size-class hysteresis advanced) only once the lane has taken it, so a
 //! record a full ring refuses is offered again rather than lost.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use fluxor_abi::contracts::input::surface_traits::{
@@ -36,6 +43,11 @@ pub const RESCAN: Duration = Duration::from_secs(2);
 
 /// The longest the first record waits for the wired inputs' first records.
 pub const FIRST_WAIT: Duration = Duration::from_millis(500);
+
+/// The most changes of visibility that wait for a full lane, as many as the
+/// records a page's queue holds. Past it the oldest goes, and the newest
+/// stand.
+pub const WAITING_MAX: usize = 64;
 
 /// Where the host lists its input devices.
 pub const DEVICES: &str = "/proc/bus/input/devices";
@@ -100,36 +112,62 @@ struct Records {
 }
 
 impl Records {
-    /// Take `piece`; the last whole record of each kind it completes that the
-    /// contract reads, if any.
-    fn feed(&mut self, piece: &[u8]) -> (Option<st::Traits>, Option<st::Conditions>) {
+    /// Take `piece`. Of the whole records it completes that the contract
+    /// reads: every TRAITS record, oldest first, and the last CONDITIONS
+    /// record.
+    fn feed(&mut self, piece: &[u8]) -> (Vec<st::Traits>, Option<st::Conditions>) {
         self.buf.extend_from_slice(piece);
-        let mut last = (None, None);
+        let (mut traits, mut conditions) = (Vec::new(), None);
         let whole = self.buf.len() / st::EVENT_SIZE * st::EVENT_SIZE;
         for rec in self.buf[..whole].chunks_exact(st::EVENT_SIZE) {
             let rec: &[u8; st::EVENT_SIZE] = rec.try_into().unwrap_or(&[0; st::EVENT_SIZE]);
             if let Some(t) = st::decode(rec) {
-                last.0 = Some(t);
+                traits.push(t);
             } else if let Some(c) = st::decode_conditions(rec) {
-                last.1 = Some(c);
+                conditions = Some(c);
             }
         }
         self.buf.drain(..whole);
-        last
+        (traits, conditions)
     }
+}
+
+/// The surface at one moment, as the display says it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Shown {
+    width: u16,
+    height: u16,
+    /// One of `VIS_*`.
+    visibility: u8,
+}
+
+/// What one TRAITS record says; the next is owed once any of it changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Said {
+    shown: Shown,
+    modalities: u16,
+    pads: u8,
+    /// Packed as [`Authority`] holds it.
+    audio: u32,
 }
 
 /// The authority's state.
 pub struct Authority {
-    width: u16,
-    height: u16,
+    /// The surface as the next record states it.
+    shown: Shown,
+    /// What the display said of it after that, oldest first: a change of
+    /// visibility each, owed a record of its own.
+    later: VecDeque<Shown>,
+    /// The display has stated a record. Until it has, the visibility in
+    /// `shown` is nobody's word.
+    display_said: bool,
     /// The audio sink's format, packed `(channels << 24) | rate`.
     audio: u32,
     modalities: u16,
     pads: u8,
     prev_w_class: u8,
     prev_h_class: u8,
-    last: Option<(u16, u16, u16, u8, u32)>,
+    last: Option<Said>,
     /// What the inputs say in their CONDITIONS, put together, and as last
     /// taken; the epoch in either is 0.
     conditions: st::Conditions,
@@ -154,8 +192,13 @@ impl Authority {
     /// ([`Authority::waiting`]).
     pub fn awaiting(width: u16, height: u16, display: bool, audio: bool) -> Authority {
         Authority {
-            width,
-            height,
+            shown: Shown {
+                width,
+                height,
+                visibility: st::VIS_FOCUSED,
+            },
+            later: VecDeque::new(),
+            display_said: false,
             audio: 0,
             modalities: 0,
             pads: 0,
@@ -191,8 +234,8 @@ impl Authority {
         self.pads = pads;
     }
 
-    /// Bytes from the display's `traits`: its last viewport is the extent,
-    /// and its last host actions and insets are the surface's.
+    /// Bytes from the display's `traits`: its viewport is the extent, its
+    /// visibility the surface's, and its last host actions and insets too.
     pub fn display(&mut self, piece: &[u8]) {
         let (traits, conditions) = self.display_in.feed(piece);
         if let Some(c) = conditions {
@@ -202,12 +245,39 @@ impl Authority {
                 ..c
             };
         }
-        if let Some(t) = traits {
+        for t in &traits {
             self.awaiting_display = false;
-            if t.viewport_w_px > 0 && t.viewport_h_px > 0 {
-                self.width = t.viewport_w_px;
-                self.height = t.viewport_h_px;
-            }
+            self.show(t);
+        }
+    }
+
+    /// The display says the surface is as in `t`. That takes the place of
+    /// the state before it, unless a visibility would go untold with it.
+    fn show(&mut self, t: &st::Traits) {
+        let before = self.later.back().copied().unwrap_or(self.shown);
+        let mut now = Shown {
+            visibility: t.visibility,
+            ..before
+        };
+        if t.viewport_w_px > 0 && t.viewport_h_px > 0 {
+            now.width = t.viewport_w_px;
+            now.height = t.viewport_h_px;
+        }
+        // Whether a record has carried the visibility before this one, or
+        // nobody said it.
+        let told = self.later.is_empty()
+            && match self.last {
+                Some(last) => last.shown.visibility == before.visibility,
+                None => !self.display_said,
+            };
+        self.display_said = true;
+        if told || now.visibility == before.visibility {
+            *self.later.back_mut().unwrap_or(&mut self.shown) = now;
+            return;
+        }
+        self.later.push_back(now);
+        if self.later.len() > WAITING_MAX {
+            self.later.pop_front();
         }
     }
 
@@ -218,20 +288,20 @@ impl Authority {
         if let Some(c) = conditions {
             self.conditions.audio_state = c.audio_state;
         }
-        if let Some(t) = traits {
+        if let Some(t) = traits.last() {
             self.awaiting_audio = false;
             self.audio = (u32::from(t.audio_channels) << 24) | (t.audio_rate_hz & 0x00FF_FFFF);
         }
     }
 
-    fn key(&self) -> (u16, u16, u16, u8, u32) {
-        (
-            self.width,
-            self.height,
-            self.modalities,
-            self.pads,
-            self.audio,
-        )
+    /// What the next TRAITS record says.
+    fn says(&self) -> Said {
+        Said {
+            shown: self.shown,
+            modalities: self.modalities,
+            pads: self.pads,
+            audio: self.audio,
+        }
     }
 
     /// The record owed, if a field changed since the last one of its kind
@@ -241,7 +311,7 @@ impl Authority {
         if self.waiting() {
             return None;
         }
-        if self.last == Some(self.key()) {
+        if self.last == Some(self.says()) {
             return (self.conditions != self.last_conditions).then(|| {
                 st::encode_conditions(&st::Conditions {
                     epoch: self.epoch.wrapping_add(1),
@@ -249,7 +319,11 @@ impl Authority {
                 })
             });
         }
-        let (w, h) = (self.width, self.height);
+        let Shown {
+            width: w,
+            height: h,
+            visibility,
+        } = self.shown;
         Some(st::encode(&st::Traits {
             orientation: st::orientation_for(w, h),
             size_class_w: size_class_for(w, self.prev_w_class),
@@ -267,20 +341,26 @@ impl Authority {
             // The display takes a raster of the viewport's own extent and
             // magnifies it itself, so a surface pixel is a logical pixel.
             dpr_eighths: st::DPR_1X,
-            // A panel cannot tell whether it is seen.
-            visibility: st::VIS_FOCUSED,
+            visibility,
         }))
     }
 
-    /// The record [`Authority::owed`] gave was taken: it is the baseline.
+    /// The record [`Authority::owed`] gave was taken: it is the baseline,
+    /// and the next change of visibility behind it, if any, is owed.
     pub fn taken(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
-        if self.last == Some(self.key()) {
+        if self.last == Some(self.says()) {
             self.last_conditions = self.conditions;
             return;
         }
-        self.prev_w_class = size_class_for(self.width, self.prev_w_class);
-        self.prev_h_class = size_class_for(self.height, self.prev_h_class);
-        self.last = Some(self.key());
+        self.prev_w_class = size_class_for(self.shown.width, self.prev_w_class);
+        self.prev_h_class = size_class_for(self.shown.height, self.prev_h_class);
+        self.last = Some(self.says());
+        while self.last == Some(self.says()) {
+            let Some(next) = self.later.pop_front() else {
+                break;
+            };
+            self.shown = next;
+        }
     }
 }

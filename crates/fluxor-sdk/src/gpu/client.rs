@@ -488,15 +488,23 @@ impl GpuClient<'_> {
     /// size in the same step — which is what a geometry change is. The
     /// provider keeps the storage until nothing in flight can reach it; that
     /// is its business, not the consumer's.
+    ///
+    /// `None` while the resource is still being created: a handle on its way
+    /// would come to whatever had its slot by then, and what it names would
+    /// never be given back. Ask again once it is usable.
     pub fn destroy(&mut self, out: &mut [u8], name: u32) -> Option<usize> {
         let slot = self
             .resources
             .iter()
             .position(|r| r.live && r.name == name)?;
+        let creating =
+            |q: &Pending| matches!(q.kind, PEND_BUFFER | PEND_VIEW) && usize::from(q.slot) == slot;
+        if self.pending.iter().any(creating) {
+            return None;
+        }
         let buffer = self.resources[slot].buffer;
         if buffer == HANDLE_NONE {
-            // Never created, or its handle never arrived. Dropping the slot is
-            // the whole of the work.
+            // Never created. Dropping the slot is the whole of the work.
             self.resources[slot] = ClientResource::EMPTY;
             return Some(0);
         }
@@ -541,11 +549,21 @@ impl GpuClient<'_> {
     /// problem.
     ///
     /// `Some(0)` means the name held nothing and is free already.
+    ///
+    /// `None` while its load or its pipeline is on its way: a handle that
+    /// came after the name was free would never be given back. Ask again
+    /// once that has been answered.
     pub fn release_program(&mut self, out: &mut [u8], name: u32) -> Option<usize> {
         let slot = self
             .programs
             .iter()
             .position(|p| p.live && p.name == name)?;
+        let building = |q: &Pending| {
+            matches!(q.kind, PEND_PROGRAM | PEND_PIPELINE) && usize::from(q.slot) == slot
+        };
+        if self.pending.iter().any(building) {
+            return None;
+        }
         let p = self.programs[slot];
         let (op, handle) = if p.pipeline != HANDLE_NONE {
             (OP_RELEASE_PIPELINE, p.pipeline)
@@ -602,7 +620,8 @@ impl GpuClient<'_> {
         // A program that already has a pipeline is not built twice: the second
         // build allocates another provider slot and overwrites the handle to
         // the first, which then pins its program against release forever. Nor
-        // is one whose build is asked for and not answered yet, so a consumer
+        // is one whose build is asked for and not answered yet, nor one still
+        // loading, whose handle comes before its bytes are taken: a consumer
         // may ask on every step until the pipeline is ready.
         let slot = self.programs.iter().position(|p| {
             p.live
@@ -615,7 +634,7 @@ impl GpuClient<'_> {
         if self
             .pending
             .iter()
-            .any(|q| q.kind == PEND_PIPELINE && q.slot as usize == slot)
+            .any(|q| matches!(q.kind, PEND_PROGRAM | PEND_PIPELINE) && q.slot as usize == slot)
         {
             return None;
         }

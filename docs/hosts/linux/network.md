@@ -34,9 +34,15 @@ socket, so they stay bound when the provider's process ends: a client's
 connect completes and waits in the listen backlog, and datagrams wait in the
 socket's receive buffer, until the next provider takes the sockets up (100 ms
 at first, up to 10 s when it keeps ending). It holds none of a connection's,
-which closes with the process. A service that is closed frees its port at
-once, whatever copies remain: a listening socket is shut down as well as
-closed, and a datagram socket shares its port (`SO_REUSEADDR`).
+which closes with the process. A service that is closed frees its port for the
+provider's next bind at once, whatever copies remain: a listening socket is
+shut down as well as closed, and a closed endpoint's socket gives its port up
+to that bind (`SO_REUSEADDR`, which no open endpoint has). A port that anything
+else on the host has, another graph's endpoint included, is refused
+`ADDRESS_IN_USE`, stream and datagram alike. One exception: in the second after an
+endpoint's close the provider's next bind of its port succeeds beside a
+datagram socket of another program that has taken the port meanwhile and sets
+`SO_REUSEADDR` itself, and the two share it.
 [network.md](../../architecture/network.md#the-host-net-provider) says what
 the consumers are told.
 

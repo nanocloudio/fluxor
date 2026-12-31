@@ -111,6 +111,8 @@ pub mod runtime_abi;
 // Param schemas and the TLV packer, which the manifest's conditions and
 // the packed-value bounds read.
 pub mod schema;
+// The rasteriser's pixel rules, written once in Rust, as the text a GPU runs.
+pub mod shader_rules;
 pub mod signing;
 // The consolidated store flow: `store_publish` (the single store-write
 // path), `store_resolve` (uniform `[[artifact]]` lockfile resolution),

@@ -29,6 +29,11 @@ fn cipher_suites_offer(client_suites: &[u8], want: u16) -> bool {
 }
 
 unsafe fn pump_session(s: &mut QuicState, idx: usize) -> bool {
+    // The packet read just before may have ended the connection, and a
+    // handshake that ended goes no further.
+    if s.conns[idx].phase != ConnPhase::Handshaking {
+        return false;
+    }
     // Handshake bytes a full driver could not take earlier go first.
     deliver_crypto(&mut s.conns[idx], EncLevel::Initial);
     deliver_crypto(&mut s.conns[idx], EncLevel::Handshake);
@@ -82,8 +87,9 @@ unsafe fn pump_session_inner(s: &mut QuicState, idx: usize, st: HandshakeState) 
         HandshakeState::Complete => {
             note_peer_facts(s, idx);
             let conn = &mut s.conns[idx];
-            if conn.is_server && !conn.pending_handshake_done && !conn.handshake_confirmed {
-                // Queue HANDSHAKE_DONE for the next 1-RTT packet.
+            if conn.is_server {
+                // Only HANDSHAKE_DONE confirms the handshake to the client
+                // (RFC 9001 §4.1.2).
                 conn.pending_handshake_done = true;
             }
             conn.phase = ConnPhase::Established;
@@ -553,7 +559,7 @@ unsafe fn pump_derive_handshake_keys(s: &mut QuicState, idx: usize) -> bool {
     s.step_meter = meter;
     let conn = &mut s.conns[idx];
     let shared = match step {
-        EcdhStep::Pending => return true,
+        EcdhStep::Pending => return false,
         EcdhStep::Done(v) => v,
         EcdhStep::Invalid => {
             conn.driver.hs_state = HandshakeState::Error;
@@ -783,7 +789,7 @@ unsafe fn pump_send_certificate_verify_p384(s: &mut QuicState, idx: usize) -> bo
     let step = s.conns[idx].driver.ecdsa_sign_job384.advance(&mut meter);
     s.step_meter = meter;
     let raw_sig = match step {
-        Sign384Step::Pending => return true,
+        Sign384Step::Pending => return false,
         Sign384Step::Done(sig) => sig,
     };
     let driver = &mut s.conns[idx].driver;
@@ -925,7 +931,7 @@ unsafe fn pump_send_certificate_verify(s: &mut QuicState, idx: usize) -> bool {
     s.step_meter = meter;
     let conn = &mut s.conns[idx];
     let raw_sig = match step {
-        SignStep::Pending => return true,
+        SignStep::Pending => return false,
         SignStep::Done(sig) => sig,
         SignStep::Invalid => {
             // The configured identity key is not a usable P-256 scalar
@@ -1931,12 +1937,23 @@ unsafe fn pump_recv_server_finished(s: &mut QuicState, idx: usize) -> bool {
 /// Whether connection `idx`'s inbound buffer may take a new datagram, whose
 /// first byte is `first`: empty, or emptied now by reading what it holds.
 ///
+/// A client's first data arrives right behind its Finished, often in one
+/// step with it. So a handshake goes on here before a packet that waits for
+/// its keys keeps anything out, within one budget for all the datagrams of a
+/// step: `handshake_us` is what handshakes have taken of it since the first.
+///
 /// A packet parked for keys not yet installed keeps the buffer against
 /// another that would wait as it does, and gives it up to a packet of an
 /// earlier level. Those keys come from what an earlier level carries, so a
 /// 1-RTT packet that kept out the client's Finished would wait for good.
-unsafe fn inbound_free(s: &mut QuicState, idx: usize, first: u8) -> bool {
+unsafe fn inbound_free(s: &mut QuicState, idx: usize, first: u8, handshake_us: &mut u64) -> bool {
     while drain_inbound_one(s, idx) {}
+    let conn = &s.conns[idx];
+    if conn.phase == ConnPhase::Handshaking && conn.inbound_off < conn.inbound_len {
+        let t_start = dev_micros(&*s.syscalls).wrapping_sub(*handshake_us);
+        drive_handshake(s, idx, t_start);
+        *handshake_us = dev_micros(&*s.syscalls).wrapping_sub(t_start);
+    }
     let conn = &mut s.conns[idx];
     if conn.inbound_off >= conn.inbound_len {
         return true;
@@ -2177,7 +2194,7 @@ unsafe fn drain_inbound_one(s: &mut QuicState, idx: usize) -> bool {
         // A packet number is used once (RFC 9000 §12.3): a copy of a
         // packet already received is dropped before its frames, and the
         // packets coalesced after it are read.
-        if space.ack_tracker.contains(parsed.pn) {
+        if space.ack_tracker.discards(parsed.pn) {
             conn.rx_duplicates = conn.rx_duplicates.wrapping_add(1);
             conn.inbound_off += parsed.total_consumed;
             if conn.inbound_off >= conn.inbound_len {
@@ -2259,7 +2276,9 @@ unsafe fn drain_inbound_one(s: &mut QuicState, idx: usize) -> bool {
             mark_inbound_consumed(conn);
             return false;
         }
-        if !conn.one_rtt.keys_set {
+        // Read once the handshake is complete: before that there are no keys
+        // for it, or no session yet to give what it brings to.
+        if !conn.one_rtt.keys_set || conn.phase != ConnPhase::Established {
             return false;
         }
         // Turned away unread, as a loss the peer repairs by resending: a
@@ -2271,7 +2290,7 @@ unsafe fn drain_inbound_one(s: &mut QuicState, idx: usize) -> bool {
             s.cont_hold_dropped = s.cont_hold_dropped.wrapping_add(1);
             return false;
         }
-        if conn.cont_quiesced {
+        if conn.cont_quiesce == Quiesce::Stopped {
             mark_inbound_consumed(conn);
             s.cont_quiesce_dropped = s.cont_quiesce_dropped.wrapping_add(1);
             return false;
@@ -2322,12 +2341,15 @@ unsafe fn drain_inbound_one(s: &mut QuicState, idx: usize) -> bool {
                 rotated = true;
             }
         }
-        // RFC 9001 §6.5 — a packet reordered from the previous phase still
-        // decrypts under the retained old read keys within the retention
-        // window. This is NOT a rotation.
+        // RFC 9001 §6.5 — a packet of the previous phase still decrypts
+        // under the retained old read keys: every one until the peer has
+        // followed to the current phase, which it may not know of yet
+        // (§6.1), and for the retention window after that a reordered one.
+        // This is NOT a rotation.
         if decrypt_result.is_none() && conn.one_rtt.prev_read_valid {
-            let now_ms = dev_millis(&*s.syscalls);
-            if now_ms.saturating_sub(conn.one_rtt.prev_read_since_ms) <= KEY_UPDATE_RETENTION_MS {
+            let followed = conn.phase_first_recv_pn != u64::MAX;
+            let since = dev_millis(&*s.syscalls).saturating_sub(conn.one_rtt.prev_read_since_ms);
+            if !followed || since <= KEY_UPDATE_RETENTION_MS {
                 core::ptr::copy_nonoverlapping(
                     conn.inbound.as_ptr().add(off),
                     pkt_copy.as_mut_ptr(),
@@ -2372,7 +2394,7 @@ unsafe fn drain_inbound_one(s: &mut QuicState, idx: usize) -> bool {
         // A copy of a packet already received changes nothing: not the
         // key phase, the path, the idle timer or the frames (RFC 9000
         // §12.3).
-        if conn.one_rtt.ack_tracker.contains(pn) {
+        if conn.discards_one_rtt(pn) {
             conn.rx_duplicates = conn.rx_duplicates.wrapping_add(1);
             mark_inbound_consumed(conn);
             return true;
@@ -2393,45 +2415,25 @@ unsafe fn drain_inbound_one(s: &mut QuicState, idx: usize) -> bool {
             mark_inbound_consumed(conn);
             return false;
         }
-        if !from_prev && pn < conn.phase_first_recv_pn {
-            conn.phase_first_recv_pn = pn;
-        }
         learn_peer_address(conn);
         if rotated {
+            // The local sender flips with the peer's (RFC 9001 §6.1).
+            promote_key_phase(conn);
             conn.peer_phase_acked = false;
-            conn.phase_first_recv_pn = pn;
-            // Promote next-phase to current on both halves (RFC 9001
-            // §6.1 mandates flipping the local sender on receipt of
-            // an updated read phase) and pre-derive a fresh next
-            // phase for the following rotation.
-            let hl = conn.one_rtt.secret_len as usize;
-            // Retain the outgoing read phase for reordered packets.
-            conn.one_rtt.prev_read_keys = conn.one_rtt.read_keys;
-            conn.one_rtt.prev_read_valid = true;
-            conn.one_rtt.prev_read_since_ms = dev_millis(&*s.syscalls);
-            conn.one_rtt.read_keys = conn.one_rtt.next_read_keys;
-            let next_secret = conn.one_rtt.next_read_secret;
-            conn.one_rtt.read_secret[..hl].copy_from_slice(&next_secret[..hl]);
-            conn.one_rtt.write_keys = conn.one_rtt.next_write_keys;
-            let nw = conn.one_rtt.next_write_secret;
-            conn.one_rtt.write_secret[..hl].copy_from_slice(&nw[..hl]);
-            conn.one_rtt.key_phase ^= 1;
-            let mut new_next_r = [0u8; 48];
-            next_traffic_secret(&conn.one_rtt.read_secret[..hl], &mut new_next_r[..hl]);
-            let mut new_next_w = [0u8; 48];
-            next_traffic_secret(&conn.one_rtt.write_secret[..hl], &mut new_next_w[..hl]);
-            conn.one_rtt.next_read_secret[..hl].copy_from_slice(&new_next_r[..hl]);
-            conn.one_rtt.next_write_secret[..hl].copy_from_slice(&new_next_w[..hl]);
-            let prev_read_hp = conn.one_rtt.read_keys.hp;
-            let prev_write_hp = conn.one_rtt.write_keys.hp;
-            conn.one_rtt.next_read_keys = next_keys(&new_next_r[..hl], prev_read_hp);
-            conn.one_rtt.next_write_keys = next_keys(&new_next_w[..hl], prev_write_hp);
             let sys = &*s.syscalls;
             let msg = b"[quic] key update accepted";
             dev_log(sys, 4, msg.as_ptr(), msg.len());
             if conn.cont_mirror && mirror_key_phase(sys, s.cont_out, conn) == 0 {
                 mirror_abandon(sys, s.cont_out, conn);
             }
+        }
+        if !from_prev {
+            // The first packet of a phase, whichever side began it, says
+            // that the peer has left the one before.
+            if conn.phase_first_recv_pn == u64::MAX {
+                conn.one_rtt.prev_read_since_ms = dev_millis(&*s.syscalls);
+            }
+            conn.phase_first_recv_pn = conn.phase_first_recv_pn.min(pn);
         }
         let highest = pn >= conn.one_rtt.largest_recv_pn;
         conn.one_rtt.largest_recv_pn = if pn > conn.one_rtt.largest_recv_pn {
@@ -2465,6 +2467,7 @@ unsafe fn drain_inbound_one(s: &mut QuicState, idx: usize) -> bool {
         );
         arm_migration_if_new_path(conn, &*s.syscalls, migration_enabled, non_probing, highest);
         mark_inbound_consumed(conn);
+        mux_deliver_datagrams(s, idx);
         true
     }
 }
@@ -2483,7 +2486,7 @@ pub(crate) unsafe fn process_one_rtt_payload(
     now_ms: u64,
     non_probing: &mut bool,
 ) {
-    if conn.one_rtt.ack_tracker.contains(pn) {
+    if conn.discards_one_rtt(pn) {
         conn.rx_duplicates = conn.rx_duplicates.wrapping_add(1);
         return;
     }
@@ -2553,6 +2556,7 @@ pub(crate) unsafe fn arm_migration_if_new_path(
         conn.last_valid_peer = conn.peer;
     }
     conn.path_reset_rtt = conn.last_valid_peer.ip != from.ip;
+    conn.path_first_pn = conn.one_rtt.next_send_pn;
     conn.peer = from;
     conn.peer_validated = false;
     conn.amp_rx = conn.recv_len as u64;
@@ -3204,7 +3208,13 @@ unsafe fn process_frames(
                                     acked_bytes_total =
                                         acked_bytes_total.saturating_add(p.bytes as u64);
                                 }
-                                if p.pn == largest && p.ack_eliciting && p.sent_ms > 0 {
+                                // Not of a packet that went to an address
+                                // the peer has left (RFC 9000 §9.4).
+                                if p.pn == largest
+                                    && p.ack_eliciting
+                                    && p.in_flight
+                                    && p.sent_ms > 0
+                                {
                                     let dt = now_ms.saturating_sub(p.sent_ms);
                                     if dt < u32::MAX as u64 {
                                         new_rtt_sample = Some(dt as u32);
@@ -3224,6 +3234,9 @@ unsafe fn process_frames(
                 }
                 if let Some(sample) = new_rtt_sample {
                     conn.rtt.update(sample, ack_delay_ms);
+                    if conn.rtt.first_ms == 0 {
+                        conn.rtt.first_ms = now_ms.max(1);
+                    }
                 }
                 // RFC 9001 §6.1: a locally-initiated key update is
                 // confirmed once the peer acknowledges a packet sent in the
@@ -3235,28 +3248,20 @@ unsafe fn process_frames(
                 {
                     conn.key_update_awaiting_ack = false;
                 }
-                // Drive NewReno (RFC 9002 §B.5). `cc_on_ack` decrements
-                // bytes_in_flight + grows the window via slow-start or
-                // congestion-avoidance depending on cwnd vs ssthresh.
-                if acked_bytes_total > 0 {
-                    conn.cc_on_ack(acked_bytes_total, now_ms);
-                }
-                // RFC 9002 §6.1 loss detection: a packet is lost if
-                // its PN is ≤ largest_acked - 3 (§6.1.1) or it was
-                // sent more than 9/8 × max(srtt, latest_rtt) ago
-                // (§6.1.2).
+                // RFC 9002 §6.1 loss detection: a packet is lost if one
+                // `PACKET_THRESHOLD` or more after it is acknowledged
+                // (§6.1.1) or it was sent more than 9/8 × max(srtt,
+                // latest_rtt) ago (§6.1.2).
                 let mut total_lost: u64 = 0;
-                let oldest_loss_time;
+                let mut latest_lost_ms: u64 = 0;
                 {
                     let space = match level {
                         EncLevel::Initial => &mut conn.initial,
                         EncLevel::Handshake => &mut conn.handshake,
                         EncLevel::OneRtt => &mut conn.one_rtt,
                     };
-                    let pkt_threshold = space.peer_acked_largest.saturating_sub(3);
                     let rtt_max = conn.rtt.smoothed_rtt.max(conn.rtt.latest_rtt) as u64;
                     let time_threshold_ms = rtt_max + (rtt_max >> 3);
-                    let mut earliest_lost_ms: u64 = 0;
                     let mut ix = 0;
                     while ix < SENT_PACKET_RING {
                         let p = space.sent_packets[ix];
@@ -3265,7 +3270,9 @@ unsafe fn process_frames(
                             continue;
                         }
                         let mut lost = false;
-                        if space.peer_acked_seen && p.pn <= pkt_threshold {
+                        if space.peer_acked_seen
+                            && p.pn.saturating_add(PACKET_THRESHOLD) <= space.peer_acked_largest
+                        {
                             lost = true;
                         }
                         // The time threshold applies only to packets sent
@@ -3282,50 +3289,76 @@ unsafe fn process_frames(
                         if lost {
                             if p.in_flight {
                                 total_lost = total_lost.saturating_add(p.bytes as u64);
-                            }
-                            if earliest_lost_ms == 0 || p.sent_ms < earliest_lost_ms {
-                                earliest_lost_ms = p.sent_ms;
+                                latest_lost_ms = latest_lost_ms.max(p.sent_ms);
                             }
                             space.clear_sent(ix);
                             lost_slots |= 1 << ix;
                         }
                         ix += 1;
                     }
-                    oldest_loss_time = earliest_lost_ms;
                 }
-                if matches!(level, EncLevel::OneRtt) {
-                    if acked_slots != 0 {
-                        conn.pto_count = 0;
-                    }
-                    let mut ix = 0;
-                    while ix < SENT_PACKET_RING {
-                        if acked_slots & (1 << ix) != 0 {
-                            conn.on_one_rtt_acked(ix);
+                // Drive congestion control (RFC 9002 §B), the losses first: a
+                // window they reduce is not grown by what was sent before they
+                // were noticed. Whether it was in use is asked while these
+                // packets still count in flight.
+                let may_grow = conn.window_may_grow();
+                if total_lost > 0 {
+                    conn.cc_on_loss(total_lost, latest_lost_ms, now_ms);
+                    conn.cc_on_persistent_congestion(level, lost_slots, acked_slots);
+                }
+                if acked_bytes_total > 0 {
+                    let mut growing: u64 = 0;
+                    let mut newest: u64 = 0;
+                    let space = match level {
+                        EncLevel::Initial => &conn.initial,
+                        EncLevel::Handshake => &conn.handshake,
+                        EncLevel::OneRtt => &conn.one_rtt,
+                    };
+                    for (ix, p) in space.sent_packets.iter().enumerate() {
+                        // A record keeps its fields when it stops being live.
+                        if acked_slots & (1 << ix) == 0 || !p.in_flight {
+                            continue;
                         }
-                        if lost_slots & (1 << ix) != 0 {
+                        newest = newest.max(p.sent_ms);
+                        if may_grow && !conn.in_recovery(p.sent_ms) {
+                            growing = growing.saturating_add(u64::from(p.bytes));
+                        }
+                    }
+                    conn.acked_sent_ms = conn.acked_sent_ms.max(newest);
+                    conn.cc_on_ack(acked_bytes_total, growing);
+                }
+                if acked_slots != 0 {
+                    conn.pto_count = 0;
+                }
+                // What the packets carried, the lost ones first: a range a
+                // lost packet and an acknowledged one both carried arrived.
+                let one_rtt = matches!(level, EncLevel::OneRtt);
+                let mut ix = 0;
+                while ix < SENT_PACKET_RING {
+                    if lost_slots & (1 << ix) != 0 {
+                        if one_rtt {
                             conn.on_one_rtt_lost(ix);
-                        }
-                        ix += 1;
-                    }
-                    conn.release_acked_streams();
-                } else {
-                    if acked_slots != 0 {
-                        conn.pto_count = 0;
-                    }
-                    let mut ix = 0;
-                    while ix < SENT_PACKET_RING {
-                        if acked_slots & (1 << ix) != 0 {
-                            conn.hs_crypto_frames[space_index(level)][ix] = CryptoChunk::empty();
-                        }
-                        if lost_slots & (1 << ix) != 0 {
+                        } else {
                             conn.on_hs_lost(level, ix);
                         }
-                        ix += 1;
                     }
-                    conn.release_hs_crypto(level);
+                    ix += 1;
                 }
-                if total_lost > 0 {
-                    conn.cc_on_loss(total_lost, oldest_loss_time);
+                let mut ix = 0;
+                while ix < SENT_PACKET_RING {
+                    if acked_slots & (1 << ix) != 0 {
+                        if one_rtt {
+                            conn.on_one_rtt_acked(ix);
+                        } else {
+                            conn.on_hs_acked(level, ix);
+                        }
+                    }
+                    ix += 1;
+                }
+                if one_rtt {
+                    conn.release_acked_streams();
+                } else {
+                    conn.release_hs_crypto(level);
                 }
             }
             FRAME_NEW_CONNECTION_ID => {
@@ -3740,16 +3773,7 @@ unsafe fn process_frames(
                     if !conn.peer_validated && conn.peer.matches(&conn.cand_ip, conn.cand_port) {
                         conn.peer_validated = true;
                         conn.last_valid_peer = conn.peer;
-                        // RFC 9000 §9.4: the new path starts from initial
-                        // congestion state, and a new IP from an initial
-                        // RTT estimate too.
-                        conn.congestion_window = INITIAL_WINDOW;
-                        conn.ssthresh = u64::MAX;
-                        conn.bytes_in_flight = 0;
-                        conn.recovery_start_time = 0;
-                        if conn.path_reset_rtt {
-                            conn.rtt = RttSample::new();
-                        }
+                        conn.restart_path();
                     }
                     if !conn.challenge_expanded {
                         // The address is proven but not the path MTU: a
@@ -3778,19 +3802,19 @@ unsafe fn process_frames(
                     }
                 };
                 pos += n;
-                // RFC 9221: DATAGRAMs ride 0-RTT / 1-RTT only. Stage the
-                // payload for forward to the app surface. Unreliable — an
-                // undrained prior datagram is overwritten (§5.2), never
-                // retransmitted. Oversized (> our advertised max) is
-                // dropped silently rather than aborting the connection.
-                if matches!(level, EncLevel::OneRtt) && data.len() <= QUIC_MAX_DATAGRAM_SIZE {
-                    core::ptr::copy_nonoverlapping(
-                        data.as_ptr(),
-                        conn.dgram_rx.as_mut_ptr(),
-                        data.len(),
-                    );
-                    conn.dgram_rx_len = data.len();
-                    conn.dgram_rx_pending = true;
+                // A frame larger than the limit this endpoint advertised,
+                // its type and length counted, ends the connection (RFC
+                // 9221 §3).
+                if 1 + n > DATAGRAM_FRAME_MAX {
+                    conn.fail(ERR_PROTOCOL_VIOLATION);
+                    return;
+                }
+                let at = conn.dgram_rx_len;
+                let end = at + 2 + data.len();
+                if let Some([lo, hi, place @ ..]) = conn.dgram_rx.get_mut(at..end) {
+                    [*lo, *hi] = (data.len() as u16).to_le_bytes();
+                    place.copy_from_slice(data);
+                    conn.dgram_rx_len = end;
                 }
             }
             _ => {
@@ -3813,8 +3837,11 @@ unsafe fn process_frames(
 /// is only one stream, and it lands in the connection's single-stream
 /// receive buffer.
 ///
-/// Partial overlap is accepted; out-of-order arrivals are dropped and
-/// rely on the peer's retransmission.
+/// Partial overlap is accepted. On the framed surface what arrives past a
+/// gap is held (`RecvHalf`), except on a connection paired for a takeover:
+/// a checkpoint has no place for bytes past a gap, and one that has been
+/// acknowledged does not come again. There, and on the single stream, it is
+/// dropped and the peer's retransmission brings it back.
 unsafe fn handle_stream_frame(conn: &mut QuicConnection, sf: &StreamFrame<'_>) {
     if !conn.framed_app_surface {
         if sf.stream_id != 0 {
@@ -3823,6 +3850,11 @@ unsafe fn handle_stream_frame(conn: &mut QuicConnection, sf: &StreamFrame<'_>) {
         let base = conn.stream_recv_off;
         let frame_end = sf.offset + sf.data.len() as u64;
         if frame_end <= base {
+            return;
+        }
+        if conn.cont_quiesce != Quiesce::No {
+            // It holds nothing past a gap, so nothing more is waited for.
+            conn.rx_unaccepted = true;
             return;
         }
         let data_slice = if sf.offset < base {
@@ -3903,6 +3935,7 @@ unsafe fn handle_stream_frame(conn: &mut QuicConnection, sf: &StreamFrame<'_>) {
         conn.fail(ERR_STREAM_STATE);
         return;
     }
+    let intake = conn.intake();
     if is_bidi {
         let slot_idx = match bidi_find(conn, sf.stream_id) {
             Some(i) => i,
@@ -3917,21 +3950,11 @@ unsafe fn handle_stream_frame(conn: &mut QuicConnection, sf: &StreamFrame<'_>) {
         let room = conn.recv_max_data.saturating_sub(conn.recv_high_total);
         let slot = &mut conn.bidi_streams[slot_idx];
         if slot.abort.recv_reset {
-            let final_size = slot.recv_final;
+            let final_size = slot.recv.final_size;
             settle_ingest(conn, after_reset(sf, final_size));
             return;
         }
-        let taken = stream_slot_ingest(
-            &mut slot.recv_off,
-            &mut slot.recv_buf,
-            &mut slot.recv_buf_len,
-            &mut slot.recv_fin,
-            &mut slot.recv_high,
-            &mut slot.recv_final,
-            slot.flow.recv_max_data,
-            room,
-            sf,
-        );
+        let taken = slot.recv.ingest(sf, slot.flow.recv_max_data, room, intake);
         settle_ingest(conn, taken);
         return;
     }
@@ -3949,31 +3972,12 @@ unsafe fn handle_stream_frame(conn: &mut QuicConnection, sf: &StreamFrame<'_>) {
     let room = conn.recv_max_data.saturating_sub(conn.recv_high_total);
     let slot = &mut conn.uni_streams[slot_idx];
     if slot.abort.recv_reset {
-        let final_size = slot.recv_final;
+        let final_size = slot.recv.final_size;
         settle_ingest(conn, after_reset(sf, final_size));
         return;
     }
-    let taken = stream_slot_ingest(
-        &mut slot.recv_off,
-        &mut slot.recv_buf,
-        &mut slot.recv_buf_len,
-        &mut slot.recv_fin,
-        &mut slot.recv_high,
-        &mut slot.recv_final,
-        slot.flow.recv_max_data,
-        room,
-        sf,
-    );
+    let taken = slot.recv.ingest(sf, slot.flow.recv_max_data, room, intake);
     settle_ingest(conn, taken);
-}
-
-/// What a STREAM frame did to its slot: how far the peer's highest
-/// offset moved (spent against the connection window), whether every new
-/// byte was taken, or the transport error it is.
-struct Ingest {
-    grew: u64,
-    all_taken: bool,
-    error: u64,
 }
 
 /// A STREAM frame for a stream the peer has reset: it was sent before the
@@ -4000,101 +4004,6 @@ fn settle_ingest(conn: &mut QuicConnection, taken: Ingest) {
     if !taken.all_taken {
         conn.rx_unaccepted = true;
     }
-}
-
-/// The offset/overlap/FIN bookkeeping one slot does with a STREAM frame,
-/// after the rules a receiver holds the sender to: a frame past the
-/// stream's window or past the connection's remaining `room` is
-/// FLOW_CONTROL_ERROR (RFC 9000 §4.1); one past a declared final size, a
-/// FIN at another size, or a FIN below what has arrived is
-/// FINAL_SIZE_ERROR (§4.5).
-///
-/// `all_taken` is false when the frame's new bytes were not all taken —
-/// it starts past a gap, or runs past the buffer — so the packet must not
-/// be acknowledged.
-///
-/// Takes the fields rather than the slot so the two pool shapes — which
-/// differ only in buffer size — share it without a trait object. A vtable
-/// is not available in a position-independent module: there is no
-/// relocation processing for one, so the call jumps to an unrelocated
-/// address and faults at runtime rather than failing the build.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the two stream pool shapes share this ingest by passing their fields, since a trait object cannot be used in a position-independent module"
-)]
-unsafe fn stream_slot_ingest(
-    recv_off: &mut u64,
-    recv_buf: &mut [u8],
-    recv_buf_len: &mut usize,
-    recv_fin: &mut bool,
-    recv_high: &mut u64,
-    recv_final: &mut u64,
-    stream_window: u64,
-    room: u64,
-    sf: &StreamFrame<'_>,
-) -> Ingest {
-    let frame_end = sf.offset.saturating_add(sf.data.len() as u64);
-    let error = |code: u64| Ingest {
-        grew: 0,
-        all_taken: true,
-        error: code,
-    };
-    if *recv_final != FINAL_SIZE_UNKNOWN
-        && (frame_end > *recv_final || (sf.fin && frame_end != *recv_final))
-    {
-        return error(ERR_FINAL_SIZE);
-    }
-    if sf.fin && frame_end < *recv_high {
-        return error(ERR_FINAL_SIZE);
-    }
-    let grew = frame_end.saturating_sub(*recv_high);
-    if frame_end > stream_window || grew > room {
-        return error(ERR_FLOW_CONTROL);
-    }
-    if sf.fin {
-        *recv_final = frame_end;
-    }
-    *recv_high = (*recv_high).max(frame_end);
-    let base = *recv_off;
-    let mut out = Ingest {
-        grew,
-        all_taken: true,
-        error: 0,
-    };
-    if frame_end <= base {
-        // Nothing new; a repeated FIN at the final size is taken.
-        if sf.fin && frame_end == base {
-            *recv_fin = true;
-        }
-        return out;
-    }
-    let data_slice = if sf.offset < base {
-        let skip = (base - sf.offset) as usize;
-        &sf.data[skip..]
-    } else if sf.offset == base {
-        sf.data
-    } else {
-        out.all_taken = false;
-        return out;
-    };
-    let space = recv_buf.len() - *recv_buf_len;
-    let n = data_slice.len().min(space);
-    if n == 0 && !data_slice.is_empty() {
-        out.all_taken = false;
-        return out;
-    }
-    core::ptr::copy_nonoverlapping(
-        data_slice.as_ptr(),
-        recv_buf.as_mut_ptr().add(*recv_buf_len),
-        n,
-    );
-    *recv_buf_len += n;
-    *recv_off += n as u64;
-    if sf.fin && n == data_slice.len() {
-        *recv_fin = true;
-    }
-    out.all_taken = n == data_slice.len();
-    out
 }
 
 /// Mark a stream's receive half terminally reset by the peer
@@ -4155,7 +4064,7 @@ unsafe fn handle_reset_stream(
         match bidi_find(conn, stream_id) {
             Some(k) => {
                 let st = &conn.bidi_streams[k];
-                (st.recv_high, st.recv_final, st.flow.recv_max_data)
+                (st.recv.high, st.recv.final_size, st.flow.recv_max_data)
             }
             None => return,
         }
@@ -4163,7 +4072,7 @@ unsafe fn handle_reset_stream(
         match uni_find(conn, stream_id) {
             Some(k) => {
                 let st = &conn.uni_streams[k];
-                (st.recv_high, st.recv_final, st.flow.recv_max_data)
+                (st.recv.high, st.recv.final_size, st.flow.recv_max_data)
             }
             None => return,
         }
@@ -4186,29 +4095,23 @@ unsafe fn handle_reset_stream(
         if let Some(k) = bidi_find(conn, stream_id) {
             let st = &mut conn.bidi_streams[k];
             if !st.abort.recv_reset {
-                let delivered = st.recv_off.saturating_sub(st.recv_buf_len as u64);
-                undelivered = final_size.saturating_sub(delivered);
+                undelivered = final_size.saturating_sub(st.recv.taken());
             }
             st.abort.recv_reset = true;
             st.abort.recv_reset_error = app_error;
-            st.recv_high = final_size;
-            st.recv_final = final_size;
             // Bytes buffered behind a reset are bytes the peer has
             // abandoned. Delivering them would let the application act
             // on a prefix of a message the sender withdrew.
-            st.recv_buf_len = 0;
+            st.recv.reset(final_size);
         }
     } else if let Some(k) = uni_find(conn, stream_id) {
         let st = &mut conn.uni_streams[k];
         if !st.abort.recv_reset {
-            let delivered = st.recv_off.saturating_sub(st.recv_buf_len as u64);
-            undelivered = final_size.saturating_sub(delivered);
+            undelivered = final_size.saturating_sub(st.recv.taken());
         }
         st.abort.recv_reset = true;
         st.abort.recv_reset_error = app_error;
-        st.recv_high = final_size;
-        st.recv_final = final_size;
-        st.recv_buf_len = 0;
+        st.recv.reset(final_size);
     }
     conn.abandon_received(undelivered);
 }
@@ -4432,7 +4335,49 @@ fn current_send_level(conn: &QuicConnection) -> EncLevel {
     }
 }
 
+/// What a packet may carry besides its space's ACK. A frame is packed when
+/// its field allows it and something of its kind waits.
+#[derive(Clone, Copy)]
+struct Fill {
+    /// Every frame that elicits an acknowledgement but the two below.
+    control: bool,
+    /// STREAM frames.
+    streams: bool,
+    /// DATAGRAM frames, and whether STREAM frames are packed before them.
+    datagrams: bool,
+    streams_first: bool,
+    /// Most bytes of frames, however much a packet has room for.
+    room: usize,
+}
+
+impl Fill {
+    const ALL: Self = Self {
+        control: true,
+        streams: true,
+        datagrams: true,
+        streams_first: false,
+        room: usize::MAX,
+    };
+    /// An acknowledgement alone: congestion control or a full sent-packet
+    /// ring holds the rest, and an ACK is not congestion-controlled (RFC
+    /// 9002 §A.1, §7).
+    const ACK: Self = Self {
+        control: false,
+        streams: false,
+        datagrams: false,
+        ..Self::ALL
+    };
+}
+
 unsafe fn drain_outbound(s: &mut QuicState, idx: usize) {
+    // A connection that the packet just read ended sends nothing but its
+    // CONNECTION_CLOSE, and none when the peer closed it (RFC 9000 §10.2).
+    if !matches!(
+        s.conns[idx].phase,
+        ConnPhase::Handshaking | ConnPhase::Established
+    ) {
+        return;
+    }
     // Migration: emit dedicated, destination-scoped path-validation
     // packets FIRST and separately, each alone in its packet so it can be
     // expanded to prove the path (RFC 9000 §8.2).
@@ -4457,26 +4402,30 @@ unsafe fn drain_outbound(s: &mut QuicState, idx: usize) {
         move_driver_crypto(&mut s.conns[idx]);
 
         let level;
-        // Suppress every ack-eliciting frame and pack only the pending
-        // ACK: congestion control or a full sent-packet ring holds the
-        // rest, and ACKs are not congestion-controlled (RFC 9002 §A.1).
-        let mut force_ack_only = false;
+        let mut fill = Fill::ALL;
+        // Read only for a session that sends datagrams, whose room for them
+        // is a matter of time.
+        let now_ms = if s.conns[idx].dgram_used_ms != 0 {
+            dev_millis(&*s.syscalls)
+        } else {
+            0
+        };
         {
             let conn = &s.conns[idx];
 
             // Survey 1-RTT ack-eliciting work pending across every
-            // source: the transparent stream, HANDSHAKE_DONE, both
-            // stream pools, and the abrupt-termination and credit
-            // frames. Each adds ack-eliciting frames to the packet and
-            // so must be gated by congestion control under RFC 9002 §7.
+            // source: HANDSHAKE_DONE, the abrupt-termination and credit
+            // frames of both stream pools and of the connection, stream
+            // data, and datagrams. Each adds ack-eliciting frames to the
+            // packet and so must be gated by congestion control under
+            // RFC 9002 §7.
             let has_extra_pending = {
                 let mut found = false;
                 let mut k = 0;
                 while k < MAX_UNI_STREAMS {
                     let st = &conn.uni_streams[k];
                     if st.allocated
-                        && ((st.locally_initiated
-                            && (st.send.has_pending() || st.flow.send_blocked_pending))
+                        && ((st.locally_initiated && st.flow.send_blocked_pending)
                             || (st.abort.reset_pending && !st.abort.reset_emitted)
                             || (st.abort.stop_pending && !st.abort.stop_emitted)
                             || st.flow.recv_max_data_tx_pending)
@@ -4491,8 +4440,7 @@ unsafe fn drain_outbound(s: &mut QuicState, idx: usize) {
                     while k < MAX_BIDI_STREAMS {
                         let st = &conn.bidi_streams[k];
                         if st.allocated
-                            && (st.send.has_pending()
-                                || st.flow.send_blocked_pending
+                            && (st.flow.send_blocked_pending
                                 || (st.abort.reset_pending && !st.abort.reset_emitted)
                                 || (st.abort.stop_pending && !st.abort.stop_emitted)
                                 || st.flow.recv_max_data_tx_pending)
@@ -4513,28 +4461,53 @@ unsafe fn drain_outbound(s: &mut QuicState, idx: usize) {
                 }
                 found
             };
-            let one_rtt_ack_eliciting_pending = (!conn.framed_app_surface
-                && conn.stream_send.has_pending())
-                || conn.pending_handshake_done
+            let control = conn.pending_handshake_done
                 || conn.retire_tx_pending()
                 || conn.ping_pending
                 || conn.crypto_send[2].has_pending()
                 || has_extra_pending
-                || conn.dgram_tx_pending
                 || conn.new_cid_tx_pending;
+            // Stream data waits its turn while the session keeps room for
+            // datagrams, save what a probe brings again (RFC 9002 §6.2.4).
+            let probe = conn.pto_probes > 0;
+            let streams = conn.stream_data_waits();
+            let stream_bytes = if streams && conn.keeps_datagram_room(now_ms) {
+                Some(conn.stream_bytes_in_flight())
+            } else {
+                None
+            };
+            let streams_go = streams
+                && (probe || stream_bytes.is_none_or(|bytes| conn.stream_share_left(bytes)));
+            // When stream data that may go is due its turn, datagrams wait
+            // until the window has room for a full packet, and that packet
+            // is filled with stream data first. Without this, datagrams
+            // that take every byte as it frees would hold it up for good.
+            // The turn needs no timer: whatever the window holds back waits
+            // for a packet in flight, whose acknowledgement or loss timer
+            // wakes the sender.
+            let streams_turn = stream_bytes.is_some() && streams_go && conn.stream_turn_due(now_ms);
+            let datagrams = conn.dgram_tx.smallest();
 
             // Initial and Handshake packets are exempt from congestion
             // control so an early window collapse cannot deadlock the
             // handshake; every ack-eliciting 1-RTT packet is gated
-            // (RFC 9002 §7), except a probe a timeout owes (§6.2.4).
+            // (RFC 9002 §7), except a probe a timeout owes (§6.2.4): it
+            // goes when the window has room for a full packet. A datagram
+            // is worth little late, so for one it is the packet's real
+            // size that has to fit, and the control frames that wait go
+            // with it.
             let init_ok = conn.space_usable(EncLevel::Initial);
             let hs_ok = conn.space_usable(EncLevel::Handshake);
             let init_data =
                 init_ok && (conn.crypto_send[0].has_pending() || conn.hs_ping_pending[0]);
             let hs_data = hs_ok && (conn.crypto_send[1].has_pending() || conn.hs_ping_pending[1]);
-            let one_rtt_data = conn.space_usable(EncLevel::OneRtt) && one_rtt_ack_eliciting_pending;
-            let one_rtt_cc_blocked =
-                one_rtt_data && conn.pto_probes == 0 && !conn.cc_can_send(MAX_DATAGRAM_SIZE);
+            let one_rtt_ok = conn.space_usable(EncLevel::OneRtt);
+            let one_rtt_data = one_rtt_ok && (control || streams_go || datagrams.is_some());
+            let full_room = probe || conn.cc_can_send(MAX_DATAGRAM_SIZE);
+            let window_left = window_payload_room(conn);
+            let datagram_fits = one_rtt_ok
+                && !streams_turn
+                && datagrams.is_some_and(|len| DATAGRAM_FRAME_HEADER + len <= window_left);
 
             // The lowest space with anything to send goes first.
             let elicits = if init_data || (init_ok && conn.initial.ack_pending) {
@@ -4543,12 +4516,19 @@ unsafe fn drain_outbound(s: &mut QuicState, idx: usize) {
             } else if hs_data || (hs_ok && conn.handshake.ack_pending) {
                 level = EncLevel::Handshake;
                 hs_data
-            } else if one_rtt_data && !one_rtt_cc_blocked {
+            } else if one_rtt_data && full_room {
                 level = EncLevel::OneRtt;
+                fill.streams = streams_go;
+                fill.streams_first = probe || streams_turn;
                 true
-            } else if conn.one_rtt.ack_pending && conn.space_usable(EncLevel::OneRtt) {
+            } else if datagram_fits {
                 level = EncLevel::OneRtt;
-                force_ack_only = true;
+                fill.streams = false;
+                fill.room = window_left;
+                true
+            } else if conn.one_rtt.ack_pending && one_rtt_ok {
+                level = EncLevel::OneRtt;
+                fill = Fill::ACK;
                 false
             } else {
                 return;
@@ -4567,14 +4547,14 @@ unsafe fn drain_outbound(s: &mut QuicState, idx: usize) {
                 };
                 if !space.has_free_sent_slot() {
                     if space.ack_pending {
-                        force_ack_only = true;
+                        fill = Fill::ACK;
                     } else {
                         return;
                     }
                 }
             }
         }
-        if !emit_crypto_packet(s, idx, level, force_ack_only) {
+        if !emit_crypto_packet(s, idx, level, fill) {
             // No packet went on the wire — the channel, the path's
             // allowance, or a build failure held it. The pending state
             // survives for the next tick; looping would only rebuild the
@@ -4612,8 +4592,9 @@ unsafe fn move_driver_crypto(conn: &mut QuicConnection) {
 /// confirmation, only when any prior update has been acknowledged, and only
 /// when the operational knob asks for it. It flips the phase, promotes the
 /// pre-derived next-phase keys to current, retains the previous read keys
-/// for the reordering window, and pre-derives the following
-/// generation. The packet-number reservation is NOT reset.
+/// until the peer has followed and the reordering window after that is
+/// over, and pre-derives the following generation. The packet-number
+/// reservation is NOT reset.
 /// A packet that failed authentication, counted against the AEAD
 /// integrity limit (RFC 9001 §6.6): past it the connection ends rather
 /// than let forgeries accumulate against the key.
@@ -4628,12 +4609,19 @@ fn count_aead_failure(conn: &mut QuicConnection) {
 /// current phase, and in any case before the AEAD confidentiality limit
 /// (RFC 9001 §6.6) is reached; a connection that cannot rotate by then
 /// ends with AEAD_LIMIT_REACHED.
-unsafe fn maybe_initiate_key_update(conn: &mut QuicConnection, now_ms: u64, threshold: u32) {
+unsafe fn maybe_initiate_key_update(conn: &mut QuicConnection, threshold: u32) {
     let threshold = if threshold == 0 {
         AEAD_CONFIDENTIALITY_LIMIT
     } else {
         threshold.min(AEAD_CONFIDENTIALITY_LIMIT)
     };
+    // An endpoint that only acknowledges draws no acknowledgement of its
+    // own packets, and an update waits for one: a PING asks for it, once a
+    // phase, half way to the threshold and never in the phase's first
+    // packet.
+    if conn.key_update_awaiting_ack && conn.one_rtt_pkts_since_phase == (threshold / 2).max(1) {
+        conn.ping_pending = true;
+    }
     if !conn.one_rtt.keys_set || conn.one_rtt_pkts_since_phase < threshold {
         return;
     }
@@ -4643,66 +4631,19 @@ unsafe fn maybe_initiate_key_update(conn: &mut QuicConnection, now_ms: u64, thre
         }
         return;
     }
-    let hl = conn.one_rtt.secret_len as usize;
-    if hl == 0 {
-        return;
-    }
-    // Retain the outgoing read phase so a reordered packet still encrypted
-    // under it decrypts within the retention window.
-    conn.one_rtt.prev_read_keys = conn.one_rtt.read_keys;
-    conn.one_rtt.prev_read_valid = true;
-    conn.one_rtt.prev_read_since_ms = now_ms;
-    // No packet of the new read phase has arrived yet: until one does, the
-    // peer's packets under the old keys are ones it sent before it saw the
-    // update (RFC 9001 §6.2), not a violation of §6.4.
-    conn.phase_first_recv_pn = u64::MAX;
-    // Promote the pre-derived next phase to current, both directions.
-    conn.one_rtt.read_keys = conn.one_rtt.next_read_keys;
-    let nr = conn.one_rtt.next_read_secret;
-    conn.one_rtt.read_secret[..hl].copy_from_slice(&nr[..hl]);
-    conn.one_rtt.write_keys = conn.one_rtt.next_write_keys;
-    let nw = conn.one_rtt.next_write_secret;
-    conn.one_rtt.write_secret[..hl].copy_from_slice(&nw[..hl]);
-    conn.one_rtt.key_phase ^= 1;
-    // Pre-derive the following generation so the next flip is a swap.
-    let mut new_next_r = [0u8; 48];
-    next_traffic_secret(&conn.one_rtt.read_secret[..hl], &mut new_next_r[..hl]);
-    let mut new_next_w = [0u8; 48];
-    next_traffic_secret(&conn.one_rtt.write_secret[..hl], &mut new_next_w[..hl]);
-    conn.one_rtt.next_read_secret[..hl].copy_from_slice(&new_next_r[..hl]);
-    conn.one_rtt.next_write_secret[..hl].copy_from_slice(&new_next_w[..hl]);
-    let prev_read_hp = conn.one_rtt.read_keys.hp;
-    let prev_write_hp = conn.one_rtt.write_keys.hp;
-    conn.one_rtt.next_read_keys = next_keys(&new_next_r[..hl], prev_read_hp);
-    conn.one_rtt.next_write_keys = next_keys(&new_next_w[..hl], prev_write_hp);
-    // The update is in flight: a packet in the new phase must be
-    // acknowledged before another may begin.
-    conn.key_update_awaiting_ack = true;
-    conn.key_update_first_pn = conn.one_rtt.next_send_pn;
-    conn.one_rtt_pkts_since_phase = 0;
-    let msg = b"[quic] key update initiated";
-    let _ = msg;
+    promote_key_phase(conn);
 }
 
 /// Build and send one packet in `level`'s space: its ACK, then a CRYPTO
 /// frame from the space's send buffer (a repair of a lost range first),
-/// then — at 1-RTT — every other pending frame.
-///
-/// `ack_only_mode` suppresses every ack-eliciting frame so a pure ACK can
-/// ship while congestion control or a full sent-packet ring holds the rest:
-/// ACKs are not congestion-controlled (RFC 9002 §A.1, §7).
+/// then — at 1-RTT — every other pending frame `fill` allows.
 ///
 /// Returns whether a packet went on the wire. When it did not, no state
 /// moved and the caller must not loop back into the same emit this tick;
 /// what was pending retries on a later one. Every mutation (packet number,
 /// ACK state, send buffers, pending flags) is deferred to the success path
 /// so a build or send failure leaves no "sent" residue.
-unsafe fn emit_crypto_packet(
-    s: &mut QuicState,
-    idx: usize,
-    level: EncLevel,
-    ack_only_mode: bool,
-) -> bool {
+unsafe fn emit_crypto_packet(s: &mut QuicState, idx: usize, level: EncLevel, fill: Fill) -> bool {
     let sys = &*s.syscalls;
 
     // 1-RTT emission is gated by the send packet-number reservation and is
@@ -4719,9 +4660,8 @@ unsafe fn emit_crypto_packet(
         if s.conns[idx].cont_emission_held {
             return false;
         }
-        let now_ms = dev_millis(sys);
         let phase_before = s.conns[idx].one_rtt.key_phase;
-        maybe_initiate_key_update(&mut s.conns[idx], now_ms, s.key_update_pkts);
+        maybe_initiate_key_update(&mut s.conns[idx], s.key_update_pkts);
         if s.conns[idx].one_rtt.key_phase != phase_before && s.conns[idx].cont_mirror {
             let cont_out = s.cont_out;
             if mirror_key_phase(sys, cont_out, &mut s.conns[idx]) == 0 {
@@ -4736,7 +4676,9 @@ unsafe fn emit_crypto_packet(
 
     // Snapshot necessary fields out of the connection so we can build
     // payloads without holding a borrow on the conn during send.
-    let frame_budget = packet_payload_budget(&s.conns[idx], level).min(QUIC_DGRAM_MAX);
+    let frame_budget = packet_payload_budget(&s.conns[idx], level)
+        .min(QUIC_DGRAM_MAX)
+        .min(fill.room);
     let (our_cid, our_cid_len, peer_cid, peer_cid_len, peer, is_server) = {
         let conn = &s.conns[idx];
         (
@@ -4805,7 +4747,7 @@ unsafe fn emit_crypto_packet(
     let mut had_crypto = false;
     let mut crypto_off: u64 = 0;
     let mut crypto_len: usize = 0;
-    if !ack_only_mode {
+    if fill.control {
         let send = &s.conns[idx].crypto_send[space_index(level)];
         if let Some((off, data, _)) = send.next_chunk(stream_room(frame_budget, payload_len)) {
             let mut frame_buf = [0u8; QUIC_DGRAM_MAX];
@@ -4824,7 +4766,7 @@ unsafe fn emit_crypto_packet(
     // there is nothing else to send there.
     let mut had_hs_ping = false;
     if !matches!(level, EncLevel::OneRtt)
-        && !ack_only_mode
+        && fill.control
         && !had_crypto
         && s.conns[idx].hs_ping_pending[space_index(level)]
         && payload_len < payload.len()
@@ -4837,7 +4779,7 @@ unsafe fn emit_crypto_packet(
     // HANDSHAKE_DONE (1-RTT only, server-only, queued at Complete).
     let mut had_handshake_done = false;
     if matches!(level, EncLevel::OneRtt)
-        && !ack_only_mode
+        && fill.control
         && s.conns[idx].pending_handshake_done
         && payload_len < payload.len()
     {
@@ -4850,7 +4792,7 @@ unsafe fn emit_crypto_packet(
     // acknowledgement (RFC 9002 §6.2.4).
     let mut had_ping = false;
     if matches!(level, EncLevel::OneRtt)
-        && !ack_only_mode
+        && fill.control
         && s.conns[idx].ping_pending
         && payload_len < payload.len()
     {
@@ -4894,7 +4836,8 @@ unsafe fn emit_crypto_packet(
     let mut had_data_blocked = false;
     let mut had_streams_blocked_bidi = false;
     let mut had_streams_blocked_uni = false;
-    if matches!(level, EncLevel::OneRtt) && !ack_only_mode {
+    let mut datagrams = PackedDatagrams::NONE;
+    if matches!(level, EncLevel::OneRtt) && fill.control {
         let conn = &s.conns[idx];
         // Credit frames first: they are small, and a peer blocked on
         // stream count or window cannot make progress until they land.
@@ -4954,7 +4897,16 @@ unsafe fn emit_crypto_packet(
                 had_streams_blocked_uni = true;
             }
         }
-        if !conn.framed_app_surface {
+        // DATAGRAM frames before the stream pools: what they carry is of
+        // use only while it is fresh. The control frames still to come keep
+        // their room, so no run of datagrams holds one of those back.
+        if fill.datagrams && !fill.streams_first {
+            let end = payload.len().saturating_sub(late_control_room(conn));
+            let room = payload.get_mut(payload_len..end).unwrap_or_default();
+            datagrams = pack_datagrams(&conn.dgram_tx, room);
+            payload_len += datagrams.len;
+        }
+        if !conn.framed_app_surface && fill.streams {
             if let Some((off, data, fin)) = conn
                 .stream_send
                 .next_chunk(stream_room(frame_budget, payload_len))
@@ -5024,9 +4976,12 @@ unsafe fn emit_crypto_packet(
                     had_bidi_blocked[k] = true;
                 }
             }
-            if let Some((off, data, fin)) =
+            let chunk = if fill.streams {
                 slot.send.next_chunk(stream_room(frame_budget, payload_len))
-            {
+            } else {
+                None
+            };
+            if let Some((off, data, fin)) = chunk {
                 let mut frame_buf = [0u8; QUIC_DGRAM_MAX];
                 let n = build_stream(slot.stream_id, off, fin, data, &mut frame_buf);
                 if (!data.is_empty() || fin) && n > 0 && payload_len + n <= payload.len() {
@@ -5090,7 +5045,7 @@ unsafe fn emit_crypto_packet(
                     had_uni_blocked[k] = true;
                 }
             }
-            let chunk = if slot.locally_initiated {
+            let chunk = if fill.streams && slot.locally_initiated {
                 slot.send.next_chunk(stream_room(frame_budget, payload_len))
             } else {
                 None
@@ -5110,11 +5065,6 @@ unsafe fn emit_crypto_packet(
         }
     }
 
-    // DATAGRAM frame (RFC 9221, 1-RTT only). Unreliable: packed once and
-    // the slot cleared immediately — there is no retransmit tracking, so
-    // a lost packet simply loses the datagram (§5.2). It is ack-eliciting
-    // like any other frame, so it participates in CC/RTT accounting via
-    // the normal sent-packet ring.
     // PATH_RESPONSE is NOT packed here. RFC 9000 §8.2.2 requires it be
     // sent on the path the PATH_CHALLENGE arrived on (which may not be
     // the validated `peer`), so it is emitted as a dedicated,
@@ -5127,7 +5077,7 @@ unsafe fn emit_crypto_packet(
     // wire), so a build/send failure re-emits it next tick rather than
     // losing the spare CID. The peer ACKs it like any ack-eliciting frame.
     let mut had_new_cid = false;
-    if matches!(level, EncLevel::OneRtt) && !ack_only_mode && s.conns[idx].new_cid_tx_pending {
+    if matches!(level, EncLevel::OneRtt) && fill.control && s.conns[idx].new_cid_tx_pending {
         let seq = s.conns[idx].alt_cid_seq;
         let clen = s.conns[idx].alt_cid_len as usize;
         let mut cid = [0u8; MAX_CID_LEN];
@@ -5147,7 +5097,7 @@ unsafe fn emit_crypto_packet(
     // this endpoint has stopped using, after moving to a fresh one.
     let mut retired = [0u64; RETIRE_QUEUE];
     let mut retired_n = 0usize;
-    if matches!(level, EncLevel::OneRtt) && !ack_only_mode {
+    if matches!(level, EncLevel::OneRtt) && fill.control {
         let conn = &s.conns[idx];
         while retired_n < conn.retire_len as usize {
             let seq = conn.retire_queue[retired_n];
@@ -5164,18 +5114,10 @@ unsafe fn emit_crypto_packet(
     }
     let had_retire = retired_n > 0;
 
-    let mut had_datagram = false;
-    if matches!(level, EncLevel::OneRtt) && !ack_only_mode && s.conns[idx].dgram_tx_pending {
-        let dlen = s.conns[idx].dgram_tx_len;
-        let mut frame_buf = [0u8; QUIC_MAX_DATAGRAM_SIZE + 4];
-        let n = encode_datagram(&s.conns[idx].dgram_tx[..dlen], &mut frame_buf);
-        if n > 0 && payload_len + n <= payload.len() {
-            payload[payload_len..payload_len + n].copy_from_slice(&frame_buf[..n]);
-            payload_len += n;
-            s.conns[idx].dgram_tx_pending = false;
-            s.conns[idx].dgram_tx_len = 0;
-            had_datagram = true;
-        }
+    if matches!(level, EncLevel::OneRtt) && fill.datagrams && fill.streams_first {
+        let room = payload.get_mut(payload_len..).unwrap_or_default();
+        datagrams = pack_datagrams(&s.conns[idx].dgram_tx, room);
+        payload_len += datagrams.len;
     }
 
     if payload_len == 0 {
@@ -5433,6 +5375,12 @@ unsafe fn emit_crypto_packet(
         if had_crypto {
             conn.crypto_send[space_index(level)].on_sent(crypto_off, crypto_len, false);
         }
+        // A datagram goes once: its packet is not repeated when it is lost
+        // (RFC 9221 §5.2), and until that packet has left the application
+        // may still replace it.
+        for turn in datagrams.turns {
+            conn.dgram_tx.sent(turn);
+        }
         if had_hs_ping {
             conn.hs_ping_pending[space_index(level)] = false;
         }
@@ -5559,7 +5507,7 @@ unsafe fn emit_crypto_packet(
         || had_data_blocked
         || had_streams_blocked_bidi
         || had_streams_blocked_uni
-        || had_datagram
+        || datagrams.len > 0
         || had_new_cid
         || had_retire;
     // The idle timer restarts on a send only for the first ack-eliciting
@@ -5717,6 +5665,12 @@ unsafe fn emit_crypto_packet(
             frames.retired[..retired_n].copy_from_slice(&retired[..retired_n]);
             frames.retired_n = retired_n as u8;
             conn.one_rtt_frames[slot] = frames;
+            if frames.carries_stream()
+                && (fill.streams_first || datagrams.len == 0 || !conn.stream_data_waits())
+            {
+                // 0 is never.
+                conn.stream_turn_ms = now_ms.max(1);
+            }
             conn.pto_probes = conn.pto_probes.saturating_sub(1);
         } else if !matches!(level, EncLevel::OneRtt) {
             let i = space_index(level);
@@ -5773,6 +5727,80 @@ fn packet_payload_budget(conn: &QuicConnection, level: EncLevel) -> usize {
         }
     };
     usize::from(conn.send_dgram_max).saturating_sub(header + 4 + 16)
+}
+
+/// The cleartext a 1-RTT packet may carry and still be no larger than what
+/// is left of the congestion window.
+fn window_payload_room(conn: &QuicConnection) -> usize {
+    let left = conn.congestion_window.saturating_sub(conn.bytes_in_flight);
+    let header = 1 + usize::from(conn.peer_cid_len);
+    usize::try_from(left)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(header + 4 + 16)
+}
+
+/// Room for the control frames a 1-RTT packet carries behind its datagrams:
+/// those of the stream pools, NEW_CONNECTION_ID and RETIRE_CONNECTION_ID,
+/// each at its longest.
+fn late_control_room(conn: &QuicConnection) -> usize {
+    /// A type and one, two or three integers.
+    const ONE: usize = 1 + 8;
+    const TWO: usize = 1 + 8 + 8;
+    const THREE: usize = 1 + 8 + 8 + 8;
+    const NEW_CID: usize = 1 + 8 + 8 + 1 + MAX_CID_LEN + 16;
+    let of = |allocated: bool, abort: &StreamAbort, flow: &StreamFlow| {
+        if !allocated {
+            return 0;
+        }
+        usize::from(abort.reset_pending && !abort.reset_emitted) * THREE
+            + usize::from(abort.stop_pending && !abort.stop_emitted) * TWO
+            + usize::from(flow.recv_max_data_tx_pending) * TWO
+            + usize::from(flow.send_blocked_pending) * TWO
+    };
+    let mut room = usize::from(conn.new_cid_tx_pending) * NEW_CID;
+    room += usize::from(conn.retire_len) * ONE;
+    for st in &conn.bidi_streams {
+        room += of(st.allocated, &st.abort, &st.flow);
+    }
+    for st in &conn.uni_streams {
+        room += of(st.allocated, &st.abort, &st.flow);
+    }
+    room
+}
+
+/// The DATAGRAM frames of one packet: their bytes, and the turns of the
+/// datagrams in them (0 for none).
+#[derive(Clone, Copy)]
+struct PackedDatagrams {
+    len: usize,
+    turns: [u64; MAX_HELD_DATAGRAMS],
+}
+
+impl PackedDatagrams {
+    const NONE: Self = Self {
+        len: 0,
+        turns: [0; MAX_HELD_DATAGRAMS],
+    };
+}
+
+/// Pack DATAGRAM frames (RFC 9221 §4) into `room`, in turn, each that fits
+/// in what is left.
+fn pack_datagrams(queue: &DatagramQueue, room: &mut [u8]) -> PackedDatagrams {
+    let mut packed = PackedDatagrams::NONE;
+    let mut turn = 0;
+    for slot in &mut packed.turns {
+        let Some((next, data)) = queue.next_after(turn) else {
+            break;
+        };
+        turn = next;
+        let free = room.get_mut(packed.len..).unwrap_or_default();
+        let n = encode_datagram(data, free);
+        if n > 0 {
+            packed.len += n;
+            *slot = next;
+        }
+    }
+    packed
 }
 
 /// Most STREAM or CRYPTO data a frame may carry once `payload_len` bytes
@@ -6114,9 +6142,9 @@ pub(crate) unsafe fn emit_path_response(s: &mut QuicState, idx: usize) {
 /// arrives to say so, and what it carried is owed again.
 ///
 /// Probe: when the newest packet in flight has gone unanswered for a
-/// probe timeout, every unacknowledged range is owed again and up to two
-/// probes go out past the congestion window. A ring with no free slot
-/// gives up its oldest packet as lost, or the probe could never be
+/// probe timeout, what the packets in flight carried is owed again and up
+/// to two probes go out past the congestion window. A ring with no free
+/// slot gives up its oldest packet as lost, or the probe could never be
 /// tracked.
 unsafe fn one_rtt_timeouts(conn: &mut QuicConnection, now_ms: u64, pto_ms: u64) {
     if !conn.one_rtt.keys_set || conn.cont_emission_held || conn.one_rtt.tracked == 0 {
@@ -6125,7 +6153,7 @@ unsafe fn one_rtt_timeouts(conn: &mut QuicConnection, now_ms: u64, pto_ms: u64) 
     let rtt_max = conn.rtt.smoothed_rtt.max(conn.rtt.latest_rtt) as u64;
     let loss_after = rtt_max + (rtt_max >> 3);
     let mut lost_bytes: u64 = 0;
-    let mut earliest_lost: u64 = 0;
+    let mut latest_lost: u64 = 0;
     let mut newest_sent: u64 = 0;
     let mut oldest: Option<usize> = None;
     let mut ix = 0;
@@ -6144,9 +6172,7 @@ unsafe fn one_rtt_timeouts(conn: &mut QuicConnection, now_ms: u64, pto_ms: u64) 
             conn.one_rtt.clear_sent(i);
             if p.in_flight {
                 lost_bytes = lost_bytes.saturating_add(p.bytes as u64);
-            }
-            if earliest_lost == 0 || p.sent_ms < earliest_lost {
-                earliest_lost = p.sent_ms;
+                latest_lost = latest_lost.max(p.sent_ms);
             }
             conn.on_one_rtt_lost(i);
             continue;
@@ -6157,7 +6183,7 @@ unsafe fn one_rtt_timeouts(conn: &mut QuicConnection, now_ms: u64, pto_ms: u64) 
         }
     }
     if lost_bytes > 0 {
-        conn.cc_on_loss(lost_bytes, earliest_lost);
+        conn.cc_on_loss(lost_bytes, latest_lost, now_ms);
     }
     let Some(oldest) = oldest else {
         return;
@@ -6205,7 +6231,7 @@ unsafe fn hs_timeouts(conn: &mut QuicConnection, level: EncLevel, now_ms: u64, p
     let rtt_max = conn.rtt.smoothed_rtt.max(conn.rtt.latest_rtt) as u64;
     let loss_after = rtt_max + (rtt_max >> 3);
     let mut lost_bytes: u64 = 0;
-    let mut earliest_lost: u64 = 0;
+    let mut latest_lost: u64 = 0;
     let mut newest_sent: u64 = 0;
     let mut oldest: Option<usize> = None;
     let mut lost_slots: u64 = 0;
@@ -6230,9 +6256,7 @@ unsafe fn hs_timeouts(conn: &mut QuicConnection, level: EncLevel, now_ms: u64, p
                 space.clear_sent(i);
                 if p.in_flight {
                     lost_bytes = lost_bytes.saturating_add(p.bytes as u64);
-                }
-                if earliest_lost == 0 || p.sent_ms < earliest_lost {
-                    earliest_lost = p.sent_ms;
+                    latest_lost = latest_lost.max(p.sent_ms);
                 }
                 lost_slots |= 1 << i;
                 continue;
@@ -6251,7 +6275,7 @@ unsafe fn hs_timeouts(conn: &mut QuicConnection, level: EncLevel, now_ms: u64, p
         ix += 1;
     }
     if lost_bytes > 0 {
-        conn.cc_on_loss(lost_bytes, earliest_lost);
+        conn.cc_on_loss(lost_bytes, latest_lost, now_ms);
     }
     // A client not yet acknowledged at Handshake level times from its
     // last send in this space even with nothing in flight.
@@ -6310,6 +6334,9 @@ pub(crate) fn advertised_max_ack_delay(s: &QuicState) -> u64 {
     }
 }
 
+/// How far past a packet an acknowledgement reaches when it says that the
+/// packet is lost (RFC 9002 §6.1.1).
+const PACKET_THRESHOLD: u64 = 3;
 /// Probes a timeout sends (RFC 9002 §6.2.4 allows up to two).
 const PTO_PROBES: u8 = 2;
 /// Doublings of the probe timeout before it stops growing.
@@ -6323,12 +6350,12 @@ const PTO_BACKOFF_MAX: u8 = 6;
 /// sample the estimate is `kInitialRtt = 333ms`.
 ///
 /// In the 1-RTT space a timeout owes probes (RFC 9002 §6.2.4): new
-/// packets, sent past the congestion window, that carry every
-/// unacknowledged range again, and a PING when there is none. Each
+/// packets, sent past the congestion window, that carry again what the
+/// packets in flight did, and a PING when that is nothing. Each
 /// consecutive timeout doubles the next. The Initial and Handshake
-/// spaces replay the saved packet and drive the NewReno controller:
+/// spaces replay the saved packet and drive the congestion controller:
 /// the presumed-lost packet's bytes are deducted from `bytes_in_flight`
-/// and `cc_on_loss` collapses cwnd (RFC 9002 §B.6).
+/// and `cc_on_loss` reduces cwnd (RFC 9002 §B.6).
 pub(crate) unsafe fn quic_pto_check(s: &mut QuicState, idx: usize) {
     let sys = &*s.syscalls;
     let now_ms = dev_millis(sys);

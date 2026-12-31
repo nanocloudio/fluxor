@@ -218,6 +218,105 @@ and a native module's tag constants sit in `src/platform/linux/<name>.rs`.
 MIDI has no binding on this host (the ALSA sequencer is not bound), so a graph
 naming `platform.midi` here is refused.
 
+## GPU frames on the display
+
+`linux_display` shows the frames a `linux_gpu` draws without passing them
+through the processor. Wire `scanout` of the one to a GPU input of the other,
+and that input's answers back:
+
+| GPU input | Answers on | Shows |
+|---|---|---|
+| `frames` | `outcomes` | the picture on top |
+| `frames0` to `frames3` | `outcomes0` to `outcomes3` | a layer under it, in place of `layer0` to `layer3` |
+
+Each GPU client has a `linux_gpu` of its own, since `commands` takes one
+producer. `scanout` leads straight to one input of one display, with no tee
+between them. An interface that `draw_raster` draws over a scene has two, with
+`app` the module that sends the draw list and `scene` the one that draws through
+the GPU contract:
+
+```yaml
+target: linux
+
+scheduler:
+  accept_cycles: true              # a client and its provider answer each other
+
+modules:
+  - name: raster
+    type: draw_raster
+    variant: gpu
+    format: rgba8
+    placed: 1
+    surfaces: 1
+    width: 1920
+    height: 1080
+    band_bytes: 245760
+  - name: raster_gpu
+    type: linux_gpu
+  - name: scene_gpu
+    type: linux_gpu
+    resident_mb: 64
+  - name: display
+    type: linux_display
+    mode: file
+    path: /var/tmp/shown/%04d.ppm
+    width: 1920
+    height: 1080
+
+wiring:
+  - { from: app.draw, to: raster.draw }
+  - { from: raster.commands, to: raster_gpu.commands }
+  - { from: raster_gpu.outcomes, to: raster.outcomes }
+  - { from: raster_gpu.scanout, to: display.frames }
+  - { from: display.outcomes, to: raster_gpu.scanout_outcomes }
+  - { from: scene.commands, to: scene_gpu.commands }
+  - { from: scene_gpu.outcomes, to: scene.outcomes }
+  - { from: scene_gpu.scanout, to: display.frames0 }
+  - { from: display.outcomes0, to: scene_gpu.scanout_outcomes }
+  - { from: raster.pixels, to: display.pixels }
+  - { from: raster.placement, to: display.placement }
+```
+
+- **`pixels` beside `frames`** carries what the processor draws: every frame
+  until the GPU draws, and again after its device is lost. The newer picture of
+  the two is on top.
+- **`placement`** says where the layers show under a picture of `pixels`. A
+  frame on `frames` brings its own set. A display with a layer wired needs
+  `placement` or `frames`, and refuses to start without either.
+- **`mode`.** `file` and `headless` show the frames as they come, whatever time
+  they name. `window` shows each at a refresh of the window: one without a time at
+  the next, one with a time at the refresh nearest to it. `null` refuses every
+  one, as does a window that the GPU cannot draw into, so the provider advertises
+  no hand-off, and `draw_raster` reads its frames back and sends them on `pixels`.
+- **The window's user** may hide the window, resize it where `resizable` is 1, or
+  close it. `traits` states its size and whether it is seen, though under Wayland
+  not that it is minimised. While it is hidden or closed the frames wait. `closed`
+  sends one record when it is closed, and the display runs on
+  ([linux_display](../../../modules/platform/linux/linux_display/README.md#closing-the-window)).
+- **One GPU, one driver.** `fluxor-provider-gpu` and `fluxor-provider-window`
+  choose the adapter by the same rule. Both are given `VK_DRIVER_FILES`,
+  `VK_ICD_FILENAMES` and `XDG_DATA_DIRS` of the runtime's environment, by which
+  the Vulkan loader finds its drivers.
+
+At each start of either process the provider logs what came of the test picture
+([presentation](../../architecture/gpu_contract.md#12-presentation)):
+
+```text
+`scanout`: the display read a picture drawn here, every pixel right
+`scanout`: no picture drawn here reaches the display: <why>
+```
+
+`linux_display` emits `frames_shown`, `frames_dropped`, `copied_bytes`,
+`uploaded_bytes` and `readback_bytes`. A frame shown adds width × height × 4 to
+`copied_bytes`; a new picture on `pixels` or a `layer` input adds to
+`uploaded_bytes`; and only what is written to a file adds to `readback_bytes`,
+which so stays at 0 in `window` mode, and in `headless` mode without a `path`.
+
+A `linux_gpu` whose device is lost or hangs ends, saying
+`the GPU device is lost: <why>`, and the runtime starts it again. So does a
+`linux_display` whose own device is lost, or does not end its work
+([faults and recovery](../../architecture/gpu_contract.md#14-faults-and-recovery)).
+
 ## Facts and memory
 
 In node-agent mode the owner-facts writer head names the runtime by its pid

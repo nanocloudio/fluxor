@@ -24,7 +24,8 @@
 //       getKernel: () => kernel,                  // required
 //       onLog: (level, msg) => console.log(...), // optional
 //       onPanic: (msg) => stopLoop(),            // optional
-//       onCanvasFrame: (w, h, surface) => {},    // optional
+//       onCanvasFrame: (w, h, surface, which) => {}, // optional; `which` in a Worker
+//       onCanvasShown: (surface, which) => {},   // optional, in a Worker
 //       onCanvasLayers: (m) => stack.place(m),   // optional: where surfaces under a frame show
 //       onAccessibility: (m) => mirror.handle(m), // required for the mirror
 //       onNavigate: (m) => worker-side relay,      // optional; on the page it follows
@@ -1408,7 +1409,8 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
 
   // The layers in `bytes`, whole records a module has checked. `show`,
   // `radii` and `dst` are in the pixels of the picture they lie under, `src`
-  // in the layer's own.
+  // in the layer's own. A record that shows nothing is a set's that places
+  // nothing.
   function readLayers(bytes) {
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const layers = [];
@@ -1424,7 +1426,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         src: rect(words(PLACE_OFF_SRC)),
       });
     }
-    return layers;
+    return layers.filter((l) => l.show.w > 0);
   }
 
   // `holder` is the element whose children the surfaces are, and what a
@@ -3427,13 +3429,17 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     const onLog = o.onLog || ((_lvl, msg) => console.log('[wasm]', msg));
     const onPanic = o.onPanic || ((msg) => { throw new Error('wasm panic: ' + msg); });
     const onCanvasFrame = o.onCanvasFrame || (() => {});
+    const onCanvasShown = o.onCanvasShown || (() => {});
     const onCanvasLayers = o.onCanvasLayers || (() => {});
     // The page's display surfaces, bottom to top. Each is where one canvas
     // sink's picture goes: an element of the page (`container`), or in a
     // Worker, which has no DOM, the OffscreenCanvas the page transferred
-    // (`canvas`). The lowest is opaque, and so is one that shows in a hole of
-    // a picture above it (`input`, the raster input that picture knows it
-    // by): `video_placement`'s layers are. Any other keeps the alpha of its
+    // (`canvas`), or two of them for a surface that a 2D sink and a GPU sink
+    // both present on; `onCanvasShown(surface, which)` says which the page is
+    // to show, and the page is told of each picture `which` it is on. The
+    // lowest is opaque, and so is one that shows in a hole of a picture above
+    // it (`input`, the raster input that picture knows it by):
+    // `video_placement`'s layers are. Any other keeps the alpha of its
     // picture, and what is under it shows through. A page with one
     // display names it `canvasContainer`, or `offscreenSurface` in a Worker,
     // and its sinks need not say which they want.
@@ -3441,9 +3447,10 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       : [{ container: o.canvasContainer, canvas: o.offscreenSurface }]).map((d, at) => ({
       id: d.id || '',
       container: d.container || null,
-      offscreen: d.canvas || null,
+      offscreen: d.canvas ? [].concat(d.canvas) : null,
       over: at > 0 && (d.input === undefined || d.input === null),
       mounted: null,  // the canvas the page shows there
+      swaps: 0,       // how often that has been another one, in a Worker
       picture: null,  // the raster sink's state (`rasterOn`)
       gpu: null,      // the GPU present sink's (`presentConfigure`)
     }));
@@ -3680,6 +3687,9 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
             settleEntry(entry);
             const reader = resp.body.getReader();
             entry.reader = reader;
+            // Closed before its head came: nobody is to take the body.
+            const open = () => fetches.get(handle) === entry;
+            if (!open()) reader.cancel().catch(() => {});
             // Backpressure: cap the undelivered queue so a large
             // streamed asset never accumulates in tab memory faster
             // than the wasm consumer drains it. 32 MiB ≈ 3 s of a
@@ -3687,7 +3697,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
             // bitrate peaks without starving the decoder.
             const FETCH_QUEUE_MAX = 32 * 1024 * 1024;
             while (true) {
-              while (entry.bytes - entry.consumed > FETCH_QUEUE_MAX) {
+              while (open() && entry.bytes - entry.consumed > FETCH_QUEUE_MAX) {
                 await new Promise((r) => setTimeout(r, 50));
               }
               const { done, value } = await reader.read();
@@ -4241,7 +4251,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
           const stored = objStore.get(rawKey);
           if (stored !== undefined) {
             const handle = nextObjectHandle++;
-            const entry = { reader: null, queue: [], eof: true, bytes: 0, isHead: false };
+            const entry = { reader: null, queue: [], eof: true, bytes: 0, consumed: 0, isHead: false };
             const end = Math.min(stored.byteLength, off + len);
             if (off < end) entry.queue.push(stored.subarray(off, end));
             objects.set(handle, entry);
@@ -4258,7 +4268,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
           }
 
           const handle = nextObjectHandle++;
-          const entry = { reader: null, queue: [], eof: false, bytes: 0, isHead: false, idKey };
+          const entry = { reader: null, queue: [], eof: false, bytes: 0, consumed: 0, isHead: false, idKey };
           objects.set(handle, entry);
           rangeByKey.set(idKey, handle);
           awaitEntry(entry);
@@ -4285,6 +4295,9 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
             let remaining = len;
             const reader = resp.body.getReader();
             entry.reader = reader;
+            // Closed before its head came: nobody is to take the body.
+            const open = () => objects.get(handle) === entry;
+            if (!open()) reader.cancel().catch(() => {});
             // Backpressure: cap the undelivered queue so a large
             // streamed asset never accumulates in tab memory faster
             // than the wasm consumer drains it. 32 MiB ≈ 3 s of a
@@ -4292,7 +4305,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
             // bitrate peaks without starving the decoder.
             const FETCH_QUEUE_MAX = 32 * 1024 * 1024;
             while (true) {
-              while (entry.bytes - entry.consumed > FETCH_QUEUE_MAX) {
+              while (open() && entry.bytes - entry.consumed > FETCH_QUEUE_MAX) {
                 await new Promise((r) => setTimeout(r, 50));
               }
               const { done, value } = await reader.read();
@@ -4918,11 +4931,14 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
             settleEntry(entry);
             const reader = resp.body.getReader();
             entry.reader = reader;
+            // Closed before its head came: nobody is to take the body.
+            const open = () => httpExchanges.get(handle) === entry;
+            if (!open()) reader.cancel().catch(() => {});
             // Backpressure: the undelivered queue is capped so a large
             // response never accumulates in tab memory faster than the
             // kernel drains it.
             while (true) {
-              while (entry.bytes - entry.consumed > HTTP_QUEUE_MAX) {
+              while (open() && entry.bytes - entry.consumed > HTTP_QUEUE_MAX) {
                 await new Promise((r) => setTimeout(r, 50));
               }
               const { done, value } = await reader.read();
@@ -5142,8 +5158,10 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     // ── Display surfaces ─────────────────────────────────────────────
     //
     // Every canvas is its picture's extent in surface pixels. On the page it
-    // is an element mounted in its surface's container; in a Worker it is the
-    // OffscreenCanvas the page transferred.
+    // is an element mounted in its surface's container; in a Worker it is one
+    // of the OffscreenCanvases the page transferred for the surface. A canvas
+    // is painted in 2D or by the GPU, never both, so a surface has two, and
+    // the page shows the one the Worker names.
 
     // What every canvas sink asks first: the surface its `surface` param
     // names, or the lowest for none. The one display of a page that gave it
@@ -5165,7 +5183,21 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     // sink and a GPU sink shows whichever presented last. The container's
     // other children (the accessibility mirror among them) stay.
     function mountCanvas(d, el) {
-      if (d.offscreen || el === d.mounted) return;
+      if (el === d.mounted) return;
+      if (d.offscreen) {
+        const first = !d.mounted;
+        d.mounted = el;
+        const swap = ++d.swaps;
+        // A sink that has presented on the other canvas since has taken the
+        // surface back, and the picture here is the older one. If this canvas
+        // is the newest again by then, its later picture has its own wait.
+        const show = () => { if (d.swaps === swap) onCanvasShown(d.id, d.offscreen.indexOf(el)); };
+        // The page has a canvas's picture once the refresh it was drawn for
+        // is over: shown sooner, the canvas would be an empty one.
+        if (first || typeof requestAnimationFrame !== 'function') show();
+        else requestAnimationFrame(() => requestAnimationFrame(show));
+        return;
+      }
       const at = d.container;
       const parent = at || document.body;
       const held = d.mounted || (at && at.querySelector ? at.querySelector('canvas') : null);
@@ -5175,12 +5207,25 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       else parent.appendChild(el);
       d.mounted = el;
     }
-    // A canvas `w` x `h` for a sink to present on.
-    function displayCanvas(d, w, h) {
+    // Tell the page of the picture just painted on the canvas mounted on
+    // `d`, `width` x `height`, and of the surfaces under it, if it places
+    // any. The picture goes first: the page places them by its canvas.
+    function tellPicture(d, width, height, layers) {
+      const which = d.offscreen ? d.offscreen.indexOf(d.mounted) : undefined;
+      onCanvasFrame(width, height, d.id, which);
+      if (layers) onCanvasLayers({ surface: d.id, which, width, height, layers });
+    }
+    // A canvas `w` x `h` for a sink that presents through a context of `kind`
+    // ('2d' or 'webgpu').
+    function displayCanvas(d, w, h, kind) {
       if (d.offscreen) {
-        if (d.offscreen.width !== w) d.offscreen.width = w;
-        if (d.offscreen.height !== h) d.offscreen.height = h;
-        return d.offscreen;
+        d.kinds = d.kinds || [];
+        let at = d.kinds.indexOf(kind);
+        if (at < 0) at = Math.min(d.kinds.push(kind), d.offscreen.length) - 1;
+        const canvas = d.offscreen[at];
+        if (canvas.width !== w) canvas.width = w;
+        if (canvas.height !== h) canvas.height = h;
+        return canvas;
       }
       const el = document.createElement('canvas');
       el.width = w; el.height = h;
@@ -5209,7 +5254,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     function ensureCanvas(d, w, h) {
       const p = rasterOn(d);
       if (!p.el || p.el.width !== w || p.el.height !== h) {
-        p.el = displayCanvas(d, w, h);
+        p.el = displayCanvas(d, w, h, '2d');
         p.ctx = p.el.getContext('2d');
         if (!p.ctx) onLog(3, '[canvas] the surface has no 2D context: it already presents another way');
       }
@@ -5309,9 +5354,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         const ctx = ensureCanvas(d, surfaceW, surfaceH);
         if (!ctx) return;
         for (const r of staged) ctx.putImageData(new ImageData(r.data, r.width, r.height), r.x, r.y);
-        onCanvasFrame(surfaceW, surfaceH, d.id);
-        // After the frame: the page places the layers by the canvas it shows.
-        if (layers) onCanvasLayers({ surface: d.id, width: surfaceW, height: surfaceH, layers });
+        tellPicture(d, surfaceW, surfaceH, layers);
       },
       // The surfaces under the frame in progress, bottom to top: `len / 48`
       // records the module has checked. They go to the page with the frame.
@@ -5708,6 +5751,14 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     // scratch.
     const BRIDGE_READ_MAX = 64 * 1024;
     let nextHandle = 1;
+    // The instance `rec` has run for the last time: it was unloaded, or it
+    // trapped and is never called again, though the kernel frees it only with
+    // its graph. Every host handle it holds ends now, and what it has on the
+    // page's GPU.
+    function endInstance(rec) {
+      rec.handles.release();
+      endOnGpu(rec.index);
+    }
 
     // A span the module names in its own memory: refused (null) when any of
     // it lies outside that memory, never clamped to what is there.
@@ -5897,6 +5948,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         try { result = fn.apply(null, args); }
         catch (err) {
           rec.faulted = true;
+          endInstance(rec);
           onLog(4, '[error] [host] module ' + rec.name + ' trapped in ' + name + ': ' + (err && err.message || err));
           return ANSWER.IO_FAILED;
         }
@@ -5910,7 +5962,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       host_destroy_module: (handle) => {
         const rec = moduleInstances.get(handle);
         if (!rec) return ANSWER.BAD_HANDLE;
-        rec.handles.release();
+        endInstance(rec);
         moduleInstances.delete(handle);
         const set = modulesByName.get(rec.name);
         if (set) set.delete(rec.index);
@@ -5947,6 +5999,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
           return rc;
         } catch (err) {
           rec.faulted = true;
+          endInstance(rec);
           onLog(4, '[error] [host] provider ' + rec.name + ' trapped in dispatch: ' + (err && err.message || err));
           return ANSWER.IO_FAILED;
         } finally {
@@ -5971,7 +6024,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     // ── Shared GPU device service ────────────────────────────────────
     //
     // ONE adapter and ONE device for the whole page, shared by every GPU
-    // surface on it: the raster driver and the generic compute provider.
+    // surface on it: the raster driver and the generic compute providers.
     //
     // WebGPU resources belong to the device that created them, so a second
     // device would be a disjoint resource world: a buffer a compute shader
@@ -5993,9 +6046,8 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       lostReason: '',
       onLost: [],
 
-      // End `device`'s epoch, once. A reset retires the device synchronously
-      // and its `lost` promise resolves later; naming the device makes that
-      // late resolution a no-op rather than the retirement of its successor.
+      // End `device`'s epoch, once: a `lost` promise names its own device, and
+      // only the one the page has is retired.
       retire(device, reason, message) {
         if (this.device !== device) return;
         console.error('[gpu] device lost (' + reason + '):', message);
@@ -6007,9 +6059,9 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         settleEntry(this);
       },
 
-      // Start acquisition once. Answers the current status; the caller polls.
-      // A failure stands: a page that found no adapter finds none a moment later,
-      // and its settling is what wakes the caller to ask again.
+      // Start acquisition once. Answers the current status; the caller polls,
+      // and is woken when it settles. A failure stands until it is taken
+      // (`host_gpu_service_init`).
       ensure() {
         if (this.device) return GPU_INIT_READY;
         if (this.status !== GPU_INIT_NOT_STARTED) return this.status;
@@ -6271,7 +6323,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
           }
 
           gpuCanvas = (gpuDisplay.container && gpuDisplay.container.querySelector('canvas'))
-            || displayCanvas(gpuDisplay, gpuWidth || 800, gpuHeight || 600);
+            || displayCanvas(gpuDisplay, gpuWidth || 800, gpuHeight || 600, 'webgpu');
           mountCanvas(gpuDisplay, gpuCanvas);
           gpuCanvas.width = gpuWidth || 800;
           gpuCanvas.height = gpuHeight || 600;
@@ -6754,23 +6806,49 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     //
     // That is why it is short. A backend that re-checked the contract would be
     // a second implementation of it, and the two would disagree.
-    const svcBuffers = new Map();   // slot -> GPUBuffer
-    const svcTextures = new Map();  // slot -> { texture, format, bpp, width, height, layers, is3d, mips }
-    const svcSamplers = new Map();  // slot -> GPUSampler
-    // Depth attachments of the baseline pass are pass-local: nothing outside
-    // a pass names, binds, copies or reads one back, so they are kept here by
-    // extent and reused rather than allocated per pass.
-    const svcDepths = new Map();    // "w,h" -> GPUTexture
-    const svcModules = new Map();   // slot -> { module, entry }
-    const svcPipelines = new Map(); // slot -> { pipeline | null, state, raster, stencilRef }
-    const svcTickets = new Map();   // ticket -> { state, error }
-    const svcReads = new Map();     // ticket -> { staging, span, lead, len, state, levels }
-    // Frames forwarded to the page's display sink, by lease ("lo:hi" of the
-    // video_scanout lease token): the resource slot and byte offset the
-    // lease stands for. Lodged by the provider when it forwards a frame and
-    // removed when the sink's outcome has come back, so a sink resolves a
-    // lease only while the provider is holding the storage for it.
-    const svcLeases = new Map();    // "lo:hi" -> { slot, offset }
+    //
+    // A page may have several providers, each with a client of its own. They
+    // share the device and nothing made on it: slots, tickets and leases are
+    // numbered by the provider, so two count alike, and each finds only its
+    // own here.
+    const services = new Map(); // by the provider's kernel index
+    function newService() {
+      return {
+        buffers: new Map(),   // slot -> GPUBuffer
+        textures: new Map(),  // slot -> { texture, format, bpp, width, height, layers, is3d, mips }
+        samplers: new Map(),  // slot -> GPUSampler
+        // Depth attachments of the baseline pass are pass-local: nothing
+        // outside a pass names, binds, copies or reads one back, so they are
+        // kept here by extent and reused rather than allocated per pass.
+        depths: new Map(),    // "w,h" -> GPUTexture
+        modules: new Map(),   // slot -> { module, entry }
+        pipelines: new Map(), // slot -> { pipeline | null, state, raster, stencilRef }
+        tickets: new Map(),   // ticket -> { state }
+        reads: new Map(),     // ticket -> { staging, span, start, end, parts, state }
+        // Frames forwarded to the page's display sink, by lease ("lo:hi" of
+        // the video_scanout lease token): the resource slot the lease stands
+        // for, and where in it the frame is, by the byte offset in a buffer
+        // or the level and layer of a texture. A slot that holds neither is of
+        // a frame nothing can show. Lodged by the provider when it forwards a
+        // frame and removed when the sink's outcome has come back, so a sink
+        // resolves a lease only while the provider is holding the storage
+        // for it.
+        leases: new Map(),    // "lo:hi" -> { slot, offset, mip, layer }
+      };
+    }
+    // The service of the provider whose binding is running.
+    function svc() {
+      const who = callerModule;
+      if (!services.has(who)) services.set(who, newService());
+      return services.get(who);
+    }
+    // The service of the provider a frame names, by its kernel index + 1. A
+    // frame that names none (0) is of the page's one provider, and of nobody
+    // where there are more.
+    function svcOf(provider) {
+      if (provider) return services.get(provider - 1);
+      return services.size === 1 ? services.values().next().value : undefined;
+    }
     // 0 pending, 1 done, <0 failed — the same three answers everywhere here,
     // so a poller has one thing to understand.
     //
@@ -6880,7 +6958,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         const slot = dv.getUint16(off + 4, true);
         const kind = dv.getUint8(off + 6);
         if (kind === EXEC_BIND_BUFFER) {
-          const b = svcBuffers.get(slot);
+          const b = svc().buffers.get(slot);
           if (!b) throw new Error('unknown buffer slot ' + slot);
           entries.push({ binding, resource: {
             buffer: b,
@@ -6888,11 +6966,11 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
             size: Number(dv.getBigUint64(off + 16, true)),
           } });
         } else if (kind === EXEC_BIND_TEXTURE || kind === EXEC_BIND_STORAGE_TEXTURE) {
-          const t = svcTextures.get(slot);
+          const t = svc().textures.get(slot);
           if (!t) throw new Error('unknown texture slot ' + slot);
           entries.push({ binding, resource: svcView(t, dv, off + 8) });
         } else if (kind === EXEC_BIND_SAMPLER) {
-          const s = svcSamplers.get(slot);
+          const s = svc().samplers.get(slot);
           if (!s) throw new Error('unknown sampler slot ' + slot);
           entries.push({ binding, resource: s });
         } else {
@@ -6910,7 +6988,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       const pipeSlot = dv.getUint16(off, true);
       const nbind = dv.getUint16(off + 2, true);
       const { entries, off: next } = svcBindings(dv, off + 4, nbind);
-      const pe = svcPipelines.get(pipeSlot);
+      const pe = svc().pipelines.get(pipeSlot);
       if (!pe || !pe.pipeline) throw new Error('pipeline ' + pipeSlot + ' not ready');
       pass.setPipeline(pe.pipeline);
       if (pe.raster && pe.stencilRef !== undefined) pass.setStencilReference(pe.stencilRef);
@@ -6938,13 +7016,13 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       let at = off + 4;
       for (let i = 0; i < vbCount; i++, at += EXEC_STREAM_LEN) {
         const s = svcStream(dv, at);
-        const b = svcBuffers.get(s.slot);
+        const b = svc().buffers.get(s.slot);
         if (!b) throw new Error('unknown vertex slot ' + s.slot);
         pass.setVertexBuffer(i, b, s.offset, s.size);
       }
       const ix = svcStream(dv, at);
       if (indexFormat) {
-        const ib = svcBuffers.get(ix.slot);
+        const ib = svc().buffers.get(ix.slot);
         if (!ib) throw new Error('unknown index slot ' + ix.slot);
         pass.setIndexBuffer(ib, indexFormat, ix.offset, ix.size);
       }
@@ -6955,7 +7033,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
     function svcCopySide(dv, at, texture) {
       const slot = dv.getUint16(at, true);
       if (texture) {
-        const t = svcTextures.get(slot);
+        const t = svc().textures.get(slot);
         if (!t) throw new Error('unknown copy texture ' + slot);
         return {
           texture: t.texture,
@@ -6968,7 +7046,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
           },
         };
       }
-      const b = svcBuffers.get(slot);
+      const b = svc().buffers.get(slot);
       if (!b) throw new Error('unknown copy buffer ' + slot);
       // Zero leaves a field unstated: a single row needs no pitch and a
       // single image no image height.
@@ -6982,35 +7060,56 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       };
     }
 
-    // Every object here belongs to the device that just ended. Nothing of it
-    // may be found under a slot in the next epoch.
-    function svcReset() {
-      svcBuffers.clear();
-      svcTextures.clear();
-      svcSamplers.clear();
-      svcDepths.clear();
-      svcModules.clear();
-      svcPipelines.clear();
-      svcTickets.clear();
-      svcReads.clear();
-      svcLeases.clear();
+    // End everything one provider has: the device it was made on is gone, the
+    // provider starts afresh, or the provider itself is gone. Nothing of it
+    // is found under a slot again, and what holds memory gives it up now;
+    // work already submitted runs to its end all the same.
+    function svcReset(s) {
+      const held = [...s.buffers.values(), ...s.depths.values()];
+      for (const t of s.textures.values()) held.push(t.texture);
+      for (const r of s.reads.values()) held.push(r.staging);
+      for (const map of Object.values(s)) map.clear();
+      for (const each of held) {
+        try { each.destroy(); } catch (e) { /* already gone with its device */ }
+      }
+    }
+    gpuService.onLost.push(() => { for (const s of services.values()) svcReset(s); });
+
+    // The depth attachment of the baseline pass for texture `t`, by its extent.
+    const svcDepthKey = (t) => t.width + ',' + t.height;
+
+    // Give up the texture in `slot`, and with the last one of its extent the
+    // depth attachment kept for them. The client's budget counts textures and
+    // not these, so none outlasts what it is counted by.
+    function svcDropTexture(slot) {
+      const { textures, depths } = svc();
+      const t = textures.get(slot);
+      if (!t) return;
+      t.texture.destroy();
+      textures.delete(slot);
+      const key = svcDepthKey(t), depth = depths.get(key);
+      if (!depth || [...textures.values()].some((o) => svcDepthKey(o) === key)) return;
+      depth.destroy();
+      depths.delete(key);
     }
 
     // A staging buffer that will never be read is released now rather than
     // left mapped until the device ends.
     function svcDropRead(key, entry) {
-      svcReads.delete(key);
+      svc().reads.delete(key);
       try { entry.staging.destroy(); } catch (e) { /* already gone with its device */ }
     }
 
     const gpuServiceShim = {
       host_gpu_service_init: () => {
         const status = gpuService.ensure();
-        if (status === GPU_INIT_PENDING) awaitEntry(gpuService);
-        if (status === GPU_INIT_READY && !gpuServiceShim._hooked) {
-          gpuServiceShim._hooked = true;
-          gpuService.onLost.push(svcReset);
-        }
+        // Woken when the page has a device, and when it loses it: one that
+        // finds a device open has only the second to wait for.
+        if (status === GPU_INIT_PENDING || status === GPU_INIT_READY) awaitEntry(gpuService);
+        // A failure to open one is told once: the provider asks again when it
+        // has waited, and that is another attempt. A browser with no WebGPU
+        // stays without.
+        if (status === ANSWER.IO_FAILED) gpuService.status = GPU_INIT_NOT_STARTED;
         return status;
       },
 
@@ -7083,9 +7182,12 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
           // buffer instead, which is what host_gpu_service_readback does
           // and what the native provider does for the same reason.
           if (usage & (32 | 128)) u |= GPUBufferUsage.COPY_SRC;
-          const existing = svcBuffers.get(slot >>> 0);
+          const existing = svc().buffers.get(slot >>> 0);
           if (existing) existing.destroy();
-          svcBuffers.set(slot >>> 0, d.createBuffer({ size: Math.max(size >>> 0, 4), usage: u }));
+          // WebGPU copies whole words, so a buffer that ends inside one could
+          // not be read back to its end.
+          const words = Math.max(Math.ceil((size >>> 0) / 4), 1);
+          svc().buffers.set(slot >>> 0, d.createBuffer({ size: words * 4, usage: u }));
           return 0;
         } catch (e) { console.error('[gpu.service] buffer', slot, e.message); return ANSWER.IO_FAILED; }
       },
@@ -7122,8 +7224,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
           if (usage & 512) u |= GPUTextureUsage.RENDER_ATTACHMENT;
           if (usage & 1) u |= GPUTextureUsage.STORAGE_BINDING;
           if (usage & (32 | 128)) u |= GPUTextureUsage.COPY_SRC;
-          const existing = svcTextures.get(slot >>> 0);
-          if (existing) existing.texture.destroy();
+          svcDropTexture(slot >>> 0);
           const texture = d.createTexture({
             size: { width, height, depthOrArrayLayers: layers },
             dimension: is3d ? '3d' : '2d',
@@ -7131,7 +7232,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
             sampleCount: samples,
             format: f[0], usage: u,
           });
-          svcTextures.set(slot >>> 0, {
+          svc().textures.set(slot >>> 0, {
             texture, format: f[0], bpp: f[2], width, height, layers, is3d, mips,
           });
           return 0;
@@ -7152,7 +7253,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         const ADDRESS = ['clamp-to-edge', 'repeat', 'mirror-repeat'];
         const compare = dv.getUint8(3);
         try {
-          svcSamplers.set(slot >>> 0, d.createSampler({
+          svc().samplers.set(slot >>> 0, d.createSampler({
             minFilter: FILTER[dv.getUint8(0)],
             magFilter: FILTER[dv.getUint8(1)],
             mipmapFilter: FILTER[dv.getUint8(2)],
@@ -7169,22 +7270,49 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       },
 
       host_gpu_service_destroy: (slot) => {
-        const b = svcBuffers.get(slot >>> 0);
-        if (b) { b.destroy(); svcBuffers.delete(slot >>> 0); }
-        const t = svcTextures.get(slot >>> 0);
-        if (t) { t.texture.destroy(); svcTextures.delete(slot >>> 0); }
+        const b = svc().buffers.get(slot >>> 0);
+        if (b) { b.destroy(); svc().buffers.delete(slot >>> 0); }
+        svcDropTexture(slot >>> 0);
         // A sampler has no destroy; dropping the last reference releases it.
-        svcSamplers.delete(slot >>> 0);
+        svc().samplers.delete(slot >>> 0);
         return 0;
       },
 
+      // Write bytes at `offset` of a buffer, or of a texture in the packed
+      // layout `host_gpu_service_readback` answers in. They are whole words of
+      // the one and whole rows of the other: the contract core admits no
+      // other upload.
       host_gpu_service_upload: (slot, offset, ptr, len) => {
         const d = gpuService.device;
-        const b = svcBuffers.get(slot >>> 0);
-        if (!d || !b) return ANSWER.BAD_HANDLE;
-        // Copied out of wasm memory: `writeBuffer` must not hold a view onto
-        // a heap the module can grow underneath it.
-        d.queue.writeBuffer(b, Number(offset), cview(ptr, len).slice());
+        const b = svc().buffers.get(slot >>> 0);
+        const t = svc().textures.get(slot >>> 0);
+        if (!d || (!b && !t)) return ANSWER.BAD_HANDLE;
+        offset = offset >>> 0;
+        // Copied out of wasm memory: the queue must not hold a view onto a
+        // heap the module can grow underneath it.
+        const bytes = cview(ptr, len).slice();
+        if (b) {
+          d.queue.writeBuffer(b, offset, bytes);
+          return 0;
+        }
+        if (!t.bpp) return ANSWER.INVALID;
+        const end = offset + bytes.length;
+        let logical = 0;
+        for (let m = 0; m < t.mips; m++) {
+          const w = Math.max(1, t.width >> m), h = Math.max(1, t.height >> m);
+          const slices = t.is3d ? Math.max(1, t.layers >> m) : t.layers;
+          const rowBytes = w * t.bpp;
+          for (let z = 0; z < slices; z++, logical += rowBytes * h) {
+            const y0 = Math.max(0, (offset - logical) / rowBytes);
+            const y1 = Math.min(h, (end - logical) / rowBytes);
+            if (y0 >= y1) continue;
+            d.queue.writeTexture(
+              { texture: t.texture, mipLevel: m, origin: { x: 0, y: y0, z } },
+              bytes,
+              { offset: logical + y0 * rowBytes - offset, bytesPerRow: rowBytes, rowsPerImage: y1 - y0 },
+              { width: w, height: y1 - y0, depthOrArrayLayers: 1 });
+          }
+        }
         return 0;
       },
 
@@ -7194,7 +7322,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         try {
           const code = cstr(srcPtr, srcLen);
           const entry = cstr(entryPtr, entryLen);
-          svcModules.set(slot >>> 0, { module: d.createShaderModule({ code }), entry });
+          svc().modules.set(slot >>> 0, { module: d.createShaderModule({ code }), entry });
           return 0;
         } catch (e) { console.error('[gpu.service] program', slot, e.message); return ANSWER.INVALID; }
       },
@@ -7206,11 +7334,11 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       // skipped and reported as success.
       host_gpu_service_pipeline: (slot, programSlot) => {
         const d = gpuService.device;
-        const m = svcModules.get(programSlot >>> 0);
+        const m = svc().modules.get(programSlot >>> 0);
         if (!d || !m) return ANSWER.BAD_HANDLE;
         const key = slot >>> 0;
         const entry = { pipeline: null, state: SVC_PENDING };
-        svcPipelines.set(key, entry);
+        svc().pipelines.set(key, entry);
         awaitEntry(entry);
         d.createComputePipelineAsync({
           layout: 'auto',
@@ -7234,7 +7362,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       // validator would be a second thing to get wrong.
       host_gpu_service_raster_pipeline: (slot, programSlot, statePtr, stateLen) => {
         const d = gpuService.device;
-        const m = svcModules.get(programSlot >>> 0);
+        const m = svc().modules.get(programSlot >>> 0);
         if (!d || !m) return ANSWER.BAD_HANDLE;
         const key = slot >>> 0;
         try {
@@ -7348,7 +7476,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
             }
           }
           const entry = { pipeline: null, state: SVC_PENDING, raster: true, stencilRef };
-          svcPipelines.set(key, entry);
+          svc().pipelines.set(key, entry);
           awaitEntry(entry);
           d.createRenderPipelineAsync({
             layout: 'auto',
@@ -7376,13 +7504,13 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         }
       },
       host_gpu_service_poll_pipeline: (slot) => {
-        const e = svcPipelines.get(slot >>> 0);
+        const e = svc().pipelines.get(slot >>> 0);
         if (!e) return ANSWER.BAD_HANDLE;
         if (e.state === SVC_PENDING) awaitEntry(e);
         return e.state;
       },
-      host_gpu_service_release_pipeline: (slot) => { svcPipelines.delete(slot >>> 0); return 0; },
-      host_gpu_service_release_program: (slot) => { svcModules.delete(slot >>> 0); return 0; },
+      host_gpu_service_release_pipeline: (slot) => { svc().pipelines.delete(slot >>> 0); return 0; },
+      host_gpu_service_release_program: (slot) => { svc().modules.delete(slot >>> 0); return 0; },
 
       // Record one already-validated item list into ONE command encoder and
       // submit it. Items of every class run in the order they arrive, so a
@@ -7428,7 +7556,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
             } else if (op === 0x09) { // DISPATCH_INDIRECT
               const p = computePass();
               off = svcBind(d, dv, off, p);
-              const args = svcBuffers.get(dv.getUint16(off, true));
+              const args = svc().buffers.get(dv.getUint16(off, true));
               if (!args) throw new Error('unknown indirect slot');
               // The workgroup counts are read by the device from the buffer
               // itself — never mapped here to be looked at.
@@ -7443,7 +7571,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
               // A copy is not a pass operation; close the open pass so the
               // encoder can take it, preserving the caller's item order.
               close();
-              const s = svcBuffers.get(src), t = svcBuffers.get(dst);
+              const s = svc().buffers.get(src), t = svc().buffers.get(dst);
               if (!s || !t) throw new Error('unknown copy slot');
               enc.copyBufferToBuffer(s, so, t, dof, len);
             } else if (op === 0x06 || op === 0x07 || op === 0x08) { // texture copies
@@ -7464,7 +7592,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
               const flags = dv.getUint32(off, true); off += 4;
               const clear = dv.getUint32(off, true); off += 4;
               close();
-              const t = svcTextures.get(target);
+              const t = svc().textures.get(target);
               if (!t) throw new Error('unknown target slot ' + target);
               // One RGBA8 texel, low byte red — the order FORMAT_RGBA8_UNORM
               // names. No sRGB conversion here: the target format decides
@@ -7472,15 +7600,15 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
               const ch = (sh) => ((clear >>> sh) & 0xFF) / 255;
               let depthAttachment;
               if (flags & 0x2) { // PASS_DEPTH
-                const dk = t.width + ',' + t.height;
-                let dtex = svcDepths.get(dk);
+                const dk = svcDepthKey(t);
+                let dtex = svc().depths.get(dk);
                 if (!dtex) {
                   dtex = d.createTexture({
                     size: { width: t.width, height: t.height, depthOrArrayLayers: 1 },
                     format: 'depth32float',
                     usage: GPUTextureUsage.RENDER_ATTACHMENT,
                   });
-                  svcDepths.set(dk, dtex);
+                  svc().depths.set(dk, dtex);
                 }
                 depthAttachment = {
                   view: dtex.createView(),
@@ -7514,10 +7642,10 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
               off += 4;
               const colorAttachments = [];
               for (let i = 0; i < ncol; i++, off += EXEC_COLOUR_LEN) {
-                const t = svcTextures.get(dv.getUint16(off, true));
+                const t = svc().textures.get(dv.getUint16(off, true));
                 if (!t) throw new Error('unknown colour attachment');
                 const rslot = dv.getUint16(off + 20, true);
-                const r = rslot === EXEC_NO_SLOT ? null : svcTextures.get(rslot);
+                const r = rslot === EXEC_NO_SLOT ? null : svc().textures.get(rslot);
                 colorAttachments.push({
                   view: svcView(t, dv, off + 4),
                   resolveTarget: r ? svcView(r, dv, off + 24) : undefined,
@@ -7532,7 +7660,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
               let depthStencilAttachment;
               const dslot = dv.getUint16(off, true);
               if (dslot !== EXEC_NO_SLOT) {
-                const t = svcTextures.get(dslot);
+                const t = svc().textures.get(dslot);
                 if (!t) throw new Error('unknown depth attachment');
                 depthStencilAttachment = { view: svcView(t, dv, off + 4) };
                 // Load and store are stated only for the aspects the format
@@ -7569,13 +7697,13 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
               const first = dv.getUint32(off, true); off += 4;
               const count = dv.getUint32(off, true); off += 4;
               const instances = dv.getUint32(off, true); off += 4;
-              const vb = svcBuffers.get(v.slot);
+              const vb = svc().buffers.get(v.slot);
               if (!vb) throw new Error('unknown vertex slot ' + v.slot);
               // Geometry a dispatch in an earlier submission wrote is bound
               // here directly: one buffer, both usages, no CPU detour.
               p.setVertexBuffer(0, vb, v.offset, v.size);
               if (ix.slot !== 0xFFFF) {
-                const ib = svcBuffers.get(ix.slot);
+                const ib = svc().buffers.get(ix.slot);
                 if (!ib) throw new Error('unknown index slot ' + ix.slot);
                 p.setIndexBuffer(ib, 'uint32', ix.offset, ix.size);
                 p.drawIndexed(count, instances, first, 0, 0);
@@ -7603,7 +7731,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
               off = svcBind(d, dv, off, p);
               const s = svcStreams(dv, off, p);
               off = s.off;
-              const args = svcBuffers.get(dv.getUint16(off, true));
+              const args = svc().buffers.get(dv.getUint16(off, true));
               if (!args) throw new Error('unknown indirect slot');
               const at = Number(dv.getBigUint64(off + 4, true));
               const drawCount = dv.getUint32(off + 12, true);
@@ -7631,7 +7759,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
           return ANSWER.INVALID;
         }
         const entry = { state: SVC_PENDING };
-        svcTickets.set(ticket >>> 0, entry);
+        svc().tickets.set(ticket >>> 0, entry);
         awaitEntry(entry);
         // Conservative queue completion: the fence answers when the queue has
         // drained, which is a fact the API gives. A per-submit GPU timestamp
@@ -7652,130 +7780,120 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         return 0;
       },
       host_gpu_service_poll_submit: (ticket) => {
-        const t = svcTickets.get(ticket >>> 0);
+        const t = svc().tickets.get(ticket >>> 0);
         if (!t) return ANSWER.BAD_HANDLE;
         if (t.state === SVC_PENDING) awaitEntry(t);
         return t.state;
       },
-      host_gpu_service_release_ticket: (ticket) => { svcTickets.delete(ticket >>> 0); return 0; },
+      host_gpu_service_release_ticket: (ticket) => { svc().tickets.delete(ticket >>> 0); return 0; },
 
-      // Async readback. The first call for a ticket starts copy+map and
-      // answers RETRY — not SVC_PENDING, which is 0 and indistinguishable from
-      // a zero byte count; a later one, once mapped, copies into `outPtr`
-      // and answers the byte count. Never blocks, because a blocking map
-      // here would stall every other consumer of the shared device.
-      host_gpu_service_readback: (ticket, slot, offset, outPtr, len) => {
+      // Async readback of `owed` bytes from `offset`. The first call for a
+      // ticket copies and maps all of them and answers RETRY — not
+      // SVC_PENDING, which is 0 and indistinguishable from a zero byte count.
+      // Once they are mapped, each call copies up to `len` of them from its
+      // own `offset` into `outPtr` and answers the byte count; the one that
+      // takes the last byte releases the mapping. Never blocks, because a
+      // blocking map here would stall every other consumer of the shared
+      // device.
+      host_gpu_service_readback: (ticket, slot, offset, outPtr, len, owed) => {
         const d = gpuService.device;
         if (!d) return ANSWER.NO_DEVICE;
         const key = ticket >>> 0;
+        offset = offset >>> 0;
         len = len >>> 0;
-        const existing = svcReads.get(key);
+        const existing = svc().reads.get(key);
         if (existing) {
           if (existing.state === SVC_PENDING) { awaitEntry(existing); return ANSWER.RETRY; }
           if (existing.state < 0) { svcDropRead(key, existing); return ANSWER.IO_FAILED; }
-          // The window mapped is the one first asked for. A later call may
-          // offer a different room, so never answer more than was mapped.
-          len = Math.min(len, existing.len);
+          // Never answer more than was mapped.
+          len = Math.min(len, existing.end - offset);
+          if (offset < existing.start || len <= 0) return ANSWER.INVALID;
           try {
-            const src = new Uint8Array(
-              existing.staging.getMappedRange(0, existing.span));
+            existing.mapped ||= new Uint8Array(existing.staging.getMappedRange(0, existing.span));
             const dst = cview(outPtr, len);
-            if (existing.levels) {
-              // The contract's packed bytes, taken row by row out of the
-              // padded staging layout.
-              let logical = existing.logicalOffset, wrote = 0;
-              while (wrote < len) {
-                let lv = existing.levels[0];
-                for (const l of existing.levels) if (l.logical <= logical) lv = l;
-                const rel = logical - lv.logical;
-                const row = Math.floor(rel / lv.rowBytes);
-                const column = rel % lv.rowBytes;
-                const take = Math.min(len - wrote, lv.rowBytes - column);
-                const at = lv.staged + row * lv.paddedRowBytes + column;
-                dst.set(src.subarray(at, at + take), wrote);
-                logical += take;
-                wrote += take;
-              }
-            } else {
-              dst.set(src.subarray(existing.lead, existing.lead + len));
+            for (let wrote = 0; wrote < len;) {
+              const at = offset + wrote;
+              const part = existing.parts.findLast((p) => p.logical <= at);
+              const row = Math.floor((at - part.logical) / part.rowBytes);
+              const column = (at - part.logical) % part.rowBytes;
+              const take = Math.min(len - wrote, part.rowBytes - column);
+              const from = part.staged + row * part.pitch + column;
+              dst.set(existing.mapped.subarray(from, from + take), wrote);
+              wrote += take;
             }
           } catch (e) {
             console.error('[gpu.service] readback copy:', e.message);
             svcDropRead(key, existing);
             return ANSWER.IO_FAILED;
           }
-          existing.staging.unmap();
-          svcDropRead(key, existing);
+          if (offset + len === existing.end) {
+            existing.staging.unmap();
+            svcDropRead(key, existing);
+          }
           return len;
         }
-        const b = svcBuffers.get(slot >>> 0);
-        const t = svcTextures.get(slot >>> 0);
+        const b = svc().buffers.get(slot >>> 0);
+        const t = svc().textures.get(slot >>> 0);
         if (!b && !t) return ANSWER.BAD_HANDLE;
-        if (len === 0) return ANSWER.INVALID;
+        const end = offset + (owed >>> 0);
+        if (end === offset) return ANSWER.INVALID;
+        // Where the bytes land in the staging buffer: runs of rows, in the
+        // order of the resource's own bytes.
+        const parts = [];
+        const copies = [];
+        let span = 0;
         if (t) {
           // A texture's bytes in the contract's packed layout: mip-major,
           // then layer or depth slice, then rows of whole texels. WebGPU
-          // copies rows at a 256-byte pitch, so every level is staged at its
-          // padded pitch and the padding removed on the way out.
+          // copies rows at a 256-byte pitch, so the rows the window touches
+          // are staged at that pitch and the padding removed on the way out.
           if (!t.bpp) return ANSWER.INVALID;
-          const levels = [];
-          let logicalTotal = 0, staged = 0;
+          let logical = 0;
           for (let m = 0; m < t.mips; m++) {
             const w = Math.max(1, t.width >> m), h = Math.max(1, t.height >> m);
             const slices = t.is3d ? Math.max(1, t.layers >> m) : t.layers;
             const rowBytes = w * t.bpp;
-            const paddedRowBytes = Math.ceil(rowBytes / 256) * 256;
-            levels.push({ m, w, h, slices, rowBytes, paddedRowBytes, logical: logicalTotal, staged });
-            logicalTotal += rowBytes * h * slices;
-            staged += paddedRowBytes * h * slices;
+            const pitch = Math.ceil(rowBytes / 256) * 256;
+            for (let z = 0; z < slices; z++, logical += rowBytes * h) {
+              const y0 = Math.max(0, Math.floor((offset - logical) / rowBytes));
+              const y1 = Math.min(h, Math.ceil((end - logical) / rowBytes));
+              if (y0 >= y1) continue;
+              parts.push({ logical: logical + y0 * rowBytes, rowBytes, pitch, staged: span });
+              copies.push([
+                { texture: t.texture, mipLevel: m, origin: { x: 0, y: y0, z } },
+                { offset: span, bytesPerRow: pitch, rowsPerImage: y1 - y0 },
+                { width: w, height: y1 - y0, depthOrArrayLayers: 1 },
+              ]);
+              span += pitch * (y1 - y0);
+            }
           }
-          const logicalOffset = Number(offset);
-          if (logicalOffset + len > logicalTotal) return ANSWER.INVALID;
-          const staging = d.createBuffer({
-            size: staged,
-            usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-          });
-          const enc = d.createCommandEncoder();
-          for (const lv of levels) {
-            enc.copyTextureToBuffer(
-              { texture: t.texture, mipLevel: lv.m },
-              { buffer: staging, offset: lv.staged, bytesPerRow: lv.paddedRowBytes, rowsPerImage: lv.h },
-              { width: lv.w, height: lv.h, depthOrArrayLayers: lv.slices });
-          }
-          d.queue.submit([enc.finish()]);
-          const entry = {
-            staging, span: staged, lead: 0, len, state: SVC_PENDING, levels, logicalOffset,
-          };
-          svcReads.set(key, entry);
-          awaitEntry(entry);
-          staging.mapAsync(GPUMapMode.READ, 0, staged)
-            .then(() => { entry.state = SVC_DONE; settleEntry(entry); })
-            .catch((err) => {
-              console.error('[gpu.service] texture readback map:', err.message);
-              entry.state = ANSWER.IO_FAILED;
-              settleEntry(entry);
-            });
-          return ANSWER.RETRY;
+          if (end > logical) return ANSWER.INVALID;
+        } else {
+          // Copy offsets and sizes are 4-aligned in WebGPU; round the window
+          // out and trim, so a byte-granular request still works.
+          const start = offset & ~3;
+          span = Math.ceil((end - start) / 4) * 4;
+          parts.push({ logical: start, rowBytes: span, pitch: span, staged: 0 });
         }
-        // Copy offsets and sizes are 4-aligned in WebGPU; round the window out
-        // and trim, so a byte-granular request still works.
-        const start = Number(offset) & ~3;
-        const lead = Number(offset) - start;
-        const span = Math.ceil((lead + len) / 4) * 4;
         const staging = d.createBuffer({
           size: span,
           usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
         });
         const enc = d.createCommandEncoder();
-        enc.copyBufferToBuffer(b, start, staging, 0, span);
+        if (b) enc.copyBufferToBuffer(b, parts[0].logical, staging, 0, span);
+        for (const [from, to, size] of copies) {
+          enc.copyTextureToBuffer(from, { buffer: staging, ...to }, size);
+        }
         d.queue.submit([enc.finish()]);
-        const entry = { staging, span, lead, len, state: SVC_PENDING };
-        svcReads.set(key, entry);
+        const entry = { staging, span, start: offset, end, parts, state: SVC_PENDING };
+        const { reads } = svc();
+        reads.set(key, entry);
         awaitEntry(entry);
         staging.mapAsync(GPUMapMode.READ, 0, span)
           .then(() => { entry.state = SVC_DONE; settleEntry(entry); })
           .catch((err) => {
-            console.error('[gpu.service] readback map:', err.message);
+            // One given up by a reset is no failure to tell of.
+            if (reads.get(key) === entry) console.error('[gpu.service] readback map:', err.message);
             entry.state = ANSWER.IO_FAILED;
             settleEntry(entry);
           });
@@ -7788,13 +7906,13 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         const d = gpuService.device;
         if (!d) return ANSWER.NO_DEVICE;
         const key = ticket >>> 0;
-        if (svcTickets.has(key)) {
-          const held = svcTickets.get(key);
+        if (svc().tickets.has(key)) {
+          const held = svc().tickets.get(key);
           if (held.state === SVC_PENDING) awaitEntry(held);
           return held.state;
         }
         const entry = { state: SVC_PENDING };
-        svcTickets.set(key, entry);
+        svc().tickets.set(key, entry);
         awaitEntry(entry);
         d.queue.onSubmittedWorkDone()
           .then(() => { entry.state = SVC_DONE; settleEntry(entry); })
@@ -7802,15 +7920,12 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         return SVC_PENDING;
       },
 
-      // A contract reset ends the page device. Retiring it first advances the
-      // epoch and tells every consumer of the shared device, synchronously, so
-      // the provider sees the transition in the same step; destroying it then
-      // releases everything made from it. The next `init` opens a successor.
+      // A contract reset ends what the calling provider made and nothing else.
+      // The device and its epoch are the page's: every other surface goes on,
+      // and the provider's next `init` finds the device open.
       host_gpu_service_reset: () => {
-        const d = gpuService.device;
-        if (!d) return ANSWER.NO_DEVICE;
-        gpuService.retire(d, 'destroyed', 'Device was reset.');
-        d.destroy();
+        if (!gpuService.device) return ANSWER.NO_DEVICE;
+        svcReset(svc());
         return 0;
       },
 
@@ -7820,13 +7935,14 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       host_gpu_service_epoch: () => gpuService.epoch >>> 0,
 
       // A forwarded frame's lease, lodged for the display sink to resolve.
-      host_gpu_service_lease: (lo, hi, slot, offset) => {
+      host_gpu_service_lease: (lo, hi, slot, offset, mip, layer) => {
         if (!gpuService.device) return ANSWER.NO_DEVICE;
-        svcLeases.set((lo >>> 0) + ':' + (hi >>> 0), { slot: slot >>> 0, offset: offset >>> 0 });
+        svc().leases.set((lo >>> 0) + ':' + (hi >>> 0),
+          { slot: slot >>> 0, offset: offset >>> 0, mip: mip >>> 0, layer: layer >>> 0 });
         return 0;
       },
       host_gpu_service_lease_end: (lo, hi) => {
-        svcLeases.delete((lo >>> 0) + ':' + (hi >>> 0));
+        svc().leases.delete((lo >>> 0) + ':' + (hi >>> 0));
         return 0;
       },
     };
@@ -7859,7 +7975,7 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         });
       }
       if (!at.gpu) {
-        const canvas = displayCanvas(at, w, h);
+        const canvas = displayCanvas(at, w, h, 'webgpu');
         at.gpu = { canvas, ctx: canvas.getContext('webgpu'), device: null, format: null };
       }
       const g = at.gpu;
@@ -7874,40 +7990,51 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
         g.device = d;
         g.format = fmt;
       }
-      mountCanvas(at, g.canvas);
       return g.ctx;
     }
-    // Copy a frame into the canvas. Answers PRESENTED, DROPPED (no lease, no
-    // device) or REFUSED (a format or source the canvas cannot take by a
-    // device copy).
-    function presentCopy({ at, lo, hi, stride, format, width, height }) {
+    // Copy a frame into the canvas, out of what its provider (`from`) has,
+    // and show it with its layers under it. Answers PRESENTED, DROPPED (no
+    // lease, no device) or REFUSED (a format or source the canvas cannot take
+    // by a device copy). One that is not shown takes the place of no picture
+    // and moves no layer. But the canvas has a frame's extent before it can
+    // give a texture, and a change of extent empties it: DROPPED, if that
+    // fails, has the producer send its newest frame again. And PRESENTED is
+    // the word of a page that knows of no loss: a device the browser has yet to
+    // report lost takes a frame like any other, and the browser takes no more
+    // pictures from its canvas. Nothing says which one it took last, so the
+    // layers stay where such a frame moved them until the next picture.
+    function presentCopy({ at, from, lo, hi, stride, format, width, height, layers }) {
       const d = gpuService.device;
-      const lease = svcLeases.get(lo + ':' + hi);
+      const lease = from && from.leases.get(lo + ':' + hi);
       if (!d || !lease) return PRESENT_DROPPED;
       const f = SVC_FORMATS[format];
       // A canvas holds rgba8unorm or bgra8unorm, and a texture copy keeps
       // its format: anything else would need a conversion pass this sink
       // does not claim.
       if (!f || (f[0] !== 'rgba8unorm' && f[0] !== 'bgra8unorm')) return PRESENT_REFUSED;
+      const tex = from.textures.get(lease.slot);
+      const buf = tex ? null : from.buffers.get(lease.slot);
+      if (tex) {
+        const side = (whole) => Math.max(1, whole >>> lease.mip);
+        if (tex.format !== f[0] || side(tex.width) < width || side(tex.height) < height) return PRESENT_REFUSED;
+      // WebGPU copies buffer rows at a 256-byte pitch.
+      } else if (!buf || stride % 256 !== 0) return PRESENT_REFUSED;
       try {
         const ctx = presentConfigure(at, d, width, height, f[0]);
         if (!ctx) return PRESENT_DROPPED;
         const dst = { texture: ctx.getCurrentTexture() };
         const size = { width, height, depthOrArrayLayers: 1 };
         const enc = d.createCommandEncoder();
-        const tex = svcTextures.get(lease.slot);
         if (tex) {
-          if (tex.format !== f[0] || tex.width < width || tex.height < height) return PRESENT_REFUSED;
-          enc.copyTextureToTexture({ texture: tex.texture }, dst, size);
+          const origin = { x: 0, y: 0, z: lease.layer };
+          enc.copyTextureToTexture({ texture: tex.texture, mipLevel: lease.mip, origin }, dst, size);
         } else {
-          const buf = svcBuffers.get(lease.slot);
-          // WebGPU copies buffer rows at a 256-byte pitch.
-          if (!buf || stride % 256 !== 0) return PRESENT_REFUSED;
           enc.copyBufferToTexture(
             { buffer: buf, offset: lease.offset, bytesPerRow: stride, rowsPerImage: height }, dst, size);
         }
         d.queue.submit([enc.finish()]);
-        onCanvasFrame(width, height, at.id);
+        mountCanvas(at, at.gpu.canvas);
+        tellPicture(at, width, height, layers);
         return PRESENT_PRESENTED;
       } catch (e) {
         console.error('[present]', e && e.message);
@@ -7953,7 +8080,8 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
           for (const f of waiting.splice(0, next)) settle(f, PRESENT_DROPPED);
           const f = waiting.shift();
           settle(f, presentCopy(f));
-          if (wait === null) wait = (now - f.time) % period;
+          // Refreshes told on a clock too coarse for them are 0 apart.
+          if (wait === null) wait = (now - f.time) % period || 0;
           // One that came late says nothing about the refreshes.
           else if (off < period / 2) wait += off / 8;
           if (wait < -period / 8) wait += period;
@@ -7978,6 +8106,8 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
           return answer;
         },
         settled,
+        // Its sink is gone: what waits is neither shown nor told of.
+        end() { waiting.length = 0; },
       };
     }
     const presenters = new Map(); // by the sink's kernel index
@@ -7986,21 +8116,37 @@ registerProcessor('pcm-ring', class extends AudioWorkletProcessor {
       if (!presenters.has(who)) presenters.set(who, makePresenter(who));
       return presenters.get(who);
     }
+    // End what the module at `index` has on the page's GPU, whether it is a
+    // provider or a sink: another may have the index next.
+    function endOnGpu(index) {
+      const service = services.get(index), sink = presenters.get(index);
+      if (service) svcReset(service);
+      if (sink) sink.end();
+      services.delete(index);
+      presenters.delete(index);
+    }
     const presentShim = {
       ...displaySurfaceShim,
-      // `framePtr` is one video_scanout frame record, already checked by the
-      // module against its generation and extent; `width` x `height` is the
-      // sink's extent. Answers what `presentCopy` does, or HELD for a frame
+      // `framePtr` is one video_scanout frame, already checked by the module
+      // against its generation and extent: its record, and behind it the set
+      // of layers it brings, if it says what is under it. `width` x `height`
+      // is the sink's extent. Answers what `presentCopy` does, or HELD for a frame
       // with a time, whose answer `host_present_settled` gives.
+      //
+      // A lease counts for the provider the frame names. That is looked up
+      // here, so a frame that waits stays its provider's even when another
+      // module has the index by then.
       host_present_frame: (framePtr, frameLen, width, height) => {
         if (frameLen < 80) return PRESENT_REFUSED;
         const b = cview(framePtr, frameLen);
         const dv = new DataView(b.buffer, b.byteOffset, frameLen);
         return presenter().frame({
           at: sinkDisplay(),
+          from: svcOf(dv.getUint32(16, true)),
           lo: dv.getUint32(8, true), hi: dv.getUint32(12, true),
           stride: dv.getUint32(36, true), format: dv.getUint32(40, true),
           time: Number(dv.getBigUint64(72, true)) / 1000, width, height,
+          layers: frameLen > 80 ? readLayers(b.subarray(80)) : null,
         });
       },
       // The next frame that has stopped waiting: its lease at `leasePtr`, and

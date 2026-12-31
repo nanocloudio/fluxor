@@ -43,6 +43,8 @@ pub struct Input {
     pub ready: bool,
     /// Regions refused.
     pub refused: u32,
+    /// Frames committed.
+    commits: u32,
 }
 
 impl Input {
@@ -70,7 +72,14 @@ impl Input {
             skip: 0,
             ready: false,
             refused: 0,
+            commits: 0,
         }
+    }
+
+    /// The frames shown so far: `texels` answers something else whenever it
+    /// has changed.
+    pub fn commits(&self) -> u32 {
+        self.commits
     }
 
     /// The committed frame, for a SURFACE record.
@@ -95,6 +104,7 @@ impl Input {
         self.front = 1 - self.front;
         self.shown = self.arriving;
         self.ready = false;
+        self.commits = self.commits.wrapping_add(1);
         true
     }
 

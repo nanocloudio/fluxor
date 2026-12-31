@@ -473,6 +473,10 @@ default). The build refuses any other name and carries
 them in the module's implementation record, so the image pins them; the
 runtime grants exactly those and no others.
 
+`[host_provider] links` names the outputs that each lead to one other host
+provider (none by default). The wiring makes the pair, the composer names the
+two to each other, and the host links them ([host_lane.md](host_lane.md)).
+
 Param types: `u8`, `u16`, `u32`, `str`, `enum`. Every param carries an
 explicit tag — `tag = N` in `[[params]]`, the leading literal in a
 module's `define_params!` — and the tag is the wire ABI: a param keeps

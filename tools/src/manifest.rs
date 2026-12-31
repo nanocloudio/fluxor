@@ -1245,6 +1245,64 @@ fn hardware_targets_from_list(targets: &[String]) -> Result<u16> {
     Ok(crate::runtime_abi::runtime_mask(targets))
 }
 
+/// The runtimes of a module's `hardware_targets`. A list that names none is
+/// a portable module's, which runs everywhere.
+pub fn module_hardware_targets(targets: &[String]) -> Result<u16> {
+    if targets.is_empty() {
+        return Ok(crate::runtime_abi::RUNTIMES
+            .iter()
+            .fold(0, |m, r| m | r.bit));
+    }
+    hardware_targets_from_list(targets)
+}
+
+/// The runtimes the `[[variant]]` `name` is built for: those of its own
+/// `hardware_targets`, a part of its module's (`module`), or the module's
+/// where it states none. The default variant is the module's plain artefact,
+/// so it is built for all of them.
+pub fn variant_hardware_targets(
+    name: &str,
+    default: bool,
+    own: Option<&[String]>,
+    module: u16,
+) -> Result<u16> {
+    let Some(own) = own else {
+        return Ok(module);
+    };
+    if own.is_empty() {
+        return Err(Error::Module(format!(
+            "variant '{name}' states an empty `hardware_targets`: name the targets it is built \
+             for, or leave the key out for all of its module's"
+        )));
+    }
+    let mask = hardware_targets_from_list(own)
+        .map_err(|e| Error::Module(format!("variant '{name}': {e}")))?;
+    if mask & !module != 0 {
+        return Err(Error::Module(format!(
+            "variant '{name}' names {} in its `hardware_targets`, where its module does not run: \
+             the module's are {}",
+            runtime_ids(mask & !module),
+            runtime_ids(module)
+        )));
+    }
+    if default && mask != module {
+        return Err(Error::Module(format!(
+            "variant '{name}' is the default and its `hardware_targets` leave out {}: the \
+             default variant is the module's plain artefact, on every target of the module",
+            runtime_ids(module & !mask)
+        )));
+    }
+    Ok(mask)
+}
+
+/// The runtimes of `mask` by name, for a message.
+fn runtime_ids(mask: u16) -> String {
+    crate::runtime_abi::runtimes_in(mask)
+        .map(|r| format!("`{}`", r.id))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 // ── Core types ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -1399,9 +1457,9 @@ pub struct PortSpec {
     /// only, naming an output of the same content type; tools-side only,
     /// never serialised.
     pub forwards: Option<String>,
-    /// This input takes one producer (`one_producer`): its module tells
-    /// devices apart by numbers each producer gives out (a pad slot, a
-    /// pointer id), which two producers would both start from 0. The
+    /// This input takes one producer (`one_producer`): its module follows
+    /// numbers each producer gives out (a pad slot, a pointer id, a GPU
+    /// request's correlation), which two producers would both start from 0. The
     /// composer refuses a second edge into it, whatever its content type.
     /// Input ports only; tools-side only, never serialised.
     pub one_producer: bool,
@@ -1541,6 +1599,11 @@ pub struct VariantDecl {
     /// Exactly one variant per module must set this; it names which
     /// feature set the plain `<module>.fmod` filename carries.
     pub default: bool,
+    /// The runtimes this variant is built for: its own `hardware_targets`, a
+    /// part of the module's, or the module's where it states none
+    /// ([`variant_hardware_targets`]). Applied by `apply_variant`, so the
+    /// mask an artefact embeds is its own variant's.
+    pub hardware_targets: u16,
     /// Ports absent from this variant. Applied by `apply_variant` to the
     /// manifest that gets EMBEDDED in the variant's fmod: omitted ports
     /// are removed from the port table, retained ports keep their
@@ -2285,6 +2348,11 @@ pub struct HostProvider {
     /// (`privilege::NAMES`). None by default.
     #[serde(default)]
     pub privileges: Vec<String>,
+    /// The outputs that each lead to one other host provider of the graph.
+    /// The composer names the two to each other by the wiring, and the host
+    /// links them (`fluxor_contracts::host_lane::link`). None by default.
+    #[serde(default)]
+    pub links: Vec<String>,
 }
 
 impl HostProvider {
@@ -3506,8 +3574,9 @@ impl Manifest {
         Self::from_toml_for_target(path, None)
     }
 
-    /// Specialize this manifest to a named `[[variant]]`: ports listed
-    /// in the variant's `omit_ports` are removed from the port table.
+    /// Specialize this manifest to a named `[[variant]]`: the runtimes are
+    /// those the variant is built for, and ports listed in its
+    /// `omit_ports` are removed from the port table.
     /// Retained ports keep their already-resolved indices — omission
     /// leaves holes, never shifts, because module code addresses ports
     /// positionally. The filtered manifest is what gets embedded in the
@@ -3530,6 +3599,7 @@ impl Manifest {
         let omit = decl.omit_ports.clone();
         let omitted_caps = decl.omit_capabilities.clone();
         self.selected_variant = Some(variant.to_string());
+        self.hardware_targets = decl.hardware_targets;
         for (k, v) in &decl.capacities {
             self.capacities.insert(k.clone(), *v);
         }
@@ -3597,6 +3667,42 @@ impl Manifest {
         Ok(())
     }
 
+    /// Why the variant this manifest describes, of module type `module`, may
+    /// not run at `place` though another variant of the type may: the
+    /// runtimes it is built for, and the variants that do run there. `runs`
+    /// says whether a build for a mask of runtimes runs at `place`. `None`
+    /// for a variant that does, and for a type with no build there at all,
+    /// which is [`crate::runtime_abi::placement_refusal`]'s to refuse.
+    pub fn variant_refusal(
+        &self,
+        module: &str,
+        place: &str,
+        runs: &dyn Fn(u16) -> bool,
+    ) -> Option<String> {
+        let variant = self.selected_variant.as_deref()?;
+        if runs(self.hardware_targets) {
+            return None;
+        }
+        let here: Vec<String> = self
+            .variants
+            .iter()
+            .filter(|v| runs(v.hardware_targets))
+            .map(|v| {
+                let default = if v.default { " (the default)" } else { "" };
+                format!("'{}'{default}", v.name)
+            })
+            .collect();
+        if here.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "variant '{variant}' of {module} runs on {}, not on `{place}`; the variants that run \
+             there: {}",
+            runtime_ids(self.hardware_targets),
+            here.join(", ")
+        ))
+    }
+
     /// Target-aware TOML load: per-target capacity tables resolve
     /// against `abi` (falling back to their `default` key). A
     /// `None` abi resolves `default` only.
@@ -3641,14 +3747,7 @@ impl Manifest {
         let module_version = encode_semver(major, minor, patch);
 
         let hardware_target_names: Vec<String> = toml_val.hardware_targets.unwrap_or_default();
-        // No runtime named: the module is portable and runs everywhere.
-        let hardware_targets = if hardware_target_names.is_empty() {
-            crate::runtime_abi::RUNTIMES
-                .iter()
-                .fold(0, |m, r| m | r.bit)
-        } else {
-            hardware_targets_from_list(&hardware_target_names)?
-        };
+        let hardware_targets = module_hardware_targets(&hardware_target_names)?;
 
         let state_bytes_64 = toml_val.state_bytes_64.unwrap_or(0);
 
@@ -4130,6 +4229,23 @@ impl Manifest {
                     HostProvider::SOCKET_ENTRY
                 )));
             }
+            for (k, link) in hp.links.iter().enumerate() {
+                if hp.links.iter().take(k).any(|l| l == link) {
+                    return Err(Error::Module(format!(
+                        "`[host_provider] links` names `{link}` twice"
+                    )));
+                }
+                if !hp
+                    .channels
+                    .iter()
+                    .any(|c| c.output.as_deref() == Some(link.as_str()))
+                {
+                    return Err(Error::Module(format!(
+                        "`[host_provider] links` names `{link}`, which no channel carries as an \
+                         output: a link is made beside an output the provider sends on"
+                    )));
+                }
+            }
         }
 
         let raw_params = toml_val.params.unwrap_or_default();
@@ -4520,6 +4636,21 @@ impl Manifest {
                 )));
             }
             for v in raw_variants {
+                let built_for = variant_hardware_targets(
+                    &v.name,
+                    v.default,
+                    v.hardware_targets.as_deref(),
+                    hardware_targets,
+                )?;
+                // A per-target table answers for the ABIs this variant is
+                // built for: at another there is no build to answer for.
+                let built_here = v.hardware_targets.is_none()
+                    || abi.is_none_or(|a| crate::runtime_abi::mask_on_abi(built_for, a));
+                let stated = if built_here {
+                    v.capacities.unwrap_or_default()
+                } else {
+                    std::collections::BTreeMap::new()
+                };
                 let scope = format!("variant.{}.capacities", v.name);
                 let ResolvedCapacities {
                     capacities,
@@ -4527,7 +4658,7 @@ impl Manifest {
                     heap_param_base: heap_per_param_base,
                     heap_param_terms: heap_per_param_terms,
                     ..
-                } = resolve_capacities(v.capacities.unwrap_or_default(), abi, &scope)?;
+                } = resolve_capacities(stated, abi, &scope)?;
                 // A port's facts as this variant restates them, held to the
                 // port's schema exactly as its `[ports.facts]` are.
                 let mut port_facts = std::collections::BTreeMap::new();
@@ -4574,6 +4705,7 @@ impl Manifest {
                     name: v.name,
                     features: v.features.unwrap_or_default(),
                     default: v.default,
+                    hardware_targets: built_for,
                     omit_ports: v.omit_ports,
                     omit_capabilities: v.omit_capabilities,
                     capacities,
@@ -5600,6 +5732,9 @@ struct TomlVariant {
     features: Option<Vec<String>>,
     #[serde(default)]
     default: bool,
+    /// The targets this variant is built for, a part of the module's; the
+    /// module's where the key is left out.
+    hardware_targets: Option<Vec<String>>,
     #[serde(default)]
     omit_ports: Vec<String>,
     #[serde(default)]
@@ -8806,6 +8941,148 @@ default = true
         assert_eq!(m.ports[0].index, 1);
     }
 
+    /// A module for three targets with a variant, `wide`, for two of them.
+    const NARROW_VARIANT: &str = r#"
+version = "1.0.0"
+hardware_targets = ["rp2350", "bcm2712", "wasm"]
+
+[[variant]]
+name = "small"
+features = []
+default = true
+
+[[variant]]
+name = "wide"
+features = ["wide"]
+hardware_targets = ["bcm2712", "wasm"]
+[variant.capacities]
+heap_per_param = { base = { default = 70000, aarch64 = 80000 } }
+
+[[variant]]
+name = "tiny"
+features = []
+
+[capacities]
+heap_per_param = { base = 512, params = [{ tag = 1, default = 8, bytes_each = 100 }] }
+"#;
+
+    fn runtimes(names: &[&str]) -> u16 {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        crate::runtime_abi::runtime_mask(&names)
+    }
+
+    /// A variant's own `hardware_targets` are what its artefact embeds; one
+    /// that states none is built for its module's.
+    #[test]
+    fn a_variant_s_artefact_embeds_the_targets_it_is_built_for() {
+        let m = parse_toml(NARROW_VARIANT).expect("parse");
+        let all = runtimes(&["rp2350", "bcm2712", "wasm"]);
+        assert_eq!(m.hardware_targets, all);
+        for (variant, mask) in [
+            ("small", all),
+            ("wide", runtimes(&["bcm2712", "wasm"])),
+            ("tiny", all),
+        ] {
+            let mut v = m.clone();
+            v.apply_variant(variant).expect("a declared variant");
+            assert_eq!(v.hardware_targets, mask, "{variant}");
+            let embedded = Manifest::from_bytes(&v.to_bytes()).expect("round trip");
+            assert_eq!(embedded.hardware_targets, mask, "{variant}");
+        }
+    }
+
+    /// An empty list, a name that is no target, a target the module does not
+    /// name, and a default variant that leaves one of the module's out are
+    /// refused, naming the variant and the target.
+    #[test]
+    fn a_variant_s_targets_are_part_of_its_module_s() {
+        let wide = "hardware_targets = [\"bcm2712\", \"wasm\"]";
+        let refused = |list: &str| {
+            parse_toml(&NARROW_VARIANT.replace(wide, list))
+                .expect_err(list)
+                .to_string()
+        };
+        let e = refused("hardware_targets = []");
+        assert!(e.contains("'wide'") && e.contains("empty"), "{e}");
+        let e = refused("hardware_targets = [\"wasn\"]");
+        assert!(e.contains("'wide'") && e.contains("wasn"), "{e}");
+        let e = refused("hardware_targets = [\"wasm\", \"rp2040\"]");
+        assert!(
+            e.contains("'wide' names `rp2040`") && e.contains("`rp2350`, `bcm2712`, `wasm`"),
+            "{e}"
+        );
+
+        let default = |list: &str| {
+            parse_toml(&NARROW_VARIANT.replace(
+                "default = true\n",
+                &format!("default = true\nhardware_targets = [{list}]\n"),
+            ))
+        };
+        let e = default("\"bcm2712\", \"wasm\"")
+            .expect_err("no plain artefact on rp2350")
+            .to_string();
+        assert!(e.contains("'small'") && e.contains("`rp2350`"), "{e}");
+        default("\"bcm2712\", \"rp2350\", \"wasm\"").expect("all of the module's");
+        // A module that names no target runs on every one: a part of that is
+        // any target, and never the whole.
+        let portable = NARROW_VARIANT.replace(
+            "hardware_targets = [\"rp2350\", \"bcm2712\", \"wasm\"]\n",
+            "",
+        );
+        let mut m = parse_toml(&portable).expect("a portable module's variant");
+        m.apply_variant("wide").expect("apply");
+        assert_eq!(m.hardware_targets, runtimes(&["bcm2712", "wasm"]));
+    }
+
+    /// A per-target capacity of a variant answers for the ABIs the variant
+    /// is built for: the module's manifest reads at another, where the
+    /// table has no value and there is no such build.
+    #[test]
+    fn a_variant_s_capacities_answer_for_its_own_targets() {
+        let own = NARROW_VARIANT.replace(
+            "default = 70000, aarch64 = 80000",
+            "aarch64 = 80000, wasm32 = 90000",
+        );
+        let base = |abi: &str| {
+            let mut m = Manifest::from_toml_str_for_target(&own, Some(abi))
+                .unwrap_or_else(|e| panic!("{abi}: {e}"));
+            m.apply_variant("wide").expect("apply");
+            m.heap_per_param.and_then(|r| r.base)
+        };
+        assert_eq!(base("aarch64"), Some(80000));
+        assert_eq!(base("wasm32"), Some(90000));
+        assert_eq!(base("thumbv8m"), Some(512), "the module's");
+        // Built for all three, the table lacks one.
+        let e = Manifest::from_toml_str_for_target(
+            &own.replace("hardware_targets = [\"bcm2712\", \"wasm\"]\n", ""),
+            Some("thumbv8m"),
+        )
+        .expect_err("no value for thumbv8m")
+        .to_string();
+        assert!(e.contains("variant.wide.capacities"), "{e}");
+    }
+
+    /// A variant asked for where it does not run is refused with the
+    /// variants that do; where no variant runs, that is the module's
+    /// placement to refuse.
+    #[test]
+    fn a_variant_elsewhere_names_the_variants_that_run_there() {
+        let mut m = parse_toml(NARROW_VARIANT).expect("parse");
+        m.apply_variant("wide").expect("apply");
+        let on = |id: &str| {
+            let bit = runtimes(&[id]);
+            m.variant_refusal("scene", id, &|mask| mask & bit != 0)
+        };
+        assert_eq!(on("wasm"), None);
+        assert_eq!(on("rp2040"), None);
+        let e = on("rp2350").expect("refused");
+        assert!(
+            e.contains("variant 'wide' of scene runs on `bcm2712`, `wasm`, not on `rp2350`")
+                && e.ends_with("'small' (the default), 'tiny'"),
+            "{e}"
+        );
+    }
+
     #[test]
     fn variant_unknown_name_is_an_error() {
         let mut m = parse_toml(VARIANT_MANIFEST).expect("parse");
@@ -9021,6 +9298,33 @@ default = ""
         .expect_err("no such overload")
         .to_string();
         assert!(err.contains("spill"), "{err}");
+    }
+
+    /// A link stands beside an output one of the provider's channels carries,
+    /// and is named once.
+    #[test]
+    fn a_host_provider_link_is_an_output_a_channel_carries() {
+        let table = |links: &str| {
+            format!(
+                "version = \"1.0.0\"\n{HOST_PROVIDER}channels = [\
+                 {{ output = \"pictures\", entry = \"OctetStream:bytes:16\" }}, \
+                 {{ input = \"answers\", entry = \"OctetStream:bytes:16\" }}]\n\
+                 links = [{links}]\n"
+            )
+        };
+        let m = Manifest::from_toml_str_for_target(&table("\"pictures\""), None)
+            .expect("an output a channel carries");
+        assert_eq!(m.host_provider.expect("the table").links, ["pictures"]);
+        for (links, says) in [
+            ("\"answers\"", "`answers`, which no channel carries"),
+            ("\"frames\"", "`frames`, which no channel carries"),
+            ("\"pictures\", \"pictures\"", "`pictures` twice"),
+        ] {
+            let err = Manifest::from_toml_str_for_target(&table(links), None)
+                .expect_err(links)
+                .to_string();
+            assert!(err.contains(says), "{err}");
+        }
     }
 
     /// A host-provider module's privileges are names the host grants; the

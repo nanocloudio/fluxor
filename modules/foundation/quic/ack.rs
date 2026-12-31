@@ -7,8 +7,10 @@
 // This implementation keeps a fixed-size ring of disjoint, sorted
 // ranges. New packet numbers either extend an existing range or
 // allocate a new one. When the ring is full, the oldest range is
-// dropped — overflow is rare in practice because ACKs are emitted
-// frequently and the peer's window is bounded.
+// dropped and `floor` moves above it: what is no longer remembered is
+// never processed again (RFC 9000 §12.3). A packet below the floor that
+// was only late is discarded with it, and its sender, told of no receipt,
+// sends what it carried again.
 //
 // Per-packet-number-space tracking (Initial / Handshake / 1-RTT) is
 // the caller's responsibility — instantiate one `AckTracker` per space.
@@ -26,6 +28,9 @@ pub struct AckTracker {
     /// (the one ACK frames lead with) is always `ranges[0]`.
     pub ranges: [AckRange; MAX_ACK_RANGES],
     pub count: u8,
+    /// Every packet number below it is discarded: a range dropped for want
+    /// of a place lay there, so whether one of them arrived is not known.
+    pub floor: u64,
     /// Wall-clock millis when the largest acknowledged was received: an
     /// ACK frame's ack_delay is the time since (RFC 9000 §13.2.5), which
     /// the peer subtracts from its RTT sample (RFC 9002 §5.3). 0: unknown
@@ -46,14 +51,23 @@ impl AckTracker {
         Self {
             ranges: [AckRange { low: 0, high: 0 }; MAX_ACK_RANGES],
             count: 0,
+            floor: 0,
             largest_ack_recv_ms: 0,
             ack_pending: false,
         }
     }
 
-    /// Note packet `pn` received at `rx_ms` (wall-clock millis).
-    /// Whether `pn` has been received already, as far as the ranges held
-    /// remember.
+    /// Whether packet `pn` is not to be processed (RFC 9000 §12.3): it has
+    /// been, or it is so old that the ranges cannot tell.
+    pub fn discards(&self, pn: u64) -> bool {
+        // Below every range with no place for one more, `record` could not
+        // remember it.
+        let full = usize::from(self.count) == MAX_ACK_RANGES;
+        let lowest = self.ranges[MAX_ACK_RANGES - 1].low;
+        pn < self.floor || (full && pn.saturating_add(1) < lowest) || self.contains(pn)
+    }
+
+    /// Whether `pn` is in a range held.
     pub fn contains(&self, pn: u64) -> bool {
         let n = self.count as usize;
         let mut i = 0;
@@ -67,6 +81,7 @@ impl AckTracker {
         false
     }
 
+    /// Note packet `pn` received at `rx_ms` (wall-clock millis).
     pub fn record(&mut self, pn: u64, rx_ms: u64) {
         // Either extend an existing range or insert a new one. Ranges
         // are kept sorted descending by `high`; this scan is bounded
@@ -105,8 +120,9 @@ impl AckTracker {
             self.ranges[self.count as usize] = AckRange { low: pn, high: pn };
             self.count += 1;
         } else {
-            // Drop oldest (lowest) range; insert at end.
-            self.ranges[MAX_ACK_RANGES - 1] = AckRange { low: pn, high: pn };
+            // Older than any range held, and no place for one more.
+            self.floor = self.floor.max(pn.saturating_add(1));
+            return;
         }
         self.bump_largest(pn, rx_ms);
         self.ack_pending = true;
@@ -158,6 +174,9 @@ impl AckTracker {
     fn insert_at(&mut self, idx: usize, r: AckRange) {
         let n = self.count as usize;
         let max = MAX_ACK_RANGES;
+        if n >= max {
+            self.floor = self.floor.max(self.ranges[max - 1].high.saturating_add(1));
+        }
         let dst_end = if n + 1 > max { max } else { n + 1 };
         let mut k = dst_end - 1;
         while k > idx {

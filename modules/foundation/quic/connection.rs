@@ -48,10 +48,10 @@ pub const STATELESS_RESET_LEN: usize = 43;
 pub const STATELESS_RESET_MIN: usize = 21;
 pub const QUIC_CRYPTO_BUF: usize = 4096;
 
-/// How long the previous key phase's read keys are retained after a key
-/// update so a reordered packet still encrypted under the old phase
-/// decrypts (RFC 9001 §6.5). Sized well above a plausible reordering
-/// window without holding an old key indefinitely.
+/// How long the previous key phase's read keys are retained after the
+/// peer's first packet of the current one, so a reordered packet still
+/// encrypted under the old phase decrypts (RFC 9001 §6.5). Sized well above
+/// a plausible reordering window without holding an old key indefinitely.
 pub const KEY_UPDATE_RETENTION_MS: u64 = 3_000;
 
 /// Local self-grant block size for the 1-RTT send packet-number
@@ -74,19 +74,30 @@ pub const MAX_RETRY_TOKEN_LEN: usize = 64;
 /// the fixed-size connection struct.
 pub const MAX_ALPN: usize = 24;
 
-/// NewReno tunables (RFC 9002 §B.1).
+/// Congestion control is the Reno-friendly region of CUBIC (RFC 9438 §4.3,
+/// §4.6) without the cubic function, over the slow start, recovery period
+/// and persistent congestion of RFC 9002 §7.
 /// Congestion window measured in bytes; max_datagram_size = 1500 since
 /// our wire layer caps datagrams at QUIC_DGRAM_MAX.
 pub const MAX_DATAGRAM_SIZE: u64 = 1500;
 /// Initial window: min(10 * MAX_DATAGRAM, max(2*MAX_DATAGRAM, 14720)).
 /// = min(15000, max(3000, 14720)) = 14720.
 pub const INITIAL_WINDOW: u64 = 14720;
-/// Minimum congestion window after persistent congestion (RFC 9002
-/// §B.2). 2 * MAX_DATAGRAM_SIZE.
+/// Minimum congestion window, after a loss and after persistent congestion
+/// (RFC 9002 §B.2, RFC 9438 §4.6). 2 * MAX_DATAGRAM_SIZE.
 pub const MINIMUM_WINDOW: u64 = 2 * MAX_DATAGRAM_SIZE;
-/// Loss reduction factor (NewReno halves cwnd on loss).
-pub const LOSS_REDUCTION_NUMERATOR: u64 = 1;
-pub const LOSS_REDUCTION_DENOMINATOR: u64 = 2;
+/// Loss reduction factor: what a loss leaves of cwnd, 7/10 (RFC 9438 §4.6,
+/// beta_cubic).
+pub const LOSS_REDUCTION_NUMERATOR: u32 = 7;
+pub const LOSS_REDUCTION_DENOMINATOR: u32 = 10;
+/// Bytes a round trip adds to a window below the one the last loss found:
+/// 9/17 of a packet, `3 * (1 - beta) / (1 + beta)` (RFC 9438 §4.3,
+/// alpha_cubic). A loss that takes less than half is made up for by slower
+/// growth, so the average window is about that of a sender that halves it
+/// and adds a packet a round trip.
+pub const REGAIN_STEP: u32 =
+    MAX_DATAGRAM_SIZE as u32 * 3 * (LOSS_REDUCTION_DENOMINATOR - LOSS_REDUCTION_NUMERATOR)
+        / (LOSS_REDUCTION_DENOMINATOR + LOSS_REDUCTION_NUMERATOR);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ConnPhase {
@@ -455,27 +466,169 @@ pub const LOCAL_CONN_WINDOW: u64 = 1 << 20;
 pub const FLOW_UPDATE_DIVISOR: u64 = 2;
 
 /// Send-buffer size of a bidirectional stream, and of the transparent
-/// stream. The buffer holds every byte from the acknowledged prefix onward,
-/// so it bounds how much of one stream can be in flight per round trip
-/// while a lost packet's bytes are still here to send again: 16 KiB on
-/// aarch64 (a dozen full packets), 4 KiB on the RPs.
-#[cfg(target_arch = "aarch64")]
+/// stream: a dozen full packets. The buffer holds every byte from the
+/// acknowledged prefix onward, so it bounds how much of one stream can be
+/// in flight per round trip while a lost packet's bytes are still here to
+/// send again.
 pub const BIDI_SEND_BUF: usize = 16384;
-#[cfg(not(target_arch = "aarch64"))]
-pub const BIDI_SEND_BUF: usize = 4096;
-/// Receive staging of a bidirectional stream: in-order bytes taken from
-/// STREAM frames until the application channel takes them, once a step.
-/// 32 KiB on aarch64 holds the step's datagram budget for one stream; one
-/// datagram's worth on the RPs.
-#[cfg(target_arch = "aarch64")]
+/// Receive buffer of a bidirectional stream: bytes taken from STREAM
+/// frames until the application channel takes them, once a step, and bytes
+/// that wait there for the ones before them. It holds the step's datagram
+/// budget for one stream.
 pub const BIDI_RECV_BUF: usize = 32768;
-#[cfg(not(target_arch = "aarch64"))]
-pub const BIDI_RECV_BUF: usize = 1500;
+/// Receive buffer of a unidirectional stream.
+pub const UNI_RECV_BUF: usize = 256;
 /// The longest application command a session holds: a stream write of
 /// `MUX_QUIC_STREAM_SEND_MAX` bytes with its session and stream prefix.
 pub const APP_HELD_MAX: usize = mux::STREAM_DATA_PREFIX + mux::MUX_QUIC_STREAM_SEND_MAX;
 /// Send-buffer size of a locally-opened unidirectional stream.
 pub const UNI_SEND_BUF: usize = 256;
+
+/// The largest DATAGRAM frame this endpoint takes and sends (RFC 9221 §3):
+/// one that fits a `SEND_DATAGRAM_MAX` packet beside its header, tag, an
+/// ACK and the credit frames a packet may carry. The limit an endpoint
+/// advertises counts the whole frame, not its data.
+pub const DATAGRAM_FRAME_MAX: usize = 1024;
+/// What a DATAGRAM frame takes besides its data: the type, and the length
+/// in two bytes.
+pub const DATAGRAM_FRAME_HEADER: usize = 3;
+/// The most data one datagram carries.
+pub const DATAGRAM_DATA_MAX: usize = DATAGRAM_FRAME_MAX - DATAGRAM_FRAME_HEADER;
+/// Datagrams a session holds until the window has room for them.
+pub const MAX_HELD_DATAGRAMS: usize = 4;
+/// Datagrams handed to the application in one step. A packet holds hundreds
+/// of empty ones, and each costs a channel write.
+pub const MAX_STEP_DATAGRAMS: usize = 64;
+/// How long after its application last sent a datagram a session keeps room
+/// for the next. Longer than the period of a flow that reports once a few
+/// seconds, so the room is there when its next datagram comes.
+pub const DATAGRAM_ROOM_MS: u64 = 10_000;
+/// The share of the congestion window stream data may fill while a session
+/// keeps room for datagrams, as a divisor. A loss takes the window to 7/10,
+/// so stream data that fills no more than half leaves a fifth of it to
+/// datagrams right after one.
+pub const STREAM_SHARE_DIVISOR: u64 = 2;
+/// Smoothed round trips that datagrams may keep stream data out of a full
+/// window before a packet is its own. One passes before the last such packet
+/// is acknowledged; with a second, a datagram given as that happens leaves
+/// at once.
+pub const STREAM_TURN_RTTS: u64 = 2;
+
+/// One datagram on its way to the peer.
+#[derive(Clone, Copy)]
+pub struct HeldDatagram {
+    key: u8,
+    len: u16,
+    /// Its turn to be sent, the lowest first; 0 for an empty place.
+    turn: u64,
+    /// Its age among the session's datagrams, the lowest the oldest.
+    given: u64,
+    data: [u8; DATAGRAM_DATA_MAX],
+}
+
+/// The datagrams a session has not sent yet (RFC 9221 §5).
+///
+/// Only the newest datagram under a key is worth sending, so one replaces
+/// the unsent one with its key. It takes that one's turn: a key written
+/// more often than the window opens is still sent. With every place taken
+/// by another key, the oldest datagram makes way.
+///
+/// What waits here waits for the congestion window. The window is shut only
+/// while packets are in flight, so an acknowledgement or a loss timer comes
+/// and the step it wakes sends them.
+pub struct DatagramQueue {
+    held: [HeldDatagram; MAX_HELD_DATAGRAMS],
+    /// Datagrams given so far.
+    given: u64,
+}
+
+impl DatagramQueue {
+    pub const fn empty() -> Self {
+        Self {
+            held: [HeldDatagram {
+                key: 0,
+                len: 0,
+                turn: 0,
+                given: 0,
+                data: [0; DATAGRAM_DATA_MAX],
+            }; MAX_HELD_DATAGRAMS],
+            given: 0,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held.iter().all(|d| d.turn == 0)
+    }
+
+    /// Hold `data`, at most `DATAGRAM_DATA_MAX` bytes. Whether that cost an
+    /// unsent datagram: the one with the same key, or the oldest.
+    pub fn put(&mut self, key: u8, data: &[u8]) -> bool {
+        let same = self.held.iter().position(|d| d.turn != 0 && d.key == key);
+        let free = self.held.iter().position(|d| d.turn == 0);
+        let oldest = || {
+            let mut old: Option<(usize, u64)> = None;
+            for (i, d) in self.held.iter().enumerate() {
+                if old.is_none_or(|(_, given)| d.given < given) {
+                    old = Some((i, d.given));
+                }
+            }
+            old.map(|(i, _)| i)
+        };
+        let Some(at) = same.or(free).or_else(oldest) else {
+            return false;
+        };
+        self.given += 1;
+        let given = self.given;
+        let Some(place) = self.held.get_mut(at) else {
+            return false;
+        };
+        let cost = place.turn != 0;
+        if same.is_none() {
+            place.turn = given;
+        }
+        place.key = key;
+        place.given = given;
+        place.len = data.len() as u16;
+        if let Some(to) = place.data.get_mut(..data.len()) {
+            to.copy_from_slice(data);
+        }
+        cost
+    }
+
+    /// The datagram to send after the one whose turn is `turn`, 0 for the
+    /// first: its own turn and its data.
+    pub fn next_after(&self, turn: u64) -> Option<(u64, &[u8])> {
+        let mut next: Option<&HeldDatagram> = None;
+        for d in &self.held {
+            if d.turn > turn && next.is_none_or(|n| d.turn < n.turn) {
+                next = Some(d);
+            }
+        }
+        let d = next?;
+        Some((d.turn, d.data.get(..usize::from(d.len))?))
+    }
+
+    /// The datagram whose turn is `turn` has left.
+    pub fn sent(&mut self, turn: u64) {
+        for d in &mut self.held {
+            if d.turn == turn {
+                d.turn = 0;
+            }
+        }
+    }
+
+    /// The data bytes of the smallest datagram held.
+    pub fn smallest(&self) -> Option<usize> {
+        let mut least: Option<usize> = None;
+        for d in &self.held {
+            let len = usize::from(d.len);
+            if d.turn != 0 && least.is_none_or(|n| len < n) {
+                least = Some(len);
+            }
+        }
+        least
+    }
+}
 
 /// The send half of a stream (RFC 9000 §3.1).
 ///
@@ -486,10 +639,11 @@ pub const UNI_SEND_BUF: usize = 256;
 /// bytes sent but unacknowledged (up to `sent`) and then bytes not yet
 /// sent (up to `end()`).
 ///
-/// A lost range is repaired by lowering `rtx` to its start: the bytes from
-/// `rtx` up to `sent` are sent again before any new ones. Some of them may
-/// have arrived in another packet; the peer places STREAM data by offset,
-/// so a repeat is harmless.
+/// `owed` names the sent bytes to send again, before any new ones: those of
+/// a lost packet, less any another packet has carried to the peer since.
+/// More losses apart than it has places for are joined across the smallest
+/// gap, so a few bytes may go out that the peer has; it places STREAM data
+/// by offset, so a repeat is harmless.
 #[derive(Clone, Copy)]
 pub struct SendHalf<const N: usize> {
     /// Stream offset of `buf[0]`; every byte below it is acknowledged.
@@ -499,8 +653,8 @@ pub struct SendHalf<const N: usize> {
     pub len: usize,
     /// One past the highest offset sent.
     pub sent: u64,
-    /// Next offset to send again. Equal to `sent` when nothing is owed.
-    pub rtx: u64,
+    /// Bytes to send again, as places in `buf`; none at or past `sent`.
+    pub owed: Ranges<MAX_STREAM_RANGES>,
     /// The application closed the send half; the final size is `end()`.
     pub fin: bool,
     /// A FIN is carried by a packet not known to be lost.
@@ -516,7 +670,7 @@ impl<const N: usize> SendHalf<N> {
             buf: [0; N],
             len: 0,
             sent: 0,
-            rtx: 0,
+            owed: Ranges::empty(),
             fin: false,
             fin_sent: false,
             fin_acked: false,
@@ -546,12 +700,28 @@ impl<const N: usize> SendHalf<N> {
     /// Whether anything is owed to the wire: a repair, unsent bytes, or
     /// the FIN.
     pub fn has_pending(&self) -> bool {
-        self.rtx < self.sent || self.sent < self.end() || (self.fin && !self.fin_sent)
+        !self.owed.is_empty() || self.sent < self.end() || (self.fin && !self.fin_sent)
     }
 
     /// Whether every byte and the FIN have been acknowledged.
     pub fn done(&self) -> bool {
         self.fin && self.fin_acked && self.base == self.end()
+    }
+
+    /// The lowest offset owed to the wire: a repair's, or the next new
+    /// byte's.
+    pub fn owed_from(&self) -> u64 {
+        self.owed
+            .first()
+            .map_or(self.sent, |(from, _)| self.base + from as u64)
+    }
+
+    /// Where the part of `[off, off + n)` that was sent and is still held
+    /// lies in `buf`.
+    fn sent_part(&self, off: u64, n: usize) -> (usize, usize) {
+        let from = off.max(self.base) - self.base;
+        let to = off.saturating_add(n as u64).min(self.sent);
+        (from as usize, to.saturating_sub(self.base) as usize)
     }
 
     /// Whether anything sent is still unacknowledged.
@@ -562,8 +732,8 @@ impl<const N: usize> SendHalf<N> {
     /// The next STREAM frame to send, at most `max` bytes: a repair first,
     /// then new bytes, then a bare FIN. Returns `(offset, bytes, fin)`.
     pub fn next_chunk(&self, max: usize) -> Option<(u64, &[u8], bool)> {
-        let (off, limit) = if self.rtx < self.sent {
-            (self.rtx, self.sent)
+        let (off, limit) = if let Some((from, to)) = self.owed.first() {
+            (self.base + from as u64, self.base + to as u64)
         } else if self.sent < self.end() {
             (self.sent, self.end())
         } else if self.fin && !self.fin_sent {
@@ -579,16 +749,9 @@ impl<const N: usize> SendHalf<N> {
 
     /// A STREAM frame for `[off, off + n)` went out.
     pub fn on_sent(&mut self, off: u64, n: usize, fin: bool) {
-        let stop = off + n as u64;
-        if off < self.sent {
-            // A repair: the owed range now starts past it.
-            if self.rtx >= off && self.rtx < stop {
-                self.rtx = stop.min(self.sent);
-            }
-        } else {
-            self.sent = self.sent.max(stop);
-            self.rtx = self.rtx.max(self.sent);
-        }
+        let (from, to) = self.sent_part(off, n);
+        self.owed.remove(from, to);
+        self.sent = self.sent.max(off + n as u64);
         if fin {
             self.fin_sent = true;
         }
@@ -597,19 +760,31 @@ impl<const N: usize> SendHalf<N> {
     /// A packet that carried `[off, off + n)` (and the FIN when `fin`) was
     /// declared lost: owe the range again.
     pub fn on_lost(&mut self, off: u64, n: usize, fin: bool) {
-        if off + (n as u64) > self.base && off < self.sent {
-            self.rtx = self.rtx.min(off.max(self.base));
-        }
+        let (from, to) = self.sent_part(off, n);
+        self.owed.insert_joining(from, to);
         if fin && !self.fin_acked {
             self.fin_sent = false;
         }
     }
 
-    /// Owe everything unacknowledged again: the probe a PTO sends (RFC
-    /// 9002 §6.2.4), and what a standby that took over a connection owes
-    /// the peer.
+    /// A packet that carried `[off, off + n)` (and the FIN when `fin`) was
+    /// acknowledged: whatever became of another packet with the same bytes,
+    /// they are not owed.
+    pub fn on_acked(&mut self, off: u64, n: usize, fin: bool) {
+        let (from, to) = self.sent_part(off, n);
+        self.owed.remove(from, to);
+        if fin {
+            self.fin_sent = true;
+            self.fin_acked = true;
+        }
+    }
+
+    /// Owe everything unacknowledged again: what an Initial or Handshake
+    /// probe carries (RFC 9002 §6.2.4), and what a standby that took over a
+    /// connection owes the peer.
     pub fn requeue_unacked(&mut self) {
-        self.rtx = self.base;
+        self.owed.clear();
+        self.owed.insert(0, (self.sent - self.base) as usize);
         if !self.fin_acked {
             self.fin_sent = false;
         }
@@ -625,7 +800,7 @@ impl<const N: usize> SendHalf<N> {
         self.buf.copy_within(d..self.len, 0);
         self.len -= d;
         self.base = acked;
-        self.rtx = self.rtx.max(acked);
+        self.owed.shift(d);
     }
 
     /// Abandon the send half for a RESET_STREAM (RFC 9000 §19.4): nothing
@@ -633,9 +808,247 @@ impl<const N: usize> SendHalf<N> {
     pub fn abandon(&mut self) {
         self.base = self.sent;
         self.len = 0;
-        self.rtx = self.sent;
+        self.owed.clear();
         self.fin = false;
         self.fin_sent = false;
+    }
+}
+
+/// The receive half of a stream (RFC 9000 §3.2).
+///
+/// `buf[0]` is the first byte the application has not taken. The first
+/// `len` bytes are in order and are the application's; `off` is the stream
+/// offset one past them. Bytes that arrive past a gap are written at their
+/// own place further up, and `held` names those places, so the packet that
+/// brought them is acknowledged and only the missing one is sent again.
+/// They join the bytes in order when the gap before them fills.
+///
+/// Nothing here waits on a timer: the peer sends again what it was not told
+/// arrived, and that packet fills the gap.
+#[derive(Clone, Copy)]
+pub struct RecvHalf<const N: usize> {
+    /// Stream offset of the next byte in order.
+    pub off: u64,
+    pub buf: [u8; N],
+    /// Bytes in order in `buf`, not yet taken by the application.
+    pub len: usize,
+    /// Bytes in `buf` past a gap; all above `len`.
+    pub held: Ranges<MAX_STREAM_RANGES>,
+    /// The FIN arrived past a gap and was acknowledged: the peer does not
+    /// repeat it, so the end is known from `final_size` alone.
+    pub fin_held: bool,
+    /// Every byte up to the final size has arrived.
+    pub fin: bool,
+    /// One past the highest offset the peer has sent on this stream: what
+    /// its flow-control window has been spent on (RFC 9000 §4.1).
+    pub high: u64,
+    /// The stream's final size once declared, else `FINAL_SIZE_UNKNOWN`.
+    pub final_size: u64,
+}
+
+/// Which of a STREAM frame's new bytes a connection takes. The rest is left
+/// for the peer to send again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Intake {
+    /// All the buffer reaches, past a gap too.
+    Any,
+    /// Bytes in order: the connection is paired for a takeover, and the
+    /// record its successor continues from has no place for others.
+    InOrder,
+    /// Bytes in order, and only those before something the peer was told
+    /// arrived: the connection is being quiesced.
+    Gaps,
+}
+
+/// What a STREAM frame did to its stream: how far the peer's highest
+/// offset moved (spent against the connection window), whether every new
+/// byte was taken, or the transport error it is.
+pub struct Ingest {
+    pub grew: u64,
+    pub all_taken: bool,
+    pub error: u64,
+}
+
+impl<const N: usize> RecvHalf<N> {
+    pub const fn empty() -> Self {
+        Self {
+            off: 0,
+            buf: [0; N],
+            len: 0,
+            held: Ranges::empty(),
+            fin_held: false,
+            fin: false,
+            high: 0,
+            final_size: FINAL_SIZE_UNKNOWN,
+        }
+    }
+
+    /// Stream offset one past what the application has taken.
+    pub fn taken(&self) -> u64 {
+        self.off.saturating_sub(self.len as u64)
+    }
+
+    /// Whether the peer has been told that something arrived which is not
+    /// yet in order: bytes past a gap, or the end of a stream with bytes
+    /// missing before it.
+    pub fn ahead(&self) -> bool {
+        !self.held.is_empty() || (self.fin_held && !self.fin)
+    }
+
+    /// The place in `buf` one past everything the peer was told arrived:
+    /// the bytes in order, those held, and all before an end that is held.
+    fn told(&self) -> usize {
+        let end = self.held.end().max(self.len);
+        if !self.fin_held || self.fin {
+            return end;
+        }
+        let whole = self.final_size.saturating_sub(self.taken());
+        usize::try_from(whole).unwrap_or(N).min(N).max(end)
+    }
+
+    /// Take a STREAM frame, after the rules a receiver holds the sender to:
+    /// a frame past the stream's `window` or past the connection's
+    /// remaining `room` is FLOW_CONTROL_ERROR (RFC 9000 §4.1); one past a
+    /// declared final size, a FIN at another size, or a FIN below what has
+    /// arrived is FINAL_SIZE_ERROR (§4.5).
+    ///
+    /// A frame that starts past a gap is held whole when `intake` is `Any`
+    /// and the buffer reaches that far and a place for its range is free.
+    /// `all_taken` is false when the frame's new bytes were not all taken —
+    /// it could not be held, or runs past the buffer — so the packet must
+    /// not be acknowledged. A byte that arrives twice keeps its first value.
+    pub fn ingest(
+        &mut self,
+        sf: &StreamFrame<'_>,
+        window: u64,
+        room: u64,
+        intake: Intake,
+    ) -> Ingest {
+        let frame_end = sf.offset.saturating_add(sf.data.len() as u64);
+        let error = |code: u64| Ingest {
+            grew: 0,
+            all_taken: true,
+            error: code,
+        };
+        if self.final_size != FINAL_SIZE_UNKNOWN
+            && (frame_end > self.final_size || (sf.fin && frame_end != self.final_size))
+        {
+            return error(ERR_FINAL_SIZE);
+        }
+        if sf.fin && frame_end < self.high {
+            return error(ERR_FINAL_SIZE);
+        }
+        let grew = frame_end.saturating_sub(self.high);
+        if frame_end > window || grew > room {
+            return error(ERR_FLOW_CONTROL);
+        }
+        if sf.fin {
+            self.final_size = frame_end;
+        }
+        self.high = self.high.max(frame_end);
+        let all_taken = match sf.offset.checked_sub(self.off) {
+            None | Some(0) => self.take_in_order(sf, intake),
+            Some(gap) => self.take_ahead(sf, gap, intake),
+        };
+        if self.off == self.final_size {
+            self.fin = true;
+        }
+        Ingest {
+            grew,
+            all_taken,
+            error: 0,
+        }
+    }
+
+    /// Take a frame that starts at or below the next byte in order, as far
+    /// as the buffer and `intake` go, and then what that joins. Whether it
+    /// was all taken.
+    fn take_in_order(&mut self, sf: &StreamFrame<'_>, intake: Intake) -> bool {
+        let reach = if intake == Intake::Gaps {
+            self.told()
+        } else {
+            N
+        };
+        let skip = usize::try_from(self.off - sf.offset).unwrap_or(usize::MAX);
+        let new = sf.data.get(skip..).unwrap_or(&[]);
+        let n = new.len().min(reach.saturating_sub(self.len));
+        self.write(self.len, new.get(..n).unwrap_or(&[]));
+        self.len += n;
+        self.off += n as u64;
+        while let Some((from, to)) = self.held.first() {
+            if from > self.len {
+                break;
+            }
+            if to > self.len {
+                self.off += (to - self.len) as u64;
+                self.len = to;
+            }
+            self.held.pop_first();
+        }
+        n == new.len()
+    }
+
+    /// Hold a frame that starts `gap` bytes past the next one in order.
+    /// Whether it was held: all of it or none.
+    fn take_ahead(&mut self, sf: &StreamFrame<'_>, gap: u64, intake: Intake) -> bool {
+        if sf.data.is_empty() && !sf.fin {
+            return true;
+        }
+        if intake != Intake::Any {
+            return false;
+        }
+        if !sf.data.is_empty() {
+            let at = usize::try_from(gap)
+                .unwrap_or(usize::MAX)
+                .saturating_add(self.len);
+            let end = at.saturating_add(sf.data.len());
+            let before = self.held;
+            if end > N || !self.held.insert(at, end) {
+                return false;
+            }
+            self.write_around(&before, at, sf.data);
+        }
+        self.fin_held |= sf.fin;
+        true
+    }
+
+    /// Write `data` at `buf[at..]`, except where bytes past a gap are held.
+    fn write(&mut self, at: usize, data: &[u8]) {
+        let held = self.held;
+        self.write_around(&held, at, data);
+    }
+
+    /// Write `data` at `buf[at..]`, except in the places `keep` names.
+    fn write_around(&mut self, keep: &Ranges<MAX_STREAM_RANGES>, at: usize, data: &[u8]) {
+        let end = at + data.len();
+        let mut from = at;
+        while let Some((lo, hi)) = keep.first_gap(from, end) {
+            if let (Some(to), Some(bytes)) = (self.buf.get_mut(lo..hi), data.get(lo - at..hi - at))
+            {
+                to.copy_from_slice(bytes);
+            }
+            from = hi;
+        }
+    }
+
+    /// The application took the first `n` bytes in order: move the rest,
+    /// held bytes included, to the front.
+    pub fn consume(&mut self, n: usize) {
+        let n = n.min(self.len);
+        let end = self.held.end().max(self.len);
+        self.buf.copy_within(n..end, 0);
+        self.len -= n;
+        self.held.shift(n);
+    }
+
+    /// The peer reset the stream at `final_size`: what is buffered is
+    /// abandoned with the rest (RFC 9000 §3.2).
+    pub fn reset(&mut self, final_size: u64) {
+        self.high = final_size;
+        self.final_size = final_size;
+        self.len = 0;
+        self.held.clear();
+        self.fin_held = false;
     }
 }
 
@@ -649,16 +1062,7 @@ pub struct UniStream {
     pub locally_initiated: bool,
 
     pub send: SendHalf<UNI_SEND_BUF>,
-
-    pub recv_off: u64,
-    pub recv_buf: [u8; 256],
-    pub recv_buf_len: usize,
-    pub recv_fin: bool,
-    /// One past the highest offset the peer has sent on this stream: what
-    /// its flow-control window has been spent on (RFC 9000 §4.1).
-    pub recv_high: u64,
-    /// The stream's final size once declared, else `FINAL_SIZE_UNKNOWN`.
-    pub recv_final: u64,
+    pub recv: RecvHalf<UNI_RECV_BUF>,
 
     pub app: AppStreamView,
     pub abort: StreamAbort,
@@ -672,12 +1076,7 @@ impl UniStream {
             allocated: false,
             locally_initiated: false,
             send: SendHalf::empty(),
-            recv_off: 0,
-            recv_buf: [0; 256],
-            recv_buf_len: 0,
-            recv_fin: false,
-            recv_high: 0,
-            recv_final: FINAL_SIZE_UNKNOWN,
+            recv: RecvHalf::empty(),
             app: AppStreamView::empty(),
             abort: StreamAbort::empty(),
             flow: StreamFlow::empty(LOCAL_STREAM_WINDOW),
@@ -697,16 +1096,7 @@ pub struct BidiStream {
     pub locally_initiated: bool,
 
     pub send: SendHalf<BIDI_SEND_BUF>,
-
-    pub recv_off: u64,
-    pub recv_buf: [u8; BIDI_RECV_BUF],
-    pub recv_buf_len: usize,
-    pub recv_fin: bool,
-    /// One past the highest offset the peer has sent on this stream: what
-    /// its flow-control window has been spent on (RFC 9000 §4.1).
-    pub recv_high: u64,
-    /// The stream's final size once declared, else `FINAL_SIZE_UNKNOWN`.
-    pub recv_final: u64,
+    pub recv: RecvHalf<BIDI_RECV_BUF>,
 
     pub app: AppStreamView,
     pub abort: StreamAbort,
@@ -720,12 +1110,7 @@ impl BidiStream {
             allocated: false,
             locally_initiated: false,
             send: SendHalf::empty(),
-            recv_off: 0,
-            recv_buf: [0; BIDI_RECV_BUF],
-            recv_buf_len: 0,
-            recv_fin: false,
-            recv_high: 0,
-            recv_final: FINAL_SIZE_UNKNOWN,
+            recv: RecvHalf::empty(),
             app: AppStreamView::empty(),
             abort: StreamAbort::empty(),
             flow: StreamFlow::empty(LOCAL_STREAM_WINDOW),
@@ -761,12 +1146,8 @@ impl SentPacket {
 }
 
 /// Ack-eliciting packets tracked in flight per packet-number space: the
-/// connection's in-flight ceiling in packets. 64 on aarch64, where the
-/// congestion window reaches it; 16 on the RPs.
-#[cfg(target_arch = "aarch64")]
+/// connection's in-flight ceiling in packets.
 pub const SENT_PACKET_RING: usize = 64;
-#[cfg(not(target_arch = "aarch64"))]
-pub const SENT_PACKET_RING: usize = 16;
 // Acknowledged and lost entries are gathered in one 64-bit mask per pass.
 const _: () = assert!(SENT_PACKET_RING <= 64);
 
@@ -896,6 +1277,12 @@ impl SentFrames {
             retired_n: 0,
         }
     }
+
+    /// Whether the packet carried stream data, or a stream's end.
+    pub fn carries_stream(&self) -> bool {
+        let stream = |c: &SentChunk| !matches!(c.stream, CHUNK_NONE | CHUNK_CRYPTO);
+        self.chunks.iter().any(stream)
+    }
 }
 
 /// Per-EncLevel packet number space + crypto state.
@@ -932,7 +1319,7 @@ pub struct PnSpace {
 
     /// Ring of recently-sent in-flight packets (RFC 9002 §A.1). On
     /// ACK we look up the matching pn here and credit `bytes_in_flight`
-    /// + drive the NewReno controller. Older entries roll out as new
+    /// + drive the congestion controller. Older entries roll out as new
     ///   packets are sent.
     pub sent_packets: [SentPacket; SENT_PACKET_RING],
     /// Live entries of `sent_packets`: the timeout scans skip a space with
@@ -957,13 +1344,14 @@ pub struct PnSpace {
     pub next_write_secret: [u8; 48],
     pub next_keys_ready: bool,
 
-    /// Previous-phase read keys retained across a key update so a
-    /// reordered packet still encrypted under the old phase decrypts
-    /// within the retention window (RFC 9001 §6.5).
+    /// Previous-phase read keys retained across a key update, for what the
+    /// peer sends before it follows and, within the retention window after
+    /// that, for a reordered packet (RFC 9001 §6.5).
     pub prev_read_keys: QuicKeys,
     pub prev_read_valid: bool,
-    /// Wall-clock millis the previous phase was retired at; the retention
-    /// window closes `KEY_UPDATE_RETENTION_MS` after it.
+    /// Wall-clock millis of the first packet received in the current phase
+    /// (`phase_first_recv_pn`); the retention window closes
+    /// `KEY_UPDATE_RETENTION_MS` after it.
     pub prev_read_since_ms: u64,
 }
 
@@ -1019,8 +1407,7 @@ impl PnSpace {
     /// the original entry to credit back.
     pub fn record_sent(&mut self, pkt: SentPacket) -> Option<usize> {
         // Prefer the slot at sent_head if it's free, otherwise sweep
-        // the whole ring. Sweeping is O(SENT_PACKET_RING) which is
-        // fine for a 16-slot ring.
+        // the whole ring.
         let mut idx = self.sent_head;
         if self.sent_packets[idx].live {
             let mut found = usize::MAX;
@@ -1172,6 +1559,9 @@ pub struct RttSample {
     pub min_rtt: u32,
     /// True once we have at least one sample.
     pub seeded: bool,
+    /// When the first sample was taken (ms); 0 before it. Only packets sent
+    /// after it tell of persistent congestion (RFC 9002 §7.6.2).
+    pub first_ms: u64,
 }
 
 impl Default for RttSample {
@@ -1188,6 +1578,7 @@ impl RttSample {
             rttvar: 333 / 2,
             min_rtt: u32::MAX,
             seeded: false,
+            first_ms: 0,
         }
     }
 
@@ -1236,6 +1627,23 @@ impl RttSample {
             .saturating_add(var_term)
             .saturating_add(max_ack_delay)
     }
+}
+
+/// How far a connection has stopped for its move to another host.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Quiesce {
+    /// It has not been asked to.
+    No,
+    /// Asked, and something here is not in order yet. The application's
+    /// writes wait, and of the peer's stream bytes only those are taken that
+    /// come before others it was told arrived ([`Intake::Gaps`]), so what is
+    /// waited for only gets less. Everything else is read and answered as
+    /// before.
+    Draining,
+    /// Stopped: inbound 1-RTT packets are dropped unread (the peer sends
+    /// them again to whoever owns the flow next), and nothing is delivered
+    /// to the application.
+    Stopped,
 }
 
 pub struct QuicConnection {
@@ -1351,15 +1759,19 @@ pub struct QuicConnection {
     /// Tracks how many congestion-eligible bytes are currently in the
     /// network — incremented on emit, decremented on ACK. RFC 9002 §A.
     pub bytes_in_flight: u64,
-    /// NewReno congestion window in bytes (RFC 9002 §A.4 + §A.6).
+    /// Congestion window in bytes (RFC 9002 §A.4 + §A.6).
     pub congestion_window: u64,
     /// Slow-start threshold; transition to congestion avoidance once
-    /// `congestion_window >= ssthresh`.
+    /// `congestion_window >= ssthresh`. What the last loss left of the
+    /// window, `u64::MAX` before the first.
     pub ssthresh: u64,
     /// Wall-clock millis when the most recent congestion-recovery
     /// period started (RFC 9002 §A.7). New loss events that fall
     /// inside an existing recovery period don't re-collapse the window.
     pub recovery_start_time: u64,
+    /// When the newest packet acknowledged was sent (ms), over every packet
+    /// number space.
+    pub acked_sent_ms: u64,
     /// Largest acknowledged 1-RTT PN — used to age out the window.
     pub largest_acked_one_rtt: u64,
     pub largest_acked_one_rtt_seen: bool,
@@ -1466,30 +1878,25 @@ pub struct QuicConnection {
 
     // ── DATAGRAM (RFC 9221) ────────────────────────────────────────
     /// Peer's advertised `max_datagram_frame_size` (RFC 9221 §3),
-    /// captured from its transport parameters. 0 = peer won't accept
-    /// DATAGRAMs → outbound datagrams are dropped at the encoder. An
-    /// outbound payload larger than this value is also dropped (never
-    /// truncated, never retransmitted).
+    /// captured from its transport parameters: the largest whole DATAGRAM
+    /// frame it takes, 0 when it takes none.
+    /// [`QuicConnection::max_datagram`] is what that leaves for data.
     pub peer_max_datagram_frame_size: u64,
-    /// Single-slot outbound DATAGRAM staging. The app writes one
-    /// MSG_QUIC_DATAGRAM_TX per drain; the pump emits it in the next
-    /// 1-RTT packet and clears the slot. Unreliable: if a second TX
-    /// arrives before the first is flushed, the older one is dropped
-    /// (RFC 9221 §5.2 — datagrams may be dropped freely).
-    pub dgram_tx: [u8; QUIC_MAX_DATAGRAM_SIZE],
-    pub dgram_tx_len: usize,
-    pub dgram_tx_pending: bool,
-    /// Single-slot inbound DATAGRAM staging. `process_frames` writes a
-    /// received datagram here; the top-level loop forwards it to the app
-    /// (MSG_QUIC_DATAGRAM_RX) and clears the slot. Unreliable: a second
-    /// inbound datagram before the first is drained overwrites it.
-    pub dgram_rx: [u8; QUIC_MAX_DATAGRAM_SIZE],
+    /// Datagrams the application gave that no packet has carried yet.
+    pub dgram_tx: DatagramQueue,
+    /// When the application last gave a datagram, 0 for never: what
+    /// [`QuicConnection::keeps_datagram_room`] counts from.
+    pub dgram_used_ms: u64,
+    /// When stream data last had its turn, 0 for never: a packet left that
+    /// it filled first, or that left none of it waiting. What
+    /// [`QuicConnection::stream_turn_due`] counts from.
+    pub stream_turn_ms: u64,
+    /// The datagrams of the packet just read, each as its length in two
+    /// bytes and its data: handed to the application before the next packet
+    /// is read. Each took at least as much of its packet as it takes here,
+    /// less a byte for one that ran to the packet's end, so they fit.
+    pub dgram_rx: [u8; QUIC_DGRAM_MAX],
     pub dgram_rx_len: usize,
-    /// An application write for this session that cannot be staged yet —
-    /// its stream's send buffer or flow-control window has no room. Held
-    /// here, by the session it belongs to, so other sessions' commands
-    /// keep flowing; applied once there is room, in order before anything
-    /// else this session is sent.
     /// The largest datagram this connection sends: `SEND_DATAGRAM_MAX`,
     /// lowered to the peer's `max_udp_payload_size`.
     pub send_dgram_max: u16,
@@ -1549,6 +1956,11 @@ pub struct QuicConnection {
     /// `credit_sent`.
     pub credit_told: u32,
     pub credit_sent: bool,
+    /// An application write for this session that cannot be staged yet —
+    /// its stream's send buffer or flow-control window has no room. Held
+    /// here, by the session it belongs to, so other sessions' commands
+    /// keep flowing; applied once there is room, in order before anything
+    /// else this session is sent.
     pub app_held: bool,
     pub app_held_type: u8,
     pub app_held_len: u16,
@@ -1561,7 +1973,6 @@ pub struct QuicConnection {
     /// for each one applied; 0 once a write finds room at once.
     pub app_stall_ms: u64,
     pub app_held_payload: [u8; APP_HELD_MAX],
-    pub dgram_rx_pending: bool,
 
     // ── Connection migration (RFC 9000 §9) ────────────────────────
     /// True while we are validating a candidate 4-tuple before
@@ -1615,8 +2026,8 @@ pub struct QuicConnection {
     /// Sequence number of our connection ID the datagram was addressed to.
     pub recv_dcid_seq: u64,
     /// The packet being processed carried STREAM data this endpoint could
-    /// not take whole — ahead of a gap, past a full buffer, or for a stream
-    /// with no slot. It is not acknowledged, so the peer sends it again: a
+    /// not take whole — a piece behind a gap it has no place for, bytes past
+    /// a full buffer, or a stream with no slot. It is not acknowledged, so the peer sends it again: a
     /// packet is acknowledged only once everything in it is processed
     /// (RFC 9000 §13.1).
     pub rx_unaccepted: bool,
@@ -1645,6 +2056,8 @@ pub struct QuicConnection {
     /// The peer's address changed IP, not only port: on validation the
     /// RTT estimator restarts too (RFC 9000 §9.4).
     pub path_reset_rtt: bool,
+    /// The first 1-RTT packet number sent to the address being validated.
+    pub path_first_pn: u64,
     /// The outstanding PATH_CHALLENGE went out in a datagram of at least
     /// 1200 bytes. One that could not be expanded validates the address
     /// but not the path MTU, so a second, expanded one follows (§8.2.1).
@@ -1843,9 +2256,9 @@ pub struct QuicConnection {
     // ── Key update initiation (RFC 9001 §6) ────────────────────────
     /// 1-RTT packets emitted in the current key phase.
     pub one_rtt_pkts_since_phase: u32,
-    /// A locally-initiated key update is awaiting confirmation: a packet
-    /// sent in the new phase must be acknowledged before another update
-    /// may begin (RFC 9001 §6.1).
+    /// The peer has acknowledged no packet sent in the current phase yet,
+    /// whichever side began it: no other update may begin here until it
+    /// has (RFC 9001 §6.1).
     pub key_update_awaiting_ack: bool,
     /// The first packet number emitted in the current phase; the update
     /// is confirmed once the peer acknowledges a packet at or above it.
@@ -1872,12 +2285,9 @@ pub struct QuicConnection {
     /// increasing per flow, so two checkpoints are never told apart by the
     /// deltas between them alone.
     pub cont_export_gen: u32,
-    /// QUIESCE_BEGIN took effect: inbound 1-RTT packets are dropped unread
-    /// (the peer resends them to whoever owns the flow next), nothing is
-    /// delivered to the application and its writes wait. What is already
-    /// staged still drains. Ends with the pairing: a relayed
+    /// Where a QUIESCE_BEGIN stands. Ends with the pairing: a relayed
     /// CHECKPOINT_COMMITTED under the crash-continuous profile, or ABORT.
-    pub cont_quiesced: bool,
+    pub cont_quiesce: Quiesce,
     /// The CR_ACTIVATED this connection owes the coordinator did not leave
     /// `cont_out`; the per-step service sends it until it goes.
     pub cont_activated_owed: bool,
@@ -1951,6 +2361,77 @@ impl QuicConnection {
         self.idle_timeout_ms.max(3 * u64::from(self.pto_app()))
     }
 
+    /// Whether a stream holds something acknowledged that is not yet in
+    /// order (`RecvHalf::ahead`).
+    pub fn holds_ahead(&self) -> bool {
+        self.bidi_streams
+            .iter()
+            .any(|st| st.allocated && st.recv.ahead())
+            || self
+                .uni_streams
+                .iter()
+                .any(|st| st.allocated && st.recv.ahead())
+    }
+
+    /// Whether something here has no place in a checkpoint and only the
+    /// peer's next packets settle it: stream bytes past a gap, or a path not
+    /// yet proven.
+    pub fn unsettled(&self) -> bool {
+        self.holds_ahead() || self.path_validating || self.old_path_validating
+    }
+
+    /// Stream bytes the application wrote that have not been sent, and
+    /// those received that it has not been given, over every stream. Sent
+    /// bytes not yet acknowledged are neither: a checkpoint carries them,
+    /// and the successor sends them again.
+    pub fn stream_bytes_waiting(&self) -> (u32, u32) {
+        let unsent = |end: u64, sent: u64| end.saturating_sub(sent) as u32;
+        let mut out = unsent(self.stream_send.end(), self.stream_send.sent);
+        let mut undelivered = self.stream_recv_buf_len as u32;
+        for st in self.bidi_streams.iter().filter(|st| st.allocated) {
+            out += unsent(st.send.end(), st.send.sent);
+            undelivered += (st.recv.len + st.recv.held.bytes()) as u32;
+        }
+        for st in self.uni_streams.iter().filter(|st| st.allocated) {
+            out += unsent(st.send.end(), st.send.sent);
+            undelivered += (st.recv.len + st.recv.held.bytes()) as u32;
+        }
+        (out, undelivered)
+    }
+
+    /// Every stream byte held here, either way: what a checkpoint carries.
+    pub fn stream_bytes_held(&self) -> usize {
+        let bidi = self.bidi_streams.iter().filter(|st| st.allocated);
+        let uni = self.uni_streams.iter().filter(|st| st.allocated);
+        self.stream_send.len
+            + self.stream_recv_buf_len
+            + bidi.map(|st| st.send.len + st.recv.len).sum::<usize>()
+            + uni.map(|st| st.send.len + st.recv.len).sum::<usize>()
+    }
+
+    /// Which of a STREAM frame's bytes this connection takes.
+    pub fn intake(&self) -> Intake {
+        if self.cont_quiesce != Quiesce::No {
+            Intake::Gaps
+        } else if self.cont_profile != 0 || self.cont_mirror {
+            Intake::InOrder
+        } else {
+            Intake::Any
+        }
+    }
+
+    /// Whether 1-RTT packet `pn` is not to be processed: one the tracker
+    /// discards, or one whose acknowledgement waits for the standby.
+    pub fn discards_one_rtt(&self, pn: u64) -> bool {
+        let held = usize::from(self.cont_recv_hold_len);
+        self.one_rtt.ack_tracker.discards(pn)
+            || self
+                .cont_recv_hold
+                .iter()
+                .take(held)
+                .any(|&(held, _, _)| held == pn)
+    }
+
     /// The ack delay a peer's ACK frame reports, in milliseconds, as an RTT
     /// sample subtracts it (RFC 9002 §5.3): `ack_delay << ack_delay_exponent`
     /// microseconds in the application-data space, clamped to the peer's
@@ -1981,34 +2462,60 @@ impl QuicConnection {
         self.rtt.pto(self.peer_max_ack_delay_ms)
     }
 
-    /// A tracked 1-RTT packet was declared lost: owe again every STREAM
-    /// range and control frame it carried (RFC 9000 §13.3). A range whose
-    /// slot now holds another stream is dropped with it.
-    pub fn on_one_rtt_lost(&mut self, slot: usize) {
-        let frames = self.one_rtt_frames[slot];
-        self.one_rtt_frames[slot] = SentFrames::empty();
-        let mut i = 0;
-        while i < CHUNKS_PER_PACKET {
-            let c = frames.chunks[i];
-            i += 1;
+    /// Owe again every STREAM and CRYPTO range `frames` carried (RFC 9000
+    /// §13.3). A range whose slot holds another stream by this time is
+    /// dropped with the stream it belonged to.
+    fn owe_chunks(&mut self, frames: &SentFrames) {
+        for c in &frames.chunks {
+            let len = usize::from(c.len);
             match c.stream {
                 CHUNK_NONE => {}
-                CHUNK_MAIN => self.stream_send.on_lost(c.off, c.len as usize, c.fin),
-                CHUNK_CRYPTO => self.crypto_send[2].on_lost(c.off, c.len as usize, false),
+                CHUNK_MAIN => self.stream_send.on_lost(c.off, len, c.fin),
+                CHUNK_CRYPTO => self.crypto_send[2].on_lost(c.off, len, false),
                 k if k < CHUNK_UNI => {
                     let st = &mut self.bidi_streams[(k - CHUNK_BIDI) as usize];
                     if st.allocated && st.stream_id == c.stream_id {
-                        st.send.on_lost(c.off, c.len as usize, c.fin);
+                        st.send.on_lost(c.off, len, c.fin);
                     }
                 }
                 k => {
                     let st = &mut self.uni_streams[(k - CHUNK_UNI) as usize];
                     if st.allocated && st.stream_id == c.stream_id {
-                        st.send.on_lost(c.off, c.len as usize, c.fin);
+                        st.send.on_lost(c.off, len, c.fin);
                     }
                 }
             }
         }
+    }
+
+    /// Whether a packet not yet acknowledged carries the control frame
+    /// `ctrl`.
+    fn ctrl_in_flight(&self, ctrl: u128) -> bool {
+        self.one_rtt
+            .sent_packets
+            .iter()
+            .zip(&self.one_rtt_frames)
+            .any(|(p, frames)| p.live && frames.ctrl & ctrl != 0)
+    }
+
+    /// Whether the client may be without HANDSHAKE_DONE: it waits to be
+    /// sent, or a packet not yet acknowledged carries it.
+    pub fn owes_handshake_done(&self) -> bool {
+        self.pending_handshake_done || self.ctrl_in_flight(CTRL_HANDSHAKE_DONE)
+    }
+
+    /// Whether the peer may be without the spare connection ID it was
+    /// issued, likewise.
+    pub fn owes_new_connection_id(&self) -> bool {
+        self.alt_cid_len > 0 && (self.new_cid_tx_pending || self.ctrl_in_flight(CTRL_NEW_CID))
+    }
+
+    /// A tracked 1-RTT packet was declared lost: owe again every STREAM
+    /// range and control frame it carried (RFC 9000 §13.3).
+    pub fn on_one_rtt_lost(&mut self, slot: usize) {
+        let frames = self.one_rtt_frames[slot];
+        self.one_rtt_frames[slot] = SentFrames::empty();
+        self.owe_chunks(&frames);
         self.requeue_ctrl(frames.ctrl);
         let mut r = 0;
         while r < frames.retired_n as usize {
@@ -2017,7 +2524,9 @@ impl QuicConnection {
         }
     }
 
-    /// A tracked 1-RTT packet was acknowledged.
+    /// A tracked 1-RTT packet was acknowledged. Called after
+    /// [`Self::on_one_rtt_lost`] for the packets the same ACK frame shows
+    /// lost: a range both carried has arrived, and is not owed.
     pub fn on_one_rtt_acked(&mut self, slot: usize) {
         let frames = self.one_rtt_frames[slot];
         self.one_rtt_frames[slot] = SentFrames::empty();
@@ -2025,22 +2534,21 @@ impl QuicConnection {
         while i < CHUNKS_PER_PACKET {
             let c = frames.chunks[i];
             i += 1;
-            if !c.fin {
-                continue;
-            }
+            let len = usize::from(c.len);
             match c.stream {
-                CHUNK_NONE | CHUNK_CRYPTO => {}
-                CHUNK_MAIN => self.stream_send.fin_acked = true,
+                CHUNK_NONE => {}
+                CHUNK_CRYPTO => self.crypto_send[2].on_acked(c.off, len, false),
+                CHUNK_MAIN => self.stream_send.on_acked(c.off, len, c.fin),
                 k if k < CHUNK_UNI => {
                     let st = &mut self.bidi_streams[(k - CHUNK_BIDI) as usize];
                     if st.allocated && st.stream_id == c.stream_id {
-                        st.send.fin_acked = true;
+                        st.send.on_acked(c.off, len, c.fin);
                     }
                 }
                 k => {
                     let st = &mut self.uni_streams[(k - CHUNK_UNI) as usize];
                     if st.allocated && st.stream_id == c.stream_id {
-                        st.send.fin_acked = true;
+                        st.send.on_acked(c.off, len, c.fin);
                     }
                 }
             }
@@ -2146,8 +2654,8 @@ impl QuicConnection {
     }
 
     /// Drop every byte the peer has acknowledged from each send buffer. A
-    /// stream's acknowledged prefix ends at the lowest offset still owed:
-    /// the repair cursor, or the start of any range a live packet carries.
+    /// stream's acknowledged prefix ends at the lowest offset still owed or
+    /// carried by a live packet.
     pub fn release_acked_streams(&mut self) {
         let lowest_live = |conn: &QuicConnection, stream: u8, id: u64| -> Option<u64> {
             let mut low: Option<u64> = None;
@@ -2167,17 +2675,23 @@ impl QuicConnection {
             }
             low
         };
-        let prefix = |rtx: u64, live: Option<u64>| live.map_or(rtx, |l| l.min(rtx));
-        let main = prefix(self.stream_send.rtx, lowest_live(self, CHUNK_MAIN, 0));
+        let prefix = |owed: u64, live: Option<u64>| live.map_or(owed, |l| l.min(owed));
+        let main = prefix(
+            self.stream_send.owed_from(),
+            lowest_live(self, CHUNK_MAIN, 0),
+        );
         self.stream_send.release_to(main);
-        let crypto = prefix(self.crypto_send[2].rtx, lowest_live(self, CHUNK_CRYPTO, 0));
+        let crypto = prefix(
+            self.crypto_send[2].owed_from(),
+            lowest_live(self, CHUNK_CRYPTO, 0),
+        );
         self.crypto_send[2].release_to(crypto);
         let mut k = 0;
         while k < MAX_BIDI_STREAMS {
             if self.bidi_streams[k].allocated {
                 let id = self.bidi_streams[k].stream_id;
                 let low = lowest_live(self, CHUNK_BIDI + k as u8, id);
-                let acked = prefix(self.bidi_streams[k].send.rtx, low);
+                let acked = prefix(self.bidi_streams[k].send.owed_from(), low);
                 self.bidi_streams[k].send.release_to(acked);
             }
             k += 1;
@@ -2187,7 +2701,7 @@ impl QuicConnection {
             if self.uni_streams[k].allocated {
                 let id = self.uni_streams[k].stream_id;
                 let low = lowest_live(self, CHUNK_UNI + k as u8, id);
-                let acked = prefix(self.uni_streams[k].send.rtx, low);
+                let acked = prefix(self.uni_streams[k].send.owed_from(), low);
                 self.uni_streams[k].send.release_to(acked);
             }
             k += 1;
@@ -2215,6 +2729,15 @@ impl QuicConnection {
         }
     }
 
+    /// An Initial or Handshake packet was acknowledged: its CRYPTO range is
+    /// not owed, whatever became of another packet that carried it.
+    pub fn on_hs_acked(&mut self, level: EncLevel, slot: usize) {
+        let i = space_index(level);
+        let c = self.hs_crypto_frames[i][slot];
+        self.hs_crypto_frames[i][slot] = CryptoChunk::empty();
+        self.crypto_send[i].on_acked(c.off, usize::from(c.len), false);
+    }
+
     /// Drop the CRYPTO bytes of an Initial or Handshake space that the peer
     /// has acknowledged: everything below the lowest range still owed or in
     /// a live packet.
@@ -2224,7 +2747,7 @@ impl QuicConnection {
             EncLevel::Initial => &self.initial,
             _ => &self.handshake,
         };
-        let mut acked = self.crypto_send[i].rtx;
+        let mut acked = self.crypto_send[i].owed_from();
         let mut p = 0;
         while p < SENT_PACKET_RING {
             let c = self.hs_crypto_frames[i][p];
@@ -2374,31 +2897,16 @@ impl QuicConnection {
         }
     }
 
-    /// A 1-RTT probe timeout (RFC 9002 §6.2.4): owe again everything
-    /// unacknowledged, so the probe carries data the peer may be missing,
-    /// and the control frames of every packet still in flight.
+    /// A 1-RTT probe timeout (RFC 9002 §6.2.4): owe again what every packet
+    /// still in flight carried, so the probe brings data the peer may be
+    /// missing and none that it has acknowledged.
     pub fn requeue_for_probe(&mut self) {
-        self.stream_send.requeue_unacked();
-        self.crypto_send[2].requeue_unacked();
-        let mut k = 0;
-        while k < MAX_BIDI_STREAMS {
-            if self.bidi_streams[k].allocated {
-                self.bidi_streams[k].send.requeue_unacked();
-            }
-            k += 1;
-        }
-        let mut k = 0;
-        while k < MAX_UNI_STREAMS {
-            if self.uni_streams[k].allocated {
-                self.uni_streams[k].send.requeue_unacked();
-            }
-            k += 1;
-        }
         let mut p = 0;
         while p < SENT_PACKET_RING {
             if self.one_rtt.sent_packets[p].live {
-                let ctrl = self.one_rtt_frames[p].ctrl;
-                self.requeue_ctrl(ctrl);
+                let frames = self.one_rtt_frames[p];
+                self.owe_chunks(&frames);
+                self.requeue_ctrl(frames.ctrl);
             }
             p += 1;
         }
@@ -2448,6 +2956,7 @@ impl QuicConnection {
             congestion_window: INITIAL_WINDOW,
             ssthresh: u64::MAX,
             recovery_start_time: 0,
+            acked_sent_ms: 0,
             largest_acked_one_rtt: 0,
             largest_acked_one_rtt_seen: false,
             psk: [0; 48],
@@ -2479,10 +2988,10 @@ impl QuicConnection {
             alpn_selected: [0; MAX_ALPN],
             alpn_selected_len: 0,
             peer_max_datagram_frame_size: 0,
-            dgram_tx: [0; QUIC_MAX_DATAGRAM_SIZE],
-            dgram_tx_len: 0,
-            dgram_tx_pending: false,
-            dgram_rx: [0; QUIC_MAX_DATAGRAM_SIZE],
+            dgram_tx: DatagramQueue::empty(),
+            dgram_used_ms: 0,
+            stream_turn_ms: 0,
+            dgram_rx: [0; QUIC_DGRAM_MAX],
             dgram_rx_len: 0,
             send_dgram_max: SEND_DATAGRAM_MAX as u16,
             peer_phase_acked: true,
@@ -2509,7 +3018,6 @@ impl QuicConnection {
             app_held_since_ms: 0,
             app_stall_ms: 0,
             app_held_payload: [0; APP_HELD_MAX],
-            dgram_rx_pending: false,
             path_validating: false,
             path_challenge_data: [0; 8],
             path_validate_ms: 0,
@@ -2533,6 +3041,7 @@ impl QuicConnection {
             amp_rx: 0,
             amp_tx: 0,
             path_reset_rtt: false,
+            path_first_pn: 0,
             challenge_expanded: false,
             challenge_refresh: false,
             old_path_validating: false,
@@ -2612,7 +3121,7 @@ impl QuicConnection {
             cont_mirror: false,
             cont_ckpt_gen: 0,
             cont_export_gen: 0,
-            cont_quiesced: false,
+            cont_quiesce: Quiesce::No,
             cont_activated_owed: false,
             cont_last_digest: [0; 32],
             cont_held_delta: 0,
@@ -2638,7 +3147,8 @@ impl QuicConnection {
     }
 
     /// Whether every byte, FIN and RESET_STREAM the application sent on this
-    /// session has been acknowledged, a held write included.
+    /// session has been acknowledged, a held write included, and every
+    /// datagram it still holds has left.
     pub fn app_flushed(&self) -> bool {
         fn settled<const N: usize>(send: &SendHalf<N>, abort: &StreamAbort) -> bool {
             if abort.reset_pending || abort.reset_emitted {
@@ -2655,7 +3165,7 @@ impl QuicConnection {
             .uni_streams
             .iter()
             .all(|st| !st.allocated || !st.locally_initiated || settled(&st.send, &st.abort));
-        !self.app_held && bidi && uni
+        !self.app_held && self.dgram_tx.is_empty() && bidi && uni
     }
 
     /// Bytes the application may still send before the peer's connection
@@ -2691,65 +3201,230 @@ impl QuicConnection {
         self.credit_received(n);
     }
 
-    /// NewReno (RFC 9002 §B.5) — apply on every fresh ACK that covers
-    /// previously-unacked, ack-eliciting bytes. `acked_bytes` is the
-    /// number of bytes the ACK newly covers. `now_ms` is the current
-    /// wall-clock time. Recovery aging is intentionally simple: we
-    /// only re-enter recovery if the new loss event timestamp exceeds
-    /// `recovery_start_time` (RFC 9002 §B.4).
-    pub fn cc_on_ack(&mut self, acked_bytes: u64, _now_ms: u64) {
-        if acked_bytes == 0 {
-            return;
+    /// The most data bytes a datagram to this peer carries, 0 when it takes
+    /// none: what the smaller of the two frame limits leaves (RFC 9221 §3).
+    pub fn max_datagram(&self) -> u16 {
+        let frame = self
+            .peer_max_datagram_frame_size
+            .min(DATAGRAM_FRAME_MAX as u64) as u16;
+        frame.saturating_sub(DATAGRAM_FRAME_HEADER as u16)
+    }
+
+    /// Whether this session keeps room in the congestion window for
+    /// datagrams: its application gave one in the last `DATAGRAM_ROOM_MS`,
+    /// or one still waits.
+    pub fn keeps_datagram_room(&self, now_ms: u64) -> bool {
+        self.dgram_used_ms != 0
+            && (!self.dgram_tx.is_empty()
+                || now_ms.saturating_sub(self.dgram_used_ms) < DATAGRAM_ROOM_MS)
+    }
+
+    /// Bytes of the packets in flight that carry stream data.
+    pub fn stream_bytes_in_flight(&self) -> u64 {
+        let mut bytes = 0u64;
+        for (p, frames) in self.one_rtt.sent_packets.iter().zip(&self.one_rtt_frames) {
+            if p.live && p.in_flight && frames.carries_stream() {
+                bytes += u64::from(p.bytes);
+            }
         }
-        if self.bytes_in_flight >= acked_bytes {
-            self.bytes_in_flight -= acked_bytes;
-        } else {
-            self.bytes_in_flight = 0;
+        bytes
+    }
+
+    /// Whether stream data, or a stream's end, waits to be sent.
+    pub fn stream_data_waits(&self) -> bool {
+        (!self.framed_app_surface && self.stream_send.has_pending())
+            || self
+                .bidi_streams
+                .iter()
+                .any(|st| st.allocated && st.send.has_pending())
+            || self
+                .uni_streams
+                .iter()
+                .any(|st| st.allocated && st.locally_initiated && st.send.has_pending())
+    }
+
+    /// Whether another packet of stream data leaves datagrams their share
+    /// of the congestion window, with `in_flight` bytes of such packets out
+    /// (`stream_bytes_in_flight`). One packet may always be out, however
+    /// small the window: what holds the next back is then a packet in
+    /// flight, whose acknowledgement or loss timer wakes the sender.
+    pub fn stream_share_left(&self, in_flight: u64) -> bool {
+        in_flight == 0
+            || in_flight.saturating_add(MAX_DATAGRAM_SIZE)
+                <= self.congestion_window / STREAM_SHARE_DIVISOR
+    }
+
+    /// Whether stream data is due a packet that it fills first: its last
+    /// turn is `STREAM_TURN_RTTS` round trips ago, or it never had one. What
+    /// follows a datagram into its packet is no turn while more waits, for
+    /// it may be a few bytes. The clock counts whole milliseconds, so the
+    /// wait is never less than one.
+    pub fn stream_turn_due(&self, now_ms: u64) -> bool {
+        let wait = STREAM_TURN_RTTS * u64::from(self.rtt.smoothed_rtt);
+        self.stream_turn_ms == 0 || now_ms.saturating_sub(self.stream_turn_ms) >= wait.max(1)
+    }
+
+    /// Whether an acknowledgement may grow the window. One that is not used
+    /// is not grown (RFC 9002 §7.8): a loss reduces the window and not what
+    /// is in flight, so it would not slow a sender whose window had grown
+    /// far past its use (RFC 9438 §4.6). It is used when it is full, and
+    /// when something waits: the window holds that back, or the datagrams'
+    /// share of it does, which like pacing is no sign of a sender with
+    /// nothing to say. What is past the packets a connection keeps track of
+    /// is never used.
+    pub fn window_may_grow(&self) -> bool {
+        self.congestion_window < SENT_PACKET_RING as u64 * MAX_DATAGRAM_SIZE
+            && (!self.cc_can_send(MAX_DATAGRAM_SIZE)
+                || !self.dgram_tx.is_empty()
+                || self.stream_data_waits())
+    }
+
+    /// Whether a packet sent at `sent_ms` was sent before the current
+    /// recovery period began or as it did (RFC 9002 §B.5): its loss belongs
+    /// to the loss that began the period, and its acknowledgement does not
+    /// grow the window.
+    pub fn in_recovery(&self, sent_ms: u64) -> bool {
+        self.recovery_start_time != 0 && sent_ms <= self.recovery_start_time
+    }
+
+    /// Congestion control on an acknowledgement (RFC 9002 §B.5, RFC 9438
+    /// §4.3) — apply on every fresh ACK that covers previously-unacked,
+    /// ack-eliciting bytes.
+    /// `acked_bytes` is how many leave flight; `growing_bytes`, how many of
+    /// them were in packets sent since recovery began, which alone grow the
+    /// window (§7.3.2).
+    pub fn cc_on_ack(&mut self, acked_bytes: u64, growing_bytes: u64) {
+        self.bytes_in_flight = self.bytes_in_flight.saturating_sub(acked_bytes);
+        if growing_bytes == 0 {
+            return;
         }
         if self.congestion_window < self.ssthresh {
             // Slow start (RFC 9002 §B.5): cwnd += acked_bytes.
-            self.congestion_window = self.congestion_window.saturating_add(acked_bytes);
+            self.congestion_window = self.congestion_window.saturating_add(growing_bytes);
         } else {
-            // Congestion avoidance: cwnd += MAX_DATAGRAM * acked / cwnd.
+            // Congestion avoidance: cwnd += step * acked / cwnd, a step for
+            // each window's worth acknowledged.
+            // `ssthresh` is 7/10 of the window the last loss found, which
+            // tells how far the window has to go back. Where the minimum
+            // cut the reduction short it grows by whole packets at once.
+            // Here `ssthresh` is no more than the window.
+            let regaining = self.ssthresh > MINIMUM_WINDOW
+                && self.congestion_window * u64::from(LOSS_REDUCTION_NUMERATOR)
+                    < self.ssthresh * u64::from(LOSS_REDUCTION_DENOMINATOR);
+            let step = if regaining {
+                REGAIN_STEP
+            } else {
+                MAX_DATAGRAM_SIZE as u32
+            };
             // u32 division avoids `__aeabi_uldivmod`, which the PIC-only
             // crt on thumbv8m doesn't provide.
-            let num =
-                (MAX_DATAGRAM_SIZE as u32).saturating_mul(acked_bytes.min(u32::MAX as u64) as u32);
+            let num = step.saturating_mul(growing_bytes.min(u32::MAX as u64) as u32);
             let denom = self.congestion_window.min(u32::MAX as u64).max(1) as u32;
             let inc = (num / denom).max(1) as u64;
             self.congestion_window = self.congestion_window.saturating_add(inc);
         }
     }
 
-    /// NewReno on loss (RFC 9002 §B.6) — halve cwnd, set ssthresh, but
-    /// only if the loss occurred outside an existing recovery period.
-    /// `loss_time_ms` is the time the lost packet was sent.
-    pub fn cc_on_loss(&mut self, lost_bytes: u64, loss_time_ms: u64) {
-        if self.bytes_in_flight >= lost_bytes {
-            self.bytes_in_flight -= lost_bytes;
-        } else {
-            self.bytes_in_flight = 0;
-        }
-        // Only collapse if outside the existing recovery period.
-        if loss_time_ms <= self.recovery_start_time {
+    /// Congestion control on loss (RFC 9002 §B.6, §B.8, RFC 9438 §4.6) —
+    /// reduce cwnd to 7/10 and set ssthresh, once for all the losses of one
+    /// flight. `latest_lost_ms` is when the newest of the lost packets was
+    /// sent: at or before the start of the current recovery period, the
+    /// window was reduced for them already. The period that begins here
+    /// starts at `now_ms`.
+    pub fn cc_on_loss(&mut self, lost_bytes: u64, latest_lost_ms: u64, now_ms: u64) {
+        self.bytes_in_flight = self.bytes_in_flight.saturating_sub(lost_bytes);
+        if self.in_recovery(latest_lost_ms) {
             return;
         }
-        self.recovery_start_time = loss_time_ms;
-        // RFC 9002 §B.6 mandates cwnd / 2; expressed as a shift since
-        // the thumbv8m PIC-only crt doesn't provide u64 division.
-        let _ = (LOSS_REDUCTION_NUMERATOR, LOSS_REDUCTION_DENOMINATOR);
-        self.ssthresh = self.congestion_window >> 1;
-        if self.ssthresh < MINIMUM_WINDOW {
-            self.ssthresh = MINIMUM_WINDOW;
-        }
+        // 0 is no recovery yet.
+        self.recovery_start_time = now_ms.max(1);
+        // In u32, since the thumbv8m PIC-only crt doesn't provide u64
+        // division. The product fits for a window of up to 613,566,756
+        // bytes, and a larger one counts as that. What a connection has in
+        // flight never comes near: `SENT_PACKET_RING` packets.
+        let most = u32::MAX / LOSS_REDUCTION_NUMERATOR;
+        let window = self.congestion_window.min(u64::from(most)) as u32;
+        let left = window * LOSS_REDUCTION_NUMERATOR / LOSS_REDUCTION_DENOMINATOR;
+        self.ssthresh = u64::from(left).max(MINIMUM_WINDOW);
         self.congestion_window = self.ssthresh;
     }
 
-    /// RFC 9002 §B.7 — persistent congestion: when no ACKs have arrived
-    /// for a duration spanning more than three PTOs, collapse the
-    /// window to MINIMUM_WINDOW.
-    pub fn cc_on_persistent_congestion(&mut self) {
-        self.congestion_window = MINIMUM_WINDOW;
+    /// Persistent congestion (RFC 9002 §7.6): when an acknowledgement shows
+    /// that everything sent over a span of more than three probe timeouts
+    /// was lost, the window falls to its minimum. `lost` and `acked` are the
+    /// slots of `level`'s ring that acknowledgement settled; a slot keeps
+    /// its packet's fields until it is used again.
+    ///
+    /// Only an acknowledgement asks. What the loss timer declares lost was
+    /// sent within a round trip and an eighth of a packet already
+    /// acknowledged, and that is no such span.
+    pub fn cc_on_persistent_congestion(&mut self, level: EncLevel, lost: u64, acked: u64) {
+        let space = match level {
+            EncLevel::Initial => &self.initial,
+            EncLevel::Handshake => &self.handshake,
+            EncLevel::OneRtt => &self.one_rtt,
+        };
+        if self.rtt.first_ms == 0 {
+            return;
+        }
+        // Sent since the first RTT sample, and since the newest packet of
+        // any space acknowledged before (§7.6.2).
+        let since = self.rtt.first_ms.max(self.acked_sent_ms);
+        // The peer's delay counts whatever the space (§7.6.1).
+        let span = 3 * u64::from(self.pto_app());
+        // One run of lost packets after another, each ended by a packet
+        // this acknowledgement names.
+        let mut from = 0u64;
+        loop {
+            let mut end = u64::MAX;
+            let mut first = u64::MAX;
+            let mut last = 0u64;
+            for (ix, p) in space.sent_packets.iter().enumerate() {
+                if acked & (1 << ix) != 0 && p.pn >= from {
+                    end = end.min(p.pn);
+                }
+            }
+            for (ix, p) in space.sent_packets.iter().enumerate() {
+                if lost & (1 << ix) != 0
+                    && p.in_flight
+                    && p.sent_ms > since
+                    && (from..end).contains(&p.pn)
+                {
+                    first = first.min(p.sent_ms);
+                    last = last.max(p.sent_ms);
+                }
+            }
+            if last.saturating_sub(first) > span {
+                self.congestion_window = MINIMUM_WINDOW;
+                self.recovery_start_time = 0;
+                return;
+            }
+            if end == u64::MAX {
+                return;
+            }
+            from = end + 1;
+        }
+    }
+
+    /// The peer has proven the address this connection moved to: congestion
+    /// control starts anew there, and the round-trip estimate too for
+    /// another host (RFC 9000 §9.4). What went to the old address counts
+    /// toward neither from here; it is still repaired when it is lost.
+    pub fn restart_path(&mut self) {
+        self.congestion_window = INITIAL_WINDOW;
+        self.ssthresh = u64::MAX;
+        self.recovery_start_time = 0;
+        let mut in_flight = 0u64;
+        for p in &mut self.one_rtt.sent_packets {
+            p.in_flight &= p.pn >= self.path_first_pn;
+            if p.live && p.in_flight {
+                in_flight += u64::from(p.bytes);
+            }
+        }
+        self.bytes_in_flight = in_flight;
+        if self.path_reset_rtt {
+            self.rtt = RttSample::new();
+        }
     }
 
     /// RFC 9002 §7 — congestion-controlled send permitted iff
@@ -3069,14 +3744,8 @@ pub const TP_INITIAL_SOURCE_CID: u64 = 0x0f;
 pub const TP_RETRY_SOURCE_CID: u64 = 0x10;
 /// RFC 9221 §3 — `max_datagram_frame_size`. Advertising a non-zero
 /// value signals the peer it MAY send DATAGRAM frames up to that size.
-/// We advertise the largest datagram we can stage inbound.
+/// We advertise `DATAGRAM_FRAME_MAX`.
 pub const TP_MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20;
-
-/// The largest DATAGRAM frame we advertise we can receive and will send
-/// (RFC 9221 §3). Bounds the staging copies; sized so a frame fits one
-/// `SEND_DATAGRAM_MAX` packet beside its header, tag, an ACK and the
-/// credit frames a packet may carry.
-pub const QUIC_MAX_DATAGRAM_SIZE: usize = 1024;
 
 /// `max_ack_delay` when the peer does not send one (RFC 9000 §18.2).
 pub const DEFAULT_MAX_ACK_DELAY_MS: u32 = 25;
@@ -3176,12 +3845,12 @@ pub unsafe fn build_transport_params_client(
     );
     tp_put_int(out, &mut pos, TP_ACTIVE_CONNECTION_ID_LIMIT, 2);
     // RFC 9221 §3: advertise our inbound DATAGRAM capacity so the peer
-    // may send unreliable datagrams up to this size.
+    // may send unreliable datagrams in frames up to this size.
     tp_put_int(
         out,
         &mut pos,
         TP_MAX_DATAGRAM_FRAME_SIZE,
-        QUIC_MAX_DATAGRAM_SIZE as u64,
+        DATAGRAM_FRAME_MAX as u64,
     );
     // RFC 9000 §18.2: advertise disable_active_migration ONLY when the
     // module is configured to refuse migration. By default we support it
@@ -3267,7 +3936,7 @@ pub unsafe fn build_transport_params_server(
         out,
         &mut pos,
         TP_MAX_DATAGRAM_FRAME_SIZE,
-        QUIC_MAX_DATAGRAM_SIZE as u64,
+        DATAGRAM_FRAME_MAX as u64,
     );
     // RFC 9000 §18.2: advertise disable_active_migration ONLY when
     // configured to refuse migration (default: support it, omit the TP).

@@ -5,12 +5,15 @@
 //! `VideoRaster` regions. The module retains the last committed frame's
 //! records and draws them a band at a time into one band buffer, so its
 //! memory is a few kilobytes of records and one band whatever the surface.
+//! The `gpu` build has two ports more, `commands` and `outcomes`, and holds
+//! the buffers its params size besides (`gpu`).
 //!
 //! With `placed` set the display shows the raster inputs itself, on layers
 //! under the picture: the picture is transparent where nothing is drawn, a
 //! SURFACE record clears its box, and `placement` tells the display, ahead
-//! of each frame, where every input goes. No input is wired here, and none
-//! of their pixels is drawn, copied or waited for.
+//! of each frame of `pixels`, where every input goes. A frame a GPU shows
+//! itself takes that with it. No input is wired here, and none of their
+//! pixels is drawn, copied or waited for.
 //!
 //! A step reads what the raster inputs hold, then either moves the frame
 //! being sent forward by at most one band, or takes records from `draw`
@@ -29,7 +32,8 @@
 //! from the heap, and filter groups once `filter_results` is above 0, the
 //! band then held to the widest stream's rows and every buffer widened by
 //! `filter_reach`, paid from `filter_bytes`, and draws over placed
-//! surfaces (`placed`); `panel` every operation that
+//! surfaces (`placed`); `gpu` the same operations, drawn by the GPU behind
+//! `commands` where there is one (`gpu`); `panel` every operation that
 //! needs no buffer, with none of those params; `basic` the operations of
 //! the first contract alone.
 
@@ -50,9 +54,16 @@ use fluxor_rt::*;
 #[cfg(feature = "placed")]
 use fluxor_sdk::video::raster::Layers;
 use fluxor_sdk::video::raster::{
-    self, Band, Entry, Event, Held, Index, Ingest, Input, Painter, Shape, Short, Slot, Store,
-    Surfaces, Texels, BAND_BPP, GROUP_BPP,
+    self, Band, Entry, Event, Held, Index, Ingest, Input, Origin, Painter, Shape, Short, Slot,
+    Store, Surfaces, Texels, BAND_BPP, GROUP_BPP,
 };
+
+/// What the start of the `gpu` build draws to check the GPU by.
+#[cfg(feature = "gpu")]
+mod check;
+/// The `gpu` build: frames drawn by the GPU behind `commands`.
+#[cfg(feature = "gpu")]
+mod gpu;
 
 /// The deepest SAVE nesting and the most live rounded clips
 /// (`max_depth` on the `draw` port).
@@ -76,12 +87,15 @@ const INDEX_RECORDS: usize = 256;
 const HASH_BYTES_PER_STEP: usize = 4096;
 /// The heap besides what the params size: the block header and the padding
 /// between the parts (`heap_per_param.base`).
+#[cfg(not(feature = "gpu"))]
 const ARENA_BASE: u32 = 192;
+#[cfg(feature = "gpu")]
+const ARENA_BASE: u32 = 192 + (gpu::HEAP + PATH_BYTES_MORE) as u32;
 /// Heap bytes each raster input takes besides its buffers, and each
 /// resource id takes: the `surfaces` and `max_resources` terms of
 /// `heap_per_param` (`bytes_each`), which the tables carved below fit.
 const INPUT_HEAP_EACH: usize = 144;
-const RESOURCE_HEAP_EACH: usize = 76;
+const RESOURCE_HEAP_EACH: usize = 80;
 const _: () = assert!(core::mem::size_of::<Input>() <= INPUT_HEAP_EACH);
 const _: () = assert!(
     core::mem::size_of::<vd::Resource>() + core::mem::size_of::<Slot>() <= RESOURCE_HEAP_EACH
@@ -155,8 +169,8 @@ const LAYER_DEPTH_MAX: usize = 8;
 #[cfg(not(any(feature = "layer", feature = "mask", feature = "clip_path")))]
 const LAYER_DEPTH_MAX: usize = 0;
 /// SAVE levels the painter keeps: `Painter::stack_levels` at the most
-/// groups.
-const STACK_LEVELS: usize = MAX_DEPTH + LAYER_DEPTH_MAX;
+/// groups, and beside a GPU the one of `Painter::with_parts`.
+const STACK_LEVELS: usize = MAX_DEPTH + LAYER_DEPTH_MAX + cfg!(feature = "gpu") as usize;
 /// PAINT slots: the live paint and one a level, `Painter::paint_bytes`
 /// at the most groups; none in a build without a paint operation.
 const PAINT_BYTES: usize = if OPS & OPS_PAINTS != 0 {
@@ -169,8 +183,15 @@ const PAINT_BYTES: usize = if OPS & OPS_PAINTS != 0 {
 /// sixteen rows of 480). Each `layer_depth`, `mask_depth` and `clip_paths`
 /// term of the variant's `heap_per_param` pays one level of this; an
 /// instance drawing a larger band with any of them non-zero is refused.
+///
+/// Beside a GPU the processor draws what the GPU's frames are short of, at a
+/// display's width: a level is then thirty-two rows of 1,920.
 #[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
-const BUFFER_PIXELS: usize = BAND_BYTES_DEFAULT as usize / BAND_BPP;
+const BUFFER_PIXELS: usize = if cfg!(feature = "gpu") {
+    1920 * 32
+} else {
+    BAND_BYTES_DEFAULT as usize / BAND_BPP
+};
 #[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
 const LAYER_DEPTH_DEFAULT: u8 = 4;
 #[cfg(any(feature = "layer", feature = "mask", feature = "clip_path"))]
@@ -191,10 +212,20 @@ const FRAME_BYTES_DEFAULT: u32 = 8192;
 const RESOURCE_BYTES_DEFAULT: u32 = 16_384;
 const RECORD_BYTES_DEFAULT: u32 = 2048;
 const PATH_BYTES_DEFAULT: u32 = 7680;
+/// Bytes of path cells beside those of `path_bytes`. A GPU's frames take a
+/// path sixteen rows at a time, the height of a square of them: as many of
+/// 1,920 cells.
+const PATH_BYTES_MORE: usize = if cfg!(feature = "gpu") {
+    1920 * 16 * 4
+} else {
+    0
+};
 
 // A build that draws over placed surfaces has the params of the default
 // build, `placed` among them.
 const _: () = assert!(!cfg!(feature = "placed") || cfg!(feature = "filter"));
+// The build that draws on a GPU draws over them too.
+const _: () = assert!(!cfg!(feature = "gpu") || cfg!(feature = "placed"));
 
 /// Nothing of the band has been sent.
 const SEND_NONE: u8 = 0;
@@ -301,7 +332,7 @@ pub struct State {
     /// The `placement` output; negative when it is not wired.
     #[cfg(feature = "placed")]
     placement: i32,
-    /// The layers under the frame being sent.
+    /// The layers under the frame the job sends.
     #[cfg(feature = "placed")]
     under: Layers,
     /// The inputs last logged as named where no layer can stand for them.
@@ -352,6 +383,11 @@ pub struct State {
     /// The surface the consumer of `pixels` was last sent.
     shown: Option<(u16, u16)>,
     job: Job,
+    /// The params of the `gpu` build.
+    #[cfg(feature = "gpu")]
+    gpu_params: gpu::Params,
+    #[cfg(feature = "gpu")]
+    gpu: Option<gpu::Gpu>,
 }
 
 /// The params schema: every build's params, then `$extra`, the params of
@@ -412,9 +448,10 @@ macro_rules! params_with {
     };
 }
 
-mod params_def {
-    use super::*;
-    #[cfg(feature = "filter")]
+/// `params_with` the params of a build that filters, then `$extra`.
+#[cfg(feature = "filter")]
+macro_rules! filter_params_with {
+    ($($extra:tt)*) => {
     params_with! {
         34, layer_depth, u8, LAYER_DEPTH_DEFAULT, max LAYER_DEPTH_MAX
             => |s, d, len| { s.layer_depth = p_u8(d, len, 0, LAYER_DEPTH_DEFAULT); };
@@ -429,6 +466,29 @@ mod params_def {
         40, filter_bytes, u32, 0
             => |s, d, len| { s.filter_bytes = p_u32(d, len, 0, 0); };
         41, placed, u8, 0, max 1 => |s, d, len| { s.placed = p_u8(d, len, 0, 0); };
+        $($extra)*
+    }
+    };
+}
+
+mod params_def {
+    use super::*;
+    #[cfg(all(feature = "filter", not(feature = "gpu")))]
+    filter_params_with! {}
+    #[cfg(feature = "gpu")]
+    filter_params_with! {
+        43, records_kb, u16, gpu::RECORDS_KB_DEFAULT
+            => |s, d, len| { s.gpu_params.records_kb = p_u16(d, len, 0, gpu::RECORDS_KB_DEFAULT); };
+        44, lists_kb, u16, gpu::LISTS_KB_DEFAULT
+            => |s, d, len| { s.gpu_params.lists_kb = p_u16(d, len, 0, gpu::LISTS_KB_DEFAULT); };
+        45, upload_kb, u16, gpu::UPLOAD_KB_DEFAULT
+            => |s, d, len| { s.gpu_params.upload_kb = p_u16(d, len, 0, gpu::UPLOAD_KB_DEFAULT); };
+        46, pictures, u16, gpu::PICTURES_DEFAULT
+            => |s, d, len| { s.gpu_params.pictures = p_u16(d, len, 0, gpu::PICTURES_DEFAULT); };
+        47, texel_layers, u8, gpu::TEXEL_LAYERS_DEFAULT
+            => |s, d, len| { s.gpu_params.texel_layers = p_u8(d, len, 0, gpu::TEXEL_LAYERS_DEFAULT); };
+        48, mark_layers, u8, gpu::MARK_LAYERS_DEFAULT
+            => |s, d, len| { s.gpu_params.mark_layers = p_u8(d, len, 0, gpu::MARK_LAYERS_DEFAULT); };
     }
     #[cfg(all(
         any(feature = "layer", feature = "mask", feature = "clip_path"),
@@ -473,7 +533,12 @@ struct Rasters<'a> {
 
 impl Surfaces for Rasters<'_> {
     fn surface(&self, input: u8) -> Option<Texels<'_>> {
-        self.inputs.get(usize::from(input))?.texels()
+        let from = self.inputs.get(usize::from(input))?;
+        let commit = from.commits();
+        Some(
+            from.texels()?
+                .from_origin(Origin::Surface { input, commit }),
+        )
     }
 
     fn placed(&self) -> bool {
@@ -523,8 +588,16 @@ unsafe fn inputs<'a>(s: &State) -> &'a mut [Input] {
     core::slice::from_raw_parts_mut(s.inputs, held_inputs(s))
 }
 
-unsafe fn log(sys: &SyscallTable, msg: &[u8]) {
-    dev_log(sys, 1, msg.as_ptr(), msg.len());
+/// The log's levels: what stops the module, what costs it something, and what
+/// it does.
+const ERROR: u8 = 1;
+#[cfg(feature = "gpu")]
+const WARN: u8 = 2;
+#[cfg(feature = "gpu")]
+const INFO: u8 = 3;
+
+unsafe fn log(sys: &SyscallTable, level: u8, msg: &[u8]) {
+    dev_log(sys, level, msg.as_ptr(), msg.len());
 }
 
 /// One diagnostic line, built from parts.
@@ -558,8 +631,8 @@ impl Line {
         self.put(&digits[..len.min(digits.len())])
     }
 
-    unsafe fn log(&self, sys: &SyscallTable) {
-        dev_log(sys, 1, self.buf.as_ptr(), self.n);
+    unsafe fn log(&self, sys: &SyscallTable, level: u8) {
+        dev_log(sys, level, self.buf.as_ptr(), self.n);
     }
 }
 
@@ -569,11 +642,11 @@ fn short_text(short: Short) -> &'static [u8] {
     // A chain of comparisons, not a `match`: a table of slices would be
     // addresses in `.rodata`, which no PIC image may hold.
     if short == Short::Layers {
-        b"the group buffers: with layer_depth above 0 the band holds at most 7680 pixels"
+        b"the group buffers: layer_depth above 0 holds the band to the pixels a level has"
     } else if short == Short::Masks {
-        b"the mask buffers: with mask_depth above 0 the band holds at most 7680 pixels"
+        b"the mask buffers: mask_depth above 0 holds the band to the pixels a level has"
     } else if short == Short::ClipPaths {
-        b"the clip-path masks: with clip_paths above 0 the band holds at most 7680 pixels"
+        b"the clip-path masks: clip_paths above 0 holds the band to the pixels a level has"
     } else if short == Short::Paints {
         b"the paint slots: one of gradient_stops stops a SAVE level"
     } else if short == Short::Stack {
@@ -637,7 +710,7 @@ unsafe fn log_fault(sys: &SyscallTable, fault: vd::Fault, offset: u64) {
         .put(raster::fault_text(fault))
         .put(b" at byte ")
         .dec(offset.min(u64::from(u32::MAX)) as u32)
-        .log(sys);
+        .log(sys, ERROR);
 }
 
 /// `n` rounded up to the alignment every part of the heap block starts on.
@@ -676,7 +749,7 @@ unsafe fn carve(s: &mut State, block: *mut u8, bufs: &mut [[*mut u8; 2]; INPUTS_
         .cast();
     s.resources = c.take(ids * core::mem::size_of::<vd::Resource>()).cast();
     s.slots = c.take(ids * core::mem::size_of::<Slot>()).cast();
-    s.cells = c.take(s.path_bytes as usize).cast();
+    s.cells = c.take(s.path_bytes as usize + PATH_BYTES_MORE).cast();
     s.carry = c.take(s.record_bytes as usize);
     s.frames = [
         c.take(s.frame_bytes as usize),
@@ -691,6 +764,8 @@ unsafe fn carve(s: &mut State, block: *mut u8, bufs: &mut [[*mut u8; 2]; INPUTS_
         *pair = [c.take(cap), c.take(cap)];
     }
     s.pack_heap = c.take(s.pack_bytes as usize);
+    #[cfg(feature = "gpu")]
+    gpu::carve(s, &mut c);
     c.at
 }
 
@@ -796,10 +871,13 @@ unsafe fn painter(s: &mut State, limits: &vd::Limits) -> Result<Painter<'static,
     let painter = Painter::admitting(&mut (*me).stack, &mut (*me).clips)
         .with_paths(core::slice::from_raw_parts_mut(
             s.cells,
-            s.path_bytes as usize / 4,
+            (s.path_bytes as usize + PATH_BYTES_MORE) / 4,
         ))
         .with_paints(&mut (*me).paints);
-    lend_buffers(s, painter).admit(limits, w, rows)
+    let painter = lend_buffers(s, painter).admit(limits, w, rows)?;
+    #[cfg(feature = "gpu")]
+    let painter = painter.with_parts(limits)?;
+    Ok(painter)
 }
 
 /// The painter lent the band buffers `carve_buffers` placed.
@@ -835,7 +913,7 @@ unsafe fn lend_buffers(_s: &State, painter: Painter<'static, OPS>) -> Painter<'s
 pub unsafe extern "C" fn module_new(
     in_chan: i32,
     out_chan: i32,
-    _ctrl_chan: i32,
+    ctrl_chan: i32,
     params: *const u8,
     params_len: usize,
     state: *mut u8,
@@ -854,6 +932,8 @@ pub unsafe extern "C" fn module_new(
     // Zeroed bytes are not `None` for an option whose niche is a flag.
     core::ptr::write(&raw mut s.ingest, None);
     core::ptr::write(&raw mut s.painter, None);
+    #[cfg(feature = "gpu")]
+    core::ptr::write(&raw mut s.gpu, None);
     s.syscalls = syscalls as *const SyscallTable;
     let sys = &*s.syscalls;
     if !params.is_null() && params_len > 0 {
@@ -895,10 +975,10 @@ pub unsafe extern "C" fn module_new(
         // from the retained frame, which then has to be all of the picture.
         Some(b"[draw_raster] refusing to construct: damage is full or partial, and partial takes no surfaces but placed ones")
     } else {
-        placed_refusal(s, sys)
+        placed_refusal(s, sys).or(gpu_refusal(s, sys, ctrl_chan))
     };
     if let Some(m) = refuse {
-        log(sys, m);
+        log(sys, ERROR, m);
         return abi::answer::INVALID;
     }
     set_levels(s);
@@ -907,7 +987,7 @@ pub unsafe extern "C" fn module_new(
         Line::new()
             .put(b"[draw_raster] refusing to construct: filter_bytes must be at least ")
             .dec(u32::try_from(needs).unwrap_or(u32::MAX))
-            .log(sys);
+            .log(sys, ERROR);
         return abi::answer::INVALID;
     }
     // Every input below `surfaces` holds a surface; none above it is wired.
@@ -924,7 +1004,7 @@ pub unsafe extern "C" fn module_new(
                 } else {
                     b"_bytes is set but placed is 1: the display holds the surfaces".as_slice()
                 })
-                .log(sys);
+                .log(sys, ERROR);
             return abi::answer::INVALID;
         }
         if below && s.input_bytes[i] == 0 {
@@ -933,7 +1013,7 @@ pub unsafe extern "C" fn module_new(
                 .dec(i as u32)
                 .put(b"_bytes is 0 but surfaces is ")
                 .dec(u32::from(s.surfaces))
-                .log(sys);
+                .log(sys, ERROR);
             return abi::answer::INVALID;
         }
         if !below && wired {
@@ -942,7 +1022,7 @@ pub unsafe extern "C" fn module_new(
                 .dec(i as u32)
                 .put(b" is wired but surfaces is ")
                 .dec(u32::from(s.surfaces))
-                .log(sys);
+                .log(sys, ERROR);
             return abi::answer::INVALID;
         }
     }
@@ -984,7 +1064,7 @@ pub unsafe extern "C" fn module_new(
                     b" is a file: pack_bytes must hold the packs read from programs and files"
                         .as_slice()
                 })
-                .log(sys);
+                .log(sys, ERROR);
             return abi::answer::INVALID;
         }
     }
@@ -993,7 +1073,7 @@ pub unsafe extern "C" fn module_new(
             .put(b"[draw_raster] refusing to construct: the packs read from programs take ")
             .dec(from_heap)
             .put(b" bytes, more than pack_bytes")
-            .log(sys);
+            .log(sys, ERROR);
         return abi::answer::INVALID;
     }
     let mut bufs = [[core::ptr::null_mut(); 2]; INPUTS_MAX];
@@ -1005,6 +1085,7 @@ pub unsafe extern "C" fn module_new(
     if block.is_null() {
         log(
             sys,
+            ERROR,
             b"[draw_raster] refusing to construct: the heap cannot hold the buffers the params size \
               (heap.arena_bytes below what heap_per_param sizes)",
         );
@@ -1022,7 +1103,7 @@ pub unsafe extern "C" fn module_new(
             Line::new()
                 .put(b"[draw_raster] refusing to construct: short of ")
                 .put(short_text(short))
-                .log(sys);
+                .log(sys, ERROR);
             return abi::answer::INVALID;
         }
     }
@@ -1032,6 +1113,15 @@ pub unsafe extern "C" fn module_new(
             s.inputs.add(i),
             Input::new(chan, *buffers, s.input_bytes[i] as usize),
         );
+    }
+    #[cfg(feature = "gpu")]
+    if !gpu::build(s, ctrl_chan) {
+        log(
+            sys,
+            ERROR,
+            b"[draw_raster] refusing to construct: the GPU's tables cannot be made",
+        );
+        return abi::answer::INVALID;
     }
     // Every pack read from a program or a file arrives over the first
     // steps; a pack held in place is ready now.
@@ -1224,16 +1314,31 @@ unsafe fn placed_refusal(_s: &mut State, _sys: &SyscallTable) -> Option<&'static
     None
 }
 
-/// Take the layers under the frame about to be sent: `frame`'s own, or none
-/// for a picture with nothing on it. Its set goes out ahead of its first
-/// band.
-#[cfg(feature = "placed")]
-unsafe fn place(s: &mut State, black: bool) {
-    if s.placement < 0 {
-        return;
+/// Why the `gpu` build does not take the graph as it is, when it does not.
+#[cfg(feature = "gpu")]
+unsafe fn gpu_refusal(s: &State, sys: &SyscallTable, outcomes: i32) -> Option<&'static [u8]> {
+    if outcomes < 0 || dev_channel_port(sys, 1, gpu::COMMANDS_PORT) < 0 {
+        Some(b"[draw_raster] refusing to construct: `commands` and `outcomes` must be wired to a GPU provider")
+    } else if s.format != vr::FORMAT_RGBA8 {
+        Some(b"[draw_raster] refusing to construct: the gpu build draws format rgba8")
+    } else if s.damage != 0 {
+        Some(b"[draw_raster] refusing to construct: the gpu build takes damage full")
+    } else {
+        s.gpu_params.refusal()
     }
-    let (w, h) = s.job.surface;
-    s.under = match (s.ingest.as_ref(), s.painter.as_mut(), black) {
+}
+
+#[cfg(not(feature = "gpu"))]
+unsafe fn gpu_refusal(_s: &State, _sys: &SyscallTable, _ctrl: i32) -> Option<&'static [u8]> {
+    None
+}
+
+/// The layers under the retained frame on a picture of `surface`, or none for
+/// a picture with nothing on it. An input named where no layer can stand for
+/// it is logged.
+#[cfg(feature = "placed")]
+unsafe fn under(s: &mut State, (w, h): (u16, u16), black: bool) -> Layers {
+    let layers = match (s.ingest.as_ref(), s.painter.as_mut(), black) {
         (Some(ingest), Some(painter), false) => {
             ingest.frame().map_or(Layers::NONE, |(frame, _)| {
                 raster::layers(frame, painter, w, h)
@@ -1241,38 +1346,65 @@ unsafe fn place(s: &mut State, black: bool) {
         }
         _ => Layers::NONE,
     };
-    if s.under.unplaced & !s.unplaced != 0 {
+    if layers.unplaced & !s.unplaced != 0 {
         let sys = &*s.syscalls;
         Line::new()
             .put(b"[draw_raster] surface")
-            .dec(s.under.unplaced.trailing_zeros())
+            .dec(layers.unplaced.trailing_zeros())
             .put(b" is not shown: no layer stands inside a group or under a turned matrix")
-            .log(sys);
+            .log(sys, ERROR);
     }
-    s.unplaced = s.under.unplaced;
+    s.unplaced = layers.unplaced;
+    layers
+}
+
+/// Take the layers under the frame the job is about to send. Its set goes out
+/// ahead of its first band.
+#[cfg(feature = "placed")]
+unsafe fn place(s: &mut State, black: bool) {
+    if s.placement < 0 {
+        return;
+    }
+    let surface = s.job.surface;
+    s.under = under(s, surface, black);
     s.job.send = SEND_LAYERS;
 }
 
 #[cfg(not(feature = "placed"))]
 unsafe fn place(_s: &mut State, _black: bool) {}
 
+/// Records of the set that says `layers`: one that places nothing has one too.
+#[cfg(feature = "placed")]
+fn set_len(layers: &Layers) -> usize {
+    layers.as_slice().len().max(1)
+}
+
+/// Record `at` of the set that says `layers` lie under a picture of `surface`.
+#[cfg(feature = "placed")]
+fn set_record(
+    (surface_w, surface_h): (u16, u16),
+    layers: &Layers,
+    at: usize,
+) -> [u8; vp::RECORD_SIZE] {
+    vp::encode(&Placement {
+        surface_w,
+        surface_h,
+        last: at + 1 >= set_len(layers),
+        layer: layers.as_slice().get(at).copied(),
+    })
+}
+
 /// Send what is left of the frame's set of layers: whether all of it is
 /// out.
 #[cfg(feature = "placed")]
 unsafe fn send_layers(s: &mut State) -> bool {
     let sys = &*s.syscalls;
-    let layers = s.under.as_slice();
     loop {
         let at = usize::from(s.job.placed);
-        if at >= layers.len().max(1) {
+        if at >= set_len(&s.under) {
             return true;
         }
-        let record = vp::encode(&Placement {
-            surface_w: s.job.surface.0,
-            surface_h: s.job.surface.1,
-            last: at + 1 >= layers.len(),
-            layer: layers.get(at).copied(),
-        });
+        let record = set_record(s.job.surface, &s.under, at);
         if (sys.channel_write)(s.placement, record.as_ptr(), record.len()) != record.len() as i32 {
             return false;
         }
@@ -1300,6 +1432,19 @@ fn start(job: &mut Job, surface: (u16, u16), region: vd::PRect, black: bool) {
         #[cfg(feature = "placed")]
         placed: 0,
     };
+}
+
+/// Have `region` of a `surface`-sized picture shown: of the retained frame,
+/// or black.
+#[cfg(not(feature = "gpu"))]
+unsafe fn show(s: &mut State, surface: (u16, u16), region: vd::PRect, black: bool) {
+    start(&mut s.job, surface, region, black);
+    place(s, black);
+}
+
+#[cfg(feature = "gpu")]
+unsafe fn show(s: &mut State, surface: (u16, u16), region: vd::PRect, black: bool) {
+    gpu::want(s, surface, region, black);
 }
 
 /// Move the frame being sent forward: finish sending the band in hand,
@@ -1485,7 +1630,7 @@ unsafe fn idle(s: &mut State) -> bool {
         let (width, height) = ingest.extent();
         if let Some((frame, _)) = ingest.frame() {
             if let Some(region) = raster::surface_reach(frame, painter, stale, width, height) {
-                start(&mut s.job, (width, height), region, false);
+                show(s, (width, height), region, false);
                 return true;
             }
         }
@@ -1508,8 +1653,7 @@ unsafe fn idle(s: &mut State) -> bool {
                 // or transparent over no layer.
                 if let Some((w, h)) = s.shown.take() {
                     let whole = vd::PRect { x: 0, y: 0, w, h };
-                    start(&mut s.job, (w, h), whole, true);
-                    place(s, true);
+                    show(s, (w, h), whole, true);
                     return true;
                 }
             }
@@ -1525,8 +1669,7 @@ unsafe fn idle(s: &mut State) -> bool {
                     _ => whole,
                 };
                 s.begun = true;
-                start(&mut s.job, (w, h), region, false);
-                place(s, false);
+                show(s, (w, h), region, false);
                 return true;
             }
         }
@@ -1555,11 +1698,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                     .put(b" cannot be read (answer ")
                     .dec(rc.unsigned_abs())
                     .put(b"): no stream is taken")
-                    .log(sys);
+                    .log(sys, ERROR);
                 return StepReturn::error(rc);
             }
         }
     }
+    #[cfg(feature = "gpu")]
+    let moved = gpu::step(s);
+    #[cfg(not(feature = "gpu"))]
     let moved = if s.job.active { run_job(s) } else { idle(s) };
     if moved {
         StepReturn::Burst

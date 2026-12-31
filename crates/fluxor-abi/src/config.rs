@@ -285,21 +285,22 @@ mod profile_host {
     }
 
     pub mod quic {
-        /// QUIC connection table. A connection carries ~58 KiB of state, so
-        /// the table is ~3.6 MiB — the dominant term in this module's
+        /// QUIC connection table. A connection carries ~424 KiB of state, so
+        /// the table is ~26.5 MiB — the dominant term in this module's
         /// footprint. One past the ceiling is refused with a stateless
         /// CONNECTION_REFUSED Initial.
         ///
         /// Every seat is paid resident: the table is a field of the module
         /// state, not an elastic pool like `tls::MAX_SESSIONS`, so the
         /// ceiling costs its full width whether or not the connections
-        /// exist. Roughly 13 KiB of a seat is the embedded
+        /// exist. Roughly 25 KiB of a seat is the embedded
         /// `HandshakeDriver`, idle once the connection is established; the
-        /// remaining ~45 KiB is state a live connection genuinely needs —
-        /// stream buffers, ACK and loss tracking, per-level keys — so this
-        /// ceiling, unlike the TLS one, is not mostly scratch. Sixty-four
-        /// sits against the headroom the kernel's state arena leaves
-        /// beside the connection table.
+        /// rest is state a live connection genuinely needs — ~290 KiB of it
+        /// the send and receive buffers of six bidirectional streams, then
+        /// the CRYPTO buffers, ACK and loss tracking and per-level keys — so
+        /// this ceiling, unlike the TLS one, is not mostly scratch.
+        /// Sixty-four sits against the headroom the kernel's state arena
+        /// leaves beside the connection table.
         pub const MAX_CONNS: usize = 64;
     }
 
@@ -363,11 +364,9 @@ mod profile_wasm {
     }
 
     pub mod quic {
-        /// QUIC connection table. A connection carries ~58 KiB of state, so
-        /// the table is ~464 KiB — the dominant term in this module's
-        /// footprint, and why the ceiling is eight rather than a round
-        /// number. One past it is refused with a stateless
-        /// CONNECTION_REFUSED Initial.
+        /// The quic module does not build for this profile; the value is
+        /// published so a consumer reading the envelope sees a number rather
+        /// than an absence.
         pub const MAX_CONNS: usize = 8;
     }
 

@@ -31,12 +31,14 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+
+use crate::gpu_browser;
 
 /// The `fluxor ci` phase.
 pub const PHASE: &str = "browser-idle";
@@ -291,8 +293,9 @@ pub fn run(
     let mut failures = Vec::new();
     for case in CASES {
         let graph = format!("{DIR}/{}", case.graph);
-        let serve = stage(project_root, fluxor, &graph, case.scenario)?;
-        let server = crate::gpu_browser::Server::start(&serve)?;
+        let serve = gpu_browser::stage(project_root, fluxor, &graph, case.scenario)?;
+        gpu_browser::bundle(project_root, fluxor, &graph, &serve.join("fluxor.wasm"))?;
+        let server = gpu_browser::Server::start(&serve)?;
         let url = format!("http://127.0.0.1:{}/", server.port);
         let measured = measure(
             browser,
@@ -323,38 +326,6 @@ pub fn run(
     } else {
         Err(failures.join("\n"))
     }
-}
-
-/// Write the case's document root and build its bundle beside it; answers
-/// the directory to serve.
-fn stage(
-    project_root: &Path,
-    fluxor: &dyn Fn() -> Command,
-    graph: &str,
-    scenario: &str,
-) -> Result<PathBuf, String> {
-    let scenario_dir = project_root.join("target/scenarios").join(scenario);
-    let serve = scenario_dir.join("serve");
-    if serve.exists() {
-        std::fs::remove_dir_all(&serve).map_err(|e| format!("{}: {e}", serve.display()))?;
-    }
-    std::fs::create_dir_all(&serve).map_err(|e| format!("{}: {e}", serve.display()))?;
-    // The document root is written as a side effect of synthesising the
-    // scenario; its bundle links point into the shared target tree, so the
-    // regular files are copied and the bundle is built beside them.
-    crate::gpu_browser::cli(fluxor, project_root, &["run", "--print-synthesised", graph])?;
-    let root = scenario_dir.join("root");
-    for entry in std::fs::read_dir(&root).map_err(|e| format!("{}: {e}", root.display()))? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if entry.file_type().map_err(|e| e.to_string())?.is_file() {
-            std::fs::copy(entry.path(), serve.join(entry.file_name()))
-                .map_err(|e| format!("{}: {e}", entry.path().display()))?;
-        }
-    }
-    let bundle = serve.join("fluxor.wasm");
-    let out = bundle.to_string_lossy().into_owned();
-    crate::gpu_browser::cli(fluxor, project_root, &["build", graph, "-o", &out])?;
-    Ok(serve)
 }
 
 /// Load `url`, wait for its kernel, set the page's visibility as `page`
@@ -633,7 +604,7 @@ impl Cdp {
     }
 
     fn close(mut self) {
-        crate::gpu_browser::stop(&mut self.child);
+        gpu_browser::stop(&mut self.child);
     }
 }
 
@@ -735,7 +706,7 @@ mod tests {
     #[test]
     #[ignore = "launches Chromium: cargo test -- --ignored browser_idle"]
     fn virtual_time_counts_a_pages_passes_and_timers() {
-        let Some(browser) = crate::gpu_browser::browser() else {
+        let Some(browser) = gpu_browser::browser() else {
             eprintln!("no Chromium: not run");
             return;
         };
@@ -756,7 +727,7 @@ mod tests {
                 .join(COUNTERS),
         )
         .expect("the counter script");
-        let server = crate::gpu_browser::Server::start(dir.path()).expect("a server");
+        let server = gpu_browser::Server::start(dir.path()).expect("a server");
         let url = format!("http://127.0.0.1:{}/", server.port);
         let w = measure(
             &browser,

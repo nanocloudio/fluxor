@@ -33,25 +33,27 @@
 //! `Limits` by `admit`, which a consumer refuses construction on: an
 //! operation the limits admit always has its memory.
 
-use super::band::{
-    cleared, sampled, sampled_pair, solid, solid_alpha, solid_pair, solid_pair_alpha, Band,
-    BAND_BPP, GROUP_BPP,
-};
-use super::coverage::{
-    isqrt, join, shadow, shadow_at, ArcBand, Reach, Shape, NEAR_PIXELS, PIXEL, WHOLE,
-};
+use super::atlas::Digest;
+use super::band::{Band, GROUP_BPP};
+use super::coverage::{isqrt, shadow, shadow_at, ArcBand, Shape, PIXEL};
 use super::filter::{self, Area};
 use super::path::dash::{Dasher, Pattern};
 use super::path::{
-    coverage, flatten, flatten_dashed, union, Cells, EdgeList, Edges, Fill, Pen, Place, Stroke,
+    coverage, flatten, flatten_dashed, name_of, union, Cells, EdgeList, Edges, Fill, Pen, Place,
+    Stroke,
 };
 use super::replay::intersect;
-use super::round::{div255, Euclid};
-use super::shade::{Inverse, Sample, Shader};
-use super::source::{glyph_coverage, Resources, Surfaces, Texels};
+use super::rows::area_k;
+use super::rules::{self, div255, Ring};
+use super::shade::{Inverse, Shader};
 use super::source::{GlyphPictures, Strike, TexelFormat};
-use super::whole::{self, Shown, Whole};
-use fluxor_abi::contracts::glyph_pack::{row_bytes, FORMAT_A8, FORMAT_RGBA8};
+use super::source::{Resources, Surfaces, Texels};
+use super::target::{
+    clamp_fx, column_range, row_range, Border, Clip, Cover, GlyphRun, GroupPixels, Masks, Picture,
+    Sampler, Source, Span, Target, NAMED,
+};
+use super::whole::{Shown, Whole};
+use fluxor_abi::contracts::glyph_pack::FORMAT_RGBA8;
 use fluxor_abi::contracts::picture_pack::{
     self, Entry, MODE_CLIP, MODE_EVENODD, MODE_GROUP_BEGIN, MODE_GROUP_END, MODE_STROKE,
     PAINT_CURRENT, PAINT_CURRENT_ALPHA, PAINT_LINEAR, PAINT_PALETTE, PAINT_RADIAL, PAINT_SOLID,
@@ -61,18 +63,26 @@ use fluxor_abi::contracts::video_draw::filter::{Program, PROGRAM_MAX};
 use fluxor_abi::contracts::video_draw::path::{self as vpath, Command, Path};
 use fluxor_abi::contracts::video_draw::{
     compose, parse_paint, picture_transform, put_paint, Colour, Dashed, Geometry, Glyphs, Limits,
-    PRect, Paint, Radii, Record, Rect, Transform, AREA_SAMPLES_MAX, FILTER_AREA, FILTER_NEAREST,
-    LAYER_FILTER, LAYER_GROUP, LAYER_MASK_LUMINANCE, OPS_ALL, OP_ALPHA, OP_ARC_BAND, OP_CLIP_PATH,
-    OP_DASH, OP_FILTER, OP_FILTER_AREA, OP_GRADIENT_LINEAR, OP_GRADIENT_RADIAL, OP_GRADIENT_SWEEP,
-    OP_LAYER, OP_MASK, OP_PALETTE, OP_PATTERN, OP_SHADOW, OP_TRANSFORM, PAINT_FIXED, PAINT_STOP,
+    PRect, Paint, Radii, Record, Rect, Transform, FILTER_AREA, FILTER_NEAREST, LAYER_FILTER,
+    LAYER_GROUP, LAYER_MASK_LUMINANCE, OPS_ALL, OP_ALPHA, OP_ARC_BAND, OP_CLIP_PATH, OP_DASH,
+    OP_FILTER, OP_FILTER_AREA, OP_GRADIENT_LINEAR, OP_GRADIENT_RADIAL, OP_GRADIENT_SWEEP, OP_LAYER,
+    OP_MASK, OP_PALETTE, OP_PATTERN, OP_SHADOW, OP_TRANSFORM, PAINT_FIXED, PAINT_STOP,
     RULE_EVENODD, SHADOW_AA_SIGMA, STROKE_ROW_SEGMENTS,
 };
 use fluxor_abi::contracts::video_draw::{
-    CORNER_HORIZONTAL, CORNER_VERTICAL, CORNER_VERTICAL_FIRST, OP_BORDER_SIDES,
+    CORNER_HORIZONTAL, CORNER_SPLIT, CORNER_VERTICAL, CORNER_VERTICAL_FIRST, OP_BORDER_SIDES,
 };
 use fluxor_abi::contracts::video_placement::Layer;
 
 pub use super::shade::{conical_t, linear_t, sweep_t};
+
+// A corner's rule goes to `rules` as the byte BORDER_SIDES sends.
+const _: () = {
+    assert!(rules::CORNER_SPLIT == CORNER_SPLIT as u32);
+    assert!(rules::CORNER_HORIZONTAL == CORNER_HORIZONTAL as u32);
+    assert!(rules::CORNER_VERTICAL == CORNER_VERTICAL as u32);
+    assert!(rules::CORNER_VERTICAL_FIRST == CORNER_VERTICAL_FIRST as u32);
+};
 
 /// The current colour at FRAME and at every BAND.
 pub const INITIAL_COLOUR: Colour = [0, 0, 0, 255];
@@ -195,7 +205,8 @@ pub enum Short {
 /// one lent fewer than `Painter::STROKE_CELLS` draws no stroke; a consumer
 /// lends at least both. The paint state's PAINT records live in the slots
 /// `with_paints` lends (one a level), groups draw into the buffers
-/// `with_layers` lends (`Band::group_bytes` of the band a level), masks
+/// `with_layers` lends (`Band::group_bytes` of the band a level) unless the
+/// target takes them in place (`Painter::group_in_place`), masks
 /// into those `with_masks` lends and clip paths into those
 /// `with_clip_paths` lends (a byte a band pixel each); filter programs run
 /// in the images `with_filters` lends. With `filter` admitted, every one of
@@ -226,6 +237,11 @@ pub struct Painter<'s, const OPS: u64 = OPS_ALL> {
     /// The slot of a mask reduced at the last LAYER_END, for the group
     /// that follows.
     pending_mask: Option<u8>,
+    /// Counts the clip paths drawn (`Masks::stamp`).
+    drawn_masks: u32,
+    /// Pixels each band-sized buffer lent holds, for a target that takes them
+    /// a part at a time (`with_parts`).
+    part_pixels: usize,
     palette: u16,
     depth: usize,
     unsaved: usize,
@@ -240,8 +256,11 @@ pub struct Painter<'s, const OPS: u64 = OPS_ALL> {
     /// outside the innermost open group: they apply to nothing inside it.
     rounded_base: usize,
     paths_base: usize,
-    /// Groups open.
+    /// Groups open that draw into buffers.
     groups: usize,
+    /// One more is open, under all of those, that the target took
+    /// (`group_in_place`): what is drawn in it goes to the target.
+    in_place: bool,
     /// The output band's region: what the group buffers and clip-path
     /// masks are laid out over; while a filter group is open, the band
     /// widened by its program's reach.
@@ -254,69 +273,6 @@ pub struct Painter<'s, const OPS: u64 = OPS_ALL> {
     open_reach: u16,
     /// The band's own region while a filter group draws over it widened.
     narrow: Option<PRect>,
-}
-
-/// Where a pixel's colour comes from.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "one value a draw, on the stack; the SDK has no allocator to box the shader's stop table"
-)]
-enum Source<'r, const OPS: u64> {
-    /// A colour whose alpha already carries the state's alpha.
-    Solid(Colour),
-    /// The state's paint; `alpha` the record's alpha byte.
-    Paint {
-        shader: Shader<'r, OPS>,
-        alpha: u32,
-        state_alpha: u32,
-    },
-    /// A pixmap or surface sampled through the inverse of the matrix.
-    Sampled(Sampler<'r, OPS>),
-    /// Nothing, through the state's alpha: what is there is taken away.
-    Hole(u32),
-}
-
-/// A PIXMAP or SURFACE under a general matrix: each pixel's centre taken
-/// back to current coordinates and sampled by the PIXMAP rule.
-struct Sampler<'r, const OPS: u64> {
-    texels: Texels<'r>,
-    inverse: Inverse,
-    filter: u8,
-    /// `src` cut to the texels: origin and extent.
-    sx0: u32,
-    sy0: u32,
-    sw: i64,
-    sh: i64,
-    /// `dst` in current coordinates, fx.
-    dst: [i64; 4],
-    state_alpha: u32,
-    /// FILTER_AREA's samples a pixel along each axis; 1 for one sample.
-    k: u32,
-}
-
-/// FILTER_AREA's samples along an axis whose pixel spans `num / den`
-/// texels: the span rounded up, within `1..=AREA_SAMPLES_MAX`.
-fn area_k(num: i64, den: i64) -> u32 {
-    let k = num
-        .checked_add(den - 1)
-        .and_then(|n| n.checked_div(den))
-        .unwrap_or(1);
-    k.max(1).min(i64::from(AREA_SAMPLES_MAX)) as u32
-}
-
-/// The device offset, fx, of FILTER_AREA's sample `i` of `k` within a pixel:
-/// `((2i + 1) × 64 + k) / 2k`.
-fn area_offset(i: u32, k: u32) -> i64 {
-    (i64::from(2 * i + 1) * PIXEL + i64::from(k))
-        .checked_div(i64::from(2 * k))
-        .unwrap_or(PIXEL / 2)
-}
-
-/// The mean, per channel, of `n` samples summed into `sum`: `(sum + n / 2)
-/// / n`.
-fn mean(sum: [u32; 4], n: u32) -> [u32; 4] {
-    let one = |c: u32| (c + n / 2).checked_div(n).unwrap_or(c);
-    [one(sum[0]), one(sum[1]), one(sum[2]), one(sum[3])]
 }
 
 /// The outline of `path`'s stroke by `pen` into `edges`, dashed by
@@ -367,480 +323,89 @@ struct Drawing<'p, 't> {
     paint: bool,
 }
 
-fn clamp_fx(v: i64) -> i32 {
-    v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+/// Something drawn on the target that is current, whichever that is: the
+/// painter's own, or an open group's band.
+trait Drawn<const OPS: u64> {
+    fn draw<T: Target<OPS>>(&self, painter: &mut Painter<'_, OPS>, target: &mut T, paints: &[u8]);
 }
 
-/// A premultiplied sample scaled by `k` (`0..=255`).
-#[inline(always)]
-fn scaled(v: [u32; 4], k: u32) -> [u32; 4] {
-    if k == 255 {
-        v
-    } else {
-        [
-            div255(v[0] * k),
-            div255(v[1] * k),
-            div255(v[2] * k),
-            div255(v[3] * k),
-        ]
+/// One drawing record.
+struct OneRecord<'a, R, S> {
+    record: &'a Record<'a>,
+    resources: &'a R,
+    surfaces: &'a S,
+}
+
+impl<const OPS: u64, R: Resources, S: Surfaces> Drawn<OPS> for OneRecord<'_, R, S> {
+    fn draw<T: Target<OPS>>(&self, painter: &mut Painter<'_, OPS>, target: &mut T, paints: &[u8]) {
+        painter.draw(target, self.record, self.resources, self.surfaces, paints);
     }
 }
 
-/// The texel pair and the weight of the second along one axis, for
-/// source position `s` (1/256 texel, relative to `origin`) over `extent`
-/// texels: bilinear reads `floor(s / 256)` and the next, nearest
-/// `floor((s + 128) / 256)`, each clamped to the extent.
-#[inline(always)]
-fn taps(s: i64, extent: i64, origin: u32, bilinear: bool) -> (u32, u32, u32) {
-    if bilinear {
-        let i0 = s >> 8;
-        let f = (s & 255) as u32;
-        (
-            origin + i0.min(extent - 1).max(0) as u32,
-            origin + (i0 + 1).min(extent - 1).max(0) as u32,
-            f,
-        )
-    } else {
-        let i = origin + ((s + 128) >> 8).min(extent - 1).max(0) as u32;
-        (i, i, 0)
-    }
+/// A BORDER, or a BORDER_SIDES with its corners' rules.
+struct Sides<'a> {
+    rect: &'a Rect,
+    radii: &'a Radii,
+    widths: &'a [i32; 4],
+    colours: &'a [Colour; 4],
+    current: bool,
+    paint: bool,
+    corners: Option<&'a [u8; 4]>,
 }
 
-/// The PIXMAP rule's filtered, premultiplied value at taps `x` and `y`.
-#[inline(always)]
-fn filtered(texels: &Texels<'_>, x: (u32, u32, u32), y: (u32, u32, u32)) -> [u32; 4] {
-    let (xa, xb, fx) = x;
-    let (ya, yb, fy) = y;
-    if fx == 0 && fy == 0 {
-        return texels.texel(xa, ya);
-    }
-    let t = [
-        texels.texel(xa, ya),
-        texels.texel(xb, ya),
-        texels.texel(xa, yb),
-        texels.texel(xb, yb),
-    ];
-    let w = [
-        (256 - fx) * (256 - fy),
-        fx * (256 - fy),
-        (256 - fx) * fy,
-        fx * fy,
-    ];
-    let mut v = [0u32; 4];
-    for (ch, out) in v.iter_mut().enumerate() {
-        *out =
-            (t[0][ch] * w[0] + t[1][ch] * w[1] + t[2][ch] * w[2] + t[3][ch] * w[3] + 32768) >> 16;
-    }
-    v
+/// One path layer of a picture.
+struct LayerPath<'a, 'p, R> {
+    layer: &'a picture_pack::Layer,
+    path: Path<'p>,
+    dash: Option<Pattern<'p>>,
+    drawing: &'a Drawing<'p, 'a>,
+    resources: &'a R,
 }
 
-impl<const OPS: u64> Sampler<'_, OPS> {
-    /// The sample at device pixel `(px, py)`.
-    fn at(&self, px: i32, py: i32) -> [u32; 4] {
-        let [dx, dy, dw, dh] = self.dst;
-        let bilinear = self.filter != FILTER_NEAREST;
-        let one = |(sx, sy): (i64, i64)| {
-            let s = ((sx - dx) * self.sw * 256).div_by(dw) - 128;
-            let t = ((sy - dy) * self.sh * 256).div_by(dh) - 128;
-            filtered(
-                &self.texels,
-                taps(s, self.sw, self.sx0, bilinear),
-                taps(t, self.sh, self.sy0, bilinear),
-            )
+impl<const OPS: u64, R: Resources> Drawn<OPS> for LayerPath<'_, '_, R> {
+    fn draw<T: Target<OPS>>(&self, painter: &mut Painter<'_, OPS>, target: &mut T, paints: &[u8]) {
+        let layer = self.layer;
+        let Some(source) = painter.layer_source(layer, self.drawing, self.resources, paints) else {
+            return;
         };
-        let v = if OPS & OP_FILTER_AREA != 0 && self.k > 1 {
-            let (x0, y0) = (i64::from(px) * PIXEL, i64::from(py) * PIXEL);
-            let mut sum = [0u32; 4];
-            for j in 0..self.k {
-                for i in 0..self.k {
-                    let p = self
-                        .inverse
-                        .at_fx(x0 + area_offset(i, self.k), y0 + area_offset(j, self.k));
-                    for (acc, c) in sum.iter_mut().zip(one(p)) {
-                        *acc += c;
-                    }
-                }
-            }
-            mean(sum, self.k * self.k)
-        } else {
-            one(self.inverse.at(px, py))
+        let p = PathPaint {
+            path: self.path,
+            transform: self.drawing.transform,
+            source: &source,
+            stroke: (layer.mode == MODE_STROKE).then_some((
+                layer.width,
+                layer.join,
+                layer.cap,
+                layer.miter_limit,
+            )),
+            evenodd: layer.mode == MODE_EVENODD,
+            dash: self.dash,
         };
-        scaled(v, self.state_alpha)
+        painter.path(target, &p);
     }
 }
+
+/// What a record begins that is drawn through the band-sized buffers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Opens {
+    /// A group, with the mask or the filter before it: to its LAYER_END.
+    Group,
+    /// A clip path: to the end of the SAVE level it is set in.
+    Level,
+    /// Itself alone.
+    Record,
+}
+
+/// The most columns or rows of a part, and the fewest columns a part is cut
+/// down to for its rows.
+const PART_MOST: i32 = 1024;
+const PART_LEAST: i32 = 16;
+/// A part's rows are a multiple of these where it holds as many.
+const PART_ROWS: i32 = 64;
 
 /// The paint operations: what a PAINT record may set.
-const PAINTS: u64 = OP_GRADIENT_LINEAR | OP_GRADIENT_RADIAL | OP_GRADIENT_SWEEP | OP_PATTERN;
-
-impl<const OPS: u64> Source<'_, OPS> {
-    /// Whether the source paints nothing at all.
-    fn is_clear(&self) -> bool {
-        match self {
-            Source::Solid(c) => c[3] == 0,
-            Source::Paint {
-                alpha, state_alpha, ..
-            } => *alpha == 0 || *state_alpha == 0,
-            Source::Sampled(s) => s.state_alpha == 0,
-            Source::Hole(state_alpha) => *state_alpha == 0,
-        }
-    }
-
-    /// The source over pixel `px` at `(x, y)` through coverage `cov`
-    /// (`0..=255`, the clip products applied). A solid colour is D1's solid
-    /// rule; a straight gradient the solid rule with the pixel's colour and
-    /// `a2 = div255(a1 × paint_a)`, `a3 = div255(a2 × alpha)`, `a' =
-    /// div255(a3 × cov)`; a premultiplied gradient, a pattern or a sample
-    /// the sampled rule with the sample scaled by `div255(a1 × alpha)` then
-    /// by `cov`.
-    #[inline]
-    fn put(&self, px: &mut [u8], x: i32, y: i32, cov: u32) {
-        match self {
-            Source::Solid(c) => solid(px, *c, cov),
-            Source::Paint {
-                shader,
-                alpha,
-                state_alpha,
-            } if OPS & PAINTS != 0 => {
-                let Some(Sample { v, premultiplied }) = shader.at(x, y) else {
-                    return;
-                };
-                if premultiplied {
-                    sampled(px, scaled(v, div255(alpha * state_alpha)), cov);
-                } else {
-                    let a3 = div255(div255(alpha * v[3]) * state_alpha);
-                    solid_alpha(
-                        px,
-                        [v[0] as u8, v[1] as u8, v[2] as u8, 255],
-                        div255(a3 * cov),
-                    );
-                }
-            }
-            Source::Sampled(s) => sampled(px, s.at(x, y), cov),
-            Source::Hole(state_alpha) => cleared(px, div255(state_alpha * cov)),
-            Source::Paint { .. } => {}
-        }
-    }
-
-    /// Two sources of one shader, or two colours, sharing pixel `px`:
-    /// `self` through `c1` and `other` through `c2` (together at most 255).
-    fn put_pair(&self, other: &Source<'_, OPS>, px: &mut [u8], x: i32, y: i32, c1: u32, c2: u32) {
-        match (self, other) {
-            (Source::Solid(a), Source::Solid(b)) => solid_pair(px, *a, c1, *b, c2),
-            (
-                Source::Paint {
-                    shader,
-                    alpha: a1,
-                    state_alpha,
-                },
-                Source::Paint { alpha: a2, .. },
-            ) if OPS & PAINTS != 0 => {
-                let Some(Sample { v, premultiplied }) = shader.at(x, y) else {
-                    return;
-                };
-                if premultiplied {
-                    sampled_pair(
-                        px,
-                        scaled(v, div255(a1 * state_alpha)),
-                        c1,
-                        scaled(v, div255(a2 * state_alpha)),
-                        c2,
-                    );
-                } else {
-                    let rgb = [v[0] as u8, v[1] as u8, v[2] as u8, 255];
-                    let chain = |a: u32, c: u32| div255(div255(div255(a * v[3]) * state_alpha) * c);
-                    solid_pair_alpha(px, rgb, chain(*a1, c1), rgb, chain(*a2, c2));
-                }
-            }
-            _ => {
-                self.put(px, x, y, c1);
-                other.put(px, x, y, c2);
-            }
-        }
-    }
-}
-
-/// The whole `bpp`-byte pixels of `run`, front to back; a short tail is
-/// left out. `chunks_exact_mut` with a run-time size would carry a panic
-/// message whose piece table is an absolute pointer in data, which a
-/// position-independent module refuses.
-fn pixels_mut(run: &mut [u8], bpp: usize) -> PixelsMut<'_> {
-    PixelsMut { rest: run, bpp }
-}
-
-struct PixelsMut<'a> {
-    rest: &'a mut [u8],
-    bpp: usize,
-}
-
-impl<'a> Iterator for PixelsMut<'a> {
-    type Item = &'a mut [u8];
-
-    #[inline]
-    fn next(&mut self) -> Option<&'a mut [u8]> {
-        if self.bpp == 0 {
-            return None;
-        }
-        let (px, rest) = core::mem::take(&mut self.rest).split_at_mut_checked(self.bpp)?;
-        self.rest = rest;
-        Some(px)
-    }
-}
-
-/// Fill whole pixels with `colour` at full coverage, `bpp` bytes a pixel.
-#[inline]
-fn fill_run(run: &mut [u8], colour: Colour, bpp: usize) {
-    if bpp != BAND_BPP {
-        if colour[3] == 255 {
-            for px in run.chunks_exact_mut(GROUP_BPP) {
-                px.copy_from_slice(&colour);
-            }
-            return;
-        }
-        for px in pixels_mut(run, bpp) {
-            solid_alpha(px, colour, u32::from(colour[3]));
-        }
-    } else if colour[3] == 255 {
-        // Twelve bytes, four pixels, are three whole words: the run is
-        // written a word at a time between its unaligned ends.
-        let rgb = [colour[0], colour[1], colour[2]];
-        // SAFETY: any `u32` written is four valid bytes, and `align_to_mut`
-        // keeps the words inside the bytes they are made of.
-        let (before, words, after) = unsafe { run.align_to_mut::<u32>() };
-        // Which of the three bytes comes next.
-        let mut k = 0usize;
-        let step = |k: usize| if k >= 2 { 0 } else { k + 1 };
-        for b in before.iter_mut() {
-            *b = rgb[k];
-            k = step(k);
-        }
-        let (c0, c1, c2) = (rgb[k], rgb[step(k)], rgb[step(step(k))]);
-        let three = [
-            u32::from_ne_bytes([c0, c1, c2, c0]),
-            u32::from_ne_bytes([c1, c2, c0, c1]),
-            u32::from_ne_bytes([c2, c0, c1, c2]),
-        ];
-        let mut threes = words.chunks_exact_mut(3);
-        for w in threes.by_ref() {
-            w[0] = three[0];
-            w[1] = three[1];
-            w[2] = three[2];
-        }
-        // A word moves the phase on by one byte of the three.
-        for (w, v) in threes.into_remainder().iter_mut().zip(three) {
-            *w = v;
-            k = step(k);
-        }
-        for b in after.iter_mut() {
-            *b = rgb[k];
-            k = step(k);
-        }
-    } else if colour[3] != 0 {
-        let a = u32::from(colour[3]);
-        let na = 255 - a;
-        let (r, g, b) = (
-            u32::from(colour[0]) * a,
-            u32::from(colour[1]) * a,
-            u32::from(colour[2]) * a,
-        );
-        for px in run.chunks_exact_mut(BAND_BPP) {
-            px[0] = div255(r + u32::from(px[0]) * na) as u8;
-            px[1] = div255(g + u32::from(px[1]) * na) as u8;
-            px[2] = div255(b + u32::from(px[2]) * na) as u8;
-        }
-    }
-}
-
-/// A shape's reach, row after row: computed once for the rows across
-/// which it does not change.
-struct Reaches<'a> {
-    shape: &'a Shape,
-    steady: (i32, i32),
-    held: Option<Reach>,
-}
-
-impl<'a> Reaches<'a> {
-    fn of(shape: &'a Shape) -> Self {
-        Reaches {
-            shape,
-            steady: shape.steady_rows(),
-            held: None,
-        }
-    }
-
-    #[inline]
-    fn at(&mut self, py: i32) -> Reach {
-        if py < self.steady.0 || py >= self.steady.1 {
-            return self.shape.reach(py);
-        }
-        match self.held {
-            Some(reach) => reach,
-            None => {
-                let reach = self.shape.reach(py);
-                self.held = Some(reach);
-                reach
-            }
-        }
-    }
-}
-
-/// What the clip leaves of each row an operation paints: the rounded
-/// clips' reach, met with the clip rectangle's for a shape not already cut
-/// to it; no column is whole while a clip path is live.
-struct ClipRows<'a, 's, const OPS: u64> {
-    painter: &'a Painter<'s, OPS>,
-    rect: Option<Reaches<'a>>,
-}
-
-/// What the clip leaves of one row, and whether the shape painted through
-/// it is already cut to the clip rectangle.
-#[derive(Clone, Copy)]
-struct ClipRow {
-    reach: Reach,
-    cut: bool,
-}
-
-impl<const OPS: u64> ClipRows<'_, '_, OPS> {
-    /// Row `py` as a [`ClipRow`].
-    #[inline]
-    fn row(&mut self, py: i32) -> ClipRow {
-        ClipRow {
-            reach: self.at(py),
-            cut: self.rect.is_none(),
-        }
-    }
-
-    #[inline]
-    fn at(&mut self, py: i32) -> Reach {
-        let rounded = if self.painter.rounded == self.painter.rounded_base {
-            Reach::ALL
-        } else {
-            self.painter.rounded_reach(py)
-        };
-        let mut reach = match self.rect.as_mut() {
-            Some(rect) => rounded.meet(&rect.at(py)),
-            None => rounded,
-        };
-        if self.painter.clip_paths > self.painter.paths_base {
-            reach.full_lo = reach.lo;
-            reach.full_hi = reach.lo;
-        }
-        reach
-    }
-}
-
-/// Which border side or sides own a pixel.
-enum Owner {
-    One(usize),
-    /// A horizontal side, a vertical side, and the horizontal side's share
-    /// of the pixel out of `WHOLE`.
-    Two(usize, usize, u32),
-}
-
-const TOP: usize = 0;
-const RIGHT: usize = 1;
-const BOTTOM: usize = 2;
-const LEFT: usize = 3;
-
-/// The BORDER_SIDES corner (top-left, top-right, bottom-right,
-/// bottom-left) where horizontal side `h` meets vertical side `v`.
-const fn corner_of(h: usize, v: usize) -> usize {
-    match (h, v) {
-        (TOP, LEFT) => 0,
-        (TOP, _) => 1,
-        (_, RIGHT) => 2,
-        _ => 3,
-    }
-}
-
-/// A border's two boxes and what its sides are.
-struct Ring {
-    outer: Shape,
-    inner: Shape,
-    widths: [i32; 4],
-    /// Both boxes are near the origin (`Shape::near`).
-    near: bool,
-}
-
-/// The body of `Ring::owner` in the integer type `$t`: `i64` for any ring
-/// and pixel, `i32` where `Ring::near` holds, every edge then being within
-/// 2^26 fx of the origin and every sum inside ±2^28.
-macro_rules! owner_of {
-    ($t:ty, $ring:expr, $px:expr, $py:expr) => {{
-        let (o, i): (&Shape, &Shape) = (&$ring.outer, &$ring.inner);
-        const ONE: $t = PIXEL as $t;
-        let cx = <$t>::from($px) * ONE + ONE / 2;
-        let cy = <$t>::from($py) * ONE + ONE / 2;
-        let top = cy < <$t>::from(i.y0);
-        let bottom = !top && cy >= <$t>::from(i.y1);
-        let left = cx < <$t>::from(i.x0);
-        let right = !left && cx >= <$t>::from(i.x1);
-        match (top || bottom, left || right) {
-            (true, false) => Owner::One(if top { TOP } else { BOTTOM }),
-            (false, true) => Owner::One(if left { LEFT } else { RIGHT }),
-            _ => {
-                let upper = top || (!bottom && 2 * cy < <$t>::from(i.y0) + <$t>::from(i.y1));
-                let west = left || (!right && 2 * cx < <$t>::from(i.x0) + <$t>::from(i.x1));
-                let (h, ey) = if upper {
-                    (TOP, cy - <$t>::from(o.y0))
-                } else {
-                    (BOTTOM, <$t>::from(o.y1) - cy)
-                };
-                let (v, ex) = if west {
-                    (LEFT, cx - <$t>::from(o.x0))
-                } else {
-                    (RIGHT, <$t>::from(o.x1) - cx)
-                };
-                let share = join(
-                    $ring.widths[h],
-                    $ring.widths[v],
-                    clamp_fx(i64::from(ex)),
-                    clamp_fx(i64::from(ey)),
-                );
-                Owner::Two(h, v, share)
-            }
-        }
-    }};
-}
-
-impl Ring {
-    /// The side or sides owning pixel `(px, py)`, by its centre.
-    ///
-    /// A centre above the inner box is the top side's, below it the
-    /// bottom's, left of it the left's, right of it the right's. Where two
-    /// of those hold, the pixel is in a corner and `join` splits it; a
-    /// centre inside the inner box (under a rounded inner corner) is split
-    /// the same way at the corner of the quadrant it lies in.
-    fn owner(&self, px: i32, py: i32) -> Owner {
-        if self.near && (px as u32) < NEAR_PIXELS && (py as u32) < NEAR_PIXELS {
-            owner_of!(i32, self, px, py)
-        } else {
-            owner_of!(i64, self, px, py)
-        }
-    }
-
-    /// The columns of row `py` one side owns alone: `first..end` and the
-    /// side. A row whose centre is above or below the inner box has one
-    /// such run, the top or bottom side's, between the inner box's left
-    /// and right edges; any other row has two, the left side's and the
-    /// right side's, either side of the inner box.
-    fn alone(&self, py: i32) -> [(i32, i32, usize); 2] {
-        let i = &self.inner;
-        let cy = i64::from(py) * PIXEL + 32;
-        // The first column whose centre is at or right of each edge.
-        let west = ((i64::from(i.x0) + 31) >> 6).clamp(MIN_COLUMN, MAX_COLUMN) as i32;
-        let east = ((i64::from(i.x1) + 31) >> 6).clamp(MIN_COLUMN, MAX_COLUMN) as i32;
-        if cy < i64::from(i.y0) {
-            [(west, east, TOP), (0, 0, TOP)]
-        } else if cy >= i64::from(i.y1) {
-            [(west, east, BOTTOM), (0, 0, BOTTOM)]
-        } else {
-            [(i32::MIN, west, LEFT), (east, i32::MAX, RIGHT)]
-        }
-    }
-}
-
-const MIN_COLUMN: i64 = i32::MIN as i64;
-const MAX_COLUMN: i64 = i32::MAX as i64;
+pub(super) const PAINTS: u64 =
+    OP_GRADIENT_LINEAR | OP_GRADIENT_RADIAL | OP_GRADIENT_SWEEP | OP_PATTERN;
 
 /// Bytes a four-point path of a rectangle encodes to.
 const RECT_PATH: usize = vpath::HEADER + 4 * (1 + vpath::POINT) + 1;
@@ -952,6 +517,8 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             layer_masks: &mut [],
             live_masks: 0,
             pending_mask: None,
+            drawn_masks: 0,
+            part_pixels: 0,
             palette: 0,
             depth: 0,
             unsaved: 0,
@@ -965,6 +532,7 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             rounded_base: 0,
             paths_base: 0,
             groups: 0,
+            in_place: false,
             region: PRect {
                 x: 0,
                 y: 0,
@@ -1057,6 +625,49 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
         Ok(self)
     }
 
+    /// This painter, admitted for `limits`, on a target that has what needs
+    /// band-sized buffers drawn a part at a time (`Target::PARTS`): a part is
+    /// as large as the buffers lent hold, whatever band was admitted. It
+    /// keeps one state more than `limits` has levels, with its paint slot.
+    pub fn with_parts(mut self, limits: &Limits) -> Result<Self, Short> {
+        if self.stack.len() <= Painter::stack_levels(limits) {
+            return Err(Short::Stack);
+        }
+        let paints = Painter::paint_bytes(limits);
+        if paints != 0 && self.paints.len() < paints + self.paint_slot {
+            return Err(Short::Paints);
+        }
+        let reach = if limits.ops & OP_FILTER != 0 {
+            2 * usize::from(limits.filter_reach)
+        } else {
+            0
+        };
+        let least = (PART_LEAST as usize + reach) * (1 + reach);
+        let mut pixels = usize::MAX;
+        let mut lent = |ops: u64, bytes: usize, levels: usize, each: usize, short: Short| {
+            if limits.ops & ops != 0 && levels != 0 {
+                let held = bytes.checked_div(levels * each).unwrap_or(0);
+                if held < least {
+                    return Err(short);
+                }
+                pixels = pixels.min(held);
+            }
+            Ok(())
+        };
+        let levels = usize::from(limits.layer_depth);
+        let (groups, layers) = (OP_LAYER | OP_MASK, self.layers.len());
+        lent(groups, layers, levels, GROUP_BPP, Short::Layers)?;
+        let levels = usize::from(limits.mask_depth);
+        lent(OP_MASK, self.layer_masks.len(), levels, 1, Short::Masks)?;
+        let levels = usize::from(limits.clip_paths);
+        lent(OP_CLIP_PATH, self.masks.len(), levels, 1, Short::ClipPaths)?;
+        let images = usize::from(limits.filter_results) + 2;
+        let bytes = self.filters.len().saturating_sub(PROGRAM_MAX);
+        lent(OP_FILTER, bytes, images, GROUP_BPP, Short::Filters)?;
+        self.part_pixels = pixels;
+        Ok(self)
+    }
+
     /// Reset the state for a frame or a band: an empty stack, the identity
     /// matrix, no rounded clips or clip paths, alpha 255, no paint, no
     /// group, and the clip rectangle `region`.
@@ -1073,6 +684,7 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
         self.rounded_base = 0;
         self.paths_base = 0;
         self.groups = 0;
+        self.in_place = false;
         self.live_masks = 0;
         self.pending_mask = None;
         self.open_reach = 0;
@@ -1497,7 +1109,10 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             return None;
         };
         self.pop();
-        self.groups -= 1;
+        match self.groups.checked_sub(1) {
+            Some(below) => self.groups = below,
+            None => self.in_place = false,
+        }
         if group.kind == LAYER_GROUP {
             if group.mask.is_some() {
                 self.live_masks = self.live_masks.saturating_sub(1);
@@ -1521,6 +1136,13 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             })
     }
 
+    /// The rows of the innermost open group's extent; `(0, 0)` with none
+    /// open.
+    pub(super) fn group_rows(&self) -> (u16, u16) {
+        self.top_extent()
+            .map_or((0, 0), |e| (e.y, e.y.saturating_add(e.h)))
+    }
+
     /// The group buffer of level `level` (from 0) over the band `region`,
     /// as a band over the part of `extent` in it.
     fn group_band<'b>(
@@ -1535,18 +1157,18 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
         Band::group(layers.get_mut(at..at + stride)?, part)
     }
 
-    /// Apply one paint-state or drawing record to `band`. Any other record
+    /// Apply one paint-state or drawing record to `target`. Any other record
     /// is ignored.
-    pub fn apply<R: Resources, S: Surfaces>(
+    pub fn apply<R: Resources, S: Surfaces, T: Target<OPS>>(
         &mut self,
-        band: &mut Band<'_>,
+        target: &mut T,
         record: &Record<'_>,
         resources: &R,
         surfaces: &S,
     ) {
         self.region = match self.narrow {
             Some(_) => self.region,
-            None => band.region(),
+            None => target.region(),
         };
         match record {
             Record::LayerBegin {
@@ -1561,7 +1183,7 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             }
             Record::LayerEnd => {
                 if OPS & (OP_LAYER | OP_MASK) != 0 {
-                    self.layer_end(band);
+                    self.layer_end(target);
                 }
                 return;
             }
@@ -1590,12 +1212,12 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                 current,
             } => {
                 let colour = if *current { self.current } else { *colour };
-                self.picture(band, *res, *entry, dst, colour, resources);
+                self.picture(target, *res, *entry, dst, colour, resources);
                 return;
             }
             Record::Glyphs(run) => {
                 if let Some(pictures) = resources.glyph_pictures(run.res) {
-                    self.draw_picture_glyphs(band, run, &pictures, resources);
+                    self.draw_picture_glyphs(target, run, &pictures, resources);
                     return;
                 }
             }
@@ -1604,27 +1226,70 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
         if self.state(record) {
             return;
         }
-        self.on_target(band, |me, target, paints| {
-            me.draw(target, record, resources, surfaces, paints);
-        });
+        self.on_target(
+            target,
+            &OneRecord {
+                record,
+                resources,
+                surfaces,
+            },
+        );
     }
 
-    /// Run `f` on the target drawing records paint into (the band, or the
-    /// innermost open group's buffer) with the paint slots.
-    fn on_target<F: FnOnce(&mut Self, &mut Band<'_>, &[u8])>(&mut self, band: &mut Band<'_>, f: F) {
+    /// Draw `what` with the paint slots on what drawing records paint into:
+    /// `target`, or the innermost open group's buffer.
+    fn on_target<T: Target<OPS>, D: Drawn<OPS>>(&mut self, target: &mut T, what: &D) {
         let layers = core::mem::take(&mut self.layers);
         let paints = core::mem::take(&mut self.paints);
         if self.groups == 0 {
-            f(self, band, &*paints);
+            what.draw(self, target, &*paints);
         } else if let Some(extent) = self.top_extent() {
-            if let Some(mut target) =
+            if let Some(mut group) =
                 Self::group_band(&mut *layers, self.groups - 1, self.region, extent)
             {
-                f(self, &mut target, &*paints);
+                what.draw(self, &mut group, &*paints);
             }
         }
         self.paints = paints;
         self.layers = layers;
+    }
+
+    /// Open the group `record` begins in place, when `target` takes it
+    /// (`Target::begin`): whether it does. What is drawn in the group then goes
+    /// to the target, and the group's LAYER_END ends it there.
+    ///
+    /// Only a plain group is offered: one with a mask or a filter, one inside
+    /// another and one under a clip path need the painter's buffers. `apply`
+    /// opens every group in those, so who draws a frame record by record on a
+    /// target with `PARTS` asks here first, as `replay` does.
+    pub fn group_in_place<T: Target<OPS>>(&mut self, target: &mut T, record: &Record<'_>) -> bool {
+        let Record::LayerBegin {
+            bounds,
+            alpha,
+            kind: LAYER_GROUP,
+        } = record
+        else {
+            return false;
+        };
+        // A level for the state to come back to, or the group has no end.
+        let level = self.unsaved == 0 && self.depth < self.stack.len();
+        if !T::PARTS
+            || OPS & (OP_LAYER | OP_MASK) == 0
+            || !level
+            || self.in_place
+            || self.inside()
+            || self.pending_mask.is_some()
+        {
+            return false;
+        }
+        let through = div255(u32::from(*alpha) * u32::from(self.alpha));
+        if !target.begin(self.extent_of(bounds), &self.clip(false), through) {
+            return false;
+        }
+        self.layer_begin(bounds, *alpha, LAYER_GROUP);
+        self.groups = 0;
+        self.in_place = true;
+        true
     }
 
     /// LAYER_BEGIN with the band: open the group and clear its buffer to
@@ -1711,9 +1376,9 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
 
     /// Draw one drawing record into `target` (the band, or the open
     /// group's).
-    fn draw<R: Resources, S: Surfaces>(
+    fn draw<R: Resources, S: Surfaces, T: Target<OPS>>(
         &mut self,
-        target: &mut Band<'_>,
+        target: &mut T,
         record: &Record<'_>,
         resources: &R,
         surfaces: &S,
@@ -1778,53 +1443,28 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                 current,
                 paint,
             } => {
-                let mut sources: [Option<Source<'_, OPS>>; 4] = [None, None, None, None];
-                for (side, slot) in sources.iter_mut().enumerate() {
-                    *slot = self.source(
-                        colours[side],
-                        *current,
-                        *paint,
-                        &Transform::IDENTITY,
-                        resources,
-                        paints,
-                    );
-                }
-                let [Some(top), Some(right), Some(bottom), Some(left)] = sources else {
-                    return;
-                };
-                self.border(
-                    target,
+                let sides = Sides {
                     rect,
                     radii,
                     widths,
-                    &[top, right, bottom, left],
-                    None,
-                );
+                    colours,
+                    current: *current,
+                    paint: *paint,
+                    corners: None,
+                };
+                self.sides(target, &sides, resources, paints);
             }
             Record::BorderSides(b) if OPS & OP_BORDER_SIDES != 0 => {
-                let mut sources: [Option<Source<'_, OPS>>; 4] = [None, None, None, None];
-                for (side, slot) in sources.iter_mut().enumerate() {
-                    *slot = self.source(
-                        b.colours[side],
-                        b.current,
-                        b.paint,
-                        &Transform::IDENTITY,
-                        resources,
-                        paints,
-                    );
-                }
-                let [Some(top), Some(right), Some(bottom), Some(left)] = sources else {
-                    return;
+                let sides = Sides {
+                    rect: &b.rect,
+                    radii: &b.radii,
+                    widths: &b.widths,
+                    colours: &b.colours,
+                    current: b.current,
+                    paint: b.paint,
+                    corners: Some(&b.corners),
                 };
-                let sides = [top, right, bottom, left];
-                self.border(
-                    target,
-                    &b.rect,
-                    &b.radii,
-                    &b.widths,
-                    &sides,
-                    Some(&b.corners),
-                );
+                self.sides(target, &sides, resources, paints);
             }
             Record::Pixmap {
                 id,
@@ -1920,6 +1560,166 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
         }
     }
 
+    /// Draw a border record. Out of line: its four colours would otherwise
+    /// take their room in the frame every record is drawn from.
+    #[inline(never)]
+    fn sides<R: Resources, T: Target<OPS>>(
+        &self,
+        target: &mut T,
+        b: &Sides<'_>,
+        resources: &R,
+        paints: &[u8],
+    ) {
+        let mut sources: [Option<Source<'_, OPS>>; 4] = [None, None, None, None];
+        for (slot, colour) in sources.iter_mut().zip(b.colours) {
+            *slot = self.source(
+                *colour,
+                b.current,
+                b.paint,
+                &Transform::IDENTITY,
+                resources,
+                paints,
+            );
+        }
+        let [Some(top), Some(right), Some(bottom), Some(left)] = sources else {
+            return;
+        };
+        let sources = [top, right, bottom, left];
+        self.border(target, b.rect, b.radii, b.widths, &sources, b.corners);
+    }
+
+    /// What `record` begins, in the current state, that is drawn through the
+    /// band-sized buffers; `None` for a record that needs none of them, or one
+    /// inside what another began.
+    pub(super) fn opens<R: Resources>(&self, record: &Record<'_>, resources: &R) -> Option<Opens> {
+        if self.inside() {
+            return None;
+        }
+        let needs = match record {
+            Record::LayerBegin { .. } | Record::Filter(_) => return Some(Opens::Group),
+            Record::ClipPath { .. } => return Some(Opens::Level),
+            Record::ClipRect(_) if self.under_matrix() => return Some(Opens::Level),
+            Record::Picture { res, entry, .. } => {
+                self.under_matrix()
+                    || resources
+                        .picture(*res)
+                        .and_then(|pack| pack.entry(*entry))
+                        .is_some_and(|picture| buffered(&picture))
+            }
+            Record::Glyphs(run) => resources.glyph_pictures(run.res).is_some_and(|pictures| {
+                Self::picture_glyphs(run, &pictures).any(|(_, picture)| buffered(&picture))
+            }),
+            _ => false,
+        };
+        needs.then_some(Opens::Record)
+    }
+
+    /// Whether what is drawn goes into a group's pixels, not the picture's.
+    fn grouped(&self) -> bool {
+        self.groups != 0 || (OPS & (OP_LAYER | OP_MASK) != 0 && self.in_place)
+    }
+
+    /// Whether a group is open that draws into a buffer, or a clip path set.
+    pub(super) fn inside(&self) -> bool {
+        self.groups != 0 || self.clip_paths != 0
+    }
+
+    /// Whether no group that draws into a buffer is open and none has to
+    /// follow.
+    pub(super) fn settled(&self) -> bool {
+        self.groups == 0 && self.pending_mask.is_none()
+    }
+
+    /// The box, before any clip cuts it, of what `record` begins (`Opens`) and
+    /// everything drawn in it. `None` when it paints nothing.
+    pub(super) fn opened<R: Resources>(&self, record: &Record<'_>, resources: &R) -> Option<Span> {
+        let around = |rect: &Rect| {
+            let b = self.device_box(rect);
+            let ((lo, hi), (first, end)) = (b.columns(), b.rows());
+            (!b.is_empty()).then_some(Span { first, end, lo, hi })
+        };
+        match record {
+            Record::LayerBegin { bounds, .. } => around(bounds),
+            Record::ClipRect(rect) => around(rect),
+            Record::Picture { dst, .. } => around(dst),
+            Record::ClipPath {
+                path, transform, ..
+            } => {
+                let path = resources.path(*path)?;
+                let (_, bounds, _) = self.path_box(&path, transform, None)?;
+                Some(pixels_of(bounds))
+            }
+            Record::Glyphs(run) => self.picture_glyph_box(run, &resources.glyph_pictures(run.res)?),
+            _ => None,
+        }
+    }
+
+    /// The columns and rows of the parts a thing of `w × h` pixels is drawn in
+    /// when each pixel is made of those within `reach` of it.
+    pub(super) fn part(&self, (w, h): (i32, i32), reach: u32) -> (i32, i32) {
+        let around = 2 * reach as usize;
+        #[allow(
+            clippy::manual_clamp,
+            reason = "a part has a column at least and what a mask holds at most; `clamp` would link its panic into every module"
+        )]
+        let mut columns = w.max(1).min(PART_MOST);
+        loop {
+            let rows = self
+                .part_pixels
+                .checked_div(columns as usize + around)
+                .unwrap_or(0)
+                .saturating_sub(around)
+                .min(PART_MOST as usize)
+                .min(h.max(1) as usize) as i32;
+            if rows < h.min(PART_LEAST) && columns > PART_LEAST {
+                columns = (columns / 2).max(PART_LEAST);
+                continue;
+            }
+            let rows = if rows >= h {
+                rows
+            } else if rows >= PART_ROWS {
+                rows - rows % PART_ROWS
+            } else {
+                1 << rows.max(1).ilog2()
+            };
+            return (columns, rows);
+        }
+    }
+
+    /// Keep the state, to come back to (`back`): the levels it is under.
+    pub(super) fn keep(&mut self) -> usize {
+        let depth = self.depth;
+        self.push(Level::Save);
+        depth
+    }
+
+    /// The state `keep` kept under `depth` levels, outside any group that draws
+    /// into a buffer, whatever was drawn since.
+    pub(super) fn back(&mut self, depth: usize) {
+        self.depth = depth + 1;
+        self.unsaved = 0;
+        self.groups = 0;
+        self.live_masks = 0;
+        self.pending_mask = None;
+        self.open_reach = 0;
+        self.narrow = None;
+        self.pop();
+    }
+
+    /// The part of `all` inside the clip rectangle and `region`; `None` when
+    /// nothing is.
+    pub(super) fn within(&self, all: &Span, region: PRect) -> Option<Span> {
+        let ((c0, c1), (r0, r1)) = (self.clip.columns(), self.clip.rows());
+        let ((b0, b1), (y0, y1)) = (column_range(region), row_range(region));
+        let cut = Span {
+            first: all.first.max(r0).max(y0),
+            end: all.end.min(r1).min(y1),
+            lo: all.lo.max(c0).max(b0),
+            hi: all.hi.min(c1).min(b1),
+        };
+        (cut.first < cut.end && cut.lo < cut.hi).then_some(cut)
+    }
+
     /// Stack levels the painter holds a state for.
     pub(super) fn saved(&self) -> usize {
         self.depth
@@ -1944,7 +1744,7 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
         if colour[3] != 255
             || self.rounded != 0
             || self.clip_paths != 0
-            || self.groups != 0
+            || self.grouped()
             || self.alpha != 255
             || self.under_matrix()
         {
@@ -1975,7 +1775,7 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             || self.alpha != 255
             || self.rounded != 0
             || self.clip_paths != 0
-            || self.groups != 0
+            || self.grouped()
             || m.b != 0
             || m.c != 0
             || m.a <= 0
@@ -2086,7 +1886,8 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             }
             Record::Glyphs(run) => {
                 if let Some(pictures) = resources.glyph_pictures(run.res) {
-                    return Some(self.picture_glyph_rows(run, &pictures, (c0, c1)));
+                    let all = self.picture_glyph_box(run, &pictures);
+                    return Some(all.map_or((0, 0), |b| (b.first.max(c0), b.end.min(c1))));
                 }
                 let Some(strike) = resources.strike(run.res) else {
                     return Some((0, 0));
@@ -2113,144 +1914,36 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
         })
     }
 
-    /// The rows both `first..end` and the band hold.
-    fn rows(band: &Band<'_>, first: i32, end: i32) -> (i32, i32) {
-        let (b0, b1) = band.row_span();
-        (first.max(b0), end.min(b1))
+    /// Whether the clip rectangle and `target` hold any of rows
+    /// `first..end`: an item outside them is not worth resolving.
+    fn meets<T: Target<OPS>>(&self, target: &T, (first, end): (i32, i32)) -> bool {
+        let region = target.region();
+        let (r0, r1) = row_range(region);
+        let (c0, c1) = self.clip.rows();
+        first.max(c0).max(r0) < end.min(c1).min(r1)
     }
 
-    /// What the rounded clips set inside the open group leave of row `py`.
-    fn rounded_reach(&self, py: i32) -> Reach {
-        let mut reach = Reach::ALL;
-        for clip in &self.clips[self.rounded_base..self.rounded.min(self.clips.len())] {
-            reach = reach.meet(&clip.reach(py));
-        }
-        reach
-    }
-
-    /// Byte `(px, py)` of slot `i` of `masks`, laid out a band region a
-    /// slot: 0 outside the band.
-    #[inline]
-    fn slot_at(masks: &[u8], region: PRect, i: usize, px: i32, py: i32) -> u32 {
-        let (x, y) = (px - i32::from(region.x), py - i32::from(region.y));
-        if x < 0 || y < 0 || x >= i32::from(region.w) || y >= i32::from(region.h) {
-            return 0;
-        }
-        let area = usize::from(region.w) * usize::from(region.h);
-        let at = i * area + y as usize * usize::from(region.w) + x as usize;
-        masks.get(at).map_or(0, |m| u32::from(*m))
-    }
-
-    /// Clip path `i`'s mask at pixel `(px, py)`: 0 outside the band.
-    #[inline]
-    fn mask_at(&self, i: usize, px: i32, py: i32) -> u32 {
-        Self::slot_at(self.masks, self.region, i, px, py)
-    }
-
-    /// `coverage` of pixel `(px, py)` through the rounded clips and the
-    /// clip paths set inside the open group, in order.
-    #[inline]
-    fn through_clips(&self, px: i32, py: i32, mut coverage: u32) -> u32 {
-        for clip in &self.clips[self.rounded_base..self.rounded.min(self.clips.len())] {
-            if coverage == 0 {
-                break;
-            }
-            coverage = div255(coverage * clip.at(px, py));
-        }
-        for i in self.paths_base..self.clip_paths {
-            if coverage == 0 {
-                break;
-            }
-            coverage = div255(coverage * self.mask_at(i, px, py));
-        }
-        coverage
-    }
-
-    /// `coverage` of pixel `(px, py)` through the clip: the clip
-    /// rectangle's area coverage when the shape is not already cut to it,
-    /// then the rounded clips and clip paths.
-    #[inline]
-    fn through_clip(&self, px: i32, py: i32, coverage: u32, cut: bool) -> u32 {
-        let c = if cut {
-            coverage
-        } else {
-            div255(coverage * self.clip.at(px, py))
-        };
-        self.through_clips(px, py, c)
-    }
-
-    /// What the clip leaves of the rows an operation paints, for a shape
-    /// already cut to the clip rectangle (`cut`) or not.
-    fn clip_rows(&self, cut: bool) -> ClipRows<'_, 's, OPS> {
-        ClipRows {
-            painter: self,
-            rect: if cut {
-                None
-            } else {
-                Some(Reaches::of(&self.clip))
+    /// The clip items are drawn through: the rounded clips and the clip
+    /// paths set inside the open group, and the clip rectangle unless the
+    /// item is already `cut` to it.
+    fn clip(&self, cut: bool) -> Clip<'_> {
+        Clip {
+            rect: (!cut).then_some(&self.clip),
+            rounded: self
+                .clips
+                .get(self.rounded_base..self.rounded.min(self.clips.len()))
+                .unwrap_or(&[]),
+            paths: Masks {
+                bytes: self.masks,
+                region: self.region,
+                first: self.paths_base,
+                end: self.clip_paths,
+                stamp: self.drawn_masks,
             },
         }
     }
 
-    /// Paint one row of a shape: `reach` says which columns it touches and
-    /// which it covers whole, `cover` answers the rest.
-    fn shape_row<F: Fn(i32) -> u32>(
-        &self,
-        band: &mut Band<'_>,
-        py: i32,
-        reach: Reach,
-        clip_row: ClipRow,
-        source: &Source<'_, OPS>,
-        cover: F,
-    ) {
-        let ClipRow { reach: clip, cut } = clip_row;
-        if reach.is_empty() || source.is_clear() {
-            return;
-        }
-        let bpp = band.bpp();
-        let both = reach.meet(&clip);
-        let Some((x0, run)) = band.span(py, both.lo, both.hi) else {
-            return;
-        };
-        let x1 = x0 + run.len().checked_div(bpp).unwrap_or(0) as i32;
-        let whole_lo = both.full_lo.max(x0).min(x1);
-        let whole_hi = both.full_hi.min(x1).max(whole_lo);
-        let Some((head, rest)) = run.split_at_mut_checked((whole_lo - x0) as usize * bpp) else {
-            return;
-        };
-        let Some((middle, tail)) = rest.split_at_mut_checked((whole_hi - whole_lo) as usize * bpp)
-        else {
-            return;
-        };
-        let edge = |px: i32, out: &mut [u8]| {
-            let c = if reach.whole(px) { 255 } else { cover(px) };
-            if c == 0 {
-                return;
-            }
-            let c = if clip.whole(px) {
-                c
-            } else {
-                self.through_clip(px, py, c, cut)
-            };
-            source.put(out, px, py, c);
-        };
-        for (i, px) in pixels_mut(head, bpp).enumerate() {
-            edge(x0 + i as i32, px);
-        }
-        match source {
-            Source::Solid(colour) => fill_run(middle, *colour, bpp),
-            _ => {
-                for (i, px) in pixels_mut(middle, bpp).enumerate() {
-                    source.put(px, whole_lo + i as i32, py, 255);
-                }
-            }
-        }
-        for (i, px) in pixels_mut(tail, bpp).enumerate() {
-            edge(whole_hi + i as i32, px);
-        }
-    }
-
-    fn fill_rect(&mut self, band: &mut Band<'_>, rect: &Rect, source: &Source<'_, OPS>) {
+    fn fill_rect<T: Target<OPS>>(&mut self, target: &mut T, rect: &Rect, source: &Source<'_, OPS>) {
         if self.under_matrix() {
             let mut buf = [0u8; RECT_PATH];
             let Some(path) = Self::rect_path(rect, &mut buf) else {
@@ -2264,67 +1957,51 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                 evenodd: false,
                 dash: None,
             };
-            self.path(band, &p);
+            self.path(target, &p);
             return;
         }
-        let shape = self.placed(rect);
-        if shape.is_empty() {
-            return;
-        }
-        let (first, end) = shape.rows();
-        let (first, end) = Self::rows(band, first, end);
-        let mut reaches = Reaches::of(&shape);
-        let mut clips = self.clip_rows(true);
-        for py in first..end {
-            self.shape_row(band, py, reaches.at(py), clips.row(py), source, |px| {
-                shape.at(px, py)
-            });
+        let all = self.device_box(rect);
+        let shape = all.clipped(&self.clip);
+        if !shape.is_empty() && !source.is_clear() {
+            target.shape(&shape, &all, &self.clip(true), source);
         }
     }
 
-    fn fill_rrect(
+    fn fill_rrect<T: Target<OPS>>(
         &self,
-        band: &mut Band<'_>,
+        target: &mut T,
         rect: &Rect,
         radii: &Radii,
         source: &Source<'_, OPS>,
     ) {
         let shape = Shape::rect(rect, self.matrix.tx, self.matrix.ty);
-        if shape.is_empty() {
-            return;
-        }
-        let (first, end) = shape.rows();
-        let (c0, c1) = self.clip.rows();
-        let (first, end) = Self::rows(band, first.max(c0), end.min(c1));
-        if first >= end {
+        if shape.is_empty() || source.is_clear() || !self.meets(target, shape.rows()) {
             return;
         }
         let shape = shape.with_radii(radii);
-        let mut reaches = Reaches::of(&shape);
-        let mut clips = self.clip_rows(false);
-        for py in first..end {
-            self.shape_row(band, py, reaches.at(py), clips.row(py), source, |px| {
-                shape.at(px, py)
-            });
-        }
+        target.shape(&shape, &shape, &self.clip(false), source);
     }
 
     /// A FILL_ARC_BAND: `coverage::ArcBand` at each pixel it can reach.
-    fn fill_arc_band(
+    fn fill_arc_band<T: Target<OPS>>(
         &self,
-        band: &mut Band<'_>,
+        target: &mut T,
         record: &fluxor_abi::contracts::video_draw::ArcBand,
         source: &Source<'_, OPS>,
     ) {
+        if source.is_clear() {
+            return;
+        }
         let arc = ArcBand::new(record, self.matrix.tx, self.matrix.ty);
         let (first, end) = arc.rows();
-        let (c0, c1) = self.clip.rows();
-        let (first, end) = Self::rows(band, first.max(c0), end.min(c1));
         let reach = arc.reach();
-        let mut clips = self.clip_rows(false);
-        for py in first..end {
-            self.shape_row(band, py, reach, clips.row(py), source, |px| arc.at(px, py));
-        }
+        let within = Span {
+            first,
+            end,
+            lo: reach.lo,
+            hi: reach.hi,
+        };
+        target.covered(within, &arc, &self.clip(false), source);
     }
 
     /// A border: the ring between the border box and the box drawn in by
@@ -2337,153 +2014,43 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
     /// With `corners` (BORDER_SIDES), a pixel two sides share is drawn by
     /// the corner's rule instead: one side's whole, or each side's share
     /// rounded to the nearest, drawn one after the other.
-    fn border(
+    fn border<T: Target<OPS>>(
         &self,
-        band: &mut Band<'_>,
+        target: &mut T,
         rect: &Rect,
         radii: &Radii,
         widths: &[i32; 4],
         sources: &[Source<'_, OPS>; 4],
         corners: Option<&[u8; 4]>,
     ) {
-        let corners = corners.filter(|_| OPS & OP_BORDER_SIDES != 0);
         let outer = Shape::rect(rect, self.matrix.tx, self.matrix.ty);
-        if outer.is_empty() {
+        if outer.is_empty() || !self.meets(target, outer.rows()) {
             return;
         }
-        let (first, end) = outer.rows();
-        let (c0, c1) = self.clip.rows();
-        let (first, end) = Self::rows(band, first.max(c0), end.min(c1));
-        if first >= end {
-            return;
-        }
-        let bpp = band.bpp();
         let outer = outer.with_radii(radii);
         let inner = outer.inset(widths);
-        let ring = Ring {
-            outer,
-            inner,
-            widths: *widths,
+        // Two sides of one solid colour share a pixel as one.
+        let same = |h: u32, v: u32| match (&sources[h as usize], &sources[v as usize]) {
+            (Source::Solid(a), Source::Solid(b)) => u32::from(a == b),
+            _ => 0,
+        };
+        let border = Border {
+            ring: Ring {
+                outer,
+                inner,
+                widths: *widths,
+                corners: match corners {
+                    Some(rules) if OPS & OP_BORDER_SIDES != 0 => rules.map(u32::from),
+                    _ => [rules::CORNER_JOINED; 4],
+                },
+                same: same(rules::TOP, rules::LEFT)
+                    | same(rules::TOP, rules::RIGHT) << 1
+                    | same(rules::BOTTOM, rules::RIGHT) << 2
+                    | same(rules::BOTTOM, rules::LEFT) << 3,
+            },
             near: outer.near() && inner.near(),
         };
-        let hollow = !ring.inner.is_empty();
-        // Two sides of one solid colour share a pixel as one.
-        let same = |h: usize, v: usize| match (&sources[h], &sources[v]) {
-            (Source::Solid(a), Source::Solid(b)) => a == b,
-            _ => false,
-        };
-        let mut outers = Reaches::of(&outer);
-        let mut inners = Reaches::of(&ring.inner);
-        let mut clips = self.clip_rows(false);
-        for py in first..end {
-            let reach = outers.at(py);
-            let within = if hollow { inners.at(py) } else { Reach::NONE };
-            let clip = clips.at(py);
-            let Some((x0, run)) = band.span(py, reach.lo.max(clip.lo), reach.hi.min(clip.hi))
-            else {
-                continue;
-            };
-            let x1 = x0 + run.len().checked_div(bpp).unwrap_or(0) as i32;
-            // Where one side owns whole pixels the inner box does not
-            // touch, outside nothing the clip cuts: runs of one colour.
-            let plain_lo = reach.full_lo.max(clip.full_lo).max(x0);
-            let plain_hi = reach.full_hi.min(clip.full_hi).min(x1);
-            let mut plain = ring.alone(py);
-            for (first, end, _) in plain.iter_mut() {
-                *first = (*first).max(plain_lo);
-                *end = (*end).min(plain_hi);
-                // A column the inner box reaches is not plain.
-                if *first < within.hi && *end > within.lo {
-                    if *first >= within.lo {
-                        *first = within.hi;
-                    } else {
-                        *end = within.lo;
-                    }
-                }
-            }
-            let mut next = x0;
-            while next < x1 {
-                let px = next;
-                // The hole: nothing of the ring is in it.
-                if within.whole(px) {
-                    next = within.full_hi.max(px + 1);
-                    continue;
-                }
-                let at = (px - x0) as usize * bpp;
-                if let Some((_, end, side)) = plain.iter().find(|p| p.0 == px && p.1 > px) {
-                    let len = (*end - px) as usize * bpp;
-                    if let Some(out) = run.get_mut(at..at + len) {
-                        match &sources[*side] {
-                            // A short run is not worth the word fill's setup.
-                            Source::Solid(colour) if len >= 8 * bpp => fill_run(out, *colour, bpp),
-                            source => {
-                                for (i, one) in pixels_mut(out, bpp).enumerate() {
-                                    source.put(one, px + i as i32, py, 255);
-                                }
-                            }
-                        }
-                    }
-                    next = *end;
-                    continue;
-                }
-                next = px + 1;
-                let Some(out) = run.get_mut(at..at + bpp) else {
-                    break;
-                };
-                let o = if reach.whole(px) {
-                    255
-                } else {
-                    outer.at(px, py)
-                };
-                let inside = if px >= within.lo && px < within.hi {
-                    ring.inner.at(px, py)
-                } else {
-                    0
-                };
-                let mut c = o.saturating_sub(inside);
-                if c != 0 && !clip.whole(px) {
-                    c = self.through_clip(px, py, c, false);
-                }
-                if c == 0 {
-                    continue;
-                }
-                match ring.owner(px, py) {
-                    Owner::One(side) => sources[side].put(out, px, py, c),
-                    Owner::Two(h, v, share) if corners.is_some() => {
-                        let rule = corners.map_or(0, |r| r[corner_of(h, v)]);
-                        if rule == CORNER_HORIZONTAL {
-                            sources[h].put(out, px, py, c);
-                        } else if rule == CORNER_VERTICAL {
-                            sources[v].put(out, px, py, c);
-                        } else {
-                            let ch = (c * share + WHOLE / 2) / WHOLE;
-                            let cv = (c * (WHOLE - share) + WHOLE / 2) / WHOLE;
-                            let ((a, ca), (b, cb)) = if rule & CORNER_VERTICAL_FIRST != 0 {
-                                ((v, cv), (h, ch))
-                            } else {
-                                ((h, ch), (v, cv))
-                            };
-                            if ca != 0 {
-                                sources[a].put(out, px, py, ca);
-                            }
-                            if cb != 0 {
-                                sources[b].put(out, px, py, cb);
-                            }
-                        }
-                    }
-                    Owner::Two(h, v, share) => {
-                        if same(h, v) || share == WHOLE {
-                            sources[h].put(out, px, py, c);
-                        } else if share == 0 {
-                            sources[v].put(out, px, py, c);
-                        } else {
-                            let first = c * share / WHOLE;
-                            sources[h].put_pair(&sources[v], out, px, py, first, c - first);
-                        }
-                    }
-                }
-            }
-        }
+        target.border(&border, &self.clip(false), sources);
     }
 
     /// The transform of each glyph of a run drawn from a picture glyph
@@ -2509,15 +2076,10 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
         })
     }
 
-    /// The rows a run of picture glyphs can paint inside the clip rows
-    /// `clip`: every layer's, as its path record's would be.
-    fn picture_glyph_rows(
-        &self,
-        run: &Glyphs<'_>,
-        pictures: &GlyphPictures<'_>,
-        clip: (i32, i32),
-    ) -> (i32, i32) {
-        let (mut first, mut end) = (clip.1, clip.0);
+    /// The box a run of picture glyphs can paint in: around every layer's, as
+    /// its path record's would be. `None` when it paints nothing.
+    fn picture_glyph_box(&self, run: &Glyphs<'_>, pictures: &GlyphPictures<'_>) -> Option<Span> {
+        let mut all: Option<Span> = None;
         for (transform, picture) in Self::picture_glyphs(run, pictures) {
             for layer in picture.iter() {
                 if layer.mode > MODE_STROKE {
@@ -2531,14 +2093,22 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                     layer.join,
                     layer.miter_limit,
                 ));
-                let Some((_, [_, y0, _, y1], _)) = self.path_box(&path, &transform, stroke) else {
+                let Some((_, bounds, _)) = self.path_box(&path, &transform, stroke) else {
                     continue;
                 };
-                first = first.min(y0 >> 6);
-                end = end.max((y1 >> 6) + 1);
+                let one = pixels_of(bounds);
+                all = Some(match all {
+                    None => one,
+                    Some(all) => Span {
+                        first: all.first.min(one.first),
+                        end: all.end.max(one.end),
+                        lo: all.lo.min(one.lo),
+                        hi: all.hi.max(one.hi),
+                    },
+                });
             }
         }
-        (first.max(clip.0), end.min(clip.1))
+        all
     }
 
     /// A run of picture glyphs: each glyph's layers drawn as `layers`
@@ -2546,9 +2116,9 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
     /// through it as a group's bounds; a layer of the record's paint in
     /// the run's colour, or the state's paint under FLAG_PAINT (one
     /// gradient across the run).
-    fn draw_picture_glyphs<R: Resources>(
+    fn draw_picture_glyphs<R: Resources, T: Target<OPS>>(
         &mut self,
-        band: &mut Band<'_>,
+        target: &mut T,
         run: &Glyphs<'_>,
         pictures: &GlyphPictures<'_>,
         resources: &R,
@@ -2563,7 +2133,7 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                 current: run.current,
                 paint: run.paint,
             };
-            self.layers(band, &picture, &drawing, resources);
+            self.layers(target, &picture, &drawing, resources);
         }
     }
 
@@ -2590,7 +2160,12 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
     /// A run of rgba8 glyphs: each bitmap placed as a PIXMAP of nearest
     /// sampling, one texel a pixel, at the entry's `left` and `top` from
     /// the origin rounded to a whole pixel.
-    fn rgba8_glyphs(&mut self, band: &mut Band<'_>, run: &Glyphs<'_>, strike: &Strike<'_>) {
+    fn rgba8_glyphs<T: Target<OPS>>(
+        &mut self,
+        target: &mut T,
+        run: &Glyphs<'_>,
+        strike: &Strike<'_>,
+    ) {
         let (tx, ty) = self.translation();
         let mut ox = i64::from(run.x) + i64::from(tx);
         let oy = i64::from(run.y) + i64::from(ty);
@@ -2603,6 +2178,7 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             else {
                 continue;
             };
+            let texels = texels.from_origin(strike.origin(glyph));
             let left = ((ox + 32) >> 6) + i64::from(bitmap.left);
             let top = ((oy + i64::from(dy) + 32) >> 6) - i64::from(bitmap.top);
             let (Ok(x), Ok(y)) = (
@@ -2623,20 +2199,16 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                 w: i32::from(bitmap.w) * 64,
                 h: i32::from(bitmap.h) * 64,
             };
-            self.sample(band, &texels, FILTER_NEAREST, src, &dst);
+            self.sample(target, &texels, FILTER_NEAREST, src, &dst);
         }
     }
 
-    /// A glyph run. Glyph `i`'s origin is the run's origin plus the `dx` of
-    /// every entry up to and including its own, with its `dy` added to the
-    /// baseline for that glyph alone; the origin is rounded to a whole
-    /// pixel (`(v + 32) >> 6`) and the strike entry's `left` and `top` place
-    /// the bitmap. A glyph the strike does not hold draws nothing. Under
+    /// A glyph run, its glyphs placed as `GlyphRun::placed` says. Under
     /// FLAG_PAINT an a1 or a8 glyph gives coverage × paint and an rgba8
     /// glyph its texel alpha as coverage.
-    fn glyphs<R: Resources>(
+    fn glyphs<R: Resources, T: Target<OPS>>(
         &mut self,
-        band: &mut Band<'_>,
+        target: &mut T,
         run: &Glyphs<'_>,
         resources: &R,
         paints: &[u8],
@@ -2644,9 +2216,8 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
         let Some(strike) = resources.strike(run.res) else {
             return;
         };
-        let format = strike.format();
-        if format == FORMAT_RGBA8 && !run.paint {
-            self.rgba8_glyphs(band, run, &strike);
+        if strike.format() == FORMAT_RGBA8 && !run.paint {
+            self.rgba8_glyphs(target, run, &strike);
             return;
         }
         let Some(source) = self.source(
@@ -2659,109 +2230,17 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
         ) else {
             return;
         };
-        let (c0, c1) = self.clip.rows();
-        let (first, end) = Self::rows(band, c0, c1);
-        if first >= end || source.is_clear() {
+        if source.is_clear() {
             return;
         }
-        let bpp = band.bpp();
-        let (b0, b1) = band.columns();
-        let plain = self.rounded == self.rounded_base && self.clip_paths == self.paths_base;
-        let solid_colour = match &source {
-            Source::Solid(c) => Some(*c),
-            _ => None,
-        };
         let (tx, ty) = self.translation();
-        let mut ox = i64::from(run.x) + i64::from(tx);
-        let oy = i64::from(run.y) + i64::from(ty);
-        let mut clips = self.clip_rows(false);
-        let mut clip_rect = Reaches::of(&self.clip);
-        for (glyph, dx, dy) in run.iter() {
-            ox += i64::from(dx);
-            let Some((rise, height)) = strike.rows(glyph) else {
-                continue;
-            };
-            let gy = (oy + i64::from(dy) + 32) >> 6;
-            let top = gy - i64::from(rise);
-            if top >= i64::from(end) || top + i64::from(height) <= i64::from(first) {
-                continue;
-            }
-            let Some(bitmap) = strike.glyph(glyph) else {
-                continue;
-            };
-            if bitmap.w == 0 || bitmap.h == 0 {
-                continue;
-            }
-            let left = ((ox + 32) >> 6) + i64::from(bitmap.left);
-            let (left, top) = (clamp_fx(left), clamp_fx(top));
-            let stride = row_bytes(format, bitmap.w);
-            let reach = Reach {
-                lo: left,
-                hi: left.saturating_add(i32::from(bitmap.w)),
-                full_lo: left,
-                full_hi: left,
-            };
-            let r0 = first.max(top);
-            let r1 = end.min(top.saturating_add(i32::from(bitmap.h)));
-            // A glyph needs no clipping when no rounded clip or clip path
-            // is set and its first and last rows, and so all of them, lie
-            // whole inside the clip rectangle with its columns inside both
-            // it and the band.
-            let unclipped = plain && r0 < r1 && {
-                let (above, below) = (clip_rect.at(r0), clip_rect.at(r1 - 1));
-                below.full_lo < below.full_hi
-                    && left >= above.full_lo.max(b0)
-                    && reach.hi <= above.full_hi.min(b1)
-            };
-            // The coverage of column `x` of a bitmap row: an rgba8 glyph's
-            // is its texel alpha.
-            let cover = |row: &[u8], x: usize| -> u32 {
-                if format == FORMAT_RGBA8 {
-                    row.get(x * 4 + 3).map_or(0, |a| u32::from(*a))
-                } else {
-                    glyph_coverage(format, row, x)
-                }
-            };
-            for py in r0..r1 {
-                let at = (py - top) as usize * stride;
-                let Some(row) = bitmap.data.get(at..at + stride) else {
-                    break;
-                };
-                if unclipped {
-                    let Some((_, out)) = band.span(py, reach.lo, reach.hi) else {
-                        continue;
-                    };
-                    let pixels = pixels_mut(out, bpp);
-                    match solid_colour {
-                        Some(colour) if format == FORMAT_A8 => {
-                            let alpha = u32::from(colour[3]);
-                            if alpha == 255 {
-                                // A sample is the alpha.
-                                for (px, c) in pixels.zip(row) {
-                                    solid_alpha(px, colour, u32::from(*c));
-                                }
-                            } else {
-                                for (px, c) in pixels.zip(row) {
-                                    solid_alpha(px, colour, div255(alpha * u32::from(*c)));
-                                }
-                            }
-                        }
-                        _ => {
-                            for (x, px) in pixels.enumerate() {
-                                let c = cover(row, x);
-                                if c != 0 {
-                                    source.put(px, left + x as i32, py, c);
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-                self.shape_row(band, py, reach, clips.row(py), &source, |px| {
-                    cover(row, (px - left) as usize)
-                });
-            }
-        }
+        let run = GlyphRun {
+            strike,
+            run,
+            x: i64::from(run.x) + i64::from(tx),
+            y: i64::from(run.y) + i64::from(ty),
+        };
+        target.glyphs(&run, &self.clip(false), &source);
     }
 
     /// The device box a path can paint, fx, inclusive: its box through
@@ -2800,15 +2279,17 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             .path(id)
             .and_then(|path| self.path_box(&path, transform, stroke))
         {
-            Some((_, [_, y0, _, y1], _)) => ((y0 >> 6).max(clip.0), ((y1 >> 6) + 1).min(clip.1)),
+            Some((_, bounds, _)) => {
+                let all = pixels_of(bounds);
+                (all.first.max(clip.0), all.end.min(clip.1))
+            }
             None => (0, 0),
         }
     }
 
-    /// Flatten `path` placed by `place` into the cells a strip of rows at
+    /// Flatten `path` placed by `place` into `cells` a strip of rows at
     /// a time over columns `lo..hi` and rows `first..end`, handing each
-    /// strip to `row` with the row, the first column of its cells and the
-    /// cells. `reach` is a stroke's reach in y.
+    /// strip to `strip`. `reach` is a stroke's reach in y.
     ///
     /// A fill takes whole rows. A stroke's outline segments reaching the
     /// strip are kept in the cells past it for their union, so a stroke
@@ -2816,35 +2297,46 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
     /// `STROKE_ROW_SEGMENTS` of them, and as many rows as leave room for
     /// those that reach the strip: cells left of a window sum into its
     /// first, so the windows do not show.
+    ///
+    /// A strip ends a multiple of `each` rows from row `from` where it can
+    /// (`Target::ROWS`).
     #[allow(
         clippy::too_many_arguments,
         reason = "one flattening: the path, its placement, pen and the strip's bounds"
     )]
-    fn strips<F: FnMut(&Self, i32, i32, &[i32])>(
-        &mut self,
+    fn strips<F: FnMut(&Cells<'_>)>(
+        cells: &mut [i32],
         path: &Path<'_>,
         place: &Place,
         pen: Option<(&Pen, Option<Pattern<'_>>)>,
         reach: i32,
         (lo, hi): (i32, i32),
         (first, end): (i32, i32),
-        mut row: F,
+        (from, each): (i32, i32),
+        mut strip: F,
     ) {
         if first >= end || lo >= hi {
             return;
         }
-        let cells = core::mem::take(&mut self.cells);
+        // The most of `most` rows from row `y` that end where a strip should.
+        let even = |y: i32, most: i32| {
+            if each <= 1 || most < each {
+                return most;
+            }
+            let over = (y - from).wrapping_add(most).checked_rem(each);
+            most - over.unwrap_or(0).max(0)
+        };
         let culled = |y: i32, rows: i32| (y * 64 - reach, (y + rows) * 64 + reach);
         let Some((pen, pattern)) = pen else {
             let width = hi - lo;
-            let strip = cells
+            let most = cells
                 .len()
                 .checked_div(width as usize)
                 .unwrap_or(0)
                 .min(i32::MAX as usize) as i32;
             let mut y = first;
-            while strip > 0 && y < end {
-                let rows = strip.min(end - y);
+            while most > 0 && y < end {
+                let rows = even(y, most).min(end - y);
                 let Some(mut strip_cells) = Cells::new(&mut *cells, lo, width, y, rows) else {
                     break;
                 };
@@ -2854,12 +2346,9 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                     culled(y, rows),
                     &mut Fill::new(&mut strip_cells),
                 );
-                for py in y..y + rows {
-                    row(self, py, lo, strip_cells.row(py));
-                }
+                strip(&strip_cells);
                 y += rows;
             }
-            self.cells = cells;
             return;
         };
         let held = Painter::STROKE_CELLS - 1;
@@ -2918,57 +2407,89 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                         .saturating_sub(store)
                         .checked_div(width as usize)
                         .unwrap_or(0);
-                    rows = room.min(rows as usize - 1).max(1) as i32;
+                    rows = even(y, room.min(rows as usize - 1).max(1) as i32);
                 };
                 let Some(strip_cells) = strip_cells else {
                     break;
                 };
-                for py in y..y + rows {
-                    row(self, py, left, strip_cells.row(py));
-                }
+                strip(&strip_cells);
                 y += rows;
             }
             left += width;
         }
-        self.cells = cells;
     }
 
     /// A path, filled or stroked: flattened into the cells a strip of rows
     /// at a time, each row's running sum of cells its coverage, combined
     /// with the clip as for a rounded rectangle.
-    fn path(&mut self, band: &mut Band<'_>, p: &PathPaint<'_, OPS>) {
+    ///
+    /// A target that keeps what is made for it (`Target::PARTS`) is asked for a
+    /// small one by the name of the part that shows, and it is flattened only
+    /// where the target has not that part.
+    fn path<T: Target<OPS>>(&mut self, target: &mut T, p: &PathPaint<'_, OPS>) {
         if p.source.is_clear() {
             return;
         }
         let stroke = p.stroke.map(|(w, j, _, m)| (w, j, m));
-        let Some((place, [x0, y0, x1, y1], reach)) = self.path_box(&p.path, p.transform, stroke)
-        else {
+        let Some((place, bounds, reach)) = self.path_box(&p.path, p.transform, stroke) else {
             return;
         };
+        let all = pixels_of(bounds);
         let pen = p
             .stroke
             .map(|(width, join, cap, miter)| Pen::new(place, width, join, cap, miter));
         if pen.as_ref().is_some_and(Pen::is_empty) {
             return;
         }
+        let region = target.region();
         let (c0, c1) = self.clip.columns();
         let (r0, r1) = self.clip.rows();
-        let (b0, b1) = band.columns();
-        let rows = Self::rows(band, (y0 >> 6).max(r0), ((y1 >> 6) + 1).min(r1));
-        let lo = (x0 >> 6).max(c0).max(b0);
-        let hi = ((x1 >> 6) + 1).min(c1).min(b1);
-        self.strips(
-            &p.path,
-            &place,
-            pen.as_ref().map(|pen| (pen, p.dash)),
-            reach[1],
-            (lo, hi),
-            rows,
-            |me, py, left, cells| {
-                let clip = me.clip_rows(false).at(py);
-                me.path_row(band, py, left, cells, clip, p);
-            },
-        );
+        let (b0, b1) = column_range(region);
+        let (y_first, y_end) = row_range(region);
+        let rows = (all.first.max(r0).max(y_first), all.end.min(r1).min(y_end));
+        let lo = all.lo.max(c0).max(b0);
+        let hi = all.hi.min(c1).min(b1);
+        let pen = pen.as_ref().map(|pen| (pen, p.dash));
+        let cells = core::mem::take(&mut self.cells);
+        let clip = self.clip(false);
+        if T::PARTS && all.hi - all.lo <= NAMED && all.end - all.first <= NAMED {
+            if lo < hi && rows.0 < rows.1 {
+                let part = Span {
+                    first: rows.0,
+                    end: rows.1,
+                    lo,
+                    hi,
+                };
+                let size = ((hi - lo) as u16, (rows.1 - rows.0) as u16);
+                let name = name_of(&p.path, &place, p.evenodd, pen, [lo, rows.0], size);
+                target.marks(name, part, all, &clip, p.source, |marks| {
+                    Self::strips(
+                        &mut *cells,
+                        &p.path,
+                        &place,
+                        pen,
+                        reach[1],
+                        (lo, hi),
+                        rows,
+                        (0, 1),
+                        |cells| mark(marks, [lo, rows.0], size.0.into(), cells, p.evenodd),
+                    );
+                });
+            }
+        } else {
+            Self::strips(
+                &mut *cells,
+                &p.path,
+                &place,
+                pen,
+                reach[1],
+                (lo, hi),
+                rows,
+                (all.first, T::ROWS),
+                |cells| target.cells(cells, p.evenodd, all, &clip, p.source),
+            );
+        }
+        self.cells = cells;
     }
 
     /// Append a clip path: `path` through `transform` composed onto the
@@ -2978,38 +2499,32 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
     fn clip_path(&mut self, path: Option<&Path<'_>>, transform: &Transform, evenodd: bool) {
         let i = self.clip_paths;
         self.clip_paths += 1;
+        self.drawn_masks = self.drawn_masks.wrapping_add(1);
         let region = self.region;
         let area = usize::from(region.w) * usize::from(region.h);
         let masks = core::mem::take(&mut self.masks);
         if let Some(mask) = masks.get_mut(i * area..(i + 1) * area) {
             mask.fill(0);
-            if let Some((path, (place, [x0, y0, x1, y1], _))) =
+            if let Some((path, (place, bounds, _))) =
                 path.and_then(|p| Some((p, self.path_box(p, transform, None)?)))
             {
+                let all = pixels_of(bounds);
                 let (rx0, ry0) = (i32::from(region.x), i32::from(region.y));
                 let (rx1, ry1) = (rx0 + i32::from(region.w), ry0 + i32::from(region.h));
-                let lo = (x0 >> 6).max(rx0);
-                let hi = ((x1 >> 6) + 1).min(rx1);
-                let rows = ((y0 >> 6).max(ry0), ((y1 >> 6) + 1).min(ry1));
+                let lo = all.lo.max(rx0);
+                let hi = all.hi.min(rx1);
+                let rows = (all.first.max(ry0), all.end.min(ry1));
                 let width = usize::from(region.w);
-                self.strips(
+                Self::strips(
+                    &mut *self.cells,
                     path,
                     &place,
                     None,
                     0,
                     (lo, hi),
                     rows,
-                    |_, py, left, cells| {
-                        let at = (py - ry0) as usize * width + (left - rx0) as usize;
-                        let Some(out) = mask.get_mut(at..at + cells.len()) else {
-                            return;
-                        };
-                        let mut sum = 0i32;
-                        for (m, c) in out.iter_mut().zip(cells) {
-                            sum = sum.wrapping_add(*c);
-                            *m = coverage(sum, evenodd) as u8;
-                        }
-                    },
+                    (0, 1),
+                    |cells| mark(mask, [rx0, ry0], width, cells, evenodd),
                 );
             }
         }
@@ -3021,9 +2536,9 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
     /// CLIP_RECT clips (a clip path under a non-translation matrix), its
     /// groups bounded by `dst`. `colour` is what layers of the record's
     /// paint take.
-    fn picture<R: Resources>(
+    fn picture<R: Resources, T: Target<OPS>>(
         &mut self,
-        band: &mut Band<'_>,
+        target: &mut T,
         res: u16,
         entry: u32,
         dst: &Rect,
@@ -3059,7 +2574,7 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             current: false,
             paint: false,
         };
-        self.layers(band, &picture, &drawing, resources);
+        self.layers(target, &picture, &drawing, resources);
         self.clip = clip;
         self.clip_paths = paths;
     }
@@ -3070,9 +2585,9 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
     /// group begin and end LAYER_BEGIN (the drawing's bounds, the layer's
     /// alpha, kind 0) and LAYER_END; a clip CLIP_PATH of its path with the
     /// transform, popped by the enclosing group's end or the entry's end.
-    fn layers<R: Resources>(
+    fn layers<R: Resources, T: Target<OPS>>(
         &mut self,
-        band: &mut Band<'_>,
+        target: &mut T,
         picture: &Entry<'_>,
         drawing: &Drawing<'_, '_>,
         resources: &R,
@@ -3089,7 +2604,7 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                 }
                 MODE_GROUP_END => {
                     if OPS & OP_LAYER != 0 {
-                        self.layer_end(band);
+                        self.layer_end(target);
                     }
                     continue;
                 }
@@ -3114,25 +2629,16 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                     .map(|(offset, lengths)| Pattern::new(offset, lengths))
                     .filter(|p| !p.solid()),
             };
-            self.on_target(band, |me, target, paints| {
-                let Some(source) = me.layer_source(&layer, drawing, resources, paints) else {
-                    return;
-                };
-                let p = PathPaint {
+            self.on_target(
+                target,
+                &LayerPath {
+                    layer: &layer,
                     path,
-                    transform: drawing.transform,
-                    source: &source,
-                    stroke: (layer.mode == MODE_STROKE).then_some((
-                        layer.width,
-                        layer.join,
-                        layer.cap,
-                        layer.miter_limit,
-                    )),
-                    evenodd: layer.mode == MODE_EVENODD,
                     dash,
-                };
-                me.path(target, &p);
-            });
+                    drawing,
+                    resources,
+                },
+            );
         }
         self.clip_paths = paths;
     }
@@ -3196,98 +2702,6 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
         }
     }
 
-    /// Composite row `py` of a path from its cells, which start at column
-    /// `lo`. A run of cells that add nothing keeps one coverage, so it is
-    /// painted as one span.
-    fn path_row(
-        &self,
-        band: &mut Band<'_>,
-        py: i32,
-        lo: i32,
-        cells: &[i32],
-        clip: Reach,
-        p: &PathPaint<'_, OPS>,
-    ) {
-        let hi = lo + cells.len() as i32;
-        let bpp = band.bpp();
-        let Some((x0, run)) = band.span(py, lo, hi) else {
-            return;
-        };
-        let skip = (x0 - lo) as usize;
-        let mut sum = 0i32;
-        let mut i = 0usize;
-        while i < cells.len() {
-            sum = sum.wrapping_add(cells[i]);
-            let mut j = i + 1;
-            while j < cells.len() && cells[j] == 0 {
-                j += 1;
-            }
-            let c = coverage(sum, p.evenodd);
-            if c != 0 && j > skip {
-                let from = i.max(skip) - skip;
-                self.path_span(
-                    run,
-                    bpp,
-                    [x0 + from as i32, py],
-                    from..j - skip,
-                    c,
-                    clip,
-                    p.source,
-                );
-            }
-            i = j;
-        }
-    }
-
-    /// Paint `span` of `run` at coverage `c` through the clip; `first` is
-    /// the device pixel `[x, y]` of the span's first column.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one span of one row: every coordinate"
-    )]
-    fn path_span(
-        &self,
-        run: &mut [u8],
-        bpp: usize,
-        first: [i32; 2],
-        span: core::ops::Range<usize>,
-        c: u32,
-        clip: Reach,
-        source: &Source<'_, OPS>,
-    ) {
-        let [x, py] = first;
-        let start = span.start;
-        let px_of = |at: usize| x + (at - start) as i32;
-        let mut at = span.start;
-        while at < span.end {
-            let px = px_of(at);
-            if let Source::Solid(colour) = source {
-                if c == 255 && clip.whole(px) {
-                    // Whole pixels as far as the clip leaves them whole.
-                    let end =
-                        (clip.full_hi.saturating_sub(x).max(0) as usize + start).min(span.end);
-                    let end = end.max(at + 1);
-                    if let Some(out) = run.get_mut(at * bpp..end * bpp) {
-                        fill_run(out, *colour, bpp);
-                    }
-                    at = end;
-                    continue;
-                }
-            }
-            let a = if clip.whole(px) {
-                c
-            } else {
-                self.through_clip(px, py, c, false)
-            };
-            if a != 0 {
-                if let Some(out) = run.get_mut(at * bpp..at * bpp + bpp) {
-                    source.put(out, px, py, a);
-                }
-            }
-            at += 1;
-        }
-    }
-
     /// The device rectangle `[x, y, w, h]`, fx, `dst` maps to under a
     /// translation or a scale-only matrix (`b = c = 0`, `a, d > 0`): exact
     /// under a translation, its corners through the matrix under a scale.
@@ -3324,7 +2738,7 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
     /// skew or a mirroring, or with an empty `dst`.
     fn layer_rect(&self, dst: &Rect) -> Option<[i64; 4]> {
         let m = &self.matrix;
-        if self.groups != 0 || m.b != 0 || m.c != 0 || m.a <= 0 || m.d <= 0 {
+        if self.grouped() || m.b != 0 || m.c != 0 || m.a <= 0 || m.d <= 0 {
             return None;
         }
         self.device_rect(dst)
@@ -3334,23 +2748,14 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
     /// picture: `dst` is cleared from the band through the clip and the
     /// state's alpha, with the coverage its pixels would have been drawn
     /// with. Nothing is cleared where no layer can stand (`layer_rect`).
-    fn hole(&self, band: &mut Band<'_>, dst: &Rect) {
+    fn hole<T: Target<OPS>>(&self, target: &mut T, dst: &Rect) {
         let Some([x, y, w, h]) = self.layer_rect(dst) else {
             return;
         };
         let shape = Shape::edges(x, y, x + w, y + h).clipped(&self.clip);
-        if !band.premultiplied() || shape.is_empty() {
-            return;
-        }
-        let (first, end) = shape.rows();
-        let (first, end) = Self::rows(band, first, end);
-        let source = Source::Hole(u32::from(self.alpha));
-        let mut reaches = Reaches::of(&shape);
-        let mut clips = self.clip_rows(true);
-        for py in first..end {
-            self.shape_row(band, py, reaches.at(py), clips.row(py), &source, |px| {
-                shape.at(px, py)
-            });
+        if target.premultiplied() && !shape.is_empty() && self.alpha != 0 {
+            let source = Source::Hole(u32::from(self.alpha));
+            target.shape(&shape, &shape, &self.clip(true), &source);
         }
     }
 
@@ -3447,9 +2852,9 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
     /// `dst`'s corners as a non-zero path, each sampled through the
     /// inverse. A `src` reaching outside the texels is cut to them; one
     /// wholly outside, or an empty `src` or `dst`, draws nothing.
-    fn sample(
+    fn sample<T: Target<OPS>>(
         &mut self,
-        band: &mut Band<'_>,
+        target: &mut T,
         texels: &Texels<'_>,
         filter: u8,
         src: PRect,
@@ -3487,10 +2892,8 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                 texels: *texels,
                 inverse,
                 filter,
-                sx0,
-                sy0,
-                sw,
-                sh,
+                from: [sx0, sy0],
+                extent: [sw, sh],
                 dst: [
                     i64::from(dst.x),
                     i64::from(dst.y),
@@ -3508,22 +2911,25 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                 evenodd: false,
                 dash: None,
             };
-            self.path(band, &p);
+            self.path(target, &p);
             return;
         }
-        let Some([dx0, dy0, dw, dh]) = self.device_rect(dst) else {
+        let Some([x, y, w, h]) = self.device_rect(dst) else {
             return;
         };
-        let shape = Shape::edges(dx0, dy0, dx0 + dw, dy0 + dh).clipped(&self.clip);
-        self.scale(
-            band,
-            texels,
-            filter,
-            [sx0, sy0],
-            [sw, sh, dx0, dy0, dw, dh],
-            &shape,
-            state_alpha,
-        );
+        let shown = Shape::edges(x, y, x + w, y + h).clipped(&self.clip);
+        if !shown.is_empty() {
+            let picture = Picture {
+                texels,
+                filter,
+                from: [sx0, sy0],
+                extent: [sw, sh],
+                to: [x, y, w, h],
+                shown,
+                alpha: state_alpha,
+            };
+            target.picture(&picture, &self.clip(true));
+        }
     }
 
     /// Draw one layer of a picture shown over placed surfaces into `band`,
@@ -3533,7 +2939,12 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
     /// covers in part takes the picture's edge, and the corners of `show`
     /// are cut by `layer.radii` as a rounded clip cuts them. The paint state
     /// is lost.
-    pub fn draw_layer(&mut self, band: &mut Band<'_>, layer: &Layer, texels: &Texels<'_>) {
+    pub fn draw_layer<T: Target<OPS>>(
+        &mut self,
+        target: &mut T,
+        layer: &Layer,
+        texels: &Texels<'_>,
+    ) {
         let (src, dst, show) = (&layer.src, &layer.dst, &layer.show);
         let sx0 = u32::from(src.x);
         let sy0 = u32::from(src.y);
@@ -3543,189 +2954,31 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             return;
         }
         self.begin(*show);
-        let shape = self.clip;
+        let shown = self.clip;
         if let Some(slot) = self.clips.first_mut() {
             let corner = |r: u16| [i32::from(r) << 6; 2];
             let [tl, tr, br, bl] = layer.radii;
-            *slot = shape.with_radii(&Radii([corner(tl), corner(tr), corner(br), corner(bl)]));
+            *slot = shown.with_radii(&Radii([corner(tl), corner(tr), corner(br), corner(bl)]));
             self.rounded = 1;
         }
-        let place = [
-            i64::from(sx1 - sx0),
-            i64::from(sy1 - sy0),
-            i64::from(dst.x),
-            i64::from(dst.y),
-            i64::from(dst.w),
-            i64::from(dst.h),
-        ];
-        self.scale(band, texels, layer.filter, [sx0, sy0], place, &shape, 255);
-    }
-
-    /// The PIXMAP rule under a translation or a scale: `src` at `[sx0,
-    /// sy0]` of extent `sw × sh` mapped onto the device rectangle `dx0, dy0,
-    /// dw, dh` (fx), through the coverage of `shape`, already inside the
-    /// clip rectangle, and the clip.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one mapping: the texels, where they go and what of them shows"
-    )]
-    fn scale(
-        &self,
-        band: &mut Band<'_>,
-        texels: &Texels<'_>,
-        filter: u8,
-        [sx0, sy0]: [u32; 2],
-        [sw, sh, dx0, dy0, dw, dh]: [i64; 6],
-        shape: &Shape,
-        state_alpha: u32,
-    ) {
-        if shape.is_empty() {
+        if shown.is_empty() {
             return;
         }
-        let (first, end) = shape.rows();
-        let (first, end) = Self::rows(band, first, end);
-        let bilinear = filter != FILTER_NEAREST;
-        if OPS & OP_FILTER_AREA != 0 && filter == FILTER_AREA {
-            let kx = area_k(sw * PIXEL, dw);
-            let ky = area_k(sh * PIXEL, dh);
-            if kx > 1 || ky > 1 {
-                self.sample_area(
-                    band,
-                    texels,
-                    (first, end),
-                    shape,
-                    [sx0, sy0],
-                    [sw, sh, dx0, dy0, dw, dh],
-                    (kx, ky),
-                    state_alpha,
-                );
-                return;
-            }
-        }
-        let bpp = band.bpp();
-        // Opaque texels at a whole-number scale: a row covered whole is
-        // filled, not sampled.
-        let whole = if bpp == BAND_BPP && texels.opaque() && state_alpha == 255 {
-            Whole::of([sw, sh, dx0, dy0, dw, dh], bilinear)
-        } else {
-            None
+        let picture = Picture {
+            texels,
+            filter: layer.filter,
+            from: [sx0, sy0],
+            extent: [i64::from(sx1 - sx0), i64::from(sy1 - sy0)],
+            to: [
+                i64::from(dst.x),
+                i64::from(dst.y),
+                i64::from(dst.w),
+                i64::from(dst.h),
+            ],
+            shown,
+            alpha: 255,
         };
-        let columns = band.columns();
-        let mut filled = None;
-        let mut reaches = Reaches::of(shape);
-        let mut clips = self.clip_rows(true);
-        for py in first..end {
-            let reach = reaches.at(py);
-            let clip = clips.at(py);
-            let both = reach.meet(&clip);
-            if let Some(whole) = &whole {
-                let run = (both.lo.max(columns.0), both.hi.min(columns.1));
-                if run.0 < run.1
-                    && both.full_lo <= run.0
-                    && both.full_hi >= run.1
-                    && whole::fill(band, texels, [sx0, sy0], whole, py, run, &mut filled)
-                {
-                    continue;
-                }
-            }
-            let Some((x0, run)) = band.span(py, both.lo, both.hi) else {
-                continue;
-            };
-            let ny = (i64::from(py) * PIXEL + 32 - dy0) * sh * 256;
-            let y = taps(ny.div_by(dh) - 128, sh, sy0, bilinear);
-            let nx = (i64::from(x0) * PIXEL + 32 - dx0) * sw * 256;
-            let (mut q, mut r) = (nx.div_by(dw), nx.rem_by(dw));
-            let step = sw * 256 * PIXEL;
-            let (step_q, step_r) = (
-                step.checked_div(dw).unwrap_or(0),
-                step.checked_rem(dw).unwrap_or(0),
-            );
-            for (i, out) in pixels_mut(run, bpp).enumerate() {
-                let px = x0 + i as i32;
-                let s = q - 128;
-                q += step_q;
-                r += step_r;
-                if r >= dw {
-                    q += 1;
-                    r -= dw;
-                }
-                let mut c = if reach.whole(px) {
-                    255
-                } else {
-                    shape.at(px, py)
-                };
-                if c != 0 && !clip.whole(px) {
-                    c = self.through_clips(px, py, c);
-                }
-                if c == 0 {
-                    continue;
-                }
-                let value = filtered(texels, taps(s, sw, sx0, bilinear), y);
-                sampled(out, scaled(value, state_alpha), c);
-            }
-        }
-    }
-
-    /// PIXMAP or SURFACE by FILTER_AREA under a translation or a scale:
-    /// each pixel of `shape` the mean of `kx × ky` bilinear samples at the
-    /// device points of [`area_offset`], `src` at `[sx0, sy0]` of extent
-    /// `sw × sh` mapped onto the device rectangle `dx0, dy0, dw, dh` (fx).
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the scale path's geometry, computed once in `sample`, passed whole rather than rebuilt per call"
-    )]
-    fn sample_area(
-        &self,
-        band: &mut Band<'_>,
-        texels: &Texels<'_>,
-        (first, end): (i32, i32),
-        shape: &Shape,
-        [sx0, sy0]: [u32; 2],
-        [sw, sh, dx0, dy0, dw, dh]: [i64; 6],
-        (kx, ky): (u32, u32),
-        state_alpha: u32,
-    ) {
-        let bpp = band.bpp();
-        let mut reaches = Reaches::of(shape);
-        let mut clips = self.clip_rows(true);
-        let mut ys = [(0u32, 0u32, 0u32); AREA_SAMPLES_MAX as usize];
-        for py in first..end {
-            let reach = reaches.at(py);
-            let clip = clips.at(py);
-            let both = reach.meet(&clip);
-            let Some((x0, run)) = band.span(py, both.lo, both.hi) else {
-                continue;
-            };
-            for (j, y) in ys.iter_mut().enumerate().take(ky as usize) {
-                let at = i64::from(py) * PIXEL + area_offset(j as u32, ky) - dy0;
-                *y = taps((at * sh * 256).div_by(dh) - 128, sh, sy0, true);
-            }
-            for (i, out) in pixels_mut(run, bpp).enumerate() {
-                let px = x0 + i as i32;
-                let mut c = if reach.whole(px) {
-                    255
-                } else {
-                    shape.at(px, py)
-                };
-                if c != 0 && !clip.whole(px) {
-                    c = self.through_clips(px, py, c);
-                }
-                if c == 0 {
-                    continue;
-                }
-                let mut sum = [0u32; 4];
-                for xi in 0..kx {
-                    let at = i64::from(px) * PIXEL + area_offset(xi, kx) - dx0;
-                    let x = taps((at * sw * 256).div_by(dw) - 128, sw, sx0, true);
-                    for y in &ys[..ky as usize] {
-                        for (acc, v) in sum.iter_mut().zip(filtered(texels, x, *y)) {
-                            *acc += v;
-                        }
-                    }
-                }
-                sampled(out, scaled(mean(sum, kx * ky), state_alpha), c);
-            }
-        }
+        target.picture(&picture, &self.clip(true));
     }
 
     /// LAYER_END with the band. A group (kind 0) composites its buffer
@@ -3736,17 +2989,20 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
     /// releases. A mask group reduces its buffer into its mask slot: kind
     /// 1 `mask = a`, kind 2 `mask = (54 r + 183 g + 19 b + 128) >> 8` on
     /// the premultiplied channels, 0 outside its extent. Then the state is
-    /// restored.
-    fn layer_end(&mut self, band: &mut Band<'_>) {
+    /// restored. A group in place is the target's to composite.
+    fn layer_end<T: Target<OPS>>(&mut self, target: &mut T) {
         let level = self.groups.checked_sub(1);
         let Some(group) = self.layer_end_state() else {
             return;
         };
         let Some(level) = level else {
+            if T::PARTS {
+                target.end();
+            }
             return;
         };
         if OPS & OP_FILTER != 0 && group.kind == LAYER_FILTER {
-            self.filter_end(band, level, group);
+            self.filter_end(target, level, group);
             return;
         }
         let region = self.region;
@@ -3767,17 +3023,21 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                     _ => None,
                 };
                 let masks = core::mem::take(&mut self.layer_masks);
-                let mask_of = |slot: u8| {
-                    let masks = &*masks;
-                    move |px: i32, py: i32| Self::slot_at(masks, region, usize::from(slot), px, py)
+                let shown = GroupPixels {
+                    pixels: &source,
+                    part,
+                    alpha: self.group_alpha(group),
+                    mask: group.mask.map(|slot| Masks {
+                        bytes: &*masks,
+                        region,
+                        first: usize::from(slot),
+                        end: usize::from(slot) + 1,
+                        stamp: 0,
+                    }),
                 };
-                let mask = group.mask.map(mask_of);
-                let mask = mask.as_ref().map(|m| m as &dyn Fn(i32, i32) -> u32);
                 match parent {
-                    Some(mut parent) => {
-                        self.composite(&source, &mut parent, part, group.alpha, mask);
-                    }
-                    None if level == 0 => self.composite(&source, band, part, group.alpha, mask),
+                    Some(mut parent) => self.composite(&shown, &mut parent),
+                    None if level == 0 => self.composite(&shown, target),
                     None => {}
                 }
                 self.layer_masks = masks;
@@ -3789,7 +3049,7 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
     /// LAYER_END of the filter group at `level`: its program run over the
     /// group's pixels in the widened band, the band's own region restored,
     /// and the last result composited as a group's buffer is.
-    fn filter_end(&mut self, band: &mut Band<'_>, level: usize, group: Group) {
+    fn filter_end<T: Target<OPS>>(&mut self, target: &mut T, level: usize, group: Group) {
         let wide = self.region;
         let narrow = self.narrow.take().unwrap_or(wide);
         self.region = narrow;
@@ -3824,11 +3084,15 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
                     (Some(l), Some(extent)) => Self::group_band(below, l, narrow, extent),
                     _ => None,
                 };
+                let shown = GroupPixels {
+                    pixels: &result,
+                    part: shown,
+                    alpha: self.group_alpha(group),
+                    mask: None,
+                };
                 match parent {
-                    Some(mut parent) => {
-                        self.composite(&result, &mut parent, shown, group.alpha, None)
-                    }
-                    None if level == 0 => self.composite(&result, band, shown, group.alpha, None),
+                    Some(mut parent) => self.composite(&shown, &mut parent),
+                    None if level == 0 => self.composite(&shown, target),
                     None => {}
                 }
             }
@@ -3879,9 +3143,9 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
     /// A STROKE_PATH_DASHED: the stroke of each "on" run its pattern cuts
     /// from the path (`path::dash`), every run with the record's caps and
     /// joins; a solid pattern is the STROKE_PATH.
-    fn dashed<R: Resources>(
+    fn dashed<R: Resources, T: Target<OPS>>(
         &mut self,
-        target: &mut Band<'_>,
+        target: &mut T,
         d: &Dashed<'_>,
         resources: &R,
         paints: &[u8],
@@ -4025,9 +3289,9 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
     /// (an outer shadow), or `div255(cov_rrect × (255 − shadow(inner)))`
     /// with `inner` the rectangle inset by `spread` (an inset shadow),
     /// through the clip, painted by the solid rule. No buffer: it bands.
-    fn shadow_rrect(
+    fn shadow_rrect<T: Target<OPS>>(
         &self,
-        band: &mut Band<'_>,
+        target: &mut T,
         rect: &Rect,
         radii: &Radii,
         (sigma, spread, inset): (i32, i32, bool),
@@ -4038,25 +3302,20 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
         }
         let (blurred, within) = self.shadow_shapes(rect, radii, spread, inset);
         let (first, end) = self.shadow_rows(rect, radii, sigma, spread, inset);
-        let (c0, c1) = self.clip.rows();
-        let (first, end) = Self::rows(band, first.max(c0), end.min(c1));
+        let clip = self.clip(false);
         if self.under_matrix() {
             let Some((inverse, aa)) = self.shadow_map() else {
                 return;
             };
             let b = self.shadow_mapped_box(&blurred, &within, sigma, inset);
             let (lo, hi) = b.columns();
-            let blur = sigma.max(aa);
-            self.shadow_rows_mapped(band, (first, end), (lo, hi), source, |px, py| {
-                let (u, v) = inverse.at(px, py);
-                let outer = shadow_at(&blurred, blur, u, v);
-                if inset {
-                    let rim = shadow_at(&within, aa, u, v);
-                    div255(rim * (255 - outer))
-                } else {
-                    outer
-                }
-            });
+            let shadow = MappedShadow {
+                inverse,
+                blurred,
+                blur: sigma.max(aa),
+                rim: inset.then_some((within, aa)),
+            };
+            target.covered(Span { first, end, lo, hi }, &shadow, &clip, source);
             return;
         }
         let widen = (4 * sigma.max(0) + 63) / 64;
@@ -4066,121 +3325,136 @@ impl<'s, const OPS: u64> Painter<'s, OPS> {
             let (lo, hi) = blurred.columns();
             (lo.saturating_sub(widen), hi.saturating_add(widen))
         };
-        let bpp = band.bpp();
-        let mut clips = self.clip_rows(false);
-        for py in first..end {
-            let clip = clips.at(py);
-            let Some((x0, run)) = band.span(py, lo.max(clip.lo), hi.min(clip.hi)) else {
-                continue;
-            };
-            for (i, out) in pixels_mut(run, bpp).enumerate() {
-                let px = x0 + i as i32;
-                let c = if inset {
-                    let rim = within.at(px, py);
-                    if rim == 0 {
-                        continue;
-                    }
-                    div255(rim * (255 - shadow(&blurred, sigma, px, py)))
-                } else {
-                    shadow(&blurred, sigma, px, py)
-                };
-                if c == 0 {
-                    continue;
-                }
-                let c = if clip.whole(px) {
-                    c
-                } else {
-                    self.through_clip(px, py, c, false)
-                };
-                source.put(out, px, py, c);
-            }
+        let shadow = Shadow {
+            blurred,
+            sigma,
+            rim: inset.then_some(within),
+        };
+        target.covered(Span { first, end, lo, hi }, &shadow, &clip, source);
+    }
+
+    /// The alpha a group composites through: its own and the state's, as it
+    /// was at the LAYER_BEGIN.
+    fn group_alpha(&self, group: Group) -> u32 {
+        div255(u32::from(group.alpha) * u32::from(self.alpha))
+    }
+
+    /// Composite a group's pixels onto `target` through the clip (the state
+    /// at its LAYER_BEGIN, restored).
+    fn composite<T: Target<OPS>>(&self, group: &GroupPixels<'_>, target: &mut T) {
+        if group.alpha != 0 {
+            target.group(group, &self.clip(false));
+        }
+    }
+}
+
+impl Cover for ArcBand {
+    fn at(&self, px: i32, py: i32) -> u32 {
+        ArcBand::at(self, px, py)
+    }
+
+    fn describe(&self, origin: [i32; 2], to: &mut Digest) {
+        to.numbers([0]);
+        ArcBand::describe(self, origin, to);
+    }
+}
+
+/// A SHADOW_RRECT under a translation: the blurred shape, or inside `rim`,
+/// the rectangle of an inset one, what it leaves.
+struct Shadow {
+    blurred: Shape,
+    sigma: i32,
+    rim: Option<Shape>,
+}
+
+impl Cover for Shadow {
+    #[inline]
+    fn at(&self, px: i32, py: i32) -> u32 {
+        let Some(within) = &self.rim else {
+            return shadow(&self.blurred, self.sigma, px, py);
+        };
+        match within.at(px, py) {
+            0 => 0,
+            rim => div255(rim * (255 - shadow(&self.blurred, self.sigma, px, py))),
         }
     }
 
-    /// Paint rows `first..end`, columns `lo..hi`, of a SHADOW_RRECT under a
-    /// matrix with `cover`'s coverage per pixel, through the clip, by the
-    /// solid rule.
-    fn shadow_rows_mapped(
-        &self,
-        band: &mut Band<'_>,
-        (first, end): (i32, i32),
-        (lo, hi): (i32, i32),
-        source: &Source<'_, OPS>,
-        cover: impl Fn(i32, i32) -> u32,
-    ) {
-        let bpp = band.bpp();
-        let mut clips = self.clip_rows(false);
-        for py in first..end {
-            let clip = clips.at(py);
-            let Some((x0, run)) = band.span(py, lo.max(clip.lo), hi.min(clip.hi)) else {
-                continue;
-            };
-            for (i, out) in pixels_mut(run, bpp).enumerate() {
-                let px = x0 + i as i32;
-                let c = cover(px, py);
-                if c == 0 {
-                    continue;
-                }
-                let c = if clip.whole(px) {
-                    c
-                } else {
-                    self.through_clip(px, py, c, false)
-                };
-                source.put(out, px, py, c);
-            }
+    fn describe(&self, origin: [i32; 2], to: &mut Digest) {
+        to.numbers([1, i64::from(self.sigma), i64::from(self.rim.is_some())]);
+        self.blurred.describe(origin, to);
+        if let Some(rim) = &self.rim {
+            rim.describe(origin, to);
+        }
+    }
+}
+
+/// A SHADOW_RRECT under a matrix: each pixel's centre taken back to current
+/// coordinates, where the shapes are. An inset one's rectangle has the blur
+/// of its hard edges beside it.
+struct MappedShadow {
+    inverse: Inverse,
+    blurred: Shape,
+    blur: i32,
+    rim: Option<(Shape, i32)>,
+}
+
+impl Cover for MappedShadow {
+    #[inline]
+    fn at(&self, px: i32, py: i32) -> u32 {
+        let (u, v) = self.inverse.at(px, py);
+        let outer = shadow_at(&self.blurred, self.blur, u, v);
+        match &self.rim {
+            Some((within, aa)) => div255(shadow_at(within, *aa, u, v) * (255 - outer)),
+            None => outer,
         }
     }
 
-    /// Composite `source` (a group's buffer) over `part` onto `target` with
-    /// the group's `alpha`, the state's alpha and clip (the state at its
-    /// LAYER_BEGIN, restored), and `mask` where one applies.
-    fn composite(
-        &self,
-        source: &Band<'_>,
-        target: &mut Band<'_>,
-        part: PRect,
-        alpha: u8,
-        mask: Option<&dyn Fn(i32, i32) -> u32>,
-    ) {
-        let k0 = div255(u32::from(alpha) * u32::from(self.alpha));
-        if k0 == 0 {
-            return;
-        }
-        let (x0, y0) = (i32::from(part.x), i32::from(part.y));
-        let (x1, y1) = (x0 + i32::from(part.w), y0 + i32::from(part.h));
-        let skip = usize::try_from(x0 - source.columns().0).unwrap_or(0) * GROUP_BPP;
-        for py in y0..y1 {
-            let Some(row) = source.row(py).and_then(|r| r.get(skip..)) else {
-                continue;
-            };
-            for (i, gp) in row.chunks_exact(GROUP_BPP).enumerate() {
-                if gp[3] == 0 {
-                    continue;
-                }
-                let px = x0 + i as i32;
-                if px >= x1 {
-                    break;
-                }
-                let mut k = div255(k0 * self.through_clip(px, py, 255, false));
-                if let Some(mask) = mask {
-                    k = div255(k * mask(px, py));
-                }
-                if k == 0 {
-                    continue;
-                }
-                let Some(out) = target.pixel(px, py) else {
-                    continue;
-                };
-                let v = [
-                    u32::from(gp[0]),
-                    u32::from(gp[1]),
-                    u32::from(gp[2]),
-                    u32::from(gp[3]),
-                ];
-                sampled(out, v, k);
-            }
+    fn describe(&self, origin: [i32; 2], to: &mut Digest) {
+        let aa = self.rim.map_or(-1, |(_, aa)| i64::from(aa));
+        to.numbers([2, i64::from(self.blur), aa]);
+        self.inverse.describe(origin, to);
+        self.blurred.describe([0, 0], to);
+        if let Some((rim, _)) = &self.rim {
+            rim.describe([0, 0], to);
         }
     }
+}
+
+/// Write what `cells` cover by the rule `evenodd` names into `mask`, a byte a
+/// pixel in rows of `width` from pixel `(x0, y0)` on.
+#[inline]
+fn mark(mask: &mut [u8], [x0, y0]: [i32; 2], width: usize, cells: &Cells<'_>, evenodd: bool) {
+    let (first, end) = cells.rows();
+    for py in first..end {
+        let row = cells.row(py);
+        let at = (py - y0) as usize * width + (cells.columns().0 - x0) as usize;
+        let Some(out) = mask.get_mut(at..at + row.len()) else {
+            break;
+        };
+        let mut sum = 0i32;
+        for (m, c) in out.iter_mut().zip(row) {
+            sum = sum.wrapping_add(*c);
+            *m = coverage(sum, evenodd) as u8;
+        }
+    }
+}
+
+/// The pixels the inclusive box `[x0, y0, x1, y1]`, fx, reaches.
+fn pixels_of([x0, y0, x1, y1]: [i32; 4]) -> Span {
+    Span {
+        first: y0 >> 6,
+        end: (y1 >> 6) + 1,
+        lo: x0 >> 6,
+        hi: (x1 >> 6) + 1,
+    }
+}
+
+/// Whether a picture draws a group or clips by a path: through the painter's
+/// band-sized buffers.
+fn buffered(picture: &Entry<'_>) -> bool {
+    picture
+        .iter()
+        .any(|layer| matches!(layer.mode, MODE_GROUP_BEGIN | MODE_CLIP))
 }
 
 /// `region` widened by `reach` on every side, within device coordinates

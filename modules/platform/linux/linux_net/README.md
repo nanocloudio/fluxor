@@ -106,7 +106,9 @@ close are runtime commands on a lane.
   with the process, told `MSG_CLOSED` `CLOSED_GONE`; a dial or a bind it was
   acting on is answered `IO_FAILED`.
 - Listener sockets set `SO_REUSEADDR`, so a graph that crashes mid-run
-  rebinds on the next start without waiting out `TIME_WAIT`.
+  rebinds on the next start without waiting out `TIME_WAIT`. A datagram
+  endpoint shares its port with nobody: a bind of one that is taken, by any
+  socket on the host, is refused `ADDRESS_IN_USE`.
 - Sockets are non-blocking and level-triggered in one epoll set, which also
   wakes the provider; names resolve on a thread of its own through the
   host's resolver (`getaddrinfo`), answers cached for 60 s.

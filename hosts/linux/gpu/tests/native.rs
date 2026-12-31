@@ -5,7 +5,10 @@
 //! a comparison with a CPU oracle — with no display, no swapchain, no window
 //! and no compositor anywhere in the path.
 //!
-//! Everything here also runs against the replay provider, which is the
+//! The one exception is [`shown`]: what a display on another device finds in
+//! the pictures it is handed.
+//!
+//! Everything else here also runs against the replay provider, which is the
 //! point: the lifetime corpus is shared, so what this suite adds is
 //! *arithmetic* — evidence that a device computed the answer, which a replay
 //! fixture can never supply.
@@ -30,6 +33,25 @@
 use fluxor_abi::wire::le;
 use fluxor_provider_gpu::GpuProvider;
 use fluxor_sdk::gpu::*;
+
+#[path = "native/bounds.rs"]
+mod bounds;
+#[path = "native/copies.rs"]
+mod copies;
+#[path = "native/frames.rs"]
+mod frames;
+#[path = "native/raster_rules.rs"]
+mod raster_rules;
+#[path = "native/raster_scene.rs"]
+mod raster_scene;
+#[path = "native/scenes.rs"]
+mod scenes;
+/// The translator alone: it is one file of the CLI, which is minutes of
+/// building this suite has no other use for.
+#[path = "../../../../tools/src/shader_rules.rs"]
+mod shader_rules;
+#[path = "native/streams.rs"]
+mod streams;
 
 const RESIDENT: u64 = 64 * 1024 * 1024;
 const STAGING: u64 = 8 * 1024 * 1024;
@@ -104,7 +126,7 @@ impl Provider {
                 self.pump(4);
             }
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
         loop {
             self.pump(1);
             if corr.is_none_or(|c| self.answered(base, c)) || std::time::Instant::now() >= deadline
@@ -129,7 +151,11 @@ impl Provider {
 
     fn pump(&mut self, steps: usize) {
         for _ in 0..steps {
-            self.inner.step(&mut self.out);
+            // Taken off the provider's hands every step: it adds nothing to
+            // what a caller leaves lying.
+            let mut taken = Vec::new();
+            self.inner.step(&mut taken);
+            self.out.append(&mut taken);
             // The device thread is doing real work; give it a moment rather
             // than spinning a core to find out.
             std::thread::sleep(std::time::Duration::from_micros(200));
@@ -190,6 +216,8 @@ enum Rec {
     Caps(u64, Vec<u8>),
     Result(u64, u64, Vec<u8>),
     Surface(u64),
+    /// What the display said of the frame of an export.
+    Retired(u64, video_scanout::Outcome),
     Catalogue(u64),
 }
 
@@ -212,9 +240,8 @@ impl From<Outcome<'_>> for Rec {
                 bytes,
                 ..
             } => Self::Result(corr, offset, bytes.to_vec()),
-            Outcome::Surface { corr, .. } | Outcome::SurfaceRetired { corr, .. } => {
-                Self::Surface(corr)
-            }
+            Outcome::Surface { corr, .. } => Self::Surface(corr),
+            Outcome::SurfaceRetired { corr, outcome, .. } => Self::Retired(corr, outcome),
             Outcome::Catalogue { corr, .. } => Self::Catalogue(corr),
         }
     }
@@ -232,6 +259,7 @@ impl Rec {
             | Self::Caps(c, _)
             | Self::Result(c, _, _)
             | Self::Surface(c)
+            | Self::Retired(c, _)
             | Self::Catalogue(c) => Some(*c),
             Self::DeviceLost => None,
         }
@@ -928,36 +956,93 @@ fn a_reset_with_work_still_outstanding_terminates_it_rather_than_losing_it() {
         RIGHT_READ | RIGHT_WRITE | RIGHT_BIND,
     );
 
-    // A submission waiting on a fence that will not complete, so it is still
-    // outstanding when the reset arrives.
-    let mut rec = vec![0u8; 4096];
-    let n = req_drain(&mut rec, 820).unwrap();
-    p.send(&rec[..n]);
-    let held = fence_for(&p.drain(), 820);
-
+    // A drain, a dispatch that waits for it and the reset are one batch, which
+    // the provider admits before it looks at what its device has finished: both
+    // are outstanding as the reset arrives.
     let mut items = vec![0u8; 512];
     let at = item_dispatch(&mut items, double, &[(0, sv), (1, dv)], [16, 1, 1]).unwrap();
-    let n = req_submit(&mut rec, 830, QUEUE_COMPUTE, &[held], &items[..at]).unwrap();
-    p.send(&rec[..n]);
-    let recs = p.drain();
-    assert!(fence_for(&recs, 830) != 0, "the dispatch was admitted");
-
+    p.release_settled(815);
+    let last = submit(&mut p, 816, QUEUE_COMPUTE, &[], &items[..at]);
+    p.release_settled(817);
+    let idle = next_fence(last);
+    let mut rec = vec![0u8; 4096];
+    let mut batch = Vec::new();
+    let n = req_drain(&mut rec, 820).unwrap();
+    batch.extend_from_slice(&rec[..n]);
+    let n = req_submit(&mut rec, 830, QUEUE_COMPUTE, &[idle], &items[..at]).unwrap();
+    batch.extend_from_slice(&rec[..n]);
     let n = req_reset(&mut rec, 840, 0).unwrap();
+    assert_eq!(p.inner.feed(&batch), batch.len(), "all of it is taken");
     p.send(&rec[..n]);
     let recs = p.drain();
+    assert_eq!(fence_for(&recs, 820), idle, "the dispatch waits for it");
+    assert!(fence_for(&recs, 830) != 0, "the dispatch was admitted");
     assert_ok(&recs, 840, "the reset");
-    // Exactly one terminal outcome per accepted request, inside the epoch it
-    // was accepted in. The reset is what makes it terminal.
-    assert!(
-        recs.iter()
-            .any(|r| matches!(r, Rec::Failed(c, REASON_DEVICE_LOST) if *c == 830))
-            || recs.contains(&Rec::DeviceLost),
-        "the outstanding dispatch was terminated, not abandoned: {recs:?}"
-    );
+    // One terminal outcome per accepted request, inside the epoch it was
+    // accepted in: the reset is what makes it terminal. One more record says
+    // that the epoch has ended.
+    let lost = recs.iter().filter(|r| **r == Rec::DeviceLost).count();
+    assert_eq!(lost, 2 + 1, "{recs:?}");
 
     // And the device is usable again immediately afterwards.
     let rebuilt = pipeline(&mut p, &wgsl_pack(KERNEL_DOUBLE, align), 850);
     assert_ne!(rebuilt, double);
+}
+
+#[test]
+fn answers_the_device_still_owed_at_a_reset_end_nothing_after_it() {
+    // A reset ends every request at once and gives their fence slots back,
+    // while the device thread is still working through what it was given. The
+    // answers it then sends name slots that new requests hold by that time.
+    let Some(mut p) = open() else {
+        eprintln!("no Vulkan adapter on this machine — skipping");
+        return;
+    };
+    const EACH: u64 = 8;
+    let align = p.inner.limits().min_align;
+    let load = |p: &mut Provider, corr: u64, source: &str| {
+        let pack = wgsl_pack(source, align);
+        let mut rec = vec![0u8; pack.len() + 256];
+        let n = req_load_program(&mut rec, corr, HANDLE_NONE, 0, pack.len() as u32, &pack).unwrap();
+        p.send(&rec[..n]);
+        handle_for(&p.drain(), corr)
+    };
+    // One that takes a while to compile, and one that fails.
+    let slow = KERNEL_DOUBLE.replace("* 2u", &"* 3u + 1u ".repeat(400));
+    assert_ne!(slow, KERNEL_DOUBLE);
+    let slow = load(&mut p, 900, &slow);
+    let bad = load(&mut p, 901, "@compute fn main() { this is not wgsl }");
+
+    let mut recs = Vec::new();
+    let mut rec = [0u8; MAX_FIXED_REQUEST];
+    for i in 0..EACH {
+        let program = if i == 0 { slow } else { bad };
+        let n = req_create_pipeline(&mut rec, 910 + i, program, QUEUE_COMPUTE, &[]).unwrap();
+        recs.extend_from_slice(&rec[..n]);
+    }
+    let n = req_reset(&mut rec, 920, 0).unwrap();
+    recs.extend_from_slice(&rec[..n]);
+    for i in 0..EACH {
+        let n = req_create_buffer(
+            &mut rec,
+            930 + i,
+            4096,
+            USAGE_STORAGE,
+            RIGHT_ALL,
+            RESIDENCY_RESIDENT,
+        )
+        .unwrap();
+        recs.extend_from_slice(&rec[..n]);
+    }
+    assert_eq!(p.inner.feed(&recs), recs.len(), "all of it is taken");
+    // The drain ends after everything before it.
+    let n = req_drain(&mut rec, 940).unwrap();
+    p.send(&rec[..n]);
+    let recs = p.drain();
+    assert_ok(&recs, 920, "the reset");
+    for i in 0..EACH {
+        assert_ok(&recs, 930 + i, "a buffer made after the reset");
+    }
 }
 
 // ── Raster on real silicon ───────────────────────────────────────────
@@ -1650,6 +1735,14 @@ fn submit(p: &mut Provider, corr: u64, queue: u8, waits: &[u64], items: &[u8]) -
     fence_for(&recs, corr)
 }
 
+/// The fence that the next request will have, so that a batch can name it: with
+/// every fence given back it is the slot of `last`, the fence given back last, a
+/// generation on.
+fn next_fence(last: u64) -> u64 {
+    let (index, generation) = (handle_index(last), next_gen(handle_generation(last)));
+    handle_pack(index, generation, KIND_FENCE, handle_epoch(last))
+}
+
 /// Submit something admission must refuse, answering the reason.
 fn refused(p: &mut Provider, corr: u64, queue: u8, items: &[u8]) -> u16 {
     let mut rec = vec![0u8; items.len() + 512];
@@ -1678,7 +1771,13 @@ fn read_all(p: &mut Provider, corr: u64, view: u64, len: usize) -> Vec<u8> {
     let mut rec = [0u8; MAX_FIXED_REQUEST];
     let n = req_readback(&mut rec, corr, view, 0, len as u32).unwrap();
     p.send(&rec[..n]);
-    let mut recs = p.drain();
+    let recs = p.drain();
+    result_of(p, recs, corr, len)
+}
+
+/// The `len` bytes the readback `corr` answers with, in `recs` and in what
+/// arrives until it ends.
+fn result_of(p: &mut Provider, mut recs: Vec<Rec>, corr: u64, len: usize) -> Vec<u8> {
     for _ in 0..200 {
         if completed(&recs, corr) {
             break;
@@ -2929,6 +3028,149 @@ fn main() {
 // ── Submissions ──────────────────────────────────────────────────────
 
 #[test]
+fn requests_that_wait_on_nothing_take_effect_in_the_order_they_were_admitted() {
+    // One buffer is filled, copied from and filled again, and each copy read
+    // back, all in one batch and with no wait and nothing awaited between.
+    let Some(mut p) = open() else {
+        eprintln!("no Vulkan adapter on this machine — skipping");
+        return;
+    };
+    const ROUNDS: u64 = 8;
+    const BYTES: u64 = 256;
+    let mut ids = Ids(100);
+    let usage = USAGE_COPY_DST | USAGE_COPY_SRC | USAGE_MAP_READ | USAGE_STORAGE;
+    let one = buffer(&mut p, ids.next(), BYTES, usage);
+    let rights = RIGHT_READ | RIGHT_WRITE | RIGHT_BIND | RIGHT_MAP;
+    let from = view(&mut p, ids.next(), one, BYTES, usage, rights);
+    let to: Vec<u64> = (0..ROUNDS)
+        .map(|_| {
+            let b = buffer(&mut p, ids.next(), BYTES, usage);
+            view(&mut p, ids.next(), b, BYTES, usage, rights)
+        })
+        .collect();
+    p.release_settled(ids.next());
+
+    let content = |round: u64| [round as u8 + 1; BYTES as usize];
+    let mut batch = Vec::new();
+    let mut rec = [0u8; 1024];
+    let mut read = Vec::new();
+    for (round, to) in (0..ROUNDS).zip(&to) {
+        let n = req_upload(&mut rec, ids.next(), from, 0, &content(round)).unwrap();
+        batch.extend_from_slice(&rec[..n]);
+        let mut item = [0u8; 64];
+        let k = item_copy(&mut item, from, *to, BYTES).unwrap();
+        let n = req_submit(&mut rec, ids.next(), QUEUE_TRANSFER, &[], &item[..k]).unwrap();
+        batch.extend_from_slice(&rec[..n]);
+        read.push(ids.next());
+        let n = req_readback(&mut rec, read[round as usize], *to, 0, BYTES as u32).unwrap();
+        batch.extend_from_slice(&rec[..n]);
+    }
+    assert_eq!(p.inner.feed(&batch), batch.len(), "all of it is taken");
+    let n = req_drain(&mut rec, ids.next()).unwrap();
+    p.send(&rec[..n]);
+    let recs = p.drain();
+    for (round, corr) in read.into_iter().enumerate() {
+        assert_ok(&recs, corr, "a readback");
+        let bytes: Vec<u8> = recs
+            .iter()
+            .filter_map(|r| match r {
+                Rec::Result(c, _, bytes) if *c == corr => Some(bytes.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(bytes, content(round as u64), "round {round}");
+    }
+}
+
+#[test]
+fn a_waiting_submission_draws_with_the_pipeline_it_was_accepted_with() {
+    // It waits for another submission; meanwhile its pipeline is released and
+    // the next one is made.
+    let Some(mut p) = open() else {
+        eprintln!("no Vulkan adapter on this machine — skipping");
+        return;
+    };
+    let fill = |colour: &str| {
+        format!(
+            "@vertex\n\
+             fn main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{\n\
+               let x = f32((i << 1u) & 2u) * 2.0 - 1.0;\n\
+               let y = f32(i & 2u) * 2.0 - 1.0;\n\
+               return vec4<f32>(x, y, 0.5, 1.0);\n\
+             }}\n\
+             @fragment\n\
+             fn fs() -> @location(0) vec4<f32> {{\n\
+               return vec4<f32>({colour});\n\
+             }}\n"
+        )
+    };
+    let mut ids = Ids(100);
+    let state = ext_state(FORMAT_RGBA8_UNORM, FORMAT_NONE);
+    let red = raster_program(&mut p, ids.next(), &fill("1.0, 0.0, 0.0, 1.0"), &[]);
+    let green = raster_program(&mut p, ids.next(), &fill("0.0, 1.0, 0.0, 1.0"), &[]);
+    let first = raster_of(&mut p, ids.next(), red, &state);
+    let (target, attach) = attached_target(&mut p, &mut ids);
+    let usage = USAGE_COPY_SRC | USAGE_COPY_DST;
+    let [from, to] = [RIGHT_READ, RIGHT_WRITE].map(|rights| {
+        let b = buffer(&mut p, ids.next(), 256, usage);
+        view(&mut p, ids.next(), b, 256, usage, rights)
+    });
+    let mut copy = [0u8; 64];
+    let k = item_copy(&mut copy, from, to, 256).unwrap();
+    let copy = &copy[..k];
+    let draw = |pipe: u64| {
+        let mut items = vec![0u8; 512];
+        let colour = [colour_attachment(attach, OPAQUE_BLUE)];
+        let pass = pass_ext(&colour, DepthAttachment::default());
+        let mut at = item_begin_pass_ext(&mut items, &pass).unwrap();
+        at += item_draw_ext(&mut items[at..], &no_binds(pipe), &draw_range(&[], 3, 1)).unwrap();
+        at += item_end_pass(&mut items[at..]).unwrap();
+        items.truncate(at);
+        items
+    };
+
+    // All of it is one batch, which the provider admits before it looks at
+    // what its device has finished, so the draw is certain to wait.
+    p.release_settled(ids.next());
+    let last = submit(&mut p, ids.next(), QUEUE_TRANSFER, &[], copy);
+    p.release_settled(ids.next());
+    let gate = next_fence(last);
+    let [copied, drawn, released, made] = [(); 4].map(|()| ids.next());
+    let mut rec = [0u8; 2048];
+    let mut blob = [0u8; 1024];
+    let len = state.encode(&mut blob).expect("state encodes");
+    let mut batch = Vec::new();
+    let n = req_submit(&mut rec, copied, QUEUE_TRANSFER, &[], copy).unwrap();
+    batch.extend_from_slice(&rec[..n]);
+    let n = req_submit(&mut rec, drawn, QUEUE_RASTER, &[gate], &draw(first)).unwrap();
+    batch.extend_from_slice(&rec[..n]);
+    let n = req_handle_op(&mut rec, released, OP_RELEASE_PIPELINE, first).unwrap();
+    batch.extend_from_slice(&rec[..n]);
+    let n = req_create_pipeline(&mut rec, made, green, QUEUE_RASTER, &blob[..len]).unwrap();
+    batch.extend_from_slice(&rec[..n]);
+    assert_eq!(p.inner.feed(&batch), batch.len(), "all of it is taken");
+    let n = req_drain(&mut rec, ids.next()).unwrap();
+    p.send(&rec[..n]);
+    let recs = p.drain();
+    assert_eq!(fence_for(&recs, copied), gate, "the draw waits for it");
+    for corr in [copied, drawn, released, made] {
+        assert_ok(&recs, corr, "a request of the batch");
+    }
+    let image = read_target(&mut p, ids.next(), target);
+    assert_eq!(texel(&image, SIDE / 2, SIDE / 2), RED);
+
+    // The next pipeline draws as itself, and the slot of the first is free.
+    let second = handle_for(&recs, made);
+    submit(&mut p, ids.next(), QUEUE_RASTER, &[], &draw(second));
+    let image = read_target(&mut p, ids.next(), target);
+    assert_eq!(texel(&image, SIDE / 2, SIDE / 2), GREEN);
+    let third = raster_of(&mut p, ids.next(), red, &state);
+    assert_eq!(handle_index(third), handle_index(first));
+}
+
+#[test]
 fn a_general_submission_dispatches_draws_and_copies_in_order_on_one_fence() {
     let Some(mut p) = open() else {
         eprintln!("no Vulkan adapter on this machine — skipping");
@@ -3952,4 +4194,731 @@ fn the_conformance_script_draws_its_indirect_records_and_reads_back_only_the_tar
     let metric = |id: usize| p.inner.metrics()[id].1;
     assert_eq!(metric(6), v.expected_upload(), "upload_bytes");
     assert_eq!(metric(7), v.read_back, "readback_bytes");
+}
+
+// ── Frames on their way to a display ────────────────────────────────────
+
+/// What a display finds in the pictures the provider hands it. The display is
+/// a second device of this process: it opens each picture by its handle, as
+/// another process would, and compares every pixel.
+///
+/// A driver that shares no picture between two devices skips this as a
+/// machine without an adapter does, and like that not in a run that names its
+/// adapter.
+mod shown {
+    use std::collections::VecDeque;
+    use std::os::fd::OwnedFd;
+    use std::time::{Duration, Instant};
+
+    use fluxor_contracts::host_lane::link::{
+        refused, Filled, Free, Picture, Refused, PICTURES_MAX,
+    };
+    use fluxor_gpu_picture as shared;
+
+    use super::video_scanout as vs;
+    use super::*;
+
+    /// What a buffer or a texture a frame is shown from is used for.
+    const DRAWN: u32 = USAGE_COPY_SRC | USAGE_COPY_DST;
+
+    /// The bytes of frame `n`, of this width and height: other ones at each
+    /// pixel of each frame.
+    fn pixels(n: u32, (width, height): (u32, u32)) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len_of((width, height)) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let v = (x ^ (y << 12) ^ (n << 24)).wrapping_mul(0x9E37_79B1);
+                out.extend_from_slice(&(v ^ (v >> 15)).to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn len_of((width, height): (u32, u32)) -> u64 {
+        u64::from(width) * u64::from(height) * 4
+    }
+
+    /// The display.
+    struct Screen {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        /// The pictures that are open, by slot.
+        open: [Option<wgpu::Texture>; PICTURES_MAX],
+        /// How many it was handed.
+        made: usize,
+        /// The frames it was sent and has not looked at: which picture each is
+        /// in, and its record.
+        filled: VecDeque<Filled>,
+        records: VecDeque<Vec<u8>>,
+        /// The reason it takes no picture for, if it takes none.
+        refuses: Option<u8>,
+    }
+
+    impl Screen {
+        fn new() -> Screen {
+            let adapter = shared::instance()
+                .and_then(|vulkan| shared::choose(&vulkan))
+                .expect("the adapter the provider has open");
+            let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    required_limits: limits,
+                    memory_hints: shared::MEMORY_HINTS,
+                    ..Default::default()
+                }))
+                .expect("a second device");
+            Screen {
+                device,
+                queue,
+                open: std::array::from_fn(|_| None),
+                made: 0,
+                filled: VecDeque::new(),
+                records: VecDeque::new(),
+                refuses: None,
+            }
+        }
+
+        /// Submit what `record` writes, and wait for its end.
+        fn run(&self, record: impl FnOnce(&mut wgpu::CommandEncoder)) {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            record(&mut encoder);
+            self.queue.submit([encoder.finish()]);
+            self.settle();
+        }
+
+        fn settle(&self) {
+            self.device
+                .poll(wgpu::PollType::Wait)
+                .expect("the display's GPU");
+        }
+
+        /// Open the picture `said` with the memory behind `handle`.
+        fn opens(&mut self, said: &Picture, handle: OwnedFd) {
+            let format = match said.format {
+                FORMAT_RGBA8_UNORM => wgpu::TextureFormat::Rgba8Unorm,
+                FORMAT_BGRA8_UNORM => wgpu::TextureFormat::Bgra8Unorm,
+                other => panic!("format {other} is no picture's"),
+            };
+            let shape = shared::Shape {
+                width: said.width,
+                height: said.height,
+                format,
+            };
+            let picture =
+                shared::open(&self.device, shape, said.bytes, handle).expect("the picture opens");
+            self.run(|encoder| shared::give(encoder, &picture));
+            self.open[usize::from(said.slot)] = Some(picture);
+            self.made += 1;
+        }
+
+        /// What is in the picture of `slot`, row by row.
+        fn reads(&self, slot: u8) -> Vec<u8> {
+            let picture = self.open[usize::from(slot)].as_ref();
+            let picture = picture.expect("an open picture");
+            let size = picture.size();
+            let row = size.width * 4;
+            let pitch = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let copy = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(pitch) * u64::from(size.height),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.run(|encoder| {
+                shared::take(encoder, picture);
+                encoder.copy_texture_to_buffer(
+                    picture.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &copy,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(pitch),
+                            rows_per_image: None,
+                        },
+                    },
+                    size,
+                );
+                shared::give(encoder, picture);
+            });
+            copy.slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.expect("the copy maps"));
+            self.settle();
+            let rows = copy.slice(..).get_mapped_range().to_vec();
+            rows.chunks_exact(pitch as usize)
+                .flat_map(|r| &r[..row as usize])
+                .copied()
+                .collect()
+        }
+
+        /// The picture of `slot` holds `want`, every pixel of it.
+        fn shows(&self, slot: u8, want: &[u8], what: &str) {
+            let got = self.reads(slot);
+            assert_eq!(got.len(), want.len(), "{what}: the picture's size");
+            let mut both = got.chunks_exact(4).zip(want.chunks_exact(4));
+            if let Some(at) = both.position(|(g, w)| g != w) {
+                let wrong = got
+                    .chunks_exact(4)
+                    .zip(want.chunks_exact(4))
+                    .filter(|(g, w)| g != w)
+                    .count();
+                let (g, w) = (&got[at * 4..][..4], &want[at * 4..][..4]);
+                panic!("{what}: {wrong} pixels are wrong, first {at}: {g:?}, not {w:?}");
+            }
+        }
+
+        /// Give the picture of `slot` back.
+        fn frees(&self, p: &mut GpuProvider, slot: u8) {
+            p.display_says(&Free { slot }.encode(), None)
+                .expect("it is the display's to give");
+        }
+
+        /// Take what the provider has to say, the link first, and answer what
+        /// asks for no judgement.
+        fn turn(&mut self, p: &mut GpuProvider) {
+            while let Some((msg, handle)) = p.message() {
+                let msg = msg.to_vec();
+                let handle = handle.map(|h| h.try_clone_to_owned().expect("a descriptor"));
+                p.message_sent();
+                if let Some(filled) = Filled::parse(&msg) {
+                    if filled.lease != 0 {
+                        self.filled.push_back(filled);
+                        continue;
+                    }
+                    let test: Vec<u8> = (0..64)
+                        .flat_map(|y| (0..64).flat_map(move |x| shared::test_pixel(x, y)))
+                        .collect();
+                    self.shows(filled.slot, &test, "the picture that tries the path");
+                    self.frees(p, filled.slot);
+                    continue;
+                }
+                let picture = Picture::parse(&msg).expect("a PICTURE or a FILLED");
+                let slot = picture.slot;
+                if let Some(why) = self.refuses {
+                    p.display_says(&Refused { slot, why }.encode(), None)
+                        .expect("it is the display's to refuse");
+                    continue;
+                }
+                self.opens(&picture, handle.expect("the picture's memory"));
+                self.frees(p, slot);
+            }
+            while let Some(record) = p.frame() {
+                self.records.push_back(record.to_vec());
+                p.frame_sent();
+            }
+        }
+
+        /// The display goes, and with it all it had open.
+        fn goes(&mut self, p: &mut GpuProvider) {
+            p.unlinked();
+            self.open = std::array::from_fn(|_| None);
+            self.filled.clear();
+            self.records.clear();
+        }
+    }
+
+    /// A provider whose frames a [`Screen`] shows.
+    struct Shown {
+        /// Before the provider, whose end lets the next test open a device.
+        screen: Screen,
+        p: Provider,
+        ids: Ids,
+        /// What the client was told.
+        recs: Vec<Rec>,
+    }
+
+    impl Shown {
+        fn open() -> Option<Shown> {
+            let Some(mut p) = open() else {
+                eprintln!("no Vulkan adapter on this machine — skipping");
+                return None;
+            };
+            p.inner.share_pictures();
+            p.inner.linked();
+            let mut s = Shown {
+                screen: Screen::new(),
+                p,
+                ids: Ids(100),
+                recs: Vec::new(),
+            };
+            if s.presents() {
+                return Some(s);
+            }
+            assert_eq!(s.screen.made, 0, "a picture came, and frames do not");
+            assert!(
+                std::env::var_os("FLUXOR_GPU_ADAPTER").is_none(),
+                "FLUXOR_GPU_ADAPTER is set, and its driver shares no picture"
+            );
+            eprintln!("this driver shares no picture — skipping");
+            None
+        }
+
+        /// Feed the request `record` writes. Answers its correlation.
+        fn asks(&mut self, record: impl FnOnce(&mut [u8], u64) -> Option<usize>) -> u64 {
+            let corr = self.ids.next();
+            let mut rec = vec![0u8; MAX_RECORD];
+            let n = record(&mut rec, corr).expect("the request encodes");
+            assert_eq!(self.p.inner.feed(&rec[..n]), n, "there is room for it");
+            corr
+        }
+
+        /// The provider's turn, then the display's.
+        fn turn(&mut self) {
+            self.p.pump(1);
+            self.recs.append(&mut self.p.drain());
+            self.screen.turn(&mut self.p.inner);
+        }
+
+        fn until(&mut self, what: &str, done: impl Fn(&Shown) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !done(self) {
+                assert!(Instant::now() < deadline, "{what} does not come");
+                self.turn();
+            }
+        }
+
+        /// [`Shown::asks`], and wait until it is done.
+        fn does(
+            &mut self,
+            what: &str,
+            record: impl FnOnce(&mut [u8], u64) -> Option<usize>,
+        ) -> u64 {
+            let corr = self.asks(record);
+            self.until(what, |s| {
+                let mut ends = s.recs.iter().filter(|r| r.is_terminal());
+                ends.any(|r| r.corr() == Some(corr))
+            });
+            assert_ok(&self.recs, corr, what);
+            corr
+        }
+
+        /// Whether the device says that frames reach the display.
+        fn presents(&mut self) -> bool {
+            let corr = self.does("the capability record", req_query_caps);
+            let caps = self.recs.iter().find_map(|r| match r {
+                Rec::Caps(c, caps) if *c == corr => Some(caps),
+                _ => None,
+            });
+            let features = caps.and_then(|c| le::u32_at(c, CAPS_FEATURES));
+            features.expect("a record") & FEATURE_PRESENT_HANDOFF != 0
+        }
+
+        /// A view of `len` bytes of `resource` from `from` on, to show.
+        fn part(&mut self, resource: u64, from: u64, len: u64) -> u64 {
+            let corr = self.does("a view", |r, corr| {
+                let rights = RIGHT_READ | RIGHT_GRANT;
+                req_create_view(r, corr, resource, from, len, USAGE_COPY_SRC, rights)
+            });
+            handle_for(&self.recs, corr)
+        }
+
+        /// Fill `resource` with `bytes`, whole.
+        fn fill(&mut self, resource: u64, bytes: &[u8]) {
+            let len = bytes.len() as u64;
+            let corr = self.does("a view", |r, corr| {
+                req_create_view(r, corr, resource, 0, len, USAGE_COPY_DST, RIGHT_WRITE)
+            });
+            let all = handle_for(&self.recs, corr);
+            self.does("an upload", |r, corr| req_upload(r, corr, all, 0, bytes));
+            self.gives_back(OP_RELEASE_VIEW, all);
+        }
+
+        fn gives_back(&mut self, op: u16, handle: u64) {
+            self.does("a release", |r, corr| req_handle_op(r, corr, op, handle));
+        }
+
+        /// Have the frame behind `view` shown.
+        fn exports(&mut self, view: u64, (width, height): (u32, u32), format: u32) -> u64 {
+            let whole = SurfaceExport::whole(view, width, height, format);
+            self.asks(|r, corr| req_export_surface(r, corr, &whole))
+        }
+
+        /// The next frame the display is sent: the slot of its picture, and
+        /// its record.
+        fn next(&mut self) -> (u8, vs::Frame) {
+            self.until("a frame", |s| !s.screen.records.is_empty());
+            let record = self.screen.records.pop_front().expect("a frame");
+            let frame = vs::Frame::decode(&record).expect("a frame's record");
+            let filled = self.screen.filled.pop_front();
+            let filled = filled.expect("the display knows where the frame is");
+            assert_eq!(filled.lease, frame.lease, "that frame, and no other");
+            (filled.slot, frame)
+        }
+
+        /// The display says that it shows `frame`, whose export gives its
+        /// surface back once it has heard so.
+        fn ends(&mut self, export: u64, frame: &vs::Frame) {
+            let said = vs::Outcome {
+                disposition: vs::DISPOSITION_PRESENTED,
+                completion: vs::COMPLETION_DISPLAYED,
+                lease: frame.lease,
+                sequence: frame.sequence,
+                width: frame.width,
+                height: frame.height,
+                transfer: vs::TRANSFER_DEVICE_COPY,
+                ..vs::Outcome::default()
+            };
+            self.p.inner.scanout_outcome(&said.encode());
+            self.until("the display's word", |s| {
+                s.recs.contains(&Rec::Retired(export, said))
+            });
+            let surface = handle_for(&self.recs, export);
+            self.gives_back(OP_RELEASE_SURFACE, surface);
+        }
+    }
+
+    #[test]
+    fn the_first_frame_of_each_of_200_sizes_is_the_frame_drawn() {
+        let Some(mut s) = Shown::open() else {
+            return;
+        };
+        for n in 0..200u32 {
+            let in_buffer = n.is_multiple_of(2);
+            let format = [FORMAT_RGBA8_UNORM, FORMAT_BGRA8_UNORM][n as usize / 2 % 2];
+            // No two of them alike. In a buffer the rows are as long as a
+            // copy takes them.
+            let width = if in_buffer {
+                64 * (1 + n / 2 % 3)
+            } else {
+                1 + n * 37 % 163
+            };
+            let size = (width, 1 + n * 59 % 80);
+            let what = format!("frame {n}, {size:?} in format {format}");
+            let bytes = pixels(n, size);
+            let resource = if in_buffer {
+                buffer(&mut s.p, s.ids.next(), len_of(size), DRAWN)
+            } else {
+                texture_of(
+                    &mut s.p,
+                    s.ids.next(),
+                    &tex2d(size.0, size.1, format, DRAWN),
+                )
+            };
+            s.fill(resource, &bytes);
+            let view = s.part(resource, 0, len_of(size));
+
+            let made = s.screen.made;
+            let export = s.exports(view, size, format);
+            let (slot, frame) = s.next();
+            assert_eq!(s.screen.made, made + 1, "{what}: a picture of its size");
+            s.screen.shows(slot, &bytes, &what);
+            s.screen.frees(&mut s.p.inner, slot);
+            s.ends(export, &frame);
+
+            s.gives_back(OP_RELEASE_VIEW, view);
+            s.gives_back(OP_DESTROY_RESOURCE, resource);
+            s.recs.clear();
+            s.p.release_settled(s.ids.next());
+        }
+    }
+
+    /// A small frame, and its length in a buffer.
+    const SMALL: (u32, u32) = (64, 32);
+    const SMALL_LEN: u64 = 64 * 32 * 4;
+
+    /// A buffer that holds [`SMALL`] frames 0 to 3, and a view of each.
+    fn four_frames(s: &mut Shown) -> (u64, [u64; 4]) {
+        let bytes: Vec<u8> = (0..4).flat_map(|n| pixels(n, SMALL)).collect();
+        let four = buffer(&mut s.p, s.ids.next(), 4 * SMALL_LEN, DRAWN);
+        s.fill(four, &bytes);
+        let views = [0, 1, 2, 3].map(|n| s.part(four, n * SMALL_LEN, SMALL_LEN));
+        (four, views)
+    }
+
+    /// Have all of `views` shown, and take the frames there are pictures for.
+    /// Answers every export, and the slot and the record of those frames.
+    fn all_shown(s: &mut Shown, views: [u64; 4]) -> ([u64; 4], Vec<(u8, vs::Frame)>) {
+        let exports = views.map(|v| s.exports(v, SMALL, FORMAT_RGBA8_UNORM));
+        let held: Vec<_> = (0..PICTURES_MAX).map(|_| s.next()).collect();
+        for (n, (slot, _)) in (0u32..).zip(&held) {
+            let what = format!("frame {n} of three at once");
+            s.screen.shows(*slot, &pixels(n, SMALL), &what);
+        }
+        (exports, held)
+    }
+
+    /// The display holds three frames, each in a picture of its own. The
+    /// fourth waits for one of those to come back. It is the frame that was
+    /// asked for then, whatever became of its view since.
+    #[test]
+    fn a_frame_that_waits_is_the_one_that_was_asked_for() {
+        let Some(mut s) = Shown::open() else {
+            return;
+        };
+        let (four, views) = four_frames(&mut s);
+        let (exports, held) = all_shown(&mut s, views);
+        // Another view takes the place of the one it was named by.
+        s.gives_back(OP_RELEASE_VIEW, views[3]);
+        let other = s.part(four, 0, SMALL_LEN);
+        assert_eq!(handle_index(other), handle_index(views[3]), "in its place");
+        assert!(s.screen.records.is_empty(), "no picture is free");
+
+        s.screen.frees(&mut s.p.inner, held[1].0);
+        let (slot, frame) = s.next();
+        assert_eq!(slot, held[1].0, "the picture that came back");
+        s.screen
+            .shows(slot, &pixels(3, SMALL), "the frame that waited");
+        s.screen
+            .shows(held[0].0, &pixels(0, SMALL), "one still held");
+        s.screen
+            .shows(held[2].0, &pixels(2, SMALL), "the other one");
+        s.ends(exports[3], &frame);
+    }
+
+    #[test]
+    fn one_level_and_layer_of_a_texture_is_shown() {
+        const LAYERS: u32 = 3;
+        const LEVEL: (u32, u32) = (20, 12);
+        let Some(mut s) = Shown::open() else {
+            return;
+        };
+        let desc = TextureDesc {
+            dimension: TEXTURE_DIM_2D_ARRAY,
+            depth_or_layers: LAYERS,
+            mip_levels: 2,
+            ..tex2d(40, 24, FORMAT_RGBA8_UNORM, DRAWN)
+        };
+        let texture = texture_of(&mut s.p, s.ids.next(), &desc);
+        // The layers of the first level, then those of the second.
+        let mut bytes = Vec::new();
+        for n in 0..LAYERS {
+            bytes.extend(pixels(n, (40, 24)));
+        }
+        for n in LAYERS..2 * LAYERS {
+            bytes.extend(pixels(n, LEVEL));
+        }
+        assert_eq!(bytes.len() as u64, bytes_of(&desc));
+        s.fill(texture, &bytes);
+        let view = texture_view_of(
+            &mut s.p,
+            s.ids.next(),
+            &TextureViewDesc {
+                texture,
+                base_mip: 1,
+                mip_count: 1,
+                dimension: TEXTURE_DIM_2D,
+                aspect: ASPECT_COLOUR,
+                base_layer: 2,
+                layer_count: 1,
+                format: FORMAT_RGBA8_UNORM,
+                usage: USAGE_COPY_SRC,
+                rights: RIGHT_READ | RIGHT_GRANT,
+            },
+        );
+        let level = pixels(LAYERS + 2, LEVEL);
+        let corner: Vec<u8> = level
+            .chunks_exact(LEVEL.0 as usize * 4)
+            .take(5)
+            .flat_map(|row| &row[..8 * 4])
+            .copied()
+            .collect();
+        for (size, want, what) in [
+            (LEVEL, level, "all of the level"),
+            ((8, 5), corner, "its top left"),
+        ] {
+            let export = s.exports(view, size, FORMAT_RGBA8_UNORM);
+            let (slot, frame) = s.next();
+            s.screen.shows(slot, &want, what);
+            s.screen.frees(&mut s.p.inner, slot);
+            s.ends(export, &frame);
+        }
+    }
+
+    /// One target, drawn into again for each frame. The export waits for the
+    /// drawing it names.
+    #[test]
+    fn each_drawing_of_one_target_is_shown() {
+        let Some(mut s) = Shown::open() else {
+            return;
+        };
+        let usage = USAGE_RENDER_TARGET | USAGE_COPY_SRC;
+        let desc = tex2d(SIDE, SIDE, FORMAT_RGBA8_UNORM, usage);
+        let target = texture_of(&mut s.p, s.ids.next(), &desc);
+        let attached = view(
+            &mut s.p,
+            s.ids.next(),
+            target,
+            TARGET_BYTES,
+            USAGE_RENDER_TARGET,
+            RIGHT_ALL,
+        );
+        let drawn = s.part(target, 0, TARGET_BYTES);
+        for n in 0..8u8 {
+            let channel = |bit: u8| (n >> bit) & 1;
+            let clear = [0, 1, 2].map(channel);
+            let [r, g, b] = clear.map(f32::from);
+            let colour = [colour_attachment(attached, [r, g, b, 1.0])];
+            let mut items = [0u8; 512];
+            let pass = pass_ext(&colour, DepthAttachment::default());
+            let mut at = item_begin_pass_ext(&mut items, &pass).unwrap();
+            at += item_end_pass(&mut items[at..]).unwrap();
+            let submission = s.asks(|r, corr| req_submit(r, corr, QUEUE_RASTER, &[], &items[..at]));
+            s.until("the submission's fence", |s| {
+                let mut recs = s.recs.iter();
+                recs.any(|r| matches!(r, Rec::Accepted(c, _) if *c == submission))
+            });
+            let export = SurfaceExport {
+                producer_fence: fence_for(&s.recs, submission),
+                ..SurfaceExport::whole(drawn, SIDE, SIDE, FORMAT_RGBA8_UNORM)
+            };
+            let export = s.asks(|r, corr| req_export_surface(r, corr, &export));
+            let (slot, frame) = s.next();
+            let [r, g, b] = clear.map(|c| c * 255);
+            let want = [r, g, b, 255].repeat((SIDE * SIDE) as usize);
+            s.screen.shows(slot, &want, &format!("drawing {n}"));
+            s.screen.frees(&mut s.p.inner, slot);
+            s.ends(export, &frame);
+        }
+    }
+
+    /// A cancel that comes while the frame is being copied keeps it from the
+    /// display.
+    #[test]
+    fn a_frame_cancelled_while_it_is_copied_is_not_sent() {
+        // Long enough to copy that a cancel comes before the end.
+        const LARGE: (u32, u32) = (1024, 512);
+        let Some(mut s) = Shown::open() else {
+            return;
+        };
+        let large = buffer(&mut s.p, s.ids.next(), len_of(LARGE), DRAWN);
+        let view = s.part(large, 0, len_of(LARGE));
+        let mut cancelled = false;
+        for _ in 0..50 {
+            // Its picture is there from the second round on, and then the
+            // copy begins as the export is admitted.
+            let export = s.exports(view, LARGE, FORMAT_RGBA8_UNORM);
+            let mut told = Vec::new();
+            s.p.inner.step(&mut told);
+            s.p.out.append(&mut told);
+            s.recs.append(&mut s.p.drain());
+            let fence = fence_for(&s.recs, export);
+            s.does("a cancel", |r, corr| {
+                req_handle_op(r, corr, OP_CANCEL, fence)
+            });
+            if s.recs
+                .contains(&Rec::Cancelled(export, CANCEL_PRE_DISPATCH))
+            {
+                cancelled |= s.screen.made > 1;
+                let surface = handle_for(&s.recs, export);
+                s.gives_back(OP_RELEASE_SURFACE, surface);
+                // The one behind it is the next that comes.
+                let next = s.exports(view, LARGE, FORMAT_RGBA8_UNORM);
+                let (slot, frame) = s.next();
+                s.screen.frees(&mut s.p.inner, slot);
+                s.ends(next, &frame);
+            } else {
+                // The copy was the faster.
+                let (slot, frame) = s.next();
+                s.screen.frees(&mut s.p.inner, slot);
+                s.ends(export, &frame);
+            }
+            assert!(s.screen.filled.is_empty(), "one frame, and no other");
+            assert!(s.screen.records.is_empty(), "one frame, and no other");
+            if cancelled {
+                return;
+            }
+        }
+        panic!("no cancel in 50 came before the copy's end");
+    }
+
+    /// What the display had not answered when it went is answered as dropped.
+    /// The frame that waited goes to the display that comes next, which tries
+    /// the path and opens pictures of its own.
+    #[test]
+    fn a_frame_that_waits_outlives_the_display() {
+        let Some(mut s) = Shown::open() else {
+            return;
+        };
+        let (_, views) = four_frames(&mut s);
+        let (exports, held) = all_shown(&mut s, views);
+        s.screen.goes(&mut s.p.inner);
+        for (export, (_, frame)) in exports.iter().zip(&held) {
+            let dropped = vs::Outcome {
+                disposition: vs::DISPOSITION_DROPPED,
+                lease: frame.lease,
+                sequence: frame.sequence,
+                width: frame.width,
+                height: frame.height,
+                ..vs::Outcome::default()
+            };
+            s.until("a dropped frame's outcome", |s| {
+                s.recs.contains(&Rec::Retired(*export, dropped))
+            });
+        }
+        s.screen.made = 0;
+        s.p.inner.linked();
+        let (slot, frame) = s.next();
+        s.screen
+            .shows(slot, &pixels(3, SMALL), "the frame that waited");
+        assert_eq!(s.screen.made, 2, "one that tries the path, and the frame's");
+        s.ends(exports[3], &frame);
+        assert!(s.presents());
+        assert!(!s.recs.contains(&Rec::DeviceLost), "nothing has changed");
+    }
+
+    /// A client may have taken the memory the pictures had by the time the
+    /// next display comes. That one still finds the path right, and the client
+    /// keeps its device. Only a frame's picture needs room.
+    #[test]
+    fn a_client_that_holds_all_memory_keeps_its_device_when_a_display_comes() {
+        let Some(mut s) = Shown::open() else {
+            return;
+        };
+        let (_, views) = four_frames(&mut s);
+        s.screen.goes(&mut s.p.inner);
+        let held = s.p.inner.metrics()[GPU_METRICS - 1].1;
+        let left = s.p.inner.limits().max_resident_bytes - held;
+        let rest = buffer(&mut s.p, s.ids.next(), left, DRAWN);
+        s.p.inner.linked();
+
+        // It waits until the path is judged.
+        let export = s.exports(views[0], SMALL, FORMAT_RGBA8_UNORM);
+        s.until("the end of a frame there is no room for", |s| {
+            let mut recs = s.recs.iter();
+            recs.any(|r| r.is_terminal() && r.corr() == Some(export) || *r == Rec::DeviceLost)
+        });
+        assert!(!s.recs.contains(&Rec::DeviceLost), "nothing has changed");
+        let full = Rec::Failed(export, REASON_RESOURCE_EXHAUSTED);
+        assert!(s.recs.contains(&full), "{:?}", s.recs);
+        assert!(s.presents());
+
+        s.gives_back(OP_DESTROY_RESOURCE, rest);
+        let export = s.exports(views[1], SMALL, FORMAT_RGBA8_UNORM);
+        let (slot, frame) = s.next();
+        s.screen
+            .shows(slot, &pixels(1, SMALL), "a frame there is room for");
+        s.ends(export, &frame);
+    }
+
+    /// The facts of a device stand for its epoch. When a later display finds
+    /// the path otherwise, the client is told of another device and asks for
+    /// its facts, and what it had is gone.
+    #[test]
+    fn a_display_that_finds_the_path_otherwise_begins_another_device() {
+        let Some(mut s) = Shown::open() else {
+            return;
+        };
+        let (four, views) = four_frames(&mut s);
+        for (refuses, presents) in [(Some(refused::OTHER_DEVICE), false), (None, true)] {
+            s.recs.clear();
+            s.screen.goes(&mut s.p.inner);
+            s.screen.refuses = refuses;
+            s.p.inner.linked();
+            s.until("another device", |s| s.recs.contains(&Rec::DeviceLost));
+            assert_eq!(s.presents(), presents);
+        }
+        // Whichever of the two devices since: this handle is of neither.
+        let stale = s.asks(|r, corr| req_handle_op(r, corr, OP_DESTROY_RESOURCE, four));
+        s.until("the refusal of an old handle", |s| {
+            let mut recs = s.recs.iter();
+            recs.any(|r| matches!(r, Rec::Rejected(c, _) if *c == stale))
+        });
+
+        let (_, fresh) = four_frames(&mut s);
+        assert_ne!(fresh, views);
+        let export = s.exports(fresh[2], SMALL, FORMAT_RGBA8_UNORM);
+        let (slot, frame) = s.next();
+        s.screen
+            .shows(slot, &pixels(2, SMALL), "the new device's frame");
+        s.ends(export, &frame);
+    }
 }

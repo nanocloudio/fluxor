@@ -30,8 +30,8 @@ use core::ffi::c_void;
 use abi::SyscallTable;
 use fluxor_abi as abi;
 use fluxor_rt::{
-    dev_micros, dev_millis, dev_self_index, dev_telemetry_enabled, dev_telemetry_metric,
-    dev_wake_in, StepReturn,
+    dev_channel_write_part, dev_micros, dev_millis, dev_self_index, dev_telemetry_enabled,
+    dev_telemetry_metric, dev_wake_in, StepReturn,
 };
 
 pub use fluxor_sdk::crypto::sha256::*;
@@ -383,7 +383,7 @@ fn step(s: &mut GpuNullState) {
         }
         // SAFETY: `bytes` is a live slice of the staging buffer for the
         // duration of the call.
-        unsafe { (sys.channel_write)(out_chan, bytes.as_ptr(), bytes.len()) }
+        unsafe { dev_channel_write_part(sys, out_chan, bytes) }
     };
 
     // Finish what is already owed before taking on more.
@@ -514,6 +514,13 @@ fn run_work(
             }
             // A submission whose waits are not met stays in the table; a later
             // `advance` settles it against its dependency's outcome.
+            true
+        }
+
+        Work::Drain { .. } => {
+            // Everything before it has ended, as for a submission.
+            dev.advance();
+            execute(dev, store, OWNER, record, work);
             true
         }
 

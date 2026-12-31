@@ -53,6 +53,9 @@ pub const MAX_WAITS: usize = 8;
 /// Bindings a loaded program may declare. Copied out of the pack at load so
 /// the program stays self-describing after the producer's bytes are gone.
 pub const MAX_PROGRAM_BINDINGS: usize = 16;
+/// What the start and the length of an upload into a buffer, and of a copy
+/// between two, are multiples of.
+pub const COPY_ALIGN: u32 = 4;
 
 /// "No slot". Never a valid table index because a table larger than this
 /// would exceed the handle's 16-bit index field anyway.
@@ -86,6 +89,10 @@ pub struct ResourceSlot {
     /// Handle retired but storage still held because work in flight can
     /// reach it. Freed at quiescence, never at the retirement request.
     pub retiring: bool,
+    /// The storage is off this core's books and the backend's object still
+    /// stands. The slot is given out again once the backend has taken it with
+    /// [`GpuDevice::take_freed`].
+    pub freed: bool,
     pub sealed: bool,
     /// A candidate output that has completed and been committed. Until this
     /// is set, the contents are not a valid output and cannot be read.
@@ -122,6 +129,7 @@ impl ResourceSlot {
         residency: 0,
         live: false,
         retiring: false,
+        freed: false,
         sealed: false,
         published: false,
         usage: 0,
@@ -263,6 +271,13 @@ pub struct PipelineSlot {
     pub ready: bool,
     /// Fence whose completion makes this pipeline ready.
     pub build_fence: u16,
+    /// The handle is released, and the backend has yet to take the slot
+    /// ([`GpuDevice::take_freed_pipeline`]). The pipeline stands until then
+    /// for the work accepted before its release.
+    pub retiring: bool,
+    /// [`FenceSlot::order`] of the release: a request of a lower one may name
+    /// the pipeline, and no other can.
+    pub released_at: u64,
     // Raster facts the core checks draws and passes against.
     /// Vertex buffers a draw binds.
     pub vertex_buffers: u8,
@@ -291,6 +306,8 @@ impl PipelineSlot {
         kind: 0,
         ready: false,
         build_fence: NO_SLOT,
+        retiring: false,
+        released_at: 0,
         vertex_buffers: 0,
         vb_stride: [0; MAX_VERTEX_BUFFERS],
         vb_instance: [false; MAX_VERTEX_BUFFERS],
@@ -314,6 +331,9 @@ pub struct FenceSlot {
     /// The op that produced this fence — read by drain and by diagnostics.
     pub op: u16,
     pub corr: u64,
+    /// Requests admitted before this one, which is the order they take
+    /// effect in.
+    pub order: u64,
     /// Terminal outcome kind, once `state == FENCE_TERMINAL`.
     pub outcome: u16,
     pub reason: u16,
@@ -324,9 +344,16 @@ pub struct FenceSlot {
     /// slot is not reusable until it has been, and until the consumer acks.
     pub delivered: bool,
     pub cancel_requested: bool,
+    /// The fences it waits for, by slot. One that ends is taken off, so each
+    /// is of a request that has yet to end.
     pub waits: [u16; MAX_WAITS],
-    pub wait_gens: [u16; MAX_WAITS],
+    /// Requests it waits for that have not completed.
     pub wait_count: u8,
+    /// How the first request it waits for that did not complete has ended, an
+    /// `OUT_*`; 0 while there is none. This request then ends the same way,
+    /// even if the backend has it already. It is noted here because the fence
+    /// of the other may be released, and its slot be another's, by then.
+    pub wait_outcome: u16,
     /// Resources this request holds a reference on, released at terminal.
     /// The references themselves live in the fence's stripe of
     /// [`GpuTables::fence_refs`], whose width is the published submission
@@ -353,6 +380,7 @@ impl FenceSlot {
         queue: 0,
         op: 0,
         corr: 0,
+        order: 0,
         outcome: 0,
         reason: 0,
         detail: 0,
@@ -361,14 +389,42 @@ impl FenceSlot {
         delivered: false,
         cancel_requested: false,
         waits: [NO_SLOT; MAX_WAITS],
-        wait_gens: [0; MAX_WAITS],
         wait_count: 0,
+        wait_outcome: 0,
         ref_count: 0,
         result_len: 0,
         result_sent: 0,
         staging_bytes: 0,
         ring_reserved: 0,
     };
+
+    /// Whether it is of a request that has yet to end.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        matches!(self.state, FENCE_WAITING | FENCE_READY | FENCE_RUNNING)
+    }
+
+    /// Whether a request it waits for decides how this one ends, and has yet to
+    /// end itself.
+    ///
+    /// A backend whose device keeps the order of what it is given may have this
+    /// one already, and does not report it before that is decided.
+    #[must_use]
+    pub fn undecided(&self) -> bool {
+        self.wait_count != 0 && self.wait_outcome == 0 && !self.cancel_requested
+    }
+
+    /// The request of `fence` has ended as `outcome`: do not wait for it.
+    fn wait_ended(&mut self, fence: u16, outcome: u16) {
+        for w in self.waits.iter_mut().filter(|w| **w == fence) {
+            *w = NO_SLOT;
+            if outcome == OUT_COMPLETED {
+                self.wait_count = self.wait_count.saturating_sub(1);
+            } else if self.wait_outcome == 0 {
+                self.wait_outcome = outcome;
+            }
+        }
+    }
 }
 
 /// One resource a fence holds.
@@ -468,6 +524,42 @@ pub const SURFACE_AT_SINK: u8 = 1;
 /// The sink's outcome arrived and was returned to the producer.
 pub const SURFACE_RETIRED: u8 = 2;
 
+/// What an exported frame is, in the resource its view is of. A provider hands
+/// on the first two; of the others its display has nothing to show, and answers
+/// `refused`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameSource {
+    /// Rows one behind the other in a buffer, from [`SurfaceSlot::offset`] on.
+    Buffer,
+    /// The top left of one image of a texture: of all that its view spans, the
+    /// first level of the first layer.
+    Image { mip: u8, layer: u32 },
+    /// A run of a texture's bytes, which is no image of it.
+    TextureBytes,
+    /// More than the image holds.
+    LargerThanImage,
+}
+
+impl FrameSource {
+    /// Of a frame of `width` × `height` pixels, exported by the view `v` of
+    /// `r`.
+    fn of(v: &ViewSlot, r: &ResourceSlot, width: u32, height: u32) -> Self {
+        if r.kind != KIND_TEXTURE {
+            return Self::Buffer;
+        }
+        if !v.texture {
+            return Self::TextureBytes;
+        }
+        let mip = v.base_mip;
+        let side = |whole: u32| whole.checked_shr(mip.into()).unwrap_or(0).max(1);
+        if width > side(r.width) || height > side(r.height) {
+            return Self::LargerThanImage;
+        }
+        let layer = v.base_layer;
+        Self::Image { mip, layer }
+    }
+}
+
 /// A surface handed to the provider's `display.scanout` sink.
 #[derive(Clone, Copy, Debug)]
 pub struct SurfaceSlot {
@@ -486,6 +578,11 @@ pub struct SurfaceSlot {
     /// The resource retained while the frame is at the sink.
     pub resource: u16,
     pub resource_gen: u16,
+    /// Where in it the frame starts, as its view said when the export was
+    /// taken: the view may be released before the frame leaves.
+    pub offset: u64,
+    /// What of it the frame is, by the same view.
+    pub source: FrameSource,
     pub corr: u64,
     /// Outcome-ring bytes held for the one `OUT_SURFACE_RETIRED` record.
     pub ring_reserved: u32,
@@ -500,6 +597,8 @@ pub struct SurfaceSlot {
     /// `video_scanout::TRANSFER_*` modes the provider can serve this frame by.
     pub transfer: u32,
     pub time: u64,
+    /// Bytes of the set the frame brings ([`GpuDevice::surface_set`]).
+    pub placement: u32,
 }
 
 impl SurfaceSlot {
@@ -515,6 +614,8 @@ impl SurfaceSlot {
         fence_gen: 0,
         resource: NO_SLOT,
         resource_gen: 0,
+        offset: 0,
+        source: FrameSource::Buffer,
         corr: 0,
         ring_reserved: 0,
         width: 0,
@@ -527,6 +628,7 @@ impl SurfaceSlot {
         sequence: 0,
         transfer: 0,
         time: 0,
+        placement: 0,
     };
 }
 
@@ -764,8 +866,10 @@ pub enum Work {
         slot: u16,
         desc: SamplerDesc,
     },
-    /// The handle is retired already. Free the backing object only once
-    /// `resource_free_pending` reports the slot quiescent.
+    /// The handle is retired already. Destroy the objects
+    /// [`GpuDevice::take_freed`] names, then complete `fence`. This slot is
+    /// among them only if nothing in flight can reach it; otherwise it is
+    /// named once its last user has ended.
     DestroyResource {
         fence: u16,
         slot: u16,
@@ -793,7 +897,10 @@ pub enum Work {
         fence: u16,
         slot: u16,
     },
-    /// The handle is retired. Free the backend's pipeline.
+    /// The handle is retired already. Free the pipelines
+    /// [`GpuDevice::take_freed_pipeline`] names, then complete `fence`. This
+    /// slot is among them only if nothing in flight can name it; otherwise it
+    /// is named once the last such request has ended.
     ReleasePipeline {
         fence: u16,
         slot: u16,
@@ -963,6 +1070,10 @@ impl GpuTables<'_> {
 
 pub struct GpuDevice<'a> {
     pub t: GpuTables<'a>,
+    /// The sets exported frames bring, `video_scanout::PLACEMENT_MAX` bytes a
+    /// surface slot; empty in a provider that keeps none
+    /// ([`Self::with_surface_sets`]).
+    pub surface_sets: &'a mut [u8],
     pub limits: DeviceLimits,
     pub stats: DeviceStats,
     pub backend: u32,
@@ -989,11 +1100,14 @@ pub const RESERVE_REJECT: usize = HEADER_LEN + 8;
 /// The one `OUT_SURFACE_RETIRED` record an export may still owe after its
 /// fence has ended. Held by the surface, not the fence.
 pub const RESERVE_RETIRED: usize = HEADER_LEN + SURFACE_RETIRED_LEN;
+/// The `OUT_DEVICE_LOST` record that announces the end of an epoch. No
+/// request owes it, so its room is kept from every request and every result.
+pub const RESERVE_LOST: usize = HEADER_LEN + 16;
 
 /// Smallest outcome ring a device can be built over: enough for a capability
-/// record plus one request's full set of answers. A smaller ring could not
-/// answer `QUERY_CAPS` at all.
-pub const MIN_RING_BYTES: usize = HEADER_LEN + CAPS_LEN + RESERVE_BASE;
+/// record plus one request's full set of answers, beside the room kept for
+/// announcing a loss. A smaller ring could not answer `QUERY_CAPS` at all.
+pub const MIN_RING_BYTES: usize = HEADER_LEN + CAPS_LEN + RESERVE_BASE + RESERVE_LOST;
 
 /// Fixed fields ahead of the bytes in an `OUT_RESULT` record: fence handle,
 /// offset, length.
@@ -1115,6 +1229,7 @@ impl<'a> GpuDevice<'a> {
         t.surfaces.fill(SurfaceSlot::EMPTY);
         Some(Self {
             t,
+            surface_sets: &mut [],
             limits,
             stats: DeviceStats::default(),
             backend,
@@ -1146,6 +1261,7 @@ impl<'a> GpuDevice<'a> {
     ) -> Self {
         Self {
             t,
+            surface_sets: &mut [],
             limits,
             stats: saved.stats,
             backend,
@@ -1158,6 +1274,18 @@ impl<'a> GpuDevice<'a> {
             out_reserved: saved.out_reserved,
             surface_sequence: saved.surface_sequence,
         }
+    }
+
+    /// Keep the sets of `video_placement` records that exports bring in
+    /// `sets`: [`video_scanout::PLACEMENT_MAX`] bytes for each surface slot,
+    /// lent again after each [`Self::restore`] like the tables. A device that
+    /// is lent none, or less, refuses an export that brings one as
+    /// [`REASON_UNSUPPORTED_FEATURE`]: a set is sent on or refused, never
+    /// dropped.
+    #[must_use]
+    pub fn with_surface_sets(mut self, sets: &'a mut [u8]) -> Self {
+        self.surface_sets = sets;
+        self
     }
 
     /// The scalars to carry to the next [`Self::restore`].
@@ -1292,8 +1420,11 @@ impl<'a> GpuDevice<'a> {
 
     // ── Slot allocation ─────────────────────────────────────────────────
 
+    /// A freed slot the backend has not taken is not free: the backend knows
+    /// its objects by slot, and the old one still stands there.
     pub fn alloc_resource(&mut self) -> Option<u16> {
-        let idx = self.t.resources.iter().position(|s| !s.live)? as u16;
+        let free = |s: &ResourceSlot| !s.live && !s.freed;
+        let idx = self.t.resources.iter().position(free)? as u16;
         let s = &mut self.t.resources[idx as usize];
         s.generation = next_gen(s.generation);
         s.live = true;
@@ -1322,8 +1453,11 @@ impl<'a> GpuDevice<'a> {
         Some(idx)
     }
 
+    /// The slot of a released pipeline is not free until the backend has
+    /// taken it: work accepted before the release finds its pipeline there.
     pub fn alloc_pipeline(&mut self) -> Option<u16> {
-        let idx = self.t.pipelines.iter().position(|s| !s.live)? as u16;
+        let mut slots = self.t.pipelines.iter();
+        let idx = slots.position(|s| !s.live && !s.retiring)? as u16;
         let s = &mut self.t.pipelines[idx as usize];
         let g = next_gen(s.generation);
         *s = PipelineSlot::EMPTY;
@@ -1355,6 +1489,7 @@ impl<'a> GpuDevice<'a> {
         s.owner = owner;
         s.op = op;
         s.corr = corr;
+        s.order = self.stats.admitted;
         s.queue = queue;
         let live = self.live_fences();
         if live > self.stats.peak_fences {
@@ -1378,12 +1513,15 @@ impl<'a> GpuDevice<'a> {
     // copy path or a reserved gap. Compaction costs a memmove per drain and
     // buys a decoder that never sees a torn record.
 
+    /// Bytes nothing has claimed: not written, not promised to an admitted
+    /// request, and not kept for announcing a loss.
     pub fn ring_free(&self) -> usize {
         self.t
             .outcomes
             .len()
             .saturating_sub(self.out_len)
             .saturating_sub(self.out_reserved)
+            .saturating_sub(RESERVE_LOST)
     }
 
     /// Append a record, consuming `from_reserved` bytes of a prior
@@ -1555,6 +1693,15 @@ impl<'a> GpuDevice<'a> {
     /// request still owes the ring.
     pub fn accept(&mut self, fence: u16, reserve: usize) -> u64 {
         self.stats.admitted += 1;
+        // What it waits for may have ended before it came. What ends later is
+        // noted by `finish`.
+        for w in self.t.fences[fence as usize].waits {
+            let other = self.t.fences.get(w as usize);
+            let ended = other.filter(|f| f.state == FENCE_TERMINAL);
+            if let Some(outcome) = ended.map(|f| f.outcome) {
+                self.t.fences[fence as usize].wait_ended(w, outcome);
+            }
+        }
         let gen = self.t.fences[fence as usize].generation;
         let corr = self.t.fences[fence as usize].corr;
         let h = self.handle_for(KIND_FENCE, fence, gen);
@@ -1823,6 +1970,13 @@ impl<'a> GpuDevice<'a> {
         Ok(())
     }
 
+    /// Give back bytes [`Self::reserve_resident`] counted for storage that is
+    /// no resource of this device's. The end of an epoch gives back all that
+    /// was counted, so such storage is counted again when it outlives one.
+    pub fn release_resident(&mut self, size: u64) {
+        self.resident_bytes = self.resident_bytes.saturating_sub(size);
+    }
+
     pub fn note_resource_peak(&mut self) {
         let live = self.t.resources.iter().filter(|s| s.live).count() as u16;
         if live > self.stats.peak_resources {
@@ -1853,14 +2007,16 @@ impl<'a> GpuDevice<'a> {
         self.accept(fence, reserve);
         if self.t.resources[idx as usize].in_flight == 0 {
             self.free_resource(idx);
-            self.settle_now(fence);
-            return Ok(Work::DestroyResource { fence, slot: idx });
         }
-        // Still referenced: the destroy fence completes when the last
-        // referencing request terminates.
+        // The backend completes the fence, once. Completing it here as well
+        // would let the fence be released and its slot taken by another
+        // request while the backend still holds this work, and the backend's
+        // completion would then end that request instead.
         Ok(Work::DestroyResource { fence, slot: idx })
     }
 
+    /// Take a resource's storage off the books and mark its slot for the
+    /// backend to take.
     pub fn free_resource(&mut self, idx: u16) {
         let s = &mut self.t.resources[idx as usize];
         if !s.live {
@@ -1869,6 +2025,7 @@ impl<'a> GpuDevice<'a> {
         let size = s.size;
         s.live = false;
         s.retiring = false;
+        s.freed = true;
         s.residency = RESIDENCY_RETIRED;
         s.usage = 0;
         s.rights = 0;
@@ -2345,7 +2502,11 @@ impl<'a> GpuDevice<'a> {
         let fence = self
             .alloc_fence(owner, hdr.op, hdr.corr, QUEUE_TRANSFER)
             .ok_or((REASON_FENCE_EXHAUSTED, 0))?;
-        self.t.pipelines[idx as usize].live = false;
+        let order = self.t.fences[fence as usize].order;
+        let s = &mut self.t.pipelines[idx as usize];
+        s.live = false;
+        s.retiring = true;
+        s.released_at = order;
         self.accept(fence, reserve);
         Ok(Work::ReleasePipeline { fence, slot: idx })
     }
@@ -2365,6 +2526,12 @@ impl<'a> GpuDevice<'a> {
             return Err((REASON_MALFORMED, byte_len));
         }
         let (res_idx, abs_off) = self.resolve_write_range(vh, owner, offset, byte_len as u64)?;
+        let res = &self.t.resources[res_idx as usize];
+        if res.kind == KIND_TEXTURE {
+            check_texture_upload(res, abs_off, u64::from(byte_len))?;
+        } else {
+            check_whole_words(&[abs_off, u64::from(byte_len)])?;
+        }
         self.reserve_staging(byte_len as u64)?;
         let fence = match self.alloc_fence(owner, hdr.op, hdr.corr, QUEUE_TRANSFER) {
             Some(f) => f,
@@ -2514,7 +2681,13 @@ impl<'a> GpuDevice<'a> {
             .is_some_and(|r| r.usage & USAGE_CANDIDATE != 0 && !r.published)
     }
 
+    /// Take `n` bytes of the staging budget. More than the whole of it is
+    /// refused as a size no wait makes room for; more than is left of it as
+    /// exhaustion, which ends when other transfers do.
     pub fn reserve_staging(&mut self, n: u64) -> Result<(), (u16, u32)> {
+        if n > self.limits.max_staging_bytes {
+            return Err((REASON_OVERSIZE, 0));
+        }
         let next = self
             .staging_bytes
             .checked_add(n)
@@ -2723,9 +2896,10 @@ impl<'a> GpuDevice<'a> {
             .alloc_fence(owner, hdr.op, hdr.corr, QUEUE_TRANSFER)
             .ok_or((REASON_FENCE_EXHAUSTED, 0))?;
         self.accept(fence, reserve);
-        // Completed by `advance` once nothing else is in flight — and by the
-        // backend only when the device is physically quiescent, which is why
-        // this returns work rather than settling here.
+        // Made runnable by `advance` once everything admitted before it has
+        // ended, and completed by the backend only when the device is
+        // physically quiescent, which is why this returns work rather than
+        // settling here.
         Ok(Work::Drain { fence })
     }
 
@@ -2765,8 +2939,13 @@ impl<'a> GpuDevice<'a> {
         if self.limits.features & FEATURE_PRESENT_HANDOFF == 0 {
             return Err((REASON_UNSUPPORTED_FEATURE, FEATURE_PRESENT_HANDOFF));
         }
-        if p.len() != EXPORT_SURFACE_LEN {
-            return Err((REASON_MALFORMED, 0));
+        let set = p.get(EXPORT_SURFACE_LEN..).ok_or((REASON_MALFORMED, 0))?;
+        if !video_scanout::placement_fits(set.len()) {
+            return Err((REASON_MALFORMED, set.len() as u32));
+        }
+        let kept = self.t.surfaces.len() * video_scanout::PLACEMENT_MAX;
+        if !set.is_empty() && self.surface_sets.len() < kept {
+            return Err((REASON_UNSUPPORTED_FEATURE, 0));
         }
         let vh = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
         let width = le::u32_at(p, 8).ok_or((REASON_MALFORMED, 0))?;
@@ -2818,7 +2997,7 @@ impl<'a> GpuDevice<'a> {
         // An uncommitted frame is presentable only behind the fence that
         // will publish it — which lets export and the sink's hand-off be
         // admitted before the render finishes, without CPU polling.
-        let mut wait: Option<(u16, u16)> = None;
+        let mut wait: Option<u16> = None;
         if producer != HANDLE_NONE {
             let fidx = self
                 .check_handle(producer, KIND_FENCE, owner)
@@ -2831,7 +3010,7 @@ impl<'a> GpuDevice<'a> {
             if pending && !self.fence_publishes(fidx, v.resource) {
                 return Err((REASON_NOT_READY, 0));
             }
-            wait = Some((fidx, handle_generation(producer)));
+            wait = Some(fidx);
         } else if res.usage & USAGE_CANDIDATE != 0 && !res.published {
             return Err((REASON_NOT_READY, 0));
         }
@@ -2859,10 +3038,9 @@ impl<'a> GpuDevice<'a> {
                 return Err((REASON_HANDLE_EXHAUSTED, 0));
             }
         };
-        if let Some((w, g)) = wait {
+        if let Some(w) = wait {
             let f = &mut self.t.fences[fence as usize];
             f.waits[0] = w;
-            f.wait_gens[0] = g;
             f.wait_count = 1;
         }
         self.surface_sequence = self.surface_sequence.wrapping_add(1);
@@ -2877,6 +3055,8 @@ impl<'a> GpuDevice<'a> {
             s.fence_gen = fence_gen;
             s.resource = v.resource;
             s.resource_gen = v.resource_gen;
+            s.offset = v.offset;
+            s.source = FrameSource::of(&v, &res, width, height);
             s.corr = hdr.corr;
             s.width = width;
             s.height = height;
@@ -2890,6 +3070,13 @@ impl<'a> GpuDevice<'a> {
             // later manage: the record is not rewritten once it is sent.
             s.transfer = self.limits.present_transfer;
             s.time = time;
+            s.placement = set.len() as u32;
+        }
+        // As it came: what its records say is between the producer and the
+        // sink, which checks them.
+        let kept = self.surface_sets.iter_mut().skip(set_start(slot));
+        for (to, from) in kept.zip(set) {
+            *to = *from;
         }
         self.retain(fence, v.resource);
         self.accept(fence, reserve);
@@ -2931,6 +3118,7 @@ impl<'a> GpuDevice<'a> {
     pub fn encode_frame(&self, slot: u16) -> [u8; video_scanout::FRAME_LEN] {
         let s = self.t.surfaces[slot as usize];
         video_scanout::Frame {
+            placement: s.placement,
             lease: self.lease_for(slot),
             provider_epoch: self.provider_epoch,
             device_epoch: self.epoch as u32,
@@ -2948,10 +3136,22 @@ impl<'a> GpuDevice<'a> {
         .encode()
     }
 
+    /// The set the frame of surface `slot` brings: the bytes that follow its
+    /// frame record to the sink. Empty for a frame without one.
+    #[must_use]
+    pub fn surface_set(&self, slot: u16) -> &[u8] {
+        let brought = self.t.surfaces.get(slot as usize).filter(|s| s.live);
+        let len = brought.map_or(0, |s| s.placement as usize);
+        let from = set_start(slot);
+        self.surface_sets.get(from..from + len).unwrap_or(&[])
+    }
+
     /// Hand an exported frame to the sink: the backend calls this once the
-    /// export fence is `READY` — the producer's render has completed — and
-    /// writes the answer to its `VideoScanout` port, then completes the
-    /// fence. The resource stays retained until the sink's outcome arrives.
+    /// export fence is `READY` — the producer's render has completed, and no
+    /// export admitted before it waits for its own — and writes the answer to
+    /// its `VideoScanout` port, with
+    /// [`Self::surface_set`] behind it, then completes the fence. The
+    /// resource stays retained until the sink's outcome arrives.
     ///
     /// `None` when `slot` is not an export waiting to be forwarded.
     pub fn forward_surface(&mut self, slot: u16) -> Option<[u8; video_scanout::FRAME_LEN]> {
@@ -3072,7 +3272,18 @@ impl<'a> GpuDevice<'a> {
         }
     }
 
-    /// The backend finished `fence` successfully.
+    /// End `fence`, one of whose dependencies ended as `outcome` and did not
+    /// complete.
+    fn finish_dependent(&mut self, fence: u16, outcome: u16) {
+        if outcome == OUT_CANCELLED {
+            self.finish(fence, OUT_CANCELLED, 0, 0, CANCEL_DEPENDENCY, 0);
+        } else {
+            self.finish(fence, OUT_FAILED, REASON_DEPENDENCY_FAILED, 0, 0, 0);
+        }
+    }
+
+    /// The backend finished `fence` successfully. If a request it waited for
+    /// did not complete, neither does this one, and nothing is published.
     ///
     /// `gpu_nanos` is a real GPU timestamp or `0`. A CPU submit-to-poll
     /// interval is not one, and passing it here would make every latency
@@ -3083,23 +3294,27 @@ impl<'a> GpuDevice<'a> {
         } else {
             COMPLETED_QUEUE_TIMED
         };
-        if self
-            .t
-            .fences
-            .get(fence as usize)
-            .is_some_and(|f| f.cancel_requested)
-        {
+        let f = self.t.fences.get(fence as usize);
+        let (cancelled, waited) = f.map_or((false, 0), |f| (f.cancel_requested, f.wait_outcome));
+        if cancelled {
             // The work ran; only its publication was suppressed. That is the
             // honest disposition, not "cancelled before it started".
             self.finish(fence, OUT_CANCELLED, 0, 0, CANCEL_SUPPRESSED, gpu_nanos);
-            return;
+        } else if waited != 0 {
+            self.finish_dependent(fence, waited);
+        } else {
+            self.finish(fence, OUT_COMPLETED, 0, flags, 0, gpu_nanos);
         }
-        self.finish(fence, OUT_COMPLETED, 0, flags, 0, gpu_nanos);
     }
 
-    /// The backend failed `fence`. No candidate output is published.
+    /// The backend failed `fence`. No candidate output is published. If a
+    /// request it waited for did not complete, that is the reason reported.
     pub fn fail(&mut self, fence: u16, reason: u16, detail: u32) {
-        self.finish(fence, OUT_FAILED, reason, detail, 0, 0);
+        let f = self.t.fences.get(fence as usize);
+        match f.map_or(0, |f| f.wait_outcome) {
+            0 => self.finish(fence, OUT_FAILED, reason, detail, 0, 0),
+            waited => self.finish_dependent(fence, waited),
+        }
     }
 
     /// Deliver readback bytes for `fence`.
@@ -3184,14 +3399,46 @@ impl<'a> GpuDevice<'a> {
         }
     }
 
-    /// Whether a resource's storage may now be released — the handle was
-    /// retired and nothing in flight can still reach it.
+    /// Take one slot whose storage nothing can reach any more. The backend
+    /// destroys the object it keeps there; the slot can then be given out
+    /// again. Each is named once.
+    ///
+    /// Storage goes with the last request that can reach it, which may end
+    /// after the destroy was answered. So a backend takes until `None` when it
+    /// carries out a destroy, and again when it has settled what finished,
+    /// before it admits more. The end of an epoch leaves nothing to take: the
+    /// backend's objects all end with it.
     #[must_use]
-    pub fn resource_free_pending(&self, slot: u16) -> bool {
-        self.t
-            .resources
-            .get(slot as usize)
-            .is_some_and(|s| s.live && s.retiring && s.in_flight == 0)
+    pub fn take_freed(&mut self) -> Option<u16> {
+        let mut slots = self.t.resources.iter_mut().enumerate();
+        let (idx, s) = slots.find(|(_, s)| s.freed)?;
+        s.freed = false;
+        Some(idx as u16)
+    }
+
+    /// Take one slot whose released pipeline no request in flight can name.
+    /// The backend frees the pipeline it keeps there; the slot can then be
+    /// given out again. Each is named once.
+    ///
+    /// A submission names pipelines, its own and those of the lists it
+    /// executes, and a build names the one it makes. A slot waits for every
+    /// one of them accepted before the release, whichever pipeline it names.
+    /// A backend takes these where it takes what [`Self::take_freed`] names.
+    #[must_use]
+    pub fn take_freed_pipeline(&mut self) -> Option<u16> {
+        if !self.t.pipelines.iter().any(|s| s.retiring) {
+            return None;
+        }
+        let names = |f: &&FenceSlot| {
+            matches!(f.state, FENCE_WAITING | FENCE_READY | FENCE_RUNNING)
+                && matches!(f.op, OP_SUBMIT | OP_CREATE_PIPELINE)
+        };
+        let users = self.t.fences.iter().filter(names);
+        let oldest = users.map(|f| f.order).min().unwrap_or(u64::MAX);
+        let mut slots = self.t.pipelines.iter_mut().enumerate();
+        let (idx, s) = slots.find(|(_, s)| s.retiring && s.released_at < oldest)?;
+        s.retiring = false;
+        Some(idx as u16)
     }
 
     pub fn finish(
@@ -3235,6 +3482,13 @@ impl<'a> GpuDevice<'a> {
             self.queue_depth[queue] = self.queue_depth[queue].saturating_sub(1);
         }
         self.staging_bytes = self.staging_bytes.saturating_sub(staging);
+
+        // What waits for this one ends as it did if it did not complete,
+        // whether the backend has it or not. Those behind that follow when it
+        // ends in its turn.
+        for f in self.t.fences.iter_mut() {
+            f.wait_ended(fence, outcome);
+        }
 
         // Output commit. This is the ONLY place a candidate becomes readable,
         // and it happens only on success — a failed or cancelled request
@@ -3337,7 +3591,11 @@ impl<'a> GpuDevice<'a> {
         // whether a slot is treated as a drain — so a freed slot that kept its
         // last life's `op` would be picked up as live work it never was.
         // The generation survives: it is what makes a handle to the old fence
-        // refusable rather than a handle to whatever lands here next.
+        // refusable rather than a handle to whatever lands here next. It also
+        // tells a backend that work it keeps under this slot for later has
+        // ended before its turn: a submission, an export or a drain that waits
+        // ends at once when it is cancelled, the first two also when a
+        // dependency did not complete.
         let generation = f.generation;
         *f = FenceSlot::EMPTY;
         f.generation = generation;
@@ -3353,8 +3611,8 @@ impl<'a> GpuDevice<'a> {
     /// runnable work.
     ///
     /// Does three things and nothing else: propagates dependency outcomes,
-    /// promotes satisfied waits to `READY`, and completes a drain once the
-    /// device has nothing left in flight.
+    /// promotes satisfied waits to `READY`, those of exports in their turn,
+    /// and promotes a drain once everything admitted before it has ended.
     pub fn advance(&mut self) {
         // A terminal record the ring could not take is owed, not lost. The
         // fence stays unreleasable until its outcome reaches the consumer, so
@@ -3384,80 +3642,68 @@ impl<'a> GpuDevice<'a> {
             if f.op == OP_DRAIN {
                 continue;
             }
-            let mut all_done = true;
-            let mut poisoned: Option<(u16, u8)> = None;
-            for i in 0..f.wait_count as usize {
-                let w = f.waits[i] as usize;
-                let Some(wf) = self.t.fences.get(w) else {
-                    poisoned = Some((OUT_FAILED, 0));
-                    break;
-                };
-                if wf.generation != f.wait_gens[i] || wf.state == FENCE_FREE {
-                    // The dependency was released out from under this work.
-                    poisoned = Some((OUT_FAILED, 0));
-                    break;
-                }
-                if wf.state != FENCE_TERMINAL {
-                    all_done = false;
-                    continue;
-                }
-                match wf.outcome {
-                    OUT_COMPLETED => {}
-                    OUT_CANCELLED => {
-                        poisoned = Some((OUT_CANCELLED, CANCEL_DEPENDENCY));
-                        break;
-                    }
-                    _ => {
-                        poisoned = Some((OUT_FAILED, 0));
-                        break;
-                    }
-                }
-            }
-            if let Some((outcome, disp)) = poisoned {
-                if outcome == OUT_FAILED {
-                    self.finish(idx as u16, OUT_FAILED, REASON_DEPENDENCY_FAILED, 0, 0, 0);
-                } else {
-                    self.finish(idx as u16, OUT_CANCELLED, 0, 0, disp, 0);
-                }
-                continue;
-            }
-            if all_done {
+            if f.wait_outcome != 0 {
+                self.finish_dependent(idx as u16, f.wait_outcome);
+            } else if f.wait_count == 0 && f.op != OP_EXPORT_SURFACE {
                 self.t.fences[idx].state = FENCE_READY;
             }
         }
 
-        // A drain completes only when nothing else of any owner is still in
-        // flight. Channel drainage does not prove a device is idle; the
-        // absence of non-terminal fences is the closest fact this core owns,
-        // and the backend still gates on physical quiescence before calling
+        // A sink is sent the frames in the order they were asked for, so an
+        // export has its turn when none admitted before it waits for its
+        // drawing. One that has ended, however it did, keeps none back.
+        while let Some(f) = self.first_waiting_export().filter(|f| f.wait_count == 0) {
+            f.state = FENCE_READY;
+        }
+
+        // A drain completes only when nothing that was admitted before it, of
+        // any owner, is still in flight, another drain included. What was
+        // admitted after it does not count: that may wait for the drain itself,
+        // and a client that never stops asking would hold it off for ever. No
+        // two requests have one order, so of two drains only the later waits
+        // for the other. Channel drainage does not prove a device is idle; the
+        // end of those fences is the closest fact this core owns, and the
+        // backend still gates on physical quiescence before calling
         // `complete`.
         for idx in 0..self.t.fences.len() {
             // `op` means nothing on a slot that holds no request, so state is
-            // read first: a free slot is not a drain, whatever it last was.
-            if !matches!(
-                self.t.fences[idx].state,
-                FENCE_WAITING | FENCE_READY | FENCE_RUNNING
-            ) || self.t.fences[idx].op != OP_DRAIN
-            {
+            // read first: a free slot is not a drain, whatever it last was. One
+            // that the backend has taken is its own to end.
+            let f = &self.t.fences[idx];
+            if f.state != FENCE_WAITING || f.op != OP_DRAIN {
                 continue;
             }
-            let busy = self.t.fences.iter().enumerate().any(|(j, f)| {
-                j != idx
-                    && matches!(f.state, FENCE_WAITING | FENCE_READY | FENCE_RUNNING)
-                    && f.op != OP_DRAIN
-            });
-            if !busy {
+            let order = f.order;
+            let mut fences = self.t.fences.iter();
+            if !fences.any(|f| f.order < order && f.is_open()) {
                 self.t.fences[idx].state = FENCE_READY;
             }
         }
     }
 
+    /// Of the exports that are not runnable yet, the one admitted first.
+    fn first_waiting_export(&mut self) -> Option<&mut FenceSlot> {
+        let waits = |f: &&mut FenceSlot| f.state == FENCE_WAITING && f.op == OP_EXPORT_SURFACE;
+        let fences = self.t.fences.iter_mut();
+        fences.filter(waits).min_by_key(|f| f.order)
+    }
+
     /// The next fence whose dependencies are met and that the backend has not
-    /// been handed yet. Answers `None` when there is nothing to start.
-    pub fn next_ready(&mut self) -> Option<u16> {
-        (0..self.t.fences.len())
-            .find(|&i| self.t.fences[i].state == FENCE_READY)
-            .map(|i| i as u16)
+    /// been handed yet: of several, the one admitted first. Answers `None`
+    /// when there is nothing to start.
+    pub fn next_ready(&self) -> Option<u16> {
+        self.ready_from(0)
+    }
+
+    /// The same among the fences of `order` and later ones, for a backend
+    /// that passes over some.
+    pub fn ready_from(&self, order: u64) -> Option<u16> {
+        let ready = |f: &&(usize, &FenceSlot)| f.1.state == FENCE_READY && f.1.order >= order;
+        let fences = self.t.fences.iter().enumerate();
+        fences
+            .filter(|f| ready(&f))
+            .min_by_key(|f| f.1.order)
+            .map(|(i, _)| i as u16)
     }
 
     /// Whether anything is still in flight.
@@ -3510,6 +3756,9 @@ impl<'a> GpuDevice<'a> {
             }
         }
         for r in self.t.resources.iter_mut() {
+            // The backend ends every object of the epoch at once, those not
+            // yet taken included.
+            r.freed = false;
             if r.live {
                 r.residency = RESIDENCY_LOST;
                 r.live = false;
@@ -3527,6 +3776,7 @@ impl<'a> GpuDevice<'a> {
         for p in self.t.pipelines.iter_mut() {
             p.live = false;
             p.ready = false;
+            p.retiring = false;
         }
         // Every lease of the old epoch dies with it. A sink's late outcome
         // for one names an ended epoch and is ignored, so the retirement
@@ -3556,15 +3806,34 @@ impl<'a> GpuDevice<'a> {
             self.epoch = 1;
         }
         self.stats.device_losses += 1;
-        // Announce the epoch change once, so a consumer that was not waiting
-        // on any fence still learns its handles are gone.
-        let mut p = [0u8; 16];
+        self.announce_epoch(old, blast);
+        self.epoch
+    }
+
+    /// Begin at `epoch` and announce it: `OUT_DEVICE_LOST` is the first
+    /// outcome, its old epoch 0, which no device has. For a provider that may
+    /// start again under a client which stays: only this tells the client that
+    /// the handles it holds and the answers it waits for ended with the start
+    /// before. Called on a new device, before its first request. An `epoch` of
+    /// 0 begins at 1. No device was lost, and none is counted.
+    pub fn begin(&mut self, epoch: u16) {
+        self.epoch = epoch.max(1);
+        self.announce_epoch(0, 0);
+    }
+
+    /// Announce once that the epoch follows `old`, and `blast` requests ended
+    /// with that one, so a consumer that was not waiting on any fence still
+    /// learns its handles are gone. `ring_free` keeps the room for it. Only
+    /// behind an announcement still unread can it fail to fit, and then
+    /// nothing was admitted since that one, which tells the consumer all it
+    /// needs: to ask again.
+    fn announce_epoch(&mut self, old: u16, blast: u32) {
+        let mut p = [0u8; RESERVE_LOST - HEADER_LEN];
         le::put_u32(&mut p, 0, old as u32);
         le::put_u32(&mut p, 4, self.epoch as u32);
         le::put_u16(&mut p, 8, REASON_DEVICE_LOST);
         le::put_u32(&mut p, 12, blast);
         self.emit(OUT_DEVICE_LOST, 0, &p, 0);
-        self.epoch
     }
 
     /// Walk a validated submission's items. The backend uses this to execute
@@ -3625,6 +3894,11 @@ impl<'a> GpuDevice<'a> {
     }
 }
 
+/// Where the set of surface `slot` starts in `GpuDevice::surface_sets`.
+const fn set_start(slot: u16) -> usize {
+    slot as usize * video_scanout::PLACEMENT_MAX
+}
+
 /// Generations skip zero so a handle's generation field is never zero on a
 /// live slot, which makes the all-zero handle unambiguously "none".
 pub fn next_gen(g: u16) -> u16 {
@@ -3634,4 +3908,46 @@ pub fn next_gen(g: u16) -> u16 {
     } else {
         n
     }
+}
+
+/// Check that offsets and lengths in a buffer are ones a device copies by,
+/// which are whole words.
+pub(super) fn check_whole_words(all: &[u64]) -> Result<(), (u16, u32)> {
+    if all.iter().all(|n| n.is_multiple_of(u64::from(COPY_ALIGN))) {
+        Ok(())
+    } else {
+        Err((REASON_BAD_ALIGNMENT, COPY_ALIGN))
+    }
+}
+
+/// Check that a device can write `len` bytes at `start` of texture `res`:
+/// whole rows of blocks, for writing a part of one would mean to read the rest
+/// back first, and of a format whose bytes are laid out alike everywhere.
+fn check_texture_upload(res: &ResourceSlot, start: u64, len: u64) -> Result<(), (u16, u32)> {
+    let colour = format_info(res.format).filter(|i| i.aspect == ASPECT_COLOUR);
+    let Some(info) = colour.filter(|_| res.sample_count == 1) else {
+        return Err((REASON_UNSUPPORTED_FEATURE, res.format));
+    };
+    if res.usage & USAGE_COPY_DST == 0 {
+        return Err((REASON_USAGE_DENIED, USAGE_COPY_DST));
+    }
+    let end = start.saturating_add(len);
+    let mut level = 0u64;
+    for mip in 0..u32::from(res.mip_levels) {
+        let slices = if res.dimension == TEXTURE_DIM_3D {
+            (res.depth_or_layers >> mip).max(1)
+        } else {
+            res.depth_or_layers
+        };
+        let row = u64::from(info.blocks_w((res.width >> mip).max(1))) * u64::from(info.block_bytes);
+        let rows = u64::from(info.blocks_h((res.height >> mip).max(1))) * u64::from(slices);
+        let next = level + row * rows;
+        for edge in [start, end] {
+            if edge > level && edge < next && !(edge - level).is_multiple_of(row) {
+                return Err((REASON_BAD_ALIGNMENT, row as u32));
+            }
+        }
+        level = next;
+    }
+    Ok(())
 }

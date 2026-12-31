@@ -7,9 +7,9 @@ repository        = "https://github.com/nanocloudio/fluxor"
 description       = "Host provider of a Linux display: VideoRaster frames to a window, PPM files or nowhere, and the window's input as records"
 
 # The library holds what the display does with its records — the retained
-# picture, the input method's place, window events as pointer, key and text
-# records — so the harness pins them without a window; the binary serves
-# them through a host lane and owns the window.
+# picture, what GPU providers are answered, the input method's place, window
+# events as pointer, key and text records — so the harness pins them without a
+# window or a GPU; the binary serves them through a host lane and owns both.
 [lib]
 name = "fluxor_provider_window"
 path = "src/lib.rs"
@@ -29,10 +29,23 @@ fluxor-host-lane = { path = "../lane" }
 fluxor-contracts = { path = "../../../crates/fluxor-contracts", default-features = false, features = ["alloc"] }
 # The window's wake descriptor.
 libc = "0.2.186"
+# A picture of a GPU provider's, opened in this process, and the GPU to open
+# it on. No GPU library is loaded until a graph links one to the display. The
+# features are the GPU provider's, so both are built on one wgpu.
+fluxor-gpu-picture = { path = "../picture" }
+wgpu = { version = "26.0.1", default-features = false, features = ["vulkan", "wgsl"] }
+pollster = "0.4.0"
 # The window stack this provider exists to hold: winit owns the OS surface,
 # softbuffer blits the CPU picture into it.
 winit = "0.30.13"
 softbuffer = "0.4.8"
+
+[build-dependencies]
+# What the translator of the rasteriser's rules parses them with: `build.rs`
+# mounts that one file, `tools/src/shader_rules.rs`, and keeps what it makes of
+# them as the shader the pictures are put together with.
+proc-macro2 = { version = "1.0.106", features = ["span-locations"] }
+syn = { version = "2.0.117", features = ["full"] }
 
 [lints]
 workspace = true

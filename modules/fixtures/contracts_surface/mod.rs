@@ -704,7 +704,7 @@ fn tables(acc: &mut u32, b: &[u8]) {
 
 fn lanes(acc: &mut u32, b: &[u8], out: &mut [u8]) {
     use host_lane::call::{self, CallHead, Caller, Span};
-    use host_lane::link::{self, OwnerFact};
+    use host_lane::link::{self, Filled, Free, OwnerFact, Peer, Picture, Refused};
     use host_lane::metrics::{self, Reading};
     use host_lane::note::{self, Note};
     use host_lane::ring;
@@ -729,12 +729,35 @@ fn lanes(acc: &mut u32, b: &[u8], out: &mut [u8]) {
     fold(acc, u64::from(Caller::acts_for_node(&caller)));
     some(acc, CallHead::parse(b, span));
     some(acc, call::parse_answer(b));
-    let peer = link::peer();
-    fold(acc, u64::from(link::is_peer(black_box(&peer))));
-    fold(
-        acc,
-        u64::from(link::is_peer(head(b, usize::from(byte(b, 40) & 3)))),
-    );
+    let peer = Peer { at: byte(b, 40) };
+    some(acc, Peer::parse(&Peer::encode(&peer)));
+    some(acc, Peer::parse(head(b, Peer::LEN)));
+    let picture = Picture {
+        slot: byte(b, 40),
+        width: word(b, 41) as u32,
+        height: word(b, 43) as u32,
+        format: word(b, 45) as u32,
+        bytes: word(b, 47),
+        device: bytes(b, 47),
+        driver: bytes(b, 63),
+    };
+    some(acc, Picture::parse(&Picture::encode(&picture)));
+    some(acc, Picture::parse(head(b, Picture::LEN)));
+    let filled = Filled {
+        slot: byte(b, 40),
+        lease: word(b, 41),
+    };
+    some(acc, Filled::parse(&Filled::encode(&filled)));
+    some(acc, Filled::parse(head(b, Filled::LEN)));
+    let free = Free { slot: byte(b, 40) };
+    some(acc, Free::parse(&Free::encode(&free)));
+    some(acc, Free::parse(head(b, Free::LEN)));
+    let refused = Refused {
+        slot: byte(b, 40),
+        why: byte(b, 41),
+    };
+    some(acc, Refused::parse(&Refused::encode(&refused)));
+    some(acc, Refused::parse(head(b, Refused::LEN)));
     let fact = OwnerFact {
         slot: word(b, 41) as u16,
         generation: word(b, 43) as u32,

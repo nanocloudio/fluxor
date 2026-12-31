@@ -63,7 +63,8 @@
 //!   or by a signed image-slot update followed by a session restart.
 //! - **Link.** A provider-to-provider channel the spawner makes between two
 //!   providers when the image declares the pair (a record's `link` argument
-//!   names its peer's module), handed to each as it starts, beside its
+//!   names its peer's module, or two records name each other's instance in
+//!   their `provider_args::PEERS`), handed to each as it starts, beside its
 //!   lane: a duplex channel that keeps message boundaries and carries
 //!   handles, as [`super::link`] states. The runtime never holds either
 //!   end.

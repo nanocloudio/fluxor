@@ -82,6 +82,142 @@ struct Wiring<'a> {
     is_lane: &'a [bool],
 }
 
+/// One link the wiring makes: the output of a host provider's module that
+/// its `[host_provider] links` names, and the input of another's it leads to.
+struct ProviderLink {
+    from: u16,
+    output: String,
+    to: u16,
+    /// The input's port index.
+    at: u8,
+    input: String,
+}
+
+/// What each module's host provider is told of the providers it is linked
+/// to, by module index: the port of its own module the link stands beside
+/// and the instance at the other end. The outputs it links come first, in
+/// the order its `[host_provider] links` names them, then the inputs other
+/// providers link to it, in port order. Empty for a module with no link.
+///
+/// The host links two providers by these pairs alone, so each names one
+/// module at the other end and is found again from there: an output of
+/// `links` leads straight to one input of one other module a host provider
+/// realises, nothing else feeds that input, and two modules share one link
+/// at most. The composer refuses every other wiring of such an output. One
+/// the graph leaves unwired makes no link.
+fn provider_peers(
+    names: &[String],
+    types: &[String],
+    manifests: &HashMap<String, Manifest>,
+    edges: &[(u16, u16, u8, u8, u8)],
+) -> Result<Vec<Vec<(String, String)>>> {
+    use fluxor_contracts::host_lane::link::PEERS_MAX;
+    let name_of = |m: u16| names.get(usize::from(m)).map_or("?", String::as_str);
+    let manifest_of = |m: u16| manifests.get(name_of(m));
+    let port_of = |m: u16, direction: u8, index: u8| {
+        manifest_of(m)
+            .and_then(|mf| mf.find_port_spec(direction, index))
+            .and_then(|s| s.name.clone())
+            .unwrap_or_else(|| index.to_string())
+    };
+    let input_of = |e: &(u16, u16, u8, u8, u8)| port_of(e.1, if e.2 == 1 { 2 } else { 0 }, e.4);
+    let mut links: Vec<ProviderLink> = Vec::new();
+    for (m, name) in (0u16..).zip(names) {
+        let Some(manifest) = manifests.get(name) else {
+            continue;
+        };
+        for output in manifest.host_provider.iter().flat_map(|hp| &hp.links) {
+            let refuse = |what: String| {
+                Error::Config(format!(
+                    "module '{name}': output `{output}` {what}; its host provider is linked to \
+                     the one it leads to, so it leads straight to one input of one other module \
+                     a host provider realises"
+                ))
+            };
+            let Some((1, index, _)) = manifest.find_port_by_name(output) else {
+                return Err(Error::Config(format!(
+                    "module '{name}': `[host_provider] links` names `{output}`, which is no \
+                     output of it"
+                )));
+            };
+            let ends: Vec<_> = edges.iter().filter(|e| e.0 == m && e.3 == index).collect();
+            let e = match ends.as_slice() {
+                [] => continue,
+                [e] => *e,
+                many => {
+                    let to: Vec<String> = many
+                        .iter()
+                        .map(|e| format!("`{}.{}`", name_of(e.1), input_of(e)))
+                        .collect();
+                    return Err(refuse(format!("leads to {}", to.join(" and "))));
+                }
+            };
+            let (to, input) = (e.1, input_of(e));
+            let peer = name_of(to);
+            if to == m {
+                return Err(refuse(format!("leads back to its own `{input}`")));
+            }
+            if manifest_of(to).is_none_or(|mf| mf.host_provider.is_none()) {
+                return Err(refuse(format!(
+                    "leads to '{peer}' (`{}`), which no host provider realises",
+                    types.get(usize::from(to)).map_or("?", String::as_str)
+                )));
+            }
+            let feeds: Vec<String> = edges
+                .iter()
+                .filter(|o| (o.1, o.2, o.4) == (e.1, e.2, e.4))
+                .map(|o| format!("`{}.{}`", name_of(o.0), port_of(o.0, 1, o.3)))
+                .collect();
+            if feeds.len() > 1 {
+                return Err(refuse(format!(
+                    "leads to `{peer}.{input}`, which {} feed together",
+                    feeds.join(" and ")
+                )));
+            }
+            if links
+                .iter()
+                .any(|l| (l.from, l.to) == (m, to) || (l.from, l.to) == (to, m))
+            {
+                return Err(refuse(format!(
+                    "is a second link between '{name}' and '{peer}'"
+                )));
+            }
+            if let Some(n) = [name.as_str(), peer, output.as_str(), input.as_str()]
+                .into_iter()
+                .find(|n| n.contains([':', ',']))
+            {
+                return Err(refuse(format!(
+                    "leads to `{peer}.{input}`, and `{n}` holds a `:` or a `,`, which part the \
+                     names a host provider is told"
+                )));
+            }
+            links.push(ProviderLink {
+                from: m,
+                output: output.clone(),
+                to,
+                at: e.4,
+                input,
+            });
+        }
+    }
+    let mut peers: Vec<Vec<(String, String)>> = vec![Vec::new(); names.len()];
+    for l in &links {
+        peers[usize::from(l.from)].push((l.output.clone(), name_of(l.to).to_string()));
+    }
+    links.sort_by_key(|l| (l.to, l.at));
+    for l in &links {
+        peers[usize::from(l.to)].push((l.input.clone(), name_of(l.from).to_string()));
+    }
+    if let Some((name, p)) = names.iter().zip(&peers).find(|(_, p)| p.len() > PEERS_MAX) {
+        return Err(Error::Config(format!(
+            "module '{name}': the wiring links its host provider to {} others, and one has at \
+             most {PEERS_MAX} links",
+            p.len()
+        )));
+    }
+    Ok(peers)
+}
+
 /// Realise every instance of a module a host provider realises
 /// (`[host_provider]`): the instance keeps its own name hash, ports and edge
 /// indices; its entry is flagged [`ModuleEntry::host_provider`] and its params
@@ -95,8 +231,10 @@ struct Wiring<'a> {
 ///
 /// The provider's argument states the params `[host_provider] args` names,
 /// the contracts it serves — those of its manifest no other module of the
-/// graph provides ([`host_provider_serves`]) — when it serves any, and the
-/// ports the graph wired (`wired`), when it wired any. Its lanes, the graph's
+/// graph provides ([`host_provider_serves`]) — when it serves any, the
+/// ports the graph wired (`wired`), when it wired any, and, when the wiring
+/// links it to another host provider ([`provider_peers`]), its own instance
+/// name and its peers (`instance`, `peers`). Its lanes, the graph's
 /// and its workloads', are reached by the module's own name hash, as many as
 /// its `[lanes]` param says. The graph's validators have already run against
 /// the module's own manifest. A target whose platform runs no host provider
@@ -112,6 +250,7 @@ fn realize_host_providers(
 ) -> Result<()> {
     let Wiring { edges, is_lane } = *wiring;
     use fluxor_contracts::host_provider::{self as record, NO_PORT};
+    let peers = provider_peers(names, types, manifests, edges)?;
     for m in 0..entries.len() {
         let Some(manifest) = names.get(m).and_then(|n| manifests.get(n)) else {
             continue;
@@ -235,6 +374,15 @@ fn realize_host_providers(
         }
         if !wired.is_empty() {
             words.push(("wired".into(), wired.join(",")));
+        }
+        if !peers[m].is_empty() {
+            use fluxor_contracts::provider_args::{INSTANCE, PEERS};
+            let told: Vec<String> = peers[m]
+                .iter()
+                .map(|(port, instance)| format!("{port}:{instance}"))
+                .collect();
+            words.push((INSTANCE.into(), name.clone()));
+            words.push((PEERS.into(), told.join(",")));
         }
         let args = fluxor_contracts::provider_args::encode(
             words.iter().map(|(k, v)| (k.as_str(), v.as_str())),

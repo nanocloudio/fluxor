@@ -371,8 +371,11 @@ change of ratio moves the record's `epoch` like a resize.
 | the host's surface-traits authority | 8: the host's display window takes a raster of the viewport's own extent and magnifies it by its integer `scale` itself |
 | `panel_surface_traits` | its `dpr_eighths` param (default 8), which a board declares together with the viewport; 0 for a panel with no display |
 
-Byte 23 is zero; `surface_traits::decode` refuses a record where it is
-not, and a consumer reads the record's fields through it.
+Byte 23, `visibility`, says whether the user can see the surface:
+`VIS_FOCUSED` (seen, and receiving input), `VIS_VISIBLE` (seen, input
+going elsewhere) or `VIS_HIDDEN` (not seen). An authority that cannot tell
+writes `VIS_FOCUSED`. `surface_traits::decode` refuses a record with
+another value there, and a consumer reads the record's fields through it.
 
 A conditions record (`surface_traits::decode_conditions`) carries:
 

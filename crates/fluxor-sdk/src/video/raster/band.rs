@@ -2,13 +2,15 @@
 //! happens here, in full precision; the output format is a conversion after.
 //!
 //! A group's target (LAYER_BEGIN … LAYER_END) is a band too, of four bytes a
-//! pixel: premultiplied red, green, blue and alpha. Every pixel rule below
-//! takes either, by the pixel's width: three bytes composite onto an opaque
-//! destination (D1), four onto a premultiplied one (the GROUPS rule). A
-//! picture shown over layers (`Surfaces::placed`) is drawn into a band of
-//! four bytes a pixel too, transparent where nothing is drawn.
+//! pixel: premultiplied red, green, blue and alpha. The blends below, whose
+//! rules are `rules`', take either, by the pixel's width: three bytes
+//! composite onto an opaque destination (D1), four onto a premultiplied one
+//! (the GROUPS rule). A picture shown over layers (`Surfaces::placed`) is
+//! drawn into a band of four bytes a pixel too, transparent where nothing is
+//! drawn.
 
-use super::round::{div255, div255_pair, to_rgb565, to_rgb565_dithered, unpremultiplied};
+use super::round::{to_rgb565, to_rgb565_dithered, unpremultiplied};
+use super::rules::{self, div255};
 use fluxor_abi::contracts::video_draw::{Colour, PRect};
 
 /// Bytes an output band pixel takes.
@@ -270,6 +272,38 @@ impl<'a> Band<'a> {
     }
 }
 
+/// The pixel at the front of `px`, as `rules` takes one.
+#[inline(always)]
+pub(super) fn load(px: &[u8]) -> [u32; 4] {
+    [
+        u32::from(px[0]),
+        u32::from(px[1]),
+        u32::from(px[2]),
+        if px.len() == GROUP_BPP {
+            u32::from(px[3])
+        } else {
+            255
+        },
+    ]
+}
+
+/// Write `v` to the pixel at the front of `px`.
+#[inline(always)]
+pub(super) fn store(px: &mut [u8], v: [u32; 4]) {
+    px[0] = v[0] as u8;
+    px[1] = v[1] as u8;
+    px[2] = v[2] as u8;
+    if px.len() == GROUP_BPP {
+        px[3] = v[3] as u8;
+    }
+}
+
+/// A colour as `rules` takes one.
+#[inline(always)]
+pub(super) fn wide(colour: Colour) -> [u32; 4] {
+    colour.map(u32::from)
+}
+
 /// Solid paint: `colour` over the pixel at the front of `px`, through
 /// `coverage` (`0..=255`).
 #[inline(always)]
@@ -277,36 +311,21 @@ pub(super) fn solid(px: &mut [u8], colour: Colour, coverage: u32) {
     solid_alpha(px, colour, div255(u32::from(colour[3]) * coverage));
 }
 
-/// Solid paint through a final alpha `a` (`0..=255`): the colour's own
-/// alpha and the coverage already combined. Onto an opaque pixel (three
-/// bytes) `out = div255(c a + dst (255 − a))`; onto a premultiplied one
-/// (four) `p = div255(c a) + div255(dst_p (255 − a))`, `a_out = a +
-/// div255(dst_a (255 − a))`.
+/// Solid paint through a final alpha `a` (`0..=255`), the colour's own
+/// alpha and the coverage already combined: `rules::solid` onto an opaque
+/// pixel (three bytes), `rules::solid_premultiplied` onto the other. An
+/// alpha of 255 leaves the colour and one of 0 the pixel, by either rule.
 #[inline(always)]
 pub(super) fn solid_alpha(px: &mut [u8], colour: Colour, a: u32) {
     if a == 255 {
-        px[0] = colour[0];
-        px[1] = colour[1];
-        px[2] = colour[2];
-        if px.len() == GROUP_BPP {
-            px[3] = 255;
-        }
+        store(px, wide([colour[0], colour[1], colour[2], 255]));
     } else if a != 0 {
-        let na = 255 - a;
+        let under = load(px);
         if px.len() == GROUP_BPP {
-            for ch in 0..3 {
-                px[ch] = (div255(u32::from(colour[ch]) * a) + div255(u32::from(px[ch]) * na)) as u8;
-            }
-            px[3] = (a + div255(u32::from(px[3]) * na)) as u8;
-            return;
+            store(px, rules::solid_premultiplied(under, wide(colour), a));
+        } else {
+            store(px, rules::solid(under, wide(colour), a));
         }
-        // Red and blue share each multiply, a half of the word apiece.
-        let paint = u32::from(colour[0]) | u32::from(colour[2]) << 16;
-        let under = u32::from(px[0]) | u32::from(px[2]) << 16;
-        let both = div255_pair(paint * a + under * na);
-        px[0] = both as u8;
-        px[1] = div255(u32::from(colour[1]) * a + u32::from(px[1]) * na) as u8;
-        px[2] = (both >> 16) as u8;
     }
 }
 
@@ -327,69 +346,49 @@ pub(super) fn solid_pair(
 }
 
 /// Solid paint of one pixel two colours share through their final alphas
-/// `a1` and `a2` (together at most 255). The two parts do not overlap, so
-/// they composite in one step: `out = div255(c1 a1 + c2 a2 + dst (255 − a1
-/// − a2))` onto an opaque pixel; onto a premultiplied one `p = div255(c1 a1
-/// + c2 a2) + div255(dst_p (255 − a1 − a2))` and the alpha as `solid_alpha`.
+/// `a1` and `a2` (together at most 255), in one step: `rules::solid_pair`,
+/// or `rules::solid_pair_premultiplied`.
 #[inline(always)]
 pub(super) fn solid_pair_alpha(px: &mut [u8], first: Colour, a1: u32, second: Colour, a2: u32) {
     if a1 + a2 == 0 {
         return;
     }
-    let na = 255u32.saturating_sub(a1 + a2);
+    let under = load(px);
     if px.len() == GROUP_BPP {
-        for ch in 0..3 {
-            let v = u32::from(first[ch]) * a1 + u32::from(second[ch]) * a2;
-            px[ch] = (div255(v) + div255(u32::from(px[ch]) * na)).min(255) as u8;
-        }
-        px[3] = (a1 + a2 + div255(u32::from(px[3]) * na)).min(255) as u8;
-        return;
-    }
-    for ch in 0..3 {
-        let v = u32::from(first[ch]) * a1 + u32::from(second[ch]) * a2 + u32::from(px[ch]) * na;
-        px[ch] = div255(v).min(255) as u8;
+        let v = rules::solid_pair_premultiplied(under, wide(first), a1, wide(second), a2);
+        store(px, v);
+    } else {
+        store(
+            px,
+            rules::solid_pair(under, wide(first), a1, wide(second), a2),
+        );
     }
 }
 
 /// Sampled paint: a premultiplied sample `[r, g, b, a]` over the pixel at
-/// the front of `px`, through `coverage`: `p' = div255(p × coverage)`, `a'
-/// = div255(a × coverage)`, `out = p' + div255(dst (255 − a'))`; onto a
-/// premultiplied pixel the alpha follows as `a' + div255(dst_a (255 −
-/// a'))`.
+/// the front of `px`, through `coverage`: `rules::sampled` of it scaled by
+/// the coverage. An opaque sample through 255 leaves itself, and one of no
+/// alpha the pixel.
 #[inline(always)]
 pub(super) fn sampled(px: &mut [u8], sample: [u32; 4], coverage: u32) {
     if coverage == 255 && sample[3] == 255 {
-        px[0] = sample[0] as u8;
-        px[1] = sample[1] as u8;
-        px[2] = sample[2] as u8;
-        if px.len() == GROUP_BPP {
-            px[3] = 255;
-        }
+        store(px, sample);
         return;
     }
-    let a = div255(sample[3] * coverage);
-    if a == 0 {
+    if div255(sample[3] * coverage) == 0 {
         return;
     }
-    let na = 255 - a;
-    for ch in 0..3 {
-        let p = div255(sample[ch] * coverage);
-        px[ch] = (p + div255(u32::from(px[ch]) * na)).min(255) as u8;
-    }
-    if px.len() == GROUP_BPP {
-        px[3] = (a + div255(u32::from(px[3]) * na)).min(255) as u8;
-    }
+    store(
+        px,
+        rules::sampled(load(px), rules::scaled(sample, coverage)),
+    );
 }
 
 /// Take `a` (`0..=255`) of the pixel at the front of `px` away, on a
-/// premultiplied target: every channel and the alpha become `div255(dst
-/// (255 − a))`, so what lies under the picture shows through by `a`.
+/// premultiplied target (`rules::cleared`).
 #[inline(always)]
 pub(super) fn cleared(px: &mut [u8], a: u32) {
-    let na = 255u32.saturating_sub(a);
-    for v in px.iter_mut() {
-        *v = div255(u32::from(*v) * na) as u8;
-    }
+    store(px, rules::cleared(load(px), a));
 }
 
 /// Sampled paint of one pixel two samples share (a border's corner under
@@ -397,16 +396,8 @@ pub(super) fn cleared(px: &mut [u8], a: u32) {
 /// and `s2` through `c2` (together at most 255), composited in one step.
 #[inline(always)]
 pub(super) fn sampled_pair(px: &mut [u8], s1: [u32; 4], c1: u32, s2: [u32; 4], c2: u32) {
-    let a = div255(s1[3] * c1) + div255(s2[3] * c2);
-    if a == 0 {
-        return;
-    }
-    let na = 255u32.saturating_sub(a);
-    for ch in 0..3 {
-        let p = div255(s1[ch] * c1) + div255(s2[ch] * c2);
-        px[ch] = (p + div255(u32::from(px[ch]) * na)).min(255) as u8;
-    }
-    if px.len() == GROUP_BPP {
-        px[3] = (a + div255(u32::from(px[3]) * na)).min(255) as u8;
+    let v = rules::pair(rules::scaled(s1, c1), rules::scaled(s2, c2));
+    if v[3] != 0 {
+        store(px, rules::sampled(load(px), v));
     }
 }

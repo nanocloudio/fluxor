@@ -143,6 +143,12 @@ pub fn module_on_abi(tokens: &[String], abi: &str) -> bool {
         .any(|r| r.abis.contains(&abi))
 }
 
+/// Whether what is built for the runtimes of `mask` belongs on the `abi`
+/// shelf: one of them loads that ABI.
+pub fn mask_on_abi(mask: u16, abi: &str) -> bool {
+    runtimes_in(mask).any(|r| r.abis.contains(&abi))
+}
+
 /// Why a module whose signed runtime mask is `mask` may not be placed
 /// under `runtime_id`, or `None` when it may. Sharing a module ABI shares
 /// bytes, not contracts, so only the runtime's own bit admits it.
@@ -228,6 +234,8 @@ mod tests {
         assert!(module_on_abi(&only, "aarch64"));
         assert!(!module_on_abi(&only, "thumbv8m"));
         let mask = runtime_mask(&only);
+        assert!(mask_on_abi(mask, "aarch64"));
+        assert!(!mask_on_abi(mask, "thumbv8m"));
         assert_ne!(mask & runtime(host()).unwrap().bit, 0);
         assert_eq!(mask & runtime("bcm2712").unwrap().bit, 0);
     }

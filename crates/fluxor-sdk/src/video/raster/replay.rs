@@ -1,10 +1,12 @@
 //! Drawing a retained frame: the records from FRAME through COMMIT, walked
 //! once per band.
 
-use super::band::Band;
-use super::paint::{Painter, Unplaced};
+use super::paint::{Opens, Painter, Unplaced};
 use super::source::{Resources, Surfaces};
-use fluxor_abi::contracts::video_draw::{parse_for, PRect, Parse, Record, Rect, KIND_BAND};
+use super::target::{row_range, Target};
+use fluxor_abi::contracts::video_draw::{
+    parse_for, PRect, Parse, Record, Rect, KIND_BAND, LAYER_FILTER, OP_FILTER,
+};
 use fluxor_abi::contracts::video_placement::{Layer, LAYERS_MAX};
 
 /// The part of `a` inside `b`; `None` when they do not meet.
@@ -28,11 +30,12 @@ pub fn intersect(a: PRect, b: PRect) -> Option<PRect> {
 /// how many of the records after it belong to it.
 ///
 /// A drawing record's rows are those it paints. A SAVE's are the rows of
-/// everything up to its RESTORE, and `skip` counts the records through
-/// that RESTORE, so a band the group does not reach passes over all of it:
-/// the state after the RESTORE is the state before the SAVE. A BAND's are
-/// its own rows and `skip` counts the records up to the next BAND. Any
-/// other record is visited whenever the walk reaches it.
+/// everything up to its RESTORE, a filter group's whole region among them,
+/// and `skip` counts the records through that RESTORE, so a band the level
+/// does not reach passes over all of it: the state after the RESTORE is the
+/// state before the SAVE. A BAND's are its own rows and `skip` counts the
+/// records up to the next BAND. Any other record is visited whenever the walk
+/// reaches it.
 #[derive(Clone, Copy)]
 pub struct Entry {
     at_lo: u16,
@@ -216,7 +219,16 @@ impl<'m> Index<'m> {
                     }
                 }
                 _ => {
-                    if !painter.state(&record) {
+                    let own = if painter.state(&record) {
+                        // A filter can paint all of its group's region,
+                        // whatever is drawn in it.
+                        match record {
+                            Record::LayerBegin {
+                                kind: LAYER_FILTER, ..
+                            } if OPS & OP_FILTER != 0 => painter.group_rows(),
+                            _ => (0, 0),
+                        }
+                    } else {
                         // The record straight after FRAME.
                         if i == 1 {
                             self.backdrop = damage.filter(|d| painter.cover(&record, *d).is_some());
@@ -231,16 +243,17 @@ impl<'m> Index<'m> {
                             (0, 0)
                         };
                         rows = Some(own);
-                        // Every open group reaches what this record does.
-                        if own.0 < own.1 {
-                            for g in open.iter().take(depth) {
-                                if let Some(e) = self.entries.get_mut(usize::from(*g)) {
-                                    if e.first >= e.end {
-                                        (e.first, e.end) = own;
-                                    } else {
-                                        e.first = e.first.min(own.0);
-                                        e.end = e.end.max(own.1);
-                                    }
+                        own
+                    };
+                    // Every open level reaches what this record does.
+                    if own.0 < own.1 {
+                        for g in open.iter().take(depth) {
+                            if let Some(e) = self.entries.get_mut(usize::from(*g)) {
+                                if e.first >= e.end {
+                                    (e.first, e.end) = own;
+                                } else {
+                                    e.first = e.first.min(own.0);
+                                    e.end = e.end.max(own.1);
                                 }
                             }
                         }
@@ -294,11 +307,11 @@ struct Walk {
 
 impl Walk {
     /// Take one record: whether the walk goes on.
-    fn take<R: Resources, S: Surfaces, const OPS: u64>(
+    fn take<R: Resources, S: Surfaces, T: Target<OPS>, const OPS: u64>(
         &mut self,
         record: &Record<'_>,
         painter: &mut Painter<'_, OPS>,
-        band: &mut Band<'_>,
+        target: &mut T,
         resources: &R,
         surfaces: &S,
     ) -> bool {
@@ -322,72 +335,217 @@ impl Walk {
                 };
             }
             Record::Commit { .. } => return false,
-            _ if self.drawing => painter.apply(band, record, resources, surfaces),
+            _ if self.drawing => painter.apply(target, record, resources, surfaces),
             _ => {}
         }
         true
     }
 }
 
-/// Draw the part of `frame` that falls in `band`.
+/// A frame's records and the index over the first of them.
+struct Records<'a> {
+    frame: &'a [u8],
+    entries: &'a [Entry],
+}
+
+/// Where a walk of a frame is: at an entry of the index, or past them all at a
+/// byte of the frame.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Cursor {
+    entry: usize,
+    at: usize,
+}
+
+/// What a walk comes to.
+enum Step<'a> {
+    Record(Record<'a>),
+    /// A BAND none of whose rows are asked for: nothing is drawn until the
+    /// next one.
+    Passed,
+}
+
+impl<'a> Records<'a> {
+    /// The next record that may reach rows `b0..b1`; `None` at the end of the
+    /// frame, or at a record that does not parse.
+    fn next<const OPS: u64>(&self, c: &mut Cursor, (b0, b1): (i32, i32)) -> Option<Step<'a>> {
+        while let Some(e) = self.entries.get(c.entry) {
+            c.entry += 1;
+            if i32::from(e.end) <= b0 || i32::from(e.first) >= b1 {
+                c.entry += usize::from(e.skip);
+                if self.frame.get(e.at()) == Some(&KIND_BAND) {
+                    return Some(Step::Passed);
+                }
+                continue;
+            }
+            return match parse_for::<OPS>(self.frame.get(e.at()..)?, usize::MAX) {
+                Parse::Record { record, .. } => Some(Step::Record(record)),
+                _ => None,
+            };
+        }
+        match parse_for::<OPS>(self.frame.get(c.at..)?, usize::MAX) {
+            Parse::Record { record, consumed } => {
+                c.at += consumed;
+                Some(Step::Record(record))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Draw the part of `frame` that falls in `target`'s region.
 ///
 /// `frame` is one frame's records, FRAME first, and `index` the index
-/// built over it. The band is drawn over as it stands: a consumer that
+/// built over it. The target is drawn over as it stands: a consumer that
 /// retains no pixels clears it first. Rows of any height give the same
 /// pixels as the whole frame drawn at once, and the index changes no
 /// pixel: it only names the records a band need not visit. In a banded
-/// frame only the BANDs that reach the band's rows are drawn, each from
+/// frame only the BANDs that reach the target's rows are drawn, each from
 /// the state its BAND record resets to.
+///
+/// On a target that asks for it (`Target::PARTS`), a plain group is drawn in
+/// place where the target takes it (`Painter::group_in_place`); any other, and
+/// all that is drawn under a clip path, is drawn a part after another.
 ///
 /// The walk stops at COMMIT, at the end of `frame`, or at a record that
 /// does not parse.
-pub fn replay<R: Resources, S: Surfaces, const OPS: u64>(
+pub fn replay<R: Resources, S: Surfaces, T: Target<OPS>, const OPS: u64>(
     frame: &[u8],
     index: &Index<'_>,
     painter: &mut Painter<'_, OPS>,
-    band: &mut Band<'_>,
+    target: &mut T,
     resources: &R,
     surfaces: &S,
 ) {
-    let (b0, b1) = band.row_span();
+    let region = target.region();
     let mut walk = Walk {
-        region: band.region(),
+        region,
         damage: None,
         drawing: false,
     };
-    let entries = index.entries.get(..index.len).unwrap_or(&[]);
-    let mut i = 0usize;
-    while let Some(e) = entries.get(i) {
-        if i32::from(e.end) <= b0 || i32::from(e.first) >= b1 {
-            // Not reached. Passing over a BAND leaves nothing to draw
-            // until the next one.
-            if frame.get(e.at()) == Some(&KIND_BAND) {
+    let records = Records {
+        frame,
+        entries: index.entries.get(..index.len).unwrap_or(&[]),
+    };
+    let mut c = Cursor {
+        entry: 0,
+        at: index.covered,
+    };
+    loop {
+        let from = c;
+        // A group in place draws in its own box: `parts` looks for the records
+        // of what begins there in these rows too.
+        let rows = row_range(if T::PARTS { target.region() } else { region });
+        let record = match records.next::<OPS>(&mut c, rows) {
+            Some(Step::Record(record)) => record,
+            Some(Step::Passed) => {
                 walk.drawing = false;
+                continue;
             }
-            i += 1 + usize::from(e.skip);
-            continue;
+            None => return,
+        };
+        if T::PARTS && walk.drawing {
+            if painter.group_in_place(target, &record) {
+                continue;
+            }
+            if let Some(opens) = painter.opens(&record, resources) {
+                c = parts(&records, from, opens, painter, target, resources, surfaces);
+                continue;
+            }
         }
-        i += 1;
-        let Some(rest) = frame.get(e.at()..) else {
+        if !walk.take(&record, painter, target, resources, surfaces) {
             return;
-        };
-        let Parse::Record { record, .. } = parse_for::<OPS>(rest, usize::MAX) else {
-            return;
-        };
-        if !walk.take(&record, painter, band, resources, surfaces) {
-            return;
-        }
-    }
-    let mut at = index.covered;
-    while let Some(rest) = frame.get(at..) {
-        let Parse::Record { record, consumed } = parse_for::<OPS>(rest, usize::MAX) else {
-            break;
-        };
-        at += consumed;
-        if !walk.take(&record, painter, band, resources, surfaces) {
-            break;
         }
     }
+}
+
+/// Draw what the record at `from` begins, a part at a time, each from the
+/// state it begins in: where the walk goes on. The state is then as the
+/// record found it, which is what a group leaves; what a clip path's level
+/// leaves, its RESTORE undoes, or the LAYER_END of the group in place it is in.
+fn parts<R: Resources, S: Surfaces, T: Target<OPS>, const OPS: u64>(
+    records: &Records<'_>,
+    from: Cursor,
+    opens: Opens,
+    painter: &mut Painter<'_, OPS>,
+    target: &mut T,
+    resources: &R,
+    surfaces: &S,
+) -> Cursor {
+    let region = target.region();
+    let kept = painter.keep();
+    let level = painter.saved();
+    // Where it ends, the box it draws in, and how far its filters reach.
+    let mut end = from;
+    let mut all = None;
+    let mut reach = 0;
+    loop {
+        let mut next = end;
+        let Some(Step::Record(record)) = records.next::<OPS>(&mut next, row_range(region)) else {
+            break;
+        };
+        let past = match record {
+            Record::Frame { .. } | Record::Band { .. } | Record::Commit { .. } => true,
+            Record::Restore | Record::LayerEnd => painter.saved() == level,
+            _ => false,
+        };
+        if past {
+            break;
+        }
+        end = next;
+        if !painter.inside() {
+            // A mask's group, and then the one that shows through it.
+            all = painter.opened(&record, resources).or(all);
+        }
+        painter.state(&record);
+        reach = painter.filter_reach().max(reach);
+        let whole = match opens {
+            Opens::Record => true,
+            Opens::Group => matches!(record, Record::LayerEnd) && painter.settled(),
+            Opens::Level => false,
+        };
+        if whole {
+            break;
+        }
+    }
+    painter.back(kept);
+    let Some((all, cut)) = all.and_then(|all| Some((all, painter.within(&all, region)?))) else {
+        return end;
+    };
+    let (columns, rows) = painter.part((all.hi - all.lo, all.end - all.first), reach);
+    // Parts lie where they would with nothing cut away.
+    let first = |of: i32, from: i32, each: i32| of - (of - from).checked_rem(each).unwrap_or(0);
+    let mut y = first(cut.first, all.first, rows);
+    while y < cut.end {
+        let mut x = first(cut.lo, all.lo, columns);
+        while x < cut.hi {
+            let (x0, y0) = (x.max(cut.lo), y.max(cut.first));
+            let part = PRect {
+                x: x0 as u16,
+                y: y0 as u16,
+                w: ((x + columns).min(cut.hi) - x0) as u16,
+                h: ((y + rows).min(cut.end) - y0) as u16,
+            };
+            painter.keep();
+            target.narrow(Some((part, [all.lo, all.first])));
+            let mut c = from;
+            // What has no row in the part is passed over, and so may the end
+            // be: a record past it is none of these.
+            while let Some(Step::Record(record)) = records.next::<OPS>(&mut c, row_range(part)) {
+                if c > end {
+                    break;
+                }
+                painter.apply(target, &record, resources, surfaces);
+                if c == end {
+                    break;
+                }
+            }
+            painter.back(kept);
+            x += columns;
+        }
+        y += rows;
+    }
+    target.narrow(None);
+    end
 }
 
 /// Reset `painter` to `clip`; whether anything of it lies in `region`.
@@ -454,7 +612,8 @@ fn each_surface<const OPS: u64, F>(
 /// The pixels of `frame` that SURFACE records naming an input in `inputs`
 /// (bit `i` for input `i`) can paint: the box around every such record's
 /// destination, inside its clip rectangle and the `width × height`
-/// surface. `None` when no record names one, or none reaches the surface.
+/// surface, and in a filter group as far around that as the program
+/// reaches. `None` when no record names one, or none reaches the surface.
 /// This is what a consumer repaints when one of those inputs commits a
 /// frame.
 pub fn surface_reach<const OPS: u64>(
@@ -475,10 +634,11 @@ pub fn surface_reach<const OPS: u64>(
         }
         let (c0, c1) = shape.columns();
         let (r0, r1) = shape.rows();
-        let x0 = c0.max(0) as u32;
-        let y0 = r0.max(0) as u32;
-        let x1 = (c1.max(0) as u32).min(u32::from(width));
-        let y1 = (r1.max(0) as u32).min(u32::from(height));
+        let reach = i32::try_from(painter.filter_reach()).unwrap_or(i32::MAX);
+        let low = |v: i32| v.saturating_sub(reach).max(0) as u32;
+        let high = |v: i32, end: u16| (v.saturating_add(reach).max(0) as u32).min(u32::from(end));
+        let (x0, y0) = (low(c0), low(r0));
+        let (x1, y1) = (high(c1, width), high(r1, height));
         if x0 >= x1 || y0 >= y1 {
             return;
         }

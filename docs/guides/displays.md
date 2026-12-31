@@ -37,6 +37,13 @@ process host, `wasm_browser_canvas`), `draw_raster` stands between the two: the 
 rasteriser as a module, a draw list in and region rasters out. A draw list
 gives the same pixels through either.
 
+The host's display window takes the size of the picture it is sent. With
+`resizable: 1` it has the size its user gives it, and states that on `traits`
+for the application to draw at. A picture of another size then shows from the top
+left corner on, and past it the window is black. `traits` also states whether the
+window is seen, where the window system tells the display. `closed` sends a record
+once its user has closed it.
+
 ### Placed surfaces
 
 By default `draw_raster` carries out `SURFACE` by drawing: each frame of the
@@ -60,16 +67,18 @@ picture     ──VideoRaster or VideoScanout───────────�
   and cleared inside the box of each `SURFACE` record, through its clip and
   its alpha.
 - `placement` (`VideoPlacement`) carries one set of records ahead of each
-  frame: for every surface shown, the raster input it names, the hole it
-  shows in with its rounded corners, and which part of the picture goes
-  where. An interface that rests sends neither.
+  frame of `pixels`: for every surface shown, the raster input it names, the
+  hole it shows in with its rounded corners, and which part of the picture
+  goes where. An interface that rests sends neither. A frame that a display on
+  the GPU's side shows takes its set with it instead
+  ([Over other pictures](#over-other-pictures)).
 - No picture is wired to `draw_raster`, and it sends no frame when a
   picture has a new one.
 
 | Display | Layers |
 |---|---|
 | `wasm_browser_canvas` | each surface is a canvas of the page, of any sink (`wasm_browser_present` and `wasm_browser_gpu` among them); the browser puts them together ([wasm_browser_host.md](../architecture/wasm_browser_host.md#display-surfaces)) |
-| the host's display window | `layer0` to `layer3`, the rasteriser's raster inputs 0 to 3 |
+| the host's display window | `layer0` to `layer3`, the rasteriser's raster inputs 0 to 3, or `frames0` to `frames3`, the same drawn by a GPU provider |
 | a panel driver | none: it merges at scan-out, as it draws |
 
 The rasteriser never sees a placed picture, so it cannot know its size: the
@@ -78,6 +87,11 @@ display cuts it to the picture's extent. What is left fills the box, as it
 does when the rasteriser draws the surface. An application so shows the whole
 of a picture, whatever its size, with a `src` of `0, 0, 65535, 65535`, and a
 picture that changes size is cut again with its next frame.
+
+`placed: 1` is for a picture with something under it. On the lowest surface of
+a page there is nothing: `wasm_browser_canvas` then shows the colour of every
+pixel at full strength, however little of the pixel is covered, and
+`wasm_browser_present` shows it over black.
 
 A picture that is scaled is filtered by the display, so its edges and its
 interpolated pixels are the display's own. The interface and the records are
@@ -120,6 +134,341 @@ changed. With `damage: partial` a frame may name a box as its `damage`, and
 A whole frame also repairs whatever the display missed. A box does not: where
 a display refused a region, the old pixels stay until a frame repaints them.
 
+### Drawing on a GPU
+
+`variant: gpu` is the default build's operations drawn by the GPU behind a
+provider of the GPU contract
+([gpu_contract.md](../architecture/gpu_contract.md)). Every pixel is the byte
+the default build gives it: the shader is translated from the same pixel rules.
+The processor can draw every frame too, and does so whenever the GPU cannot,
+so an application neither knows nor asks which of the two drew one.
+
+It is built for a page and for a process host, which have such a provider; a
+graph for any other target that names it is refused. Choose it for a host whose
+GPU is faster at this than its processor, or whose processor has other work. It
+is not the faster build everywhere, and it does not find out: once the GPU
+draws, it draws every frame it can. On a Raspberry Pi 5 the processor is the
+faster of the two on a page of cards and text. For one of 1280 × 704:
+
+| On a Raspberry Pi 5 | Time a frame | |
+|---|---|---|
+| The processor draws it, on one core | about 3 ms | measured |
+| The GPU draws it, all by the shader's full form | 83 ms | measured |
+| The GPU draws it, all by the shader's light form | 17 ms | measured |
+| The processor writes it down for the GPU | 0.7 ms | measured |
+
+There the GPU build saves the processor about two milliseconds a frame, and
+the picture comes later: the light form, which draws all of such a page, still
+takes about six times as long as one core. The two forms are described
+[below](#the-shaders-two-forms).
+
+```text
+application ──VideoDraw──▶ draw_raster ──commands──▶ GPU provider ──scanout──▶ display
+                                       ◀──outcomes──              ◀─outcomes──
+                                       ──pixels (RGBA8)──▶ display
+```
+
+- `commands` and `outcomes` go to the provider and back: on a page
+  `wasm_browser_compute`, elsewhere the host's GPU provider. The two modules
+  answer each other, so the graph sets `scheduler.accept_cycles`.
+- The provider is `draw_raster`'s alone. An application that also draws on the
+  GPU itself gives that module a second provider and a second display
+  ([gpu_contract.md](../architecture/gpu_contract.md#15-composition)).
+- With the provider wired to a display that shows its frames, `pixels` carries
+  the processor's frames alone. Wire it all the same: they are what shows until
+  the GPU draws, and after its device is lost.
+- On a page the GPU's frames go to `wasm_browser_present` and the processor's to
+  `wasm_browser_canvas`. Wire both sinks to one display surface: the page shows
+  whichever presented last. Give `wasm_browser_present` `extent: frame`, so that
+  both take the size of the picture, and a `width` and `height` the largest
+  picture fits.
+- The host's display takes both: the GPU's frames on `frames`, answered on its
+  `outcomes`, and the processor's on `pixels`. The newer of the two shows.
+- With no display on the GPU's side, or one that shows none of its frames, the
+  rows that changed are read back and sent on `pixels`: in parts, one after
+  another, when they are more than half of what the provider moves at a time
+  (its `staging_kb`).
+
+On a page, with the application's module as `app`:
+
+```yaml
+scheduler:
+  accept_cycles: true
+
+modules:
+  - name: raster
+    type: draw_raster
+    variant: gpu
+    format: rgba8
+    width: 1920
+    height: 1080
+    band_bytes: 184320
+  - name: gpu
+    type: wasm_browser_compute
+  - name: screen
+    type: wasm_browser_present
+    width: 1920
+    height: 1080
+    extent: frame
+  - name: canvas
+    type: wasm_browser_canvas
+    width: 1920
+    height: 1080
+
+wiring:
+  - { from: app.draw, to: raster.draw }
+  - { from: raster.commands, to: gpu.commands }
+  - { from: gpu.outcomes, to: raster.outcomes }
+  - { from: gpu.scanout, to: screen.frames }
+  - { from: screen.outcomes, to: gpu.scanout_outcomes }
+  - { from: raster.pixels, to: canvas.pixels }
+```
+
+The shader draws rectangles, circular corners, borders, glyphs, and upright
+pictures at their own size or scaled, all through the clips, and lays a group
+of them over the rest. What it has no rule for, the processor works out as a
+picture and the GPU puts in place:
+
+| Worked out by the processor | Kept as |
+|---|---|
+| Paths and strokes | coverage, a byte a pixel: one picture up to 64 × 64, else blocks of 256 × 16 where the edges are |
+| Shadows and arc bands | coverage, in tiles of 128 × 64 |
+| Corners that are not circular, or are too large for the shader's arithmetic | coverage of the four corners |
+| Clip paths, and a group's mask | coverage |
+| Gradients and patterns | colours, in tiles of 128 × 64; along an axis the gradient does not change on, one strip of 16 |
+| Pictures turned, skewed or averaged (`FILTER_AREA`) | colours, in tiles of 128 × 64 |
+| Groups with a mask or a filter, inside another group, in a picture, or under a clip path | colours, in tiles of 128 × 64 |
+
+These, the glyphs and the application's own pictures stay in two textures on
+the GPU, each named by where it comes from or by what it is made of. One that
+is drawn again, or again a whole number of pixels further on, is found there
+and not sent again. A path of up to 64 × 64 pixels, a shadow, a gradient and
+the like are known by what they are made of, so the processor works them out
+only when they are not there. The coverage of a larger path, a clip path or a
+mask, and the pixels of such a group, are worked out for every frame to find
+that out. Of a small path, what shows is kept: one that slides under the edge
+of its clip is worked out at each step. When a texture is full, the rows
+longest unused make room, and past `pictures` of them a picture longest unused
+does. So a path that turns, a new picture in every frame, sends itself and no
+other.
+
+The processor draws the whole of a frame, as the default build would:
+
+- until the device has answered, both forms of its shader have compiled, and a
+  small picture that uses every part of both has come back from it byte for
+  byte as the processor draws it. A device that gives another byte draws
+  nothing;
+- after the device is lost or refuses a request, or the display on its side
+  does not show the GPU's frames, until another device answers;
+- while the pictures new to the frame are more than `upload_kb` holds, or more
+  than 192. They go up a part at a time meanwhile, and the GPU draws a later
+  frame. A raster input whose every frame is larger than `upload_kb` is the
+  processor's each time it changes;
+- when its shapes exceed `records_kb`, or its lists `lists_kb`;
+- when its pictures do not fit the textures together, or one is more than
+  2,048 pixels wide or tall. The processor then draws the next 30 frames
+  before the GPU is tried again, and twice as many each time that fails, up to
+  1,920;
+- when it has more than eight clip paths at once, or a border too large for
+  32-bit arithmetic: one with an edge a million pixels away, or one not of
+  a single solid colour with a side 512 pixels wide or more, or whose
+  side's width times half its box is more than about 520,000 square pixels.
+
+The graph sets `format: rgba8`, which is not the default. The build refuses to
+construct with another `format`, with `commands` or `outcomes` unwired, with
+`damage: partial`, or with a param of the table below under its least.
+
+| Param | Default | |
+|---|---|---|
+| `records_kb` | 256 | the shapes of a frame, 32 to 192 bytes each, and what clips them; at least 4 |
+| `lists_kb` | 384 | which shapes reach each square of 16 × 16 pixels: four bytes for each, and four for the square; at least 1. At 1920 × 1080 the default holds eleven shapes a square on average: a page that needs more is the processor's, every frame of it. It also bounds the surface, at 64 squares a KiB: 1920 × 1080 is 8,160 squares and needs at least 128. Every frame of a larger surface is the processor's |
+| `upload_kb` | 512 | the pictures new to the GPU a frame may bring, at least 128 |
+| `pictures` | 2048 | pictures, tiles and glyphs kept in each texture, at least 16; rounded down to a power of two. One frame can count on nine in ten of them |
+| `texel_layers` | 2 | layers of 2048 × 2048 colours, at least 1 |
+| `mark_layers` | 1 | layers of 2048 × 2048 coverage and glyphs, at least 1 |
+
+A wide surface wants a deep band for the frames the processor draws. A level
+of this build's group, mask and clip-path buffers is 61,440 pixels, thirty-two
+rows of 1,920, so `band_bytes` can be up to 184,320 with them in use, or
+245,760 with `placed: 1`, whose band takes four bytes a pixel and not three.
+
+The heap this build takes beside its frames, resources, surfaces, packs,
+filters and band, computed from its params:
+
+| Part | Size | Default |
+|---|---|---|
+| Shapes | `records_kb` × 1,024 | 262,144 |
+| Lists and squares | `lists_kb` × 1,536 | 589,824 |
+| Pictures on their way up | `upload_kb` × 1,024 | 524,288 |
+| Tables of the pictures | `pictures` × 80 | 163,840 |
+| Group buffers | `layer_depth` × 245,760 | 983,040 |
+| Mask buffers | `mask_depth` × 61,440 | 122,880 |
+| Clip-path masks | `clip_paths` × 61,440 | 491,520 |
+| Path cells | `path_bytes` + 122,880 | 130,560 |
+| **Total** | | **3,268,096** |
+
+The rest is fixed: the `base` of the variant's `heap_per_param`, which counts
+the 122,880 bytes of the path cells too. They are sixteen rows of 1,920 pixels
+more than `path_bytes` asks for, so that a wide path is drawn in few passes.
+
+| On the GPU | Size | Default |
+|---|---|---|
+| Colours | `texel_layers` × 16 MiB | 32 MiB |
+| Coverage and glyphs | `mark_layers` × 4 MiB | 4 MiB |
+| Shapes, lists and uploads, two of each | (`records_kb` + `lists_kb` + `upload_kb`) × 2 KiB | 2.25 MiB |
+| Three pictures of the surface | width × height × 12 | 23.7 MiB at 1920 × 1080 |
+
+The provider needs room for all of it in its `resident_mb`: 128 by default on
+`wasm_browser_compute`, 256 on the host's GPU provider. The defaults above come
+to 62.0 MiB at 1920 × 1080 and 80.4 MiB at 2560 × 1440. A provider without the room
+refuses, and the processor draws. On a page a surface of 3840 × 2160, whose
+three pictures are 94.9 MiB, needs `resident_mb: 144`, or `texel_layers: 1`.
+
+The three pictures of the surface are `draw_raster`'s own. The host's GPU
+provider, wired to a display, holds up to three more in the same `resident_mb`:
+those it shares with the display, each width × height × 4. The defaults then come
+to 85.7 MiB at 1920 × 1080 and 122.6 MiB at 2560 × 1440. It needs room for two of
+the three. After a change of size, up to three pictures of the size before stay
+in GPU memory, outside that count, until newer ones have taken their place.
+
+The log says when the GPU begins to draw (`[draw_raster] the GPU draws`) and
+why it stopped (`[draw_raster] the processor draws: …`). A single frame left to
+the processor is not logged, but counted: every 64 frames the module emits
+`frames_gpu`, `frames_processor`, `pixels_gpu`, `pixels_processor`,
+`upload_bytes` and `device_losses`. While the GPU draws, a `frames_processor`
+that keeps rising is frames past one of the limits above, most often a param's.
+`upload_bytes` counts the shapes and lists of each frame the GPU draws, and the
+pictures that went up: more a frame than `records_kb` and `lists_kb` together
+is pictures that change.
+
+#### The shader's two forms
+
+The picture is drawn in squares of 16 × 16 pixels, each by one of two forms of
+the shader. Both give the same bytes. The full form draws any square, and reads
+for every pixel what reaches the square. The light form is given that with the
+square, and draws one where all of this holds:
+
+- at most eight things reach it, counted from the last that covers all of it
+  and lets nothing through;
+- each is a rectangle, a border of one colour, a glyph, a picture at its own
+  size, or something the processor worked out, as coverage or as colours;
+- no more than four of them have a side between pixels or a round corner that
+  matters there. A border counts twice;
+- those corners are circular, of a radius of at most 496 pixels;
+- no group, no clip path and no edge of a rounded clip reaches into it.
+
+A page of cards, pictures and text is made of such squares. One under a group
+that fades in is not: while the group is there, every square under it is drawn
+by the full form.
+
+#### Over other pictures
+
+`placed: 1` means what it does in the default build
+([Placed surfaces](#placed-surfaces)): the picture is transparent where a
+`SURFACE` lies, no picture is wired to `draw_raster`, and the display shows each
+on a layer. A 3D scene under the interface is then a GPU client of its own, with
+its own provider and its own display surface. None of its pixels pass through
+`draw_raster`, and the interface is not drawn again when the scene moves.
+
+A frame says where its layers go by the way it takes itself:
+
+| Frame | Goes by | Alpha | Its set of layers |
+|---|---|---|---|
+| drawn by the GPU, for a display on its side | the provider's `scanout` | premultiplied | with the frame, behind its record |
+| drawn by the GPU and read back | `pixels` | straight | on `placement`, ahead of the frame's last row |
+| drawn by the processor | `pixels` | straight | on `placement`, ahead of the frame |
+
+- `placement` is wired to the display that takes `pixels`, and to no other: it
+  carries nothing about the frames that go by `scanout`. With `surfaces` above 0
+  the module refuses to construct without it.
+- A display moves its layers as it shows the frame that places them. A frame it
+  does not show moves none, but for the last ones before a page is told that its
+  GPU is lost; the next picture puts that right. On a page whose kernel runs in a
+  Worker the two come to the screen by separate ways, and a layer can lie beside
+  its hole for a moment while it moves
+  ([worker mode](../architecture/wasm_browser_host.md#worker-mode)).
+- The set of a frame read back is sent whole, in one write of 720 bytes at most,
+  and only when the frame's last row is there to follow it. A frame that the
+  loss of the device cuts short before that leaves no set behind, and the
+  processor's next frame brings its own.
+
+On a page, with `app` the module that sends the draw list and `scene` the one
+that draws through the GPU contract:
+
+```yaml
+scheduler:
+  accept_cycles: true
+
+presentation:
+  surfaces:                        # the interface is shown over the scene
+    - { id: picture, role: display, module: picture_out, surface_input: 0 }
+    - { id: shell, role: display, module: screen }
+
+modules:
+  - name: scene_gpu
+    type: wasm_browser_compute
+    resident_mb: 96
+  - name: picture_out
+    type: wasm_browser_present
+    surface: picture
+    width: 1280
+    height: 720
+  - name: raster
+    type: draw_raster
+    variant: gpu
+    format: rgba8
+    placed: 1
+    surfaces: 1
+    width: 1920
+    height: 1080
+    band_bytes: 245760
+  - name: gpu
+    type: wasm_browser_compute
+  - name: screen
+    type: wasm_browser_present
+    surface: shell
+    width: 1920
+    height: 1080
+    extent: frame
+  - name: canvas
+    type: wasm_browser_canvas
+    surface: shell
+    width: 1920
+    height: 1080
+
+wiring:
+  - { from: scene.commands, to: scene_gpu.commands }
+  - { from: scene_gpu.outcomes, to: scene.outcomes }
+  - { from: scene_gpu.scanout, to: picture_out.frames }
+  - { from: picture_out.outcomes, to: scene_gpu.scanout_outcomes }
+  - { from: app.draw, to: raster.draw }
+  - { from: raster.commands, to: gpu.commands }
+  - { from: gpu.outcomes, to: raster.outcomes }
+  - { from: gpu.scanout, to: screen.frames }
+  - { from: screen.outcomes, to: gpu.scanout_outcomes }
+  - { from: raster.pixels, to: canvas.pixels }
+  - { from: raster.placement, to: canvas.placement }
+```
+
+The host's display is wired alike, one display in place of the page's surfaces.
+`gpu.scanout` goes to its `frames`, `raster.pixels` and `raster.placement` to the
+ports of those names, and each picture under the interface to an input of its
+own: a scene drawn on the GPU from its provider's `scanout` to one of `frames0` to
+`frames3`, any other to one of `layer0` to `layer3` as `VideoRaster`. Each GPU
+input answers on an output of its own, `outcomes` or `outcomes0` to `outcomes3`,
+wired back to the `scanout_outcomes` of the provider that feeds it. The display
+puts them together on the GPU, and none is read back on the way there.
+
+It does so for its files and in its window alike. Where no GPU opens, or the one
+that does cannot draw into the window, it shows no GPU provider's frames: the
+interface is read back and comes on `pixels`, and a scene drawn on the GPU is
+read back by its own client and sent to a layer as `VideoRaster`.
+
+In its window the GPU's frames show at a refresh. Those of `draw_raster` name no
+time, so each has a refresh of its own, and `draw_raster` draws at the pace of the
+window. While nobody sees the window none shows, and they wait
+([gpu_contract.md](../architecture/gpu_contract.md#12-presentation)).
+
 ## The ST7701S panel driver
 
 `st7701s` drives an ST7701S RGB-parallel panel from an RP2350.
@@ -144,8 +493,9 @@ Each `video_draw` operation past the first contract is a build feature of
 its own, and a build carries code for its features' operations alone, so
 a panel whose producer sends only first-contract records takes `basic`,
 the smallest image (on the RP2350 about 45 KB less than `panel`).
-`draw_raster` has the same three builds, its default `full`. Both `full`
-builds draw filter groups (`FILTER`) once `filter_results` is above 0 (a
+`draw_raster` has the same three builds, its default `full`, and a fourth
+that [draws on a GPU](#drawing-on-a-gpu). Both `full` builds and the `gpu`
+one draw filter groups (`FILTER`) once `filter_results` is above 0 (a
 filter needs a `layer_depth`): a filter program reads up to
 `filter_reach` pixels past a band, so each group, mask and clip-path
 level then holds the band widened by `filter_reach` on every side, and
@@ -256,16 +606,16 @@ together, in instructions per surface pixel:
 | Black, or one opaque background | 7.7 to 8.2 |
 | A background, a rounded rectangle and a line of glyphs | 9.0 |
 | A translucent fill of the whole surface | 21.1 |
-| 32 opaque rounded rectangles | 22.2 |
-| A background and a filled disc across the surface (a path) | 28.6 |
-| A background and 20 filled 48-pixel icons (path resources) | 30.8 |
+| 32 opaque rounded rectangles | 21.8 |
+| A background and a filled disc across the surface (a path) | 28.5 |
+| A background and 20 filled 48-pixel icons (path resources) | 30.3 |
 | A background, 32 rounded rectangles, 32 borders and 400 glyphs | 42.6 |
-| A background and 1,800 a8 glyphs | 52.6 |
-| A background and an 8-pixel stroke of the disc | 101.6 |
-| A background and the 20 icons stroked a pixel wide | 308.4 |
+| A background and 1,800 a8 glyphs | 50.5 |
+| A background and an 8-pixel stroke of the disc | 102.7 |
+| A background and the 20 icons stroked a pixel wide | 307.4 |
 | A 160 × 160 RGB565 surface at three times its size, copied | 2.4 |
 | The same surface, drawn | 31.0 |
-| The same surface at a scale that is not a whole number | 172.5 |
+| The same surface at a scale that is not a whole number | 173.5 |
 
 Paths cost by their edges more than by their area, and a stroke costs
 more again: it covers the union of its outline, so where the pieces of
@@ -275,15 +625,15 @@ model, with the default `path_bytes`, per pixel the path covers:
 
 | Path | Instructions a covered pixel |
 |---|---|
-| A large fill (the disc) | 29 (19 with a whole band of cells) |
-| A 48-pixel filled icon | about 210 |
-| A large stroke (the 8-pixel ring) | about 1,650 (1,100 with a whole band of cells) |
+| A large fill (the disc) | 29 (18 with a whole band of cells) |
+| A 48-pixel filled icon | about 200 |
+| A large stroke (the 8-pixel ring) | about 1,670 (1,110 with a whole band of cells) |
 | A 48-pixel icon stroked a pixel wide | about 5,200 |
 
 A path is flattened again in every band, and every strip of `path_bytes`,
 it crosses; a curve whose control points all miss the strip is not. So on
 one core of the RP2350 a frame of 20 filled icons over a background,
-about 7.1 million instructions, draws at about 14 refreshes a second, and
+about 7.0 million instructions, draws at about 14 refreshes a second, and
 the same icons stroked, about 71 million, at about 1.4 (at one and a half
 cycles an instruction, below): give a
 picture of icons the band cache, which brings a refresh that shows it

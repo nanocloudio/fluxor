@@ -11,8 +11,10 @@
 
 use core::cell::Cell;
 
+use super::atlas::Digest;
 use super::coverage::{atan2, isqrt};
 use super::round::{div255, mul_add_div, Euclid};
+use super::rules::premultiplied;
 use super::source::Texels;
 use fluxor_abi::contracts::picture_pack::Palette;
 use fluxor_abi::contracts::video_draw::{
@@ -100,6 +102,13 @@ impl Inverse {
     /// `|ib| + |id|`, the extents of a device pixel's image.
     pub fn span(&self) -> (i64, i64) {
         (self.ia.abs() + self.ic.abs(), self.ib.abs() + self.id.abs())
+    }
+
+    /// Say which inverse this is, device pixels counted from `origin`.
+    pub(super) fn describe(&self, [ox, oy]: [i32; 2], to: &mut Digest) {
+        let (x, y) = (i64::from(ox) * 64, i64::from(oy) * 64);
+        to.numbers([self.ia, self.ib, self.ic, self.id]);
+        to.numbers([self.tx - x, self.ty - y]);
     }
 }
 
@@ -504,12 +513,7 @@ impl<'a, const OPS: u64> Shader<'a, OPS> {
         };
         let c = self.stop_colour(&stop);
         if self.paint.premultiplied {
-            [
-                div255(c[0] * c[3]),
-                div255(c[1] * c[3]),
-                div255(c[2] * c[3]),
-                c[3],
-            ]
+            premultiplied(c)
         } else {
             c
         }
@@ -662,6 +666,58 @@ impl<'a, const OPS: u64> Shader<'a, OPS> {
             v,
             premultiplied: self.paint.premultiplied,
         })
+    }
+
+    /// Say what every sample is made of, device pixels counted from `origin`:
+    /// shaders that say the same give the same pixels counted so.
+    pub(super) fn describe(&self, origin: [i32; 2], to: &mut Digest) {
+        self.inverse.describe(origin, to);
+        let extend = i64::from(self.paint.extend);
+        to.numbers([extend, i64::from(self.paint.premultiplied)]);
+        to.numbers([i64::from(self.paint.kind())]);
+        match self.paint.geometry {
+            Geometry::Linear { x0, y0, x1, y1 } => to.numbers([x0, y0, x1, y1].map(i64::from)),
+            Geometry::Radial {
+                cx0,
+                cy0,
+                r0,
+                cx1,
+                cy1,
+                r1,
+            } => to.numbers([cx0, cy0, r0, cx1, cy1, r1].map(i64::from)),
+            Geometry::Sweep { cx, cy, start, end } => {
+                to.numbers([cx, cy, start, end].map(i64::from));
+            }
+            Geometry::Pattern { filter, tile, .. } => {
+                to.numbers([tile.x, tile.y, tile.w, tile.h].map(i64::from));
+                to.numbers([i64::from(filter)]);
+                if let Some(texels) = &self.texels {
+                    texels.describe(to);
+                }
+                return;
+            }
+        }
+        // The stops as resolved: the colours a palette and the current colour
+        // give them.
+        for i in 0..self.paint.count() {
+            to.numbers([self.offset(i)]);
+            for v in self.stop_value(i) {
+                to.bytes(&[v as u8]);
+            }
+        }
+    }
+
+    /// Whether every pixel of a row, and every pixel of a column, has one
+    /// sample: a gradient along an axis of the device.
+    pub(super) fn level(&self) -> [bool; 2] {
+        let Some(l) = &self.linear else {
+            return [false; 2];
+        };
+        let i = &self.inverse;
+        // Along x the source point moves by `(ia, ib)`, along y by `(ic, id)`;
+        // a component the line has none of does not count.
+        let still = |x: i64, y: i64| (l.d[0] == 0 || x == 0) && (l.d[1] == 0 || y == 0);
+        [still(i.ia, i.ib), still(i.ic, i.id)]
     }
 
     /// Whether every sample is premultiplied (a premultiplied gradient or a

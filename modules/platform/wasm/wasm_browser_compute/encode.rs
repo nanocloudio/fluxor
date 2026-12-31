@@ -37,8 +37,18 @@ pub const EXECUTED_FORMAT_FACTS: u8 = gw::FMT_SAMPLE
 ///
 /// `list_bytes` is the bytes the provider holds for one retained list, which
 /// is the largest list it can accept.
+///
+/// `resident_bytes` and `staging_bytes` are the provider's own budgets. A
+/// resource larger than the first could never be held, so the largest one
+/// stated is no larger. That tells a request that can never be met from one
+/// that only has no room beside what is held.
 #[must_use]
-pub fn limits_from(facts: &[u8; exec::FACT_LEN], list_bytes: u32) -> gw::DeviceLimits {
+pub fn limits_from(
+    facts: &[u8; exec::FACT_LEN],
+    list_bytes: u32,
+    resident_bytes: u64,
+    staging_bytes: u64,
+) -> gw::DeviceLimits {
     let u32_at = |off: usize| -> u32 {
         u32::from_le_bytes([facts[off], facts[off + 1], facts[off + 2], facts[off + 3]])
     };
@@ -124,8 +134,10 @@ pub fn limits_from(facts: &[u8; exec::FACT_LEN], list_bytes: u32) -> gw::DeviceL
     l.max_grid = [grid, grid, grid];
     let mut buf = [0u8; 8];
     buf.copy_from_slice(&facts[exec::FACT_MAX_BUFFER_BYTES..exec::FACT_MAX_BUFFER_BYTES + 8]);
-    l.max_alloc_bytes = u64::from_le_bytes(buf);
-    l.max_storage_binding = l.max_alloc_bytes;
+    let largest = u64::from_le_bytes(buf);
+    // The page's functions take a buffer's size and offsets as 32 bits.
+    l.max_alloc_bytes = largest.min(resident_bytes).min(u64::from(u32::MAX));
+    l.max_storage_binding = largest;
     l.max_uniform_binding = u64::from(u32_at(exec::FACT_MAX_UNIFORM_BINDING));
     l.storage_align = u32_at(exec::FACT_STORAGE_ALIGN).max(1);
     l.uniform_align = u32_at(exec::FACT_UNIFORM_ALIGN).max(1);
@@ -157,9 +169,9 @@ pub fn limits_from(facts: &[u8; exec::FACT_LEN], list_bytes: u32) -> gw::DeviceL
 
     // A browser tab's memory is not the page's to spend without limit. These
     // are the provider's declared ceilings, not the adapter's.
-    l.max_resident_bytes = 128 * 1024 * 1024;
-    l.max_staging_bytes = 8 * 1024 * 1024;
-    l.max_scratch_bytes = l.max_resident_bytes;
+    l.max_resident_bytes = resident_bytes;
+    l.max_staging_bytes = staging_bytes;
+    l.max_scratch_bytes = resident_bytes;
     l.max_queue_depth = 32;
     l
 }

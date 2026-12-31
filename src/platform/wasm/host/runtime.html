@@ -846,14 +846,53 @@
     // shims. This is the real fix for a CPU-bound core: the page stays responsive.
     async function bootKernelInWorker(displayEl, assetUrl) {
       await window.__fluxorShimReady; // need window.fluxor.createAudioScheduler
-      const canvases = new Map(); // surface id → the canvas the page shows
+      // surface id → its canvases, the one the page shows, and what the
+      // Worker last said of a picture on the other
+      const canvases = new Map();
       const transferred = displayPlaces(displayEl).map(({ id, container, input }) => {
-        const canvas = document.createElement('canvas');
-        canvas.style.maxWidth = '100%'; canvas.style.height = 'auto'; canvas.style.imageRendering = 'pixelated';
-        container.replaceChildren(canvas);
-        canvases.set(id, canvas);
-        return { id, input, canvas: canvas.transferControlToOffscreen() };
+        // A canvas is painted in 2D or by the GPU, never both: a surface has
+        // one for each, and shows the one the Worker says has its picture.
+        const both = [0, 1].map(() => {
+          const canvas = document.createElement('canvas');
+          canvas.style.maxWidth = '100%'; canvas.style.height = 'auto'; canvas.style.imageRendering = 'pixelated';
+          return canvas;
+        });
+        container.replaceChildren(both[0]);
+        canvases.set(id, { both, shown: both[0], frame: null, layers: null });
+        return { id, input, canvas: both.map((c) => c.transferControlToOffscreen()) };
       });
+      // A picture, and the layers under one, are on canvas `which`: true of
+      // the page while it shows that canvas. Those of the other are kept until
+      // it does, so a canvas and what is placed under it change in one task,
+      // and in one refresh. A picture on the canvas shown has overtaken them:
+      // what the other shows later is another picture, with layers of its own
+      // or none.
+      const isShown = (at, m) => !!at && at.both[m.which] === at.shown;
+      function canvasPainted(m) {
+        const at = canvases.get(m.surface);
+        if (!isShown(at, m)) { if (at) at.frame = m; return; }
+        at.frame = at.layers = null;
+        // The transferred canvas keeps the attributes it left with: the page
+        // learns the raster's extent from the frame the Worker painted.
+        window.fluxor.noteSurfaceExtent(at.shown, m.w, m.h);
+        canvasFrame(m.w, m.h, m.surface);
+      }
+      function canvasLayers(m) {
+        const at = canvases.get(m.surface);
+        if (!isShown(at, m)) { if (at) at.layers = m; return; }
+        if (stack) stack.place(m);
+      }
+      function canvasShown(m) {
+        const at = canvases.get(m.surface);
+        const canvas = at && at.both[m.which];
+        if (!canvas || canvas === at.shown) return;
+        at.shown.replaceWith(canvas);
+        at.shown = canvas;
+        const { frame, layers } = at;
+        at.frame = at.layers = null;
+        if (frame) canvasPainted(frame);
+        if (layers) canvasLayers(layers);
+      }
       // The SAME adaptive scheduler host_shims uses in-process — no drift, no naive
       // reimplementation. The Worker forwards PCM here; the page owns the AudioContext.
       // The sound's audibility crosses to the Worker, whose kernel runs an
@@ -878,13 +917,9 @@
           case 'stopped': stopRumble(); graphStopped(m.reason); break;
           case 'perf': console.log(`[perf] ${m.ticksPerSec} ticks/s, ${m.bursts} bursts, ${m.budgetBound} budget-bound, ${m.sleeps} idle sleeps (${m.budgetMs}ms/${m.stepMax}) [worker]`); break;
           case 'audio-wire': audio.wire(); startLeadReports(); break;
-          case 'canvas-frame':
-            // The transferred canvas keeps the attributes it left with: the
-            // page learns the raster's extent from the frame the Worker shows.
-            window.fluxor.noteSurfaceExtent(canvases.get(m.surface), m.w, m.h);
-            canvasFrame(m.w, m.h, m.surface);
-            break;
-          case 'canvas-layers': if (stack) stack.place(m); break;
+          case 'canvas-frame': canvasPainted(m); break;
+          case 'canvas-shown': canvasShown(m); break;
+          case 'canvas-layers': canvasLayers(m); break;
           case 'a11y': accessibilityMessage(m, displayEl); break;
           case 'gamepad-rumble': if (window.__fluxor_gamepads) window.__fluxor_gamepads.rumble(m); break;
           case 'navigate': window.fluxor.followNavigation(m, { log: (level, msg) => append(`[wasm] ${msg}`, level >= 3 ? 'err' : '') }); break;
@@ -901,7 +936,7 @@
         shimsUrl: window.__fluxorBase + 'host_shims.js',
         manifestUrl: window.__fluxorBase + 'fluxor-manifest.json',
         assetUrl,
-      }, transferred.map((d) => d.canvas));
+      }, transferred.flatMap((d) => d.canvas));
       // Push the LIVE audio-clock lead to the Worker on a timer, not only after each
       // audio frame. wasm_browser_audio (in the Worker) paces on host_audio_lead_us;
       // if audio pauses (a scene transition), no PCM frame arrives, so a per-frame-only

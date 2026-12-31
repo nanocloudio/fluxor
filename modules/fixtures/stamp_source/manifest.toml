@@ -1,0 +1,68 @@
+version = "1.0.0"
+hardware_targets = ["bcm2712", "process"]
+# The rate, the run's length and every stamp are wall-clock times.
+timer_class = "wall_clock"
+
+# A source of numbered, stamped records, for measuring what a channel does to
+# them: how late each arrives, which are missing, and in what order they come.
+# `stamp_sink` reads them at the far end.
+#
+# It starts when `session` says that a session opened, and makes records for
+# `run_ms` from then. Its first record is due a random part of a period later,
+# so that two sources of one graph keep no fixed step with each other.
+#
+# A record is `size` bytes, its header included:
+#
+#   [channel:1][len:2 LE][number:8 LE][calendar_ms:8 LE][clock_us:8 LE][fill]
+#
+# - `number` counts what this source made, from 1.
+# - `calendar_ms` is the calendar clock and `clock_us` the graph's own
+#   microsecond clock, read one after the other, in that order, as the record
+#   is written. The second is the time to measure by. The first is what
+#   relates it to the clock of another graph on the same machine.
+# - byte `i` of the record, from the header's end on, is `number + i`.
+#
+# With a rate, a record is made each time one is due. One the output has no
+# room for is dropped and counted `refused`, and its number stays used: a
+# sensor does not wait. A source stepped late makes one record and not the
+# ones it slept through. Without a rate, a record is made whenever the output
+# takes one, so none is refused.
+#
+# At the end of the run `report` gets one frame:
+#
+#   [0x52][17:2 LE][channel:1][made:8 LE][refused:8 LE]
+#
+# ─── Parameters (TLV) ──────────────────────────────────────────────────
+# | Tag | Name    | Type | Default | Description |
+# |-----|---------|------|---------|-------------|
+# | 1   | channel | u8   | 0       | The records' first byte, and the report's: which source this is. |
+# | 2   | size    | u16  | 64      | Bytes in a record, header included: 27 to 4096. |
+# | 3   | rate_hz | u16  | 0       | Records a second; 0 is as fast as the output takes them. |
+# | 4   | run_ms  | u32  | 0       | How long it makes records once a session opened; 0 makes none and reports nothing. |
+
+# The session frames of a `remote_channel` (contracts/mesh/remote_session).
+[[ports]]
+name = "session"
+direction = "input"
+content_type = "OctetStream"
+required = true
+
+[[ports]]
+name = "records"
+direction = "output"
+content_type = "OctetStream"
+required = true
+max_record = 4096
+buffer_size = 8192
+
+[[ports]]
+name = "report"
+index = 1
+direction = "output"
+content_type = "OctetStream"
+max_record = 20
+buffer_size = 64
+
+# Module-scope observability — exempt.
+[observability]
+exempt = "measurement fixture; its report frame and the records themselves are the observable"

@@ -14,9 +14,16 @@
 //!   the provider's ring — a mailbox edge's record, one producer write, as
 //!   the run of the channel's records it holds, a byte stream's in pieces
 //!   of its largest — and takes the provider's records off its ring onto
-//!   the output port. A record the provider's ring cannot take is held or
-//!   dropped by the record's overload; a record the output cannot take
-//!   stays on the ring, so the provider sees the backpressure.
+//!   the output port. A record the provider's ring cannot take stays on its
+//!   channel or is dropped, by the implementation record's overload; a
+//!   record the output cannot take stays on the ring, so the provider sees
+//!   the backpressure, and steps nothing until the output's reader has made
+//!   room for it. A port that drops nothing takes a record off its
+//!   channel only once the ring has room for it: a writer that finds the
+//!   channel read empty knows that all it wrote is on the ring, ahead of
+//!   anything it then writes to another port. A mailbox edge's record of
+//!   several pieces alone leaves its channel with the first of them, and
+//!   the rest is staged.
 //! - **Start.** The instance is built once the provider has said `READY`,
 //!   and the records it committed before then (how things stand as it
 //!   starts: a surface's traits, a sink's format) are on its output ports
@@ -95,11 +102,12 @@
 //!   (`provider::retire_served_routes`; a handle bound to it by name stays
 //!   and reaches the new instance). The new instance is told every wired
 //!   input's gate and carries every dynamic lane, each under its key, those
-//!   attached meanwhile among them; records staged for the old instance go
-//!   to the new one. Every lane, with what it has open, is handed over
-//!   before the gate of any, so the new instance opens nothing on one lane
-//!   that would collide with what another still has. Its link to a peer
-//!   provider is the spawner's to make again, never this runtime's.
+//!   attached meanwhile among them; records staged for the old instance, or
+//!   still on their channels, go to the new one. Every lane, with what it
+//!   has open, is handed over before the gate of any, so the new instance
+//!   opens nothing on one lane that would collide with what another still
+//!   has. Its link to a peer provider is the spawner's to make again, never
+//!   this runtime's.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -423,7 +431,9 @@ pub struct HostLane {
     ins: [i32; host_provider::MAX_CHANNELS],
     outs: [i32; host_provider::MAX_CHANNELS],
     overload: u8,
-    /// A record taken off `chN` that the provider's ring has not taken.
+    /// What was taken off `chN` and the provider's ring has not taken: the
+    /// rest of a mailbox edge's record, a record the lane closed under, or
+    /// the one a port that drops has kept.
     staged: [Option<Vec<u8>>; host_provider::MAX_CHANNELS],
     /// A record taken off the provider's ring that `chN_rx` has not taken.
     held: [Option<Vec<u8>>; host_provider::MAX_CHANNELS],
@@ -753,79 +763,64 @@ unsafe fn instance_state<'a>(state: *mut u8) -> &'a mut HostLane {
     unsafe { &mut *core::ptr::read(state.cast::<*mut HostLane>()) }
 }
 
-/// The next unit waiting on channel `ch`, a lane channel framed as `e`: on
-/// a mailbox edge, its next record whole, which is one producer write
-/// whatever `e` says; otherwise the next record of the ring as `e` frames
-/// it. It crosses as the lane records [`first_record`] cuts from it. A ring
-/// record the framing cannot have counts in `malformed`.
-fn take_framed(ch: i32, e: &Entry, malformed: &mut u64) -> Option<Vec<u8>> {
-    {
-        let max = e.max_record as usize;
-        if e.framing == framing::MAILBOX || channel::channel_is_mailbox(ch) {
-            let n = channel::channel_record_len(ch);
-            if n <= 0 {
-                return None;
-            }
-            let mut rec = vec![0u8; n as usize];
-            // SAFETY: a buffer of the record's length.
-            let r = unsafe { channel::channel_read(ch, rec.as_mut_ptr(), rec.len()) };
-            if r <= 0 {
-                return None;
-            }
-            rec.truncate(r as usize);
-            return Some(rec);
-        }
-        match e.framing {
-            framing::BYTES => {
-                let n = channel::channel_readable_bytes(ch).min(max);
-                if n == 0 {
-                    return None;
-                }
-                let mut rec = vec![0u8; n];
-                // SAFETY: a buffer of `n` bytes.
-                let r = unsafe { channel::channel_read(ch, rec.as_mut_ptr(), n) };
-                if r <= 0 {
-                    return None;
-                }
-                rec.truncate(r as usize);
-                Some(rec)
-            }
-            _ => {
-                let h = e.header_len();
-                let mut hdr = [0u8; channel_table::HDR_MAX];
-                // SAFETY: a stack buffer of at least `h` bytes.
-                if unsafe { channel::channel_peek(ch, hdr.as_mut_ptr(), h) } != h as i32 {
-                    return None;
-                }
-                let want = e.record_len(&hdr[..h]);
-                if want < h as u64 || want > max as u64 {
-                    // A record this edge's framing cannot have. Whole, it
-                    // goes alone and the stream stays in step; otherwise it
-                    // cannot be resynchronised, so what is buffered goes.
-                    let buffered = channel::channel_readable_bytes(ch);
-                    let drop = if want >= h as u64 && want <= buffered as u64 {
-                        want as usize
-                    } else {
-                        buffered
-                    };
-                    channel::channel_discard(ch, drop);
-                    *malformed += 1;
-                    return None;
-                }
-                let want = want as usize;
-                if channel::channel_readable_bytes(ch) < want {
-                    return None;
-                }
-                let mut rec = vec![0u8; want];
-                // SAFETY: a buffer of `want` bytes, all of them buffered.
-                let r = unsafe { channel::channel_read(ch, rec.as_mut_ptr(), want) };
-                if r != want as i32 {
-                    return None;
-                }
-                Some(rec)
-            }
-        }
+/// Bytes of the next unit waiting on channel `ch`, a lane channel framed as
+/// `e`, or `None` while none waits whole: on a mailbox edge, its next record,
+/// which is one producer write whatever `e` says; otherwise the next record
+/// of the ring as `e` frames it. It crosses as the lane records
+/// [`first_record`] cuts from it. A ring record the framing cannot have is
+/// dropped and counts in `malformed`.
+fn next_framed(ch: i32, e: &Entry, malformed: &mut u64) -> Option<usize> {
+    if e.framing == framing::MAILBOX || channel::channel_is_mailbox(ch) {
+        return usize::try_from(channel::channel_record_len(ch))
+            .ok()
+            .filter(|&n| n > 0);
     }
+    let max = e.max_record as usize;
+    if e.framing == framing::BYTES {
+        let n = channel::channel_readable_bytes(ch).min(max);
+        return (n > 0).then_some(n);
+    }
+    let h = e.header_len();
+    let mut hdr = [0u8; channel_table::HDR_MAX];
+    // SAFETY: a stack buffer of at least `h` bytes.
+    if unsafe { channel::channel_peek(ch, hdr.as_mut_ptr(), h) } != h as i32 {
+        return None;
+    }
+    let want = e.record_len(&hdr[..h]);
+    let buffered = channel::channel_readable_bytes(ch);
+    if want < h as u64 || want > max as u64 {
+        // A record this edge's framing cannot have. Whole, it goes alone and
+        // the stream stays in step; otherwise it cannot be resynchronised,
+        // so what is buffered goes.
+        let drop = if want >= h as u64 && want <= buffered as u64 {
+            want as usize
+        } else {
+            buffered
+        };
+        channel::channel_discard(ch, drop);
+        *malformed += 1;
+        return None;
+    }
+    let want = want as usize;
+    (buffered >= want).then_some(want)
+}
+
+/// Take the unit of `n` bytes [`next_framed`] found on channel `ch`.
+fn take_unit(ch: i32, n: usize) -> Option<Vec<u8>> {
+    let mut rec = vec![0u8; n];
+    // SAFETY: a buffer of `n` bytes.
+    let r = unsafe { channel::channel_read(ch, rec.as_mut_ptr(), n) };
+    if r <= 0 {
+        return None;
+    }
+    rec.truncate(r as usize);
+    Some(rec)
+}
+
+/// Take the next unit waiting on channel `ch` ([`next_framed`]).
+fn take_framed(ch: i32, e: &Entry, malformed: &mut u64) -> Option<Vec<u8>> {
+    let n = next_framed(ch, e, malformed)?;
+    take_unit(ch, n)
 }
 
 impl HostLane {
@@ -851,18 +846,33 @@ impl HostLane {
     /// Port `i`, graph to provider: each unit taken crosses as the lane
     /// records [`first_record`] cuts from it, and what the ring has not
     /// taken stays staged. A unit that cannot begin with a record of the
-    /// port's framing goes whole and counts in `malformed`.
+    /// port's framing goes whole and counts in `malformed`. A port that
+    /// drops nothing leaves a unit on its channel until the ring has room
+    /// for the longest record it can begin with; the provider's doorbell
+    /// for that room steps this module again.
     fn pump_in(&mut self, i: usize) -> usize {
         let Some(e) = self.lane.port_entry(i).copied() else {
             return 0;
         };
+        let holds = self.overload == overload::BLOCK;
         let mut moved = 0usize;
+        // What the ring takes at least, counted down as records go: its
+        // indices are looked at again only for a record that needs more.
+        let mut room = 0usize;
         while moved < self.step_bytes[i] {
             if self.staged[i].is_none() {
-                match self.take_record(i) {
-                    Some(r) => self.staged[i] = Some(r),
-                    None => return moved,
+                let ch = self.ins[i];
+                let Some(n) = next_framed(ch, &e, &mut self.malformed[i]) else {
+                    return moved;
+                };
+                let need = n.min(e.max_record as usize);
+                if holds && room < need {
+                    room = self.lane.ask_room(i, need);
+                    if room < need {
+                        return moved;
+                    }
                 }
+                self.staged[i] = take_unit(ch, n);
             }
             let Some(mut rec) = self.staged[i].take() else {
                 return moved;
@@ -875,6 +885,7 @@ impl HostLane {
             match self.lane.send(i, &rec[..n]) {
                 Ok(()) => {
                     moved += n;
+                    room = room.saturating_sub(fluxor_host_lane::ring::footprint(n));
                     if n < rec.len() {
                         rec.drain(..n);
                         self.staged[i] = Some(rec);
@@ -928,13 +939,13 @@ impl HostLane {
                 // SAFETY: a live buffer of the record's length.
                 let w = unsafe { channel::channel_write(ch, rec.as_ptr(), rec.len()) };
                 if w != rec.len() as i32 {
-                    if rec.len() > channel::channel_ring_bytes(ch) as usize {
+                    if w != channel::CHAN_EAGAIN {
                         // It can never fit: holding it would hold the port
                         // for ever.
                         self.malformed[i] += 1;
                         crate::error!(
-                            "[host_lane] module {}: a {}-byte record on port {i} is longer than \
-                             its channel holds ({} bytes); dropped",
+                            "[host_lane] module {}: a {}-byte record on port {i} takes more \
+                             than its channel holds ({} bytes); dropped",
                             self.slot,
                             rec.len(),
                             channel::channel_ring_bytes(ch)
@@ -970,8 +981,6 @@ impl HostLane {
         let _ = channel::set_err_as(self.outs[i], self.slot as ModuleId);
     }
 
-    /// The owners the provider reports realised or failed: the kernel
-    /// commits or releases each.
     /// Ask the provider for its telemetry readings every
     /// [`METRICS_INTERVAL`] while something collects telemetry, and emit
     /// each reading it answers as one of this instance's metric records:
@@ -1000,6 +1009,8 @@ impl HostLane {
         }
     }
 
+    /// The owners the provider reports realised or failed: the kernel
+    /// commits or releases each.
     fn settle_owners(&mut self) {
         for ev in self.lane.take_owner_events() {
             let owner = OwnerHandle {
@@ -1515,6 +1526,24 @@ impl HostLane {
         }
     }
 
+    /// Put every ring the provider produces into to sleep, but those whose
+    /// records cannot go on: whether one of the rest already holds a record.
+    /// A port or a dynamic lane with a record in hand waits for the reader of
+    /// its channel, which refused the record for want of room and wakes this
+    /// module once a read has made that room; the step it wakes reads the
+    /// ring on, and leaves it to sleep here. A port with no channel is read
+    /// by no one.
+    fn arm_doorbells(&mut self) -> bool {
+        for i in 0..self.lane.ports() {
+            let blocked = self.outs[i] < 0 || self.held[i].is_some();
+            self.lane.port_blocked(i, blocked);
+        }
+        for l in &self.lanes {
+            self.lane.lane_blocked(l.key, !l.held.is_empty());
+        }
+        self.lane.arm_doorbells()
+    }
+
     /// End a dispatch that waited on the provider (a call's answer, a
     /// release's acknowledgement). The wait read the control socket, so the
     /// doorbells the provider rang meanwhile are spent, and each ring it
@@ -1526,7 +1555,7 @@ impl HostLane {
     /// from outside a pass, so the core is rung as well: the pass it runs
     /// releases the wake.
     fn rearm_after_wait(&mut self, answers: bool) {
-        let owed = self.lane.arm_doorbells();
+        let owed = self.arm_doorbells();
         if owed || (answers && self.lane.answered_pending()) {
             crate::kernel::ipc::event::wake_next_pass(self.slot);
             crate::kernel::sys::hal::wake_scheduler();
@@ -1543,7 +1572,7 @@ impl HostLane {
             crate::kernel::ipc::event::notify_waiters(self.slot);
         }
         self.watch(true);
-        if self.lane.arm_doorbells() {
+        if self.arm_doorbells() {
             crate::kernel::ipc::event::wake_next_pass(self.slot);
         }
         let now = std::time::Instant::now();

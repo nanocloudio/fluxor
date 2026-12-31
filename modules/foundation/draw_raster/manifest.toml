@@ -32,18 +32,18 @@ capabilities = ["video.draw", "video.raster"]
 # is transparent where nothing is drawn, a SURFACE record clears its box
 # through its clip and alpha, and `placement` (`VideoPlacement`,
 # `abi::contracts::video_placement`) carries one set of records ahead of each
-# frame: which input goes where, how it is cropped and how its corners are
-# cut. `format` must be rgba8, whose alpha is straight. `surfaces` still
-# counts the inputs a SURFACE may name; no `surface<N>` is wired or given
-# bytes. A frame is sent when the draw list changes, never when an input
-# does. A SURFACE inside a group, or under a rotation, a skew or a
+# frame of `pixels`: which input goes where, how it is cropped and how its
+# corners are cut. `format` must be rgba8, whose alpha is straight.
+# `surfaces` still counts the inputs a SURFACE may name; no `surface<N>` is
+# wired or given bytes. A frame is sent when the draw list changes, never when
+# an input does. A SURFACE inside a group, or under a rotation, a skew or a
 # mirroring, is not shown, and is logged. An input named twice is shown
 # where the later record puts it.
 #
 # A faulted stream is logged with the fault and the byte offset, the frame
 # in progress is discarded, and records are skipped to the next STREAM.
 #
-# Three builds. The default draws every operation: TRANSFORM, ALPHA, PAINT
+# Four builds. The default draws every operation: TRANSFORM, ALPHA, PAINT
 # (linear, radial and sweep gradients and patterns, up to 32 stops),
 # PALETTE, dashed strokes, shadows and arc bands straight into the band,
 # and groups
@@ -66,6 +66,32 @@ capabilities = ["video.draw", "video.raster"]
 # either, and none of their code (a feature per operation; the builds'
 # `features` below).
 #
+# `gpu` draws what the default does, on the GPU behind `commands` and
+# `outcomes` (`abi::contracts::gpu`): `wasm_browser_compute` on a page, the
+# host's GPU provider elsewhere. Every pixel is the byte the default build gives it,
+# so which of the two drew a frame shows only in the time it took: the variant
+# is for a host whose GPU is faster at this than its processor, or whose
+# processor has other work. The
+# shader draws rectangles, circular corners, borders, upright pictures,
+# glyphs and most groups; the processor works out as pictures, which stay in
+# the GPU's textures from frame to frame, the coverage of paths, shadows, arc
+# bands, other corners, masks and clip paths, and the colours of gradients,
+# patterns, the other groups and pictures turned or averaged. While there is no
+# device, until both forms of its shader have compiled and a small picture has
+# come back from it as the processor draws it, after the device is lost or
+# refuses a request, once its display does not show its frames, and for a
+# frame that needs more than its memory holds, the processor draws, as in the
+# default build. A provider wired to a display shows the finished
+# frame itself (`FEATURE_PRESENT_HANDOFF`) and `pixels` carries the
+# processor's frames alone; from any other the changed rows are read back and
+# sent on `pixels`. With `placed` a frame the provider shows is premultiplied
+# and takes its set of layers with it, and `placement` carries the sets of the
+# frames on `pixels` alone: it is wired to the display that takes those.
+# `format` must be rgba8 and `damage` full. A level of the band buffers is
+# 61,440 pixels, thirty-two rows of 1,920: a wide surface wants a `band_bytes`
+# of 184,320, or 245,760 with `placed`. It is for the targets with a provider
+# that draws, a page and a process host: a graph for another is refused it.
+#
 # `dither = 1` ordered-dithers RGB565 output at the conversion (4 × 4
 # Bayer); the pixels drawn, and RGBA8 output, are unchanged.
 #
@@ -86,28 +112,34 @@ capabilities = ["video.draw", "video.raster"]
 # |-----|----------------|------|---------|-------------|
 # | 1   | width          | u16  | 480     | Widest surface a STREAM may open. |
 # | 2   | height         | u16  | 480     | Tallest surface a STREAM may open. |
-# | 3   | format         | u8   | rgb565  | Output pixels: `rgb565` or `rgba8`. |
-# | 4   | band_bytes     | u32  | 23040   | The band buffer, three bytes a pixel, or four with `placed`: a band is as many rows as fit (16 at 480 wide, 12 with `placed`). A stream wider than the pixels it holds is refused. Default build: at most 7,680 pixels while `layer_depth`, `mask_depth` or `clip_paths` is above 0. |
+# | 3   | format         | u8   | rgb565  | Output pixels: `rgb565` or `rgba8`. The `gpu` build takes `rgba8` alone. |
+# | 4   | band_bytes     | u32  | 23040   | The band buffer, three bytes a pixel, or four with `placed`: a band is as many rows as fit (16 at 480 wide, 12 with `placed`). A stream wider than the pixels it holds is refused. At most 7,680 pixels, or 61,440 in the `gpu` build, while `layer_depth`, `mask_depth` or `clip_paths` is above 0. |
 # | 5   | frame_bytes    | u32  | 8192    | The largest frame retained, FRAME through COMMIT. Two are held. |
 # | 6   | resource_bytes | u32  | 16384   | Bytes of defined resources live at once. |
 # | 7   | record_bytes   | u32  | 2048    | The largest record read: a producer keeps each RES_DATA and GLYPHS record within it. |
 # | 8   | surface_bytes  | u32  | 0       | The largest surface `surface0` and `surface1` each hold, in its own format. |
 # | 9-12 | pack0 … pack3 | str  | unset   | An asset RES_REF records may name: a `GPK1` glyph pack, one strike, a path, a path pack or a `PPK1` picture pack. |
-# | 13  | path_bytes     | u32  | 7680    | Cells paths are drawn through, four bytes a pixel: at least one row of the widest stream and 129 cells (516 bytes), the fewest a stroke is drawn through. A path is drawn as many rows at a time as fit at the columns it reaches. |
+# | 13  | path_bytes     | u32  | 7680    | Cells paths are drawn through, four bytes a pixel: at least one row of the widest stream and 129 cells (516 bytes), the fewest a stroke is drawn through. A path is drawn as many rows at a time as fit at the columns it reaches. The `gpu` build adds 122,880, sixteen rows of 1,920. |
 # | 14  | surfaces       | u8   | 0       | Raster inputs in use, `surface0` to `surface<surfaces-1>`, at most 15: the `surfaces` fact. |
 # | 15  | max_resources  | u16  | 16      | Resource ids a stream may define, each a table entry in the heap: the `max_resources` fact. |
 # | 16  | pack_bytes     | u32  | 0       | Heap for the packs read from programs with no address and from files, together. |
 # | 17-20 | pack4 … pack7 | str | unset   | As `pack0` to `pack3`. |
 # | 21-33 | surface2_bytes … surface14_bytes | u32 | 0 | The largest surface `surface2` to `surface14` each hold. |
-# | 34  | layer_depth    | u8   | 4       | Default build: groups open at once, at most 8 (the `layer_depth` fact); a group buffer of the band each. |
-# | 35  | mask_depth     | u8   | 2       | Default build: masks live at once, at most `layer_depth` (the `mask_depth` fact); a mask buffer of the band each. |
-# | 36  | clip_paths     | u8   | 8       | Default build: clip paths live at once (the `clip_paths` fact); a clip-path mask of the band each. |
+# | 34  | layer_depth    | u8   | 4       | Default and `gpu` builds: groups open at once, at most 8 (the `layer_depth` fact); a group buffer of the band each. |
+# | 35  | mask_depth     | u8   | 2       | Default and `gpu` builds: masks live at once, at most `layer_depth` (the `mask_depth` fact); a mask buffer of the band each. |
+# | 36  | clip_paths     | u8   | 8       | Default and `gpu` builds: clip paths live at once (the `clip_paths` fact); a clip-path mask of the band each. |
 # | 37  | dither         | u8   | 0       | 1: RGB565 output is ordered-dithered. |
-# | 38  | filter_reach   | u16  | 0       | Default build: the farthest a filter program reads, whole pixels, at most 1024 (the `filter_reach` fact). |
-# | 39  | filter_results | u8   | 0       | Default build: result slots a filter program writes, at most 8 (the `filter_results` fact); 0 admits no filter. |
-# | 40  | filter_bytes   | u32  | 0       | Default build: the heap filters take, which the instance names when short: the program (4,096), `filter_results` + 2 images of the band widened by `filter_reach` on every side (four bytes a pixel), and each group, mask and clip-path level's growth to that widened band. |
-# | 41  | placed         | u8   | 0       | Default build: 1: the display shows the raster inputs on layers under the picture, which `placement` places. Needs `format` rgba8. |
+# | 38  | filter_reach   | u16  | 0       | Default and `gpu` builds: the farthest a filter program reads, whole pixels, at most 1024 (the `filter_reach` fact). |
+# | 39  | filter_results | u8   | 0       | Default and `gpu` builds: result slots a filter program writes, at most 8 (the `filter_results` fact); 0 admits no filter. |
+# | 40  | filter_bytes   | u32  | 0       | Default and `gpu` builds: the heap filters take, which the instance names when short: the program (4,096), `filter_results` + 2 images of the band widened by `filter_reach` on every side (four bytes a pixel), and each group, mask and clip-path level's growth to that widened band. |
+# | 41  | placed         | u8   | 0       | Default and `gpu` builds: 1: the display shows the raster inputs on layers under the picture, which `placement` places. Needs `format` rgba8. |
 # | 42  | damage         | u8   | full    | What a frame may repaint: `full`, the whole surface; `partial`, any box, which needs `surfaces` 0 or `placed` 1. |
+# | 43  | records_kb     | u16  | 256     | `gpu` build: the most a frame's shapes take, 32 to 192 bytes each, and what clips them; at least 4. A frame over it is the processor's to draw, as for the next three. |
+# | 44  | lists_kb       | u16  | 384     | `gpu` build: the most a frame's lists take: which shapes reach each square of 16 x 16 pixels, four bytes for each and four for the square. It bounds the surface too, at 64 squares for each. |
+# | 45  | upload_kb      | u16  | 512     | `gpu` build: the pictures new to the GPU a frame may bring, at least 128. |
+# | 46  | pictures       | u16  | 2048    | `gpu` build: pictures, tiles and glyphs kept in each of the GPU's two textures, at least 16, rounded down to a power of two. One frame can count on nine in ten of them. |
+# | 47  | texel_layers   | u8   | 2       | `gpu` build: 2048 x 2048 layers of colours (pictures, gradients, groups), 16 MiB of the GPU's memory each. |
+# | 48  | mark_layers    | u8   | 1       | `gpu` build: 2048 x 2048 layers of coverage (glyphs, paths, shadows, corners, masks), 4 MiB each. |
 
 [[params]]
 name = "pack0"
@@ -164,6 +196,7 @@ active_when_params = ["pack0", "pack1", "pack2", "pack3", "pack4", "pack5", "pac
 [[variant]]
 name = "full"
 features = ["transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "border_sides", "palette", "filter_area", "layer", "mask", "clip_path", "filter", "placed"]
+omit_ports = ["commands", "outcomes"]
 default = true
 [variant.capacities]
 heap_per_param = { params = [
@@ -173,9 +206,30 @@ heap_per_param = { params = [
     { tag = 40, default = 0, bytes_each = 1 },
 ] }
 
+# The default's operations, drawn on a GPU. Its levels of the band buffers
+# are 61,440 pixels each (thirty-two rows of 1,920). `base` is what no param
+# sizes: the tables and buffers of the requests, where a path's marks are
+# worked out, and the 122,880 bytes its path cells have over `path_bytes`.
+[[variant]]
+name = "gpu"
+hardware_targets = ["process", "wasm"]
+features = ["transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "border_sides", "palette", "filter_area", "layer", "mask", "clip_path", "filter", "placed", "gpu"]
+[variant.capacities]
+heap_per_param = { base = 209936, params = [
+    { tag = 34, default = 4, bytes_each = 245760 },
+    { tag = 35, default = 2, bytes_each = 61440 },
+    { tag = 36, default = 8, bytes_each = 61440 },
+    { tag = 40, default = 0, bytes_each = 1 },
+    { tag = 43, default = 256, bytes_each = 1024 },
+    { tag = 44, default = 384, bytes_each = 1536 },
+    { tag = 45, default = 512, bytes_each = 1024 },
+    { tag = 46, default = 2048, bytes_each = 80 },
+] }
+
 [[variant]]
 name = "panel"
 features = ["transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "border_sides", "palette", "filter_area"]
+omit_ports = ["commands", "outcomes"]
 [variant.ports.draw.facts]
 ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "arc_band", "border_sides", "palette", "filter_area"]
 layer_depth = 0
@@ -188,6 +242,7 @@ gradient_stops = 16
 [[variant]]
 name = "basic"
 features = []
+omit_ports = ["commands", "outcomes"]
 [variant.ports.draw.facts]
 ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture"]
 layer_depth = 0
@@ -432,18 +487,38 @@ buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
 formats = { param = "format" }
 regions = ["damage"]
 
-# With `placed`: the layers under each frame, a set of 48-byte records
-# written just ahead of it, wired to the display that takes `pixels`.
+# With `placed`: the layers under each frame of `pixels`, a set of 48-byte
+# records written ahead of it, wired to the display that takes `pixels`.
 [[ports]]
 name = "placement"
 index = 1
 direction = "output"
 content_type = "VideoPlacement"
 required = false
+# The `gpu` build writes a set at once: at most fifteen records.
+max_record = 720
+
+# The `gpu` build's GPU: what is asked of its provider, and what came of it.
+[[ports]]
+name = "commands"
+index = 2
+direction = "output"
+content_type = "GpuCommand"
+required = true
+# The largest request is 64 KiB: it goes in one step where there is room.
+buffer_size = { default = 8192, aarch64 = 131072, wasm32 = 131072 }
+
+[[ports]]
+name = "outcomes"
+direction = "ctrl_input"
+content_type = "GpuOutcome"
+required = true
+# The rows of a frame read back come in records of up to 64 KiB.
+buffer_size = { default = 8192, aarch64 = 65536, wasm32 = 65536 }
 
 [capacities]
 # One block from the heap: the raster input table (144 bytes an input), the
-# resource tables (76 bytes an id), the path cells, the read buffer, two
+# resource tables (80 bytes an id), the path cells, the read buffer, two
 # retained frames, the resource arena, the band, one output row (four bytes
 # a pixel of `width`), two buffers for each raster input in use and the
 # packs read from programs and files.
@@ -456,7 +531,7 @@ heap_per_param = { base = 192, params = [
     { tag = 8, default = 0, bytes_each = 4 },
     { tag = 13, default = 7680, bytes_each = 1 },
     { tag = 14, default = 0, bytes_each = 144 },
-    { tag = 15, default = 16, bytes_each = 76 },
+    { tag = 15, default = 16, bytes_each = 80 },
     { tag = 16, default = 0, bytes_each = 1 },
     { tag = 21, default = 0, bytes_each = 2 },
     { tag = 22, default = 0, bytes_each = 2 },
@@ -474,4 +549,11 @@ heap_per_param = { base = 192, params = [
 ] }
 
 [observability]
-exempt = "a rasteriser — the frames it sends are what there is to observe; a refused stream is logged with its fault and offset"
+# The `gpu` build's, every 64 frames: which of the two drew, how much, and
+# what went up to the GPU. What the other builds send is what there is to
+# observe of them; every build logs a refused stream with its fault and
+# offset.
+metrics = [
+  "frames_gpu", "frames_processor", "pixels_gpu", "pixels_processor",
+  "upload_bytes", "device_losses",
+]

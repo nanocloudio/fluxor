@@ -270,7 +270,7 @@ unsafe fn handle_frames(s: &mut EchoState) -> bool {
 
 /// Record which session the transport announced, and its ALPN.
 ///
-/// `[session_id u32][status][flags][alpn_len][alpn]`.
+/// `[session_id u32][status][flags][alpn_len][alpn][max_datagram u16]`.
 unsafe fn latch_session(s: &mut EchoState, body: usize, _plen: usize) {
     let sys = &*s.syscalls;
     if s.buf[body + mux::SESSION_ID_BYTES] != mux::STATUS_OK {

@@ -14,19 +14,30 @@ capabilities = ["video.raster", "video.scanout", "display.scanout", "presentatio
 [host_provider]
 runtime = "fluxor-provider-window"
 channels = [
+  { input = "placement", entry = "VideoPlacement:bytes:48" },
   { input = "pixels", entry = "VideoRaster:bytes:262144" },
   { input = "tree", entry = "AccessibilityTree:bytes:65536" },
   { output = "pointer", entry = "PointerEvents:bytes:16" },
   { output = "keys", entry = "KeyEvents:bytes:8" },
   { output = "text", entry = "TextEvents:bytes:1036" },
   { output = "traits", entry = "SurfaceTraits:bytes:24" },
-  { input = "placement", entry = "VideoPlacement:bytes:48" },
   { input = "layer0", entry = "VideoRaster:bytes:262144" },
   { input = "layer1", entry = "VideoRaster:bytes:262144" },
   { input = "layer2", entry = "VideoRaster:bytes:262144" },
   { input = "layer3", entry = "VideoRaster:bytes:262144" },
+  { input = "frames", entry = "VideoScanout:len32@4+80:800" },
+  { input = "frames0", entry = "VideoScanout:len32@4+80:800" },
+  { input = "frames1", entry = "VideoScanout:len32@4+80:800" },
+  { input = "frames2", entry = "VideoScanout:len32@4+80:800" },
+  { input = "frames3", entry = "VideoScanout:len32@4+80:800" },
+  { output = "outcomes", entry = "VideoScanoutOutcome:bytes:48" },
+  { output = "outcomes0", entry = "VideoScanoutOutcome:bytes:48" },
+  { output = "outcomes1", entry = "VideoScanoutOutcome:bytes:48" },
+  { output = "outcomes2", entry = "VideoScanoutOutcome:bytes:48" },
+  { output = "outcomes3", entry = "VideoScanoutOutcome:bytes:48" },
+  { output = "closed", entry = "OctetStream:bytes:4" },
 ]
-args = ["mode", "path", "width", "height", "scale", "events"]
+args = ["mode", "path", "width", "height", "scale", "events", "resizable"]
 # A frame is never dropped part-way: a full lane holds the rasteriser.
 overload = "block"
 # It may drive the host's display devices directly.
@@ -40,11 +51,12 @@ privileges = ["display"]
 # frame changes only its regions, and the rest of the picture stays. A
 # record the contract refuses is counted and skipped, the picture stays as
 # last presented, and the stream is scanned forward for the next header.
+# A display with neither `pixels` nor `frames` wired refuses to start.
 [[ports]]
 name = "pixels"
 direction = "input"
 content_type = "VideoRaster"
-required = true
+required = false
 [ports.facts]
 formats = ["rgb565", "rgba8"]
 regions = ["damage", "bands"]
@@ -70,7 +82,9 @@ max_nodes = 1024
 # Where the pictures under `pixels` show (`abi::contracts::video_placement`),
 # from the rasteriser that draws it: one set of records ahead of each frame.
 # The display then shows black, each layer the set places, scaled into the
-# hole the picture leaves for it, and the picture over them by its alpha.
+# hole the picture leaves for it, and the picture over them by its alpha. A
+# frame that comes without its set shows over the layers as they are, and the
+# next one takes the newest set.
 [[ports]]
 name = "placement"
 direction = "input"
@@ -79,7 +93,8 @@ required = false
 
 # The pictures it places: `layer<N>` is the rasteriser's raster input N. Each
 # is a stream of its own, shown as soon as it has a new frame, and none of it
-# passes through the rasteriser. Needs `placement`.
+# passes through the rasteriser. Needs `placement` or `frames`, which bring the
+# sets.
 [[ports]]
 name = "layer0"
 direction = "input"
@@ -124,6 +139,73 @@ regions = ["damage", "bands"]
 width = 4096
 height = 4096
 
+# Frames a GPU provider draws (`abi::contracts::video_scanout`): `frames` for
+# the picture on top, and `frames<N>`, the GPU form of `layer<N>`. A display
+# with both forms of one layer wired refuses to start. No picture passes on
+# these ports. Wired straight from an output its GPU provider links, one also
+# links the two processes, and the provider hands over pictures there, in GPU
+# memory both have open. The display opens them, on the same GPU and driver
+# alone, and compares the one that tests the path pixel by pixel.
+#
+# File and headless mode show each frame as it comes, whatever time it names.
+# Window mode shows it at a refresh of the window: one without a time at the
+# next, and one with a time at the refresh nearest to it on the runtime's clock.
+# Frames whose times pass between two refreshes are `dropped`, but for the one
+# that shows. Two frames of a port wait at the display at most, and the rest on
+# their channel, so a frame without a time overtakes no more than one that has
+# one. While nobody can see the window, a frame waits until it is seen or, with
+# a time, until a later one overtakes it.
+#
+# One of `frames` shows at its own size, its colours multiplied by its alpha
+# already, over the layers of the set that comes with it; with no set they
+# stay where they are. One of `frames<N>` shows where the picture on top places
+# input N, and is `presented` also while it places it nowhere; one that
+# places layers itself is answered `refused`. With `pixels` wired too, the newest
+# picture of the two is on top.
+#
+# A display that shows such frames opens a GPU and puts everything together
+# there, `pixels` and `layer<N>` too, to the bytes the processor would make; it
+# reads back only what goes to a file. `pixels` must then not be a mailbox
+# edge: which picture is the newer is told by the order they arrive in.
+# In window mode the GPU draws into the window. Without a GPU that can, and in
+# null mode, no picture is opened, every frame is answered `refused`, and the
+# processor puts the rest together.
+[[ports]]
+name = "frames"
+direction = "input"
+content_type = "VideoScanout"
+required = false
+# A record a frame, of at most 800 bytes.
+rate_class_default = "transaction"
+
+[[ports]]
+name = "frames0"
+direction = "input"
+content_type = "VideoScanout"
+required = false
+rate_class_default = "transaction"
+
+[[ports]]
+name = "frames1"
+direction = "input"
+content_type = "VideoScanout"
+required = false
+rate_class_default = "transaction"
+
+[[ports]]
+name = "frames2"
+direction = "input"
+content_type = "VideoScanout"
+required = false
+rate_class_default = "transaction"
+
+[[ports]]
+name = "frames3"
+direction = "input"
+content_type = "VideoScanout"
+required = false
+rate_class_default = "transaction"
+
 # Window mode's input, as the window reports it. Positions and pixel wheel
 # deltas are in surface pixels: the pixels of the raster the window
 # presents. Headless mode sends what its `events` script plays, as the
@@ -166,8 +248,13 @@ required = false
 
 
 # `traits`: the extent the display presents, as a `SurfaceTraits` record
-# (`abi::contracts::input::surface_traits`) whose viewport is the surface:
-# once at the start and whenever a window's size changes. In window and
+# (`abi::contracts::input::surface_traits`) whose viewport is the surface, and
+# whether any of it is seen. In every mode the first record says that it is
+# hidden and the second that it is seen: a window is once it has shown its first
+# picture, which is black, and the other modes are at once. A producer that draws
+# when it starts and again when it is seen draws twice, so file mode writes one
+# file more. A record follows whenever a window's size changes and, under X11,
+# when the window is minimized or covered whole, or is no longer. In window and
 # headless mode, a CONDITIONS record beside it says which host actions the
 # display carries out and which are in force. Wire it to
 # `linux_surface_traits.display` for the surface's authority to report both.
@@ -175,6 +262,50 @@ required = false
 name = "traits"
 direction = "output"
 content_type = "SurfaceTraits"
+required = false
+
+# `outcomes`: what became of each frame of `frames`, one record each, in the
+# order the frames came; `outcomes<N>` the same for `frames<N>`. A frame shown
+# is `presented` by `device_copy`, also when it is then read back for a file:
+# that is how it came to the display. A frame that is on its way when the link
+# to its GPU provider ends is not answered here; the provider answers it.
+[[ports]]
+name = "outcomes"
+direction = "output"
+content_type = "VideoScanoutOutcome"
+required = false
+
+[[ports]]
+name = "outcomes0"
+direction = "output"
+content_type = "VideoScanoutOutcome"
+required = false
+
+[[ports]]
+name = "outcomes1"
+direction = "output"
+content_type = "VideoScanoutOutcome"
+required = false
+
+[[ports]]
+name = "outcomes2"
+direction = "output"
+content_type = "VideoScanoutOutcome"
+required = false
+
+[[ports]]
+name = "outcomes3"
+direction = "output"
+content_type = "VideoScanoutOutcome"
+required = false
+
+# `closed`: 0 as four bytes, once, when the user closes the window. The display
+# runs on without it, hidden. Wired to `cli_out.exit_in` it ends the program
+# with that status.
+[[ports]]
+name = "closed"
+direction = "output"
+content_type = "OctetStream"
 required = false
 
 [[params]]
@@ -224,6 +355,23 @@ tag = 15
 type = "str"
 default = ""
 
-# Module-scope observability — exempt.
+# Whose the window's size is. 0: the picture's, and the user cannot change it.
+# 1: the user's. `traits` then says what it is, a picture shows from the
+# window's top left corner on, and past it the window is black.
+[[params]]
+name = "resizable"
+tag = 16
+type = "u8"
+default = 0
+range = [0, 1]
+
 [observability]
-exempt = "Linux-host hardware shim — audio/display/MIDI via the host OS; observed via host tooling, not an on-silicon data path"
+# What a display that opens a GPU does with it (`frames::Counts` in
+# `hosts/linux/window`), in this order: the frames of the GPU inputs that were
+# shown, those that ended without being shown, the bytes of the pictures
+# shown, the bytes of the pictures of `pixels` and `layer<N>` that went to the
+# GPU, and the bytes read back from it for files. The picture that tests a
+# link's path is in none of them. The provider process answers the lane's
+# `METRICS` ask with them, and the runtime emits them as this instance's
+# records.
+metrics = ["frames_shown", "frames_dropped", "copied_bytes", "uploaded_bytes", "readback_bytes"]

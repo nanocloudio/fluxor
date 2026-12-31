@@ -791,10 +791,12 @@ fn scan_module_structure(project_root: &Path, report: &mut Report) {
             );
         }
 
-        // Layer placement must agree with hardware_targets.
+        // Layer placement must agree with the module's hardware_targets,
+        // which stand before the first table: a `[[variant]]` has its own.
         let targets_line = manifest
             .lines()
             .map(str::trim)
+            .take_while(|l| !l.starts_with('['))
             .find(|l| l.starts_with("hardware_targets"))
             .unwrap_or("")
             .to_string();
@@ -3700,6 +3702,17 @@ mod tests {
             &format!("[\"bcm2712\", \"{host}\"]"),
         );
         write("modules/drivers/classed", "[\"bcm2712\", \"process\"]");
+        // A variant's targets are not its module's, which names none.
+        let unnamed = root.join(format!("{layer}/unnamed"));
+        fs::create_dir_all(&unnamed).unwrap();
+        fs::write(
+            unnamed.join("manifest.toml"),
+            format!(
+                "version = \"1.0.0\"\n\n[[variant]]\nname = \"one\"\nfeatures = []\n\
+                 default = true\nhardware_targets = [\"{host}\"]\n"
+            ),
+        )
+        .unwrap();
         // A directory under modules/platform/ that is no host is no layer.
         write("modules/platform/qemu_like/m", "[\"bcm2712\"]");
         let layers = host_platform_layers(root);
@@ -3727,6 +3740,7 @@ mod tests {
                 "modules/drivers/hosted".to_string(),
                 format!("{layer}/class"),
                 format!("{layer}/two"),
+                format!("{layer}/unnamed"),
             ],
             "{:?}",
             report

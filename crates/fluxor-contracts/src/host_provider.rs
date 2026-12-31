@@ -48,9 +48,13 @@ pub const PARAMS_TAG: u8 = 0x48;
 /// what the host's hook holds for it there.
 pub const STATE_BYTES: u32 = 64;
 
-/// The most channels one record carries: one per port index a graph edge
-/// can name.
-pub const MAX_CHANNELS: usize = 16;
+/// The most channels one record carries: one for each input and one for each
+/// output a graph edge can name.
+pub const MAX_CHANNELS: usize = 32;
+const _: () = assert!(MAX_CHANNELS == 2 * (crate::graph::MAX_PORT_INDEX as usize + 1));
+
+/// The most peers one provider is linked to.
+pub const PEERS_MAX: usize = 8;
 
 /// A channel side that carries no port.
 pub const NO_PORT: u8 = 0xFF;

@@ -30,6 +30,9 @@ pub fn process_start(_pid: u32) -> Option<u64> {
 /// No Playwright Chromium the tools know the layout of.
 pub const PLAYWRIGHT_CHROMIUM: Option<&str> = None;
 
+/// No script that opens a window here.
+pub const WINDOW_TEST: Option<(&str, [&str; 3])> = None;
+
 /// No path beyond `std::env::current_exe`.
 pub fn own_exe() -> Option<PathBuf> {
     None

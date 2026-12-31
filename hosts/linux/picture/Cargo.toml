@@ -1,0 +1,32 @@
+[package]
+name              = "fluxor-gpu-picture"
+version.workspace = true
+edition           = "2021"
+license           = "Apache-2.0"
+repository        = "https://github.com/nanocloudio/fluxor"
+description       = "A picture in GPU memory that two Fluxor processes on one Linux host share"
+
+# The provider that draws and the provider that shows both link this one
+# crate, so they open the same GPU and describe a shared picture alike. All
+# that calls Vulkan beneath wgpu for it is here.
+
+[lib]
+name = "fluxor_gpu_picture"
+path = "src/lib.rs"
+
+[dependencies]
+# The same wgpu, with the same features, as the GPU provider: a picture is
+# made of one's own types and handed to the other.
+wgpu = { version = "26.0.1", default-features = false, features = ["vulkan", "wgsl"] }
+# The Vulkan calls wgpu has none for, memory that has a handle and a change of
+# owner, and the names of Vulkan's extensions. The version is the one wgpu's
+# own types are of.
+ash = "0.38.0"
+# wgpu asks for an adapter asynchronously and answers at once.
+pollster = "0.4.0"
+# Whether memory handed over can still be made shorter. The suite also passes
+# a handle over a socket pair with it.
+libc = "0.2.186"
+
+[lints]
+workspace = true

@@ -532,6 +532,23 @@ impl View {
         let free = self.cap - (self.head - self.tail);
         free.saturating_sub(footprint(frame) as u64 + self.kept) as usize
     }
+
+    /// The longest record that fits after what was planned: [`View::fits`]
+    /// takes it and every shorter one, and none longer. 0 when not a byte
+    /// fits.
+    pub fn longest(&self) -> usize {
+        if self.cap == 0 {
+            return 0;
+        }
+        let free = self.cap.saturating_sub(self.head - self.tail + self.kept);
+        // It lands before the end of the data area, or at its start once a
+        // pad has taken what is left before the end.
+        let to_end = self.cap - self.head % self.cap;
+        let most = free.min(to_end).max(free.saturating_sub(to_end));
+        // Less its length word, and the bytes that pad it to 4.
+        let len = (most as usize & !3).saturating_sub(footprint(0));
+        len.min(self.max as usize)
+    }
 }
 
 /// The consuming half of a ring.

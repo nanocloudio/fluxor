@@ -470,6 +470,13 @@ pub fn execute(
     record: &[u8],
     work: Work,
 ) -> Executed {
+    // Storage whose last user has ended goes first, so that this work finds
+    // the room.
+    while let Some(slot) = dev.take_freed() {
+        store.free(slot);
+    }
+    // A pipeline has no storage here: its slot is all there is to give back.
+    while dev.take_freed_pipeline().is_some() {}
     match work {
         Work::None => Executed::Idle,
 
@@ -516,15 +523,10 @@ pub fn execute(
             }
         }
 
-        Work::DestroyResource { fence, slot } => {
-            // The handle is already retired. The bytes go only once nothing
-            // in flight can still reach them.
-            if dev.resource_free_pending(slot) || dev.resource(slot).is_none_or(|r| !r.live) {
-                store.free(slot);
-            }
-            if dev.fence(fence).is_some_and(|f| f.state != FENCE_TERMINAL) {
-                dev.complete(fence, 0);
-            }
+        Work::DestroyResource { fence, .. } => {
+            // The handle is already retired. Its bytes went above, or go once
+            // nothing in flight can still reach them.
+            dev.complete(fence, 0);
             Executed::Done
         }
 
@@ -603,9 +605,10 @@ pub fn execute(
         }
 
         Work::Drain { fence } => {
-            // Quiescence is exactly "nothing in flight" for a provider whose
-            // work is synchronous. A real driver waits on the device.
-            if dev.quiescent() || dev.fence(fence).is_some_and(|f| f.state == FENCE_READY) {
+            // For a provider whose work is synchronous the device is quiet once
+            // the core says that everything before the drain has ended. A real
+            // driver waits on the device too.
+            if dev.fence(fence).is_some_and(|f| f.state == FENCE_READY) {
                 dev.complete(fence, 0);
                 Executed::Done
             } else {

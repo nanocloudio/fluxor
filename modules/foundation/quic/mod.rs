@@ -92,6 +92,7 @@ include!("packet.rs");
 include!("frame.rs");
 include!("ack.rs");
 include!("keys.rs");
+include!("ranges.rs");
 include!("connection.rs");
 include!("wire.rs");
 include!("pump.rs");
@@ -102,9 +103,10 @@ include!("continuity.rs");
 include!("custody.rs");
 
 // Concurrent connections this endpoint will hold. Per-connection state is
-// ~20 KB — dominated by the datagram/stream buffers and the TLS handshake
-// driver's 4 KB scratch — so the table costs ~160 KB of module state, which
-// bcm2712 (this module's only target) carries without pressure.
+// some 424 KiB, two thirds of it the buffers of six bidirectional streams
+// (16 KiB to send and 32 KiB received, each), so the table is some 26.5 MiB of
+// module state, resident whether or not the connections exist. The module
+// builds only for targets that carry that.
 //
 // It is a deliberate envelope rather than a wedge, and what makes it safe to
 // state as one is the behaviour AT the ceiling: a connection past it is
@@ -117,8 +119,8 @@ include!("custody.rs");
 use abi::config::quic::MAX_CONNS;
 /// Handshake work one step may do for one connection, in microseconds.
 ///
-/// The pump loops below re-drive a handshaking connection until it stops
-/// progressing, up to 64 times per step. That defeats `ecdh_bits_per_step`:
+/// `drive_handshake` re-drives a handshaking connection until it stops
+/// progressing, up to 64 times at a go. That defeats `ecdh_bits_per_step`:
 /// the ECDH ladder it splits into eight chunks ran all eight in one step,
 /// beside the run-to-completion ECDSA CertificateVerify (501 µs on the Pi 5,
 /// `fcs=8 fcu=501` in the heartbeat). Unbounded, the whole first contact
@@ -134,11 +136,42 @@ unsafe fn handshake_budget_spent(sys: &SyscallTable, t_start: u64) -> bool {
     dev_micros(sys).wrapping_sub(t_start) >= HANDSHAKE_STEP_BUDGET_US
 }
 
-/// Ask for the next step at once when a handshake loop stopped on its
-/// step or time budget with the connection still handshaking: the work
-/// left over is this module's own, and nothing else would step it.
+/// Take connection `idx` through its handshake as far as what it has
+/// received lets it go, in at most `HANDSHAKE_STEPS_MAX` pumps and within
+/// the time budget that began at `t_start`. A packet that waited for keys
+/// is read as soon as they are there.
+///
+/// Stopped by either limit with the connection still handshaking, it asks
+/// for the next step at once: the work left over is this module's own, and
+/// nothing else would step it.
 #[inline(never)]
-unsafe fn handshake_cut_wake(s: &QuicState, idx: usize, steps: u32, t_start: u64) {
+unsafe fn drive_handshake(s: &mut QuicState, idx: usize, t_start: u64) {
+    let mut steps = 0;
+    while steps < HANDSHAKE_STEPS_MAX
+        && s.conns[idx].phase == ConnPhase::Handshaking
+        && !handshake_budget_spent(&*s.syscalls, t_start)
+    {
+        let t0 = dev_micros(&*s.syscalls);
+        let drained = drain_inbound_one(s, idx);
+        let dt = dev_micros(&*s.syscalls).wrapping_sub(t0) as u32;
+        if dt > s.fc_max_drain_us {
+            s.fc_max_drain_us = dt;
+        }
+        let progressed = pump_session(s, idx);
+        // What that brought the keys for is read before anything is sent, as
+        // it may end the connection, and before a limit stops this.
+        if matches!(
+            s.conns[idx].phase,
+            ConnPhase::Handshaking | ConnPhase::Established
+        ) {
+            while drain_inbound_one(s, idx) {}
+        }
+        drain_outbound(s, idx);
+        if !drained && !progressed {
+            break;
+        }
+        steps += 1;
+    }
     let sys = &*s.syscalls;
     if s.conns[idx].phase == ConnPhase::Handshaking
         && (steps >= HANDSHAKE_STEPS_MAX || handshake_budget_spent(sys, t_start))
@@ -147,7 +180,7 @@ unsafe fn handshake_cut_wake(s: &QuicState, idx: usize, steps: u32, t_start: u64
     }
 }
 
-/// Session pumps one handshake loop runs in a step.
+/// Session pumps one call of `drive_handshake` runs.
 const HANDSHAKE_STEPS_MAX: u32 = 64;
 /// Configured ALPN list buffer (comma-separated raw tokens, e.g.
 /// `mqtt,h3`). 64 bytes holds several protocol names with separators.
@@ -165,7 +198,7 @@ const PATH_VALIDATE_TIMEOUT_MS: u64 = 3_000;
 // `session_id: u32 LE`, and each stream to an opaque `stream_id: u32 LE`
 // handle whose transport identity travels alongside it as metadata.
 //
-//   quic → app: MSG_MUX_SESSION_OPENED  [session][status][flags][alpn]
+//   quic → app: MSG_MUX_SESSION_OPENED  [session][status][flags][alpn][max_datagram]
 //   quic → app: MSG_MUX_SESSION_CLOSED  [session][reason]
 //   quic → app: MSG_MUX_PEER_IDENTITY   typed peer-identity record
 //   quic → app: MSG_MUX_STREAM_ACCEPTED [session][stream][flags][quic_id]
@@ -182,7 +215,7 @@ const PATH_VALIDATE_TIMEOUT_MS: u64 = 3_000;
 //   app → quic: CMD_MUX_STREAM_RESET    [session][stream][app_error]
 //   app → quic: CMD_MUX_STREAM_STOP_SENDING [session][stream][app_error]
 //   app → quic: CMD_MUX_STREAM_ACK      [session][stream][bytes]
-//   app → quic: CMD_MUX_DATAGRAM_SEND   [session][data]
+//   app → quic: CMD_MUX_DATAGRAM_SEND   [session][key][data]
 //   app → quic: CMD_MUX_SESSION_CLOSE   [session][reason]
 //
 // This is the surface for EVERY session, whatever ALPN it negotiated.
@@ -313,6 +346,20 @@ pub(crate) struct QuicState {
     /// an Initial in a datagram under `INITIAL_MIN_DATAGRAM_LEN` — dropped
     /// without a slot or a reply.
     stray_dgrams: u32,
+    /// Datagrams an application gave that never went: replaced under their
+    /// key or pushed out while they waited, or larger than their session
+    /// takes. Reported as `dgunsent=` in the heartbeat.
+    dgrams_unsent: u32,
+    /// Datagrams that arrived and no application read: before its session
+    /// was announced, past what a step gives datagrams of `app_out`, in a
+    /// packet the peer is to send again, or on a surface that has no
+    /// datagrams. Reported as `dgunread=` in the heartbeat.
+    dgrams_unread: u32,
+    /// Datagrams this step may still hand the application, over every
+    /// connection.
+    dgrams_left: usize,
+    /// Bytes of `app_out` they may still take, measured at the step's first.
+    dgrams_room: usize,
     /// Connection IDs or reset tokens the CSPRNG could not fill non-zero
     /// across every retry — a reseed the source did not recover from within
     /// the attempt bound. Reported as `cidfail=` in the heartbeat; non-zero
@@ -382,7 +429,8 @@ pub(crate) struct QuicState {
     /// until first use (opened lazily, like the ticket keys).
     cont_vault_key: i32,
     /// Operational key-rotation knob (RFC 9001 §6): initiate a 1-RTT key
-    /// update after this many packets sent in the current phase. 0 = never.
+    /// update after this many packets sent in the current phase. 0 = only
+    /// at the AEAD confidentiality limit (§6.6).
     key_update_pkts: u32,
     /// Single bound UDP endpoint (shared `datagram_endpoint` core) for all QUIC
     /// connections; they are demuxed above it by connection id.
@@ -532,9 +580,8 @@ pub(crate) struct QuicState {
     /// [`beat_mark`] when the last state beat was written: the next beat is
     /// due only once it moves.
     beat_mark: u32,
-    /// Head-sampling rate (per-mille) for `quic.connection` spans. Per-target
-    /// default: 50‰ on aarch64 (pi5-class), 0‰ on MCUs. Decided per accepted
-    /// connection from its minted trace id.
+    /// Head-sampling rate (per-mille) for `quic.connection` spans, decided
+    /// per accepted connection from its minted trace id.
     sample_permille: u16,
     /// Configured ALPN list (RFC 7301), comma-separated raw bytes as supplied
     /// by the `alpn` config param — e.g. `mqtt,h3`. The server offers the
@@ -618,11 +665,9 @@ fluxor_rt::define_params! {
     29, peer_auth, u8, 0, enum { none=0, ca_dns=2, insecure_no_verify=255 }
         => |s, d, len| { s.peer_auth = p_u8(d, len, 0, 0); };
 
-    // Head-sampling rate (per-mille, 0..=1000) for the connection/request
-    // spans. Default sentinel `0xFFFF` ("unset") so `module_new` applies the
-    // per-target default (aarch64 50‰ / MCU 0‰) only when not given.
-    11, trace_sample_permille, u16, 0xFFFF
-        => |s, d, len| { s.sample_permille = p_u16(d, len, 0, 0xFFFF); };
+    // Head-sampling rate (per-mille, 0..=1000) for the connection spans.
+    11, trace_sample_permille, u16, 50
+        => |s, d, len| { s.sample_permille = p_u16(d, len, 0, 50); };
 
     12, disable_migration, u8, 0
         => |s, d, len| { s.disable_migration = p_u8(d, len, 0, 0); };
@@ -665,8 +710,9 @@ fluxor_rt::define_params! {
         };
 
     // Operational key-rotation knob (RFC 9001 §6) and the key-update test
-    // hook. 0 (default) = never initiate; N>0 = after N 1-RTT packets sent
-    // in the current phase, initiate a key update — provided the handshake
+    // hook. 0 (default) = initiate only at the AEAD confidentiality limit
+    // (§6.6); N>0 = after N 1-RTT packets sent in the current phase,
+    // initiate a key update — provided the handshake
     // is confirmed and any prior update has been acknowledged. Reservations
     // are not reset on key update.
     17, key_update_pkts, u32, 0
@@ -712,8 +758,8 @@ fluxor_rt::define_params! {
     25, idle_timeout_ms, u32, 30000
         => |s, d, len| { s.idle_timeout_ms = p_u32(d, len, 0, 30000); };
 
-    // Datagrams read from `net_in` per step. 0 (the default) takes the
-    // target's figure, `RX_BUDGET_DEFAULT`.
+    // Datagrams read from `net_in` per step. 0 (the default) is
+    // `RX_BUDGET_DEFAULT`.
     28, rx_budget, u8, 0
         => |s, d, len| {
             let v = p_u8(d, len, 0, 0);
@@ -993,12 +1039,14 @@ pub unsafe extern "C" fn module_new(
     s.beat_mark = 0;
     s.refused_conns = 0;
     s.stray_dgrams = 0;
+    s.dgrams_unsent = 0;
+    s.dgrams_unread = 0;
+    s.dgrams_left = MAX_STEP_DATAGRAMS;
+    s.dgrams_room = 0;
     s.rng_cid_fail = 0;
     s.reservation_exhausted_stall = 0;
     s.cont_hold_dropped = 0;
     s.cont_quiesce_dropped = 0;
-    // `sample_permille` resolved after param parsing below (set_defaults would
-    // clobber a value set here) via the `trace_sample_permille` 0xFFFF sentinel.
 
     let mut i = 0;
     while i < MAX_CONNS {
@@ -1110,20 +1158,6 @@ pub unsafe extern "C" fn module_new(
             let msg = b"[quic] refusing to construct: verify_peer names no trust anchors to verify a client chain against (set trust)";
             dev_log(sys, 1, msg.as_ptr(), msg.len());
             return abi::answer::FAILED;
-        }
-    }
-
-    // Resolve the per-target head-sampling default only when
-    // `trace_sample_permille` was not explicitly supplied (still the sentinel):
-    // aarch64 (pi5-class) 50‰, MCUs 0‰. An explicit value (incl. 0) is honoured.
-    if s.sample_permille == 0xFFFF {
-        #[cfg(target_arch = "aarch64")]
-        {
-            s.sample_permille = 50;
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            s.sample_permille = 0;
         }
     }
 
@@ -1894,6 +1928,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     let s = &mut *(state as *mut QuicState);
     let sys = &*s.syscalls;
     s.step_meter = crypto_meter(s);
+    s.dgrams_left = MAX_STEP_DATAGRAMS;
     index_live(s);
 
     // Module-scope metrics (~5s cadence): a bounded log beat always, plus the
@@ -1942,20 +1977,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let ip = ip_mapped(s.peer_v4);
         if let Some(idx) = alloc_client_connection(s, &ip, s.peer_port) {
             // Drive far enough to get the ClientHello queued.
-            let mut steps = 0;
-            let t_start = dev_micros(&*s.syscalls);
-            while steps < HANDSHAKE_STEPS_MAX
-                && s.conns[idx].phase == ConnPhase::Handshaking
-                && !handshake_budget_spent(&*s.syscalls, t_start)
-            {
-                let progressed = pump_session(s, idx);
-                drain_outbound(s, idx);
-                if !progressed {
-                    break;
-                }
-                steps += 1;
-            }
-            handshake_cut_wake(s, idx, steps, t_start);
+            drive_handshake(s, idx, dev_micros(sys));
             s.client_started = true;
         }
     }
@@ -1965,31 +1987,14 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     while k < usize::from(s.live_n) {
         let i = usize::from(s.live_slots[k]);
         if s.conns[i].phase == ConnPhase::Handshaking {
-            let mut steps = 0;
-            let t_start = dev_micros(&*s.syscalls);
-            while steps < HANDSHAKE_STEPS_MAX
-                && s.conns[i].phase == ConnPhase::Handshaking
-                && !handshake_budget_spent(&*s.syscalls, t_start)
-            {
-                let t0 = dev_micros(sys);
-                let drained = drain_inbound_one(s, i);
-                let dt = dev_micros(sys).wrapping_sub(t0) as u32;
-                if dt > s.fc_max_drain_us {
-                    s.fc_max_drain_us = dt;
-                }
-                let progressed = pump_session(s, i);
-                drain_outbound(s, i);
-                if !drained && !progressed {
-                    break;
-                }
-                steps += 1;
-            }
-            handshake_cut_wake(s, i, steps, t_start);
+            drive_handshake(s, i, dev_micros(sys));
         }
         k += 1;
     }
 
-    // Read incoming datagrams, up to the step's budget.
+    // Read incoming datagrams, up to the step's budget. What handshakes take
+    // of the time here comes off what they may take after it.
+    let mut handshake_us = 0;
     let mut rx_left = s.rx_budget;
     while rx_left > 0 {
         rx_left -= 1;
@@ -2135,7 +2140,9 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                                 s.stray_dgrams = s.stray_dgrams.wrapping_add(1);
                                 emit_stateless_reset(s, &ip, port, &peek[..peek_len], dlen);
                             }
-                            if idx >= 0 && !inbound_free(s, idx as usize, peek[0]) {
+                            if idx >= 0
+                                && !inbound_free(s, idx as usize, peek[0], &mut handshake_us)
+                            {
                                 // The connection still holds a packet that
                                 // cannot be read yet — parked for keys not
                                 // installed — and this one would wait as
@@ -2245,21 +2252,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     while k < usize::from(s.live_n) {
         let i = usize::from(s.live_slots[k]);
         if s.conns[i].phase == ConnPhase::Handshaking && s.conns[i].inbound_len > 0 {
-            let mut steps = 0;
-            let t_start = dev_micros(&*s.syscalls);
-            while steps < HANDSHAKE_STEPS_MAX
-                && s.conns[i].phase == ConnPhase::Handshaking
-                && !handshake_budget_spent(&*s.syscalls, t_start)
-            {
-                let drained = drain_inbound_one(s, i);
-                let progressed = pump_session(s, i);
-                drain_outbound(s, i);
-                if !drained && !progressed {
-                    break;
-                }
-                steps += 1;
-            }
-            handshake_cut_wake(s, i, steps, t_start);
+            drive_handshake(s, i, dev_micros(sys).wrapping_sub(handshake_us));
         }
         k += 1;
     }
@@ -2578,12 +2571,13 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
             // A quiesced connection delivers nothing more to its
             // application: its bytes are the next owner's to deliver.
-            if s.conns[i].cont_quiesced {
+            if s.conns[i].cont_quiesce == Quiesce::Stopped {
             } else if mux_mode {
                 // Framed mux surface: everything the application can
                 // observe about this session goes out here — session
                 // lifecycle, peer identity, every stream's accept /
-                // bytes / FIN / reset / stop, credit, and datagrams.
+                // bytes / FIN / reset / stop, and credit. Datagrams went
+                // out as each packet was read (`mux_deliver_datagrams`).
                 //
                 // One path for every session. There is no branch on the
                 // negotiated protocol, because the transport does not
@@ -2639,7 +2633,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     }
                 }
             }
-            // Emit any pending outbound stream data / ACKs (+ DATAGRAM).
+            // Emit any pending outbound stream data, datagrams and ACKs.
             drain_outbound(s, i);
         }
         k += 1;
@@ -2669,6 +2663,8 @@ fn beat_mark(s: &QuicState) -> u32 {
         .wrapping_add(s.tlm.bytes_out)
         .wrapping_add(s.refused_conns)
         .wrapping_add(s.stray_dgrams)
+        .wrapping_add(s.dgrams_unsent)
+        .wrapping_add(s.dgrams_unread)
         .wrapping_add(s.rx_overrun)
         .wrapping_add(s.resets_sent)
         .wrapping_add(s.rng_cid_fail)
@@ -2797,13 +2793,13 @@ unsafe fn quic_arm(s: &mut QuicState) {
 #[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
 pub unsafe extern "C" fn module_destroy(_state: *mut u8) {}
 
-/// Largest stream/datagram payload carried in one mux frame on the app
-/// surface (bounds the per-call stack scratch). Matches the inbound
-/// stream-reassembly + datagram staging buffers.
+/// Largest stream payload carried in one mux frame on the app surface
+/// (bounds the per-call stack scratch); a datagram's is smaller.
 // The contract publishes this bound so a consumer can size its receive
 // scratch from the same number the provider emits; deriving it here is what
 // keeps the two from drifting apart.
 const MUX_DATA_MAX: usize = mux::MUX_QUIC_STREAM_RX_MAX;
+const _: () = assert!(DATAGRAM_FRAME_MAX <= MUX_DATA_MAX);
 
 /// Most bytes one read of the transparent byte stream takes from `app_in`.
 const TRANSPARENT_READ_MAX: usize = 1200;
@@ -2916,8 +2912,8 @@ unsafe fn stream_snap(conn: &QuicConnection, loc: StreamLoc) -> Option<StreamSna
                 quic_id: st.stream_id,
                 locally_initiated: st.locally_initiated,
                 is_bidi: true,
-                recv_buf_len: st.recv_buf_len,
-                recv_fin: st.recv_fin,
+                recv_buf_len: st.recv.len,
+                recv_fin: st.recv.fin,
                 send_done: st.send.done(),
                 open_sent: st.app.open_sent,
                 close_sent: st.app.close_sent,
@@ -2941,8 +2937,8 @@ unsafe fn stream_snap(conn: &QuicConnection, loc: StreamLoc) -> Option<StreamSna
                 quic_id: st.stream_id,
                 locally_initiated: st.locally_initiated,
                 is_bidi: false,
-                recv_buf_len: st.recv_buf_len,
-                recv_fin: st.recv_fin,
+                recv_buf_len: st.recv.len,
+                recv_fin: st.recv.fin,
                 send_done: st.send.done(),
                 open_sent: st.app.open_sent,
                 close_sent: st.app.close_sent,
@@ -2972,12 +2968,12 @@ unsafe fn stream_app_mut(conn: &mut QuicConnection, loc: StreamLoc) -> &mut AppS
 unsafe fn stream_peek_recv(conn: &QuicConnection, loc: StreamLoc, out: &mut [u8]) -> usize {
     let (src, len) = match loc {
         StreamLoc::Bidi(k) => (
-            conn.bidi_streams[k].recv_buf.as_ptr(),
-            conn.bidi_streams[k].recv_buf_len,
+            conn.bidi_streams[k].recv.buf.as_ptr(),
+            conn.bidi_streams[k].recv.len,
         ),
         StreamLoc::Uni(k) => (
-            conn.uni_streams[k].recv_buf.as_ptr(),
-            conn.uni_streams[k].recv_buf_len,
+            conn.uni_streams[k].recv.buf.as_ptr(),
+            conn.uni_streams[k].recv.len,
         ),
     };
     let n = len.min(out.len());
@@ -2986,23 +2982,13 @@ unsafe fn stream_peek_recv(conn: &QuicConnection, loc: StreamLoc, out: &mut [u8]
 }
 
 /// Drop `n` delivered bytes off the front of a slot's receive buffer,
-/// keeping any tail that did not fit in one mux frame.
+/// keeping any tail that did not fit in one mux frame and what is held past
+/// a gap.
 unsafe fn stream_consume_recv(conn: &mut QuicConnection, loc: StreamLoc, n: usize) {
-    let (buf, len) = match loc {
-        StreamLoc::Bidi(k) => (
-            conn.bidi_streams[k].recv_buf.as_mut_ptr(),
-            &mut conn.bidi_streams[k].recv_buf_len,
-        ),
-        StreamLoc::Uni(k) => (
-            conn.uni_streams[k].recv_buf.as_mut_ptr(),
-            &mut conn.uni_streams[k].recv_buf_len,
-        ),
-    };
-    let rest = len.saturating_sub(n);
-    if rest > 0 {
-        core::ptr::copy(buf.add(n), buf, rest);
+    match loc {
+        StreamLoc::Bidi(k) => conn.bidi_streams[k].recv.consume(n),
+        StreamLoc::Uni(k) => conn.uni_streams[k].recv.consume(n),
     }
-    *len = rest;
     // Delivered: the application's to acknowledge.
     conn.recv_delivered = conn.recv_delivered.saturating_add(n as u64);
 }
@@ -3231,16 +3217,13 @@ unsafe fn stream_deliver(s: &mut QuicState, idx: usize, loc: StreamLoc) -> bool 
     true
 }
 
-/// Everything this connection owes the application this step, on the
-/// framed mux surface.
-///
-/// One path for every session. There is no branch on the negotiated
-/// protocol anywhere below, because the transport does not know what the
-/// protocol is — it knows there is a session, that the session has
-/// streams, and that bytes on those streams belong to somebody else.
-unsafe fn mux_pump_downstream(s: &mut QuicState, idx: usize) {
+/// What the application hears about session `idx` before anything that
+/// arrives on it: that it is open, how much it may send, and who the peer
+/// is. False while some of it has no room on `app_out`; the rest is offered
+/// again each step, and whenever something of the session's is delivered.
+unsafe fn mux_session_events(s: &mut QuicState, idx: usize) -> bool {
     if s.app_out < 0 {
-        return;
+        return false;
     }
     let sys = &*s.syscalls;
     let session = session_id(s, idx);
@@ -3250,30 +3233,39 @@ unsafe fn mux_pump_downstream(s: &mut QuicState, idx: usize) {
     //    session from the first stream that arrives on it, or reach into
     //    the transport's connection table.
     if !s.conns[idx].session_opened_sent {
-        let alpn_len = s.conns[idx].alpn_selected_len as usize;
-        let mut body = [0u8; mux::SESSION_OPENED_BODY_MIN + MAX_ALPN];
-        body[0] = mux::STATUS_OK;
-        body[1] = if s.conns[idx].is_server {
-            0
-        } else {
-            mux::SESSION_FLAG_LOCAL_INIT
+        let conn = &s.conns[idx];
+        let mut payload = [0u8; mux::SESSION_ID_BYTES + mux::SESSION_OPENED_BODY_MIN + MAX_ALPN];
+        let opened = mux::SessionOpened {
+            session,
+            status: mux::STATUS_OK,
+            flags: if conn.is_server {
+                0
+            } else {
+                mux::SESSION_FLAG_LOCAL_INIT
+            },
+            alpn: conn
+                .alpn_selected
+                .get(..usize::from(conn.alpn_selected_len))
+                .unwrap_or(&[]),
+            max_datagram: conn.max_datagram(),
         };
-        body[2] = alpn_len as u8;
-        body[3..3 + alpn_len].copy_from_slice(&s.conns[idx].alpn_selected[..alpn_len]);
+        let n = mux::put_session_opened(&mut payload, &opened).unwrap_or(0);
+        // `mux_emit` writes the session id itself.
+        let body = payload.get(mux::SESSION_ID_BYTES..n).unwrap_or(&[]);
         if !mux_emit(
             sys,
             s.app_out,
             mux::MSG_MUX_SESSION_OPENED,
             session,
             None,
-            &body[..mux::SESSION_OPENED_BODY_MIN + alpn_len],
+            body,
         ) {
-            return; // retry the whole session next step
+            return false; // retry the whole session next step
         }
         s.conns[idx].session_opened_sent = true;
     }
     if !session_credit_report(s, idx) {
-        return;
+        return false;
     }
 
     // 2. Peer identity, for every session — the authenticated binding is
@@ -3315,13 +3307,26 @@ unsafe fn mux_pump_downstream(s: &mut QuicState, idx: usize) {
             None,
             &body[..fixed + fp_len],
         ) {
-            return;
+            return false;
         }
         s.conns[idx].peer_identity_sent = true;
     }
+    true
+}
 
-    // 3. Every stream, both pools, bidirectional and unidirectional
-    //    alike, whoever opened it.
+/// Everything but datagrams that this connection owes the application this
+/// step, on the framed mux surface.
+///
+/// One path for every session. There is no branch on the negotiated
+/// protocol anywhere below, because the transport does not know what the
+/// protocol is — it knows there is a session, that the session has
+/// streams, and that bytes on those streams belong to somebody else.
+unsafe fn mux_pump_downstream(s: &mut QuicState, idx: usize) {
+    if !mux_session_events(s, idx) {
+        return;
+    }
+    // Every stream, both pools, bidirectional and unidirectional alike,
+    // whoever opened it.
     let mut k = 0;
     while k < MAX_BIDI_STREAMS {
         if !stream_deliver(s, idx, StreamLoc::Bidi(k)) {
@@ -3336,28 +3341,68 @@ unsafe fn mux_pump_downstream(s: &mut QuicState, idx: usize) {
         }
         k += 1;
     }
+}
 
-    // 4. Inbound datagrams (RFC 9221), on every session. Unreliable by
-    //    contract: the single slot is cleared whether or not the
-    //    forward succeeds, because a retained datagram is a datagram
-    //    delivered late, which §5.2 does not promise and an application
-    //    reading them must not be given.
-    if s.conns[idx].dgram_rx_pending {
-        let dn = s.conns[idx].dgram_rx_len;
-        let mut data = [0u8; QUIC_MAX_DATAGRAM_SIZE];
-        core::ptr::copy_nonoverlapping(s.conns[idx].dgram_rx.as_ptr(), data.as_mut_ptr(), dn);
-        if mux_emit(
-            sys,
-            s.app_out,
-            mux::MSG_MUX_DATAGRAM_RX,
-            session,
-            None,
-            &data[..dn],
-        ) {
-            s.tlm.bytes_in = s.tlm.bytes_in.wrapping_add(dn as u32);
+/// Hand the application the datagrams of the packet connection `idx` has
+/// just read (RFC 9221), before the next packet is read and before the
+/// session's streams are served.
+///
+/// Nothing is kept for later: a datagram the application has no room for,
+/// or that no application is there to read, is dropped and counted. A late
+/// one is not what §5 promises, and its sender does not repeat it. So are
+/// those of a packet that is left unacknowledged: its number is not noted,
+/// so a copy of it is read again and would deliver them twice (RFC 9000
+/// §12.3), and to its sender it is lost.
+///
+/// Datagrams are read as their packets are, before any session's streams
+/// are served, and share one channel with them: a step hands over no more
+/// once they have taken half the room there was, over every connection, and
+/// at most `MAX_STEP_DATAGRAMS`.
+#[inline(never)]
+unsafe fn mux_deliver_datagrams(s: &mut QuicState, idx: usize) {
+    let end = s.conns[idx].dgram_rx_len;
+    if end == 0 {
+        return;
+    }
+    s.conns[idx].dgram_rx_len = 0;
+    let conn = &s.conns[idx];
+    let read = conn.phase == ConnPhase::Established
+        && conn.framed_app_surface
+        && !conn.rx_unaccepted
+        && conn.cont_quiesce != Quiesce::Stopped
+        && mux_session_events(s, idx);
+    let sys = &*s.syscalls;
+    let session = session_id(s, idx);
+    if read && s.dgrams_left == MAX_STEP_DATAGRAMS {
+        // One always may: a ring with little room, or a mailbox, which
+        // measures as none, takes it or refuses it.
+        let free = dev_channel_writable(sys, s.app_out).max(0) as usize;
+        s.dgrams_room = (free / 2).max(1);
+    }
+    let mut rest = s.conns[idx].dgram_rx.get(..end).unwrap_or(&[]);
+    while let [lo, hi, after @ ..] = rest {
+        let n = usize::from(u16::from_le_bytes([*lo, *hi])).min(after.len());
+        let (data, next) = after.split_at(n);
+        rest = next;
+        let delivered = read
+            && s.dgrams_left > 0
+            && s.dgrams_room > 0
+            && mux_emit(
+                sys,
+                s.app_out,
+                mux::MSG_MUX_DATAGRAM_RX,
+                session,
+                None,
+                data,
+            );
+        s.dgrams_left = s.dgrams_left.saturating_sub(1);
+        if delivered {
+            let taken = NET_FRAME_HDR + mux::SESSION_ID_BYTES + n;
+            s.dgrams_room = s.dgrams_room.saturating_sub(taken);
+            s.tlm.bytes_in = s.tlm.bytes_in.wrapping_add(n as u32);
+        } else {
+            s.dgrams_unread = s.dgrams_unread.wrapping_add(1);
         }
-        s.conns[idx].dgram_rx_pending = false;
-        s.conns[idx].dgram_rx_len = 0;
     }
 }
 
@@ -3789,12 +3834,12 @@ unsafe fn stream_ack_credit(s: &mut QuicState, cid: usize, handle: u32, bytes: u
     let (delivered, reset, flow) = match locate_handle(conn, handle) {
         Some(StreamLoc::Bidi(k)) => {
             let st = &mut conn.bidi_streams[k];
-            let got = st.recv_off.saturating_sub(st.recv_buf_len as u64);
+            let got = st.recv.taken();
             (got, st.abort.recv_reset, &mut st.flow)
         }
         Some(StreamLoc::Uni(k)) => {
             let st = &mut conn.uni_streams[k];
-            let got = st.recv_off.saturating_sub(st.recv_buf_len as u64);
+            let got = st.recv.taken();
             (got, st.abort.recv_reset, &mut st.flow)
         }
         None => {
@@ -3834,14 +3879,9 @@ unsafe fn index_live(s: &mut QuicState) {
 }
 
 /// Datagrams read from `net_in` in one step when `rx_budget` is not
-/// given: on an application processor what the `ip` module hands up in one
-/// step (its own frame budget), so a burst for several connections is read
-/// in one step; two on a microcontroller where a step is a slice of a
-/// 1 kHz tick.
-#[cfg(target_arch = "aarch64")]
+/// given: what the `ip` module hands up in one step (its own frame
+/// budget), so a burst for several connections is read in one step.
 pub const RX_BUDGET_DEFAULT: u8 = 32;
-#[cfg(not(target_arch = "aarch64"))]
-pub const RX_BUDGET_DEFAULT: u8 = 2;
 
 /// Largest number of application commands consumed in one step.
 ///
@@ -4117,7 +4157,7 @@ unsafe fn mux_apply_command(s: &mut QuicState, cid: usize, mt: u8, payload: &[u8
             // A quiesced connection takes no new application bytes: the
             // write waits, as one with no room does, and applies once the
             // quiesce lifts.
-            if s.conns[cid].cont_quiesced {
+            if s.conns[cid].cont_quiesce != Quiesce::No {
                 return Applied::NoRoom;
             }
             let data = &payload[mux::STREAM_DATA_PREFIX..];
@@ -4181,20 +4221,23 @@ unsafe fn mux_apply_command(s: &mut QuicState, cid: usize, mt: u8, payload: &[u8
             stream_ack_credit(s, cid, handle, n);
         }
         mux::CMD_MUX_DATAGRAM_SEND => {
-            let data = &payload[mux::SESSION_ID_BYTES..];
-            // Available on every session. The negotiated max is enforced
-            // and the payload is never inspected.
-            let pmax = s.conns[cid].peer_max_datagram_frame_size as usize;
-            if pmax > 0 && data.len() <= pmax && data.len() <= QUIC_MAX_DATAGRAM_SIZE {
-                core::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    s.conns[cid].dgram_tx.as_mut_ptr(),
-                    data.len(),
-                );
-                s.conns[cid].dgram_tx_len = data.len();
-                s.conns[cid].dgram_tx_pending = true;
-                s.tlm.bytes_out = s.tlm.bytes_out.wrapping_add(data.len() as u32);
+            let Some((_, key, data)) = mux::datagram_send_parts(payload) else {
+                return Applied::Done;
+            };
+            // Available on every session. The size the application was told
+            // is enforced and the payload is never inspected.
+            let conn = &mut s.conns[cid];
+            let max = usize::from(conn.max_datagram());
+            if max == 0 || data.len() > max {
+                s.dgrams_unsent = s.dgrams_unsent.wrapping_add(1);
+                return Applied::Done;
             }
+            // 0 is never.
+            conn.dgram_used_ms = dev_millis(sys).max(1);
+            if conn.dgram_tx.put(key, data) {
+                s.dgrams_unsent = s.dgrams_unsent.wrapping_add(1);
+            }
+            s.tlm.bytes_out = s.tlm.bytes_out.wrapping_add(data.len() as u32);
         }
         mux::CMD_MUX_SESSION_CLOSE => {
             let Some((_, reason, code)) = mux::session_close_parts(payload) else {
@@ -4281,8 +4324,9 @@ unsafe fn discard_bytes(sys: &SyscallTable, ch: i32, mut count: usize) {
 /// Module-scope telemetry: emit cumulative `bytes_in` / `bytes_out` counters to
 /// the `observe` collector when the telemetry port is wired (no-op otherwise),
 /// at a ~5s wallclock cadence while its counters move. Metric ids follow `[observability].metrics`
-/// order: 0 = bytes_in, 1 = bytes_out. Counter semantics are monotonic, so the
-/// deltas are NOT reset here.
+/// order: 0 = bytes_in, 1 = bytes_out, 2 = datagrams_unsent, 3 =
+/// datagrams_unread. Counter semantics are monotonic, so the deltas are NOT
+/// reset here.
 #[inline(never)]
 unsafe fn maybe_emit_telemetry(s: &mut QuicState) {
     let sys = &*s.syscalls;
@@ -4305,7 +4349,8 @@ unsafe fn maybe_emit_telemetry(s: &mut QuicState) {
             }
             i += 1;
         }
-        let mut l = [0u8; 128];
+        // Its text, and fourteen numbers of ten digits.
+        let mut l = [0u8; 256];
         let msg = b"[quic] hb ep=";
         l[..13].copy_from_slice(msg);
         let mut pos = 13;
@@ -4345,6 +4390,12 @@ unsafe fn maybe_emit_telemetry(s: &mut QuicState) {
         l[pos..pos + 8].copy_from_slice(b" rstall=");
         pos += 8;
         pos += fmt_u32_raw(l.as_mut_ptr().add(pos), s.reservation_exhausted_stall);
+        l[pos..pos + 10].copy_from_slice(b" dgunsent=");
+        pos += 10;
+        pos += fmt_u32_raw(l.as_mut_ptr().add(pos), s.dgrams_unsent);
+        l[pos..pos + 10].copy_from_slice(b" dgunread=");
+        pos += 10;
+        pos += fmt_u32_raw(l.as_mut_ptr().add(pos), s.dgrams_unread);
         dev_log(sys, 3, l.as_ptr(), pos);
     }
     if !dev_telemetry_enabled(sys) {
@@ -4359,6 +4410,8 @@ unsafe fn maybe_emit_telemetry(s: &mut QuicState) {
     let counter = abi::contracts::telemetry::METRIC_COUNTER;
     dev_telemetry_metric(sys, -1, midx, t, counter, 0, s.tlm.bytes_in as u64);
     dev_telemetry_metric(sys, -1, midx, t, counter, 1, s.tlm.bytes_out as u64);
+    dev_telemetry_metric(sys, -1, midx, t, counter, 2, u64::from(s.dgrams_unsent));
+    dev_telemetry_metric(sys, -1, midx, t, counter, 3, u64::from(s.dgrams_unread));
 }
 
 /// Head-sampling decision for a new `quic.connection` root, drawn
@@ -5322,7 +5375,7 @@ pub mod test_helpers {
         (p, s.conns[idx].handshake_confirmed)
     }
 
-    use super::{EncLevel, PeerAddr, MAX_ALPN, QUIC_MAX_DATAGRAM_SIZE};
+    use super::{EncLevel, PeerAddr, DATAGRAM_FRAME_MAX, MAX_ALPN};
 
     /// Run the real ALPN selection (RFC 7301 §3.2) over a configured list
     /// + a client-offered ProtocolNameList, copying the negotiated token
@@ -5379,14 +5432,17 @@ pub mod test_helpers {
             port: peer_port,
         };
         conn.our_cid_len = 8;
-        conn.our_cid[..8].copy_from_slice(&[0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8]);
+        // Slot 0's, and one of its own for each other: a packet off the wire
+        // finds its connection by it.
+        let last = 0xC8 ^ idx as u8;
+        conn.our_cid[..8].copy_from_slice(&[0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, last]);
         conn.peer_cid_len = 8;
         conn.peer_cid[..8].copy_from_slice(&[0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8]);
         let n = alpn.len().min(MAX_ALPN);
         conn.alpn_selected[..n].copy_from_slice(&alpn[..n]);
         conn.alpn_selected_len = n as u8;
         conn.framed_app_surface = cfg_n > 0;
-        conn.peer_max_datagram_frame_size = QUIC_MAX_DATAGRAM_SIZE as u64;
+        conn.peer_max_datagram_frame_size = DATAGRAM_FRAME_MAX as u64;
         // 1-RTT keys from two fixed secrets, the server reading the
         // client's: a sealed packet from either side opens on the other.
         // No secrets are kept and no next phase is derived, so the
@@ -5417,6 +5473,8 @@ pub mod test_helpers {
         s.conns[idx].recv_port = s.conns[idx].peer.port;
         let mut np = false;
         super::process_frames(&mut s.conns[idx], EncLevel::OneRtt, payload, 1, &mut np);
+        s.dgrams_left = super::MAX_STEP_DATAGRAMS;
+        super::mux_deliver_datagrams(s, idx);
     }
 
     /// Like [`feed_one_rtt_frames`] but with an explicit datagram source
@@ -5438,6 +5496,8 @@ pub mod test_helpers {
         s.conns[idx].recv_port = src_port;
         let mut np = false;
         super::process_frames(&mut s.conns[idx], EncLevel::OneRtt, payload, 1, &mut np);
+        s.dgrams_left = super::MAX_STEP_DATAGRAMS;
+        super::mux_deliver_datagrams(s, idx);
     }
 
     /// Feed 1-RTT frames as an AUTHENTICATED packet from `src`, then run
@@ -5514,6 +5574,8 @@ pub mod test_helpers {
         let mut np = false;
         let sys = &*s.syscalls;
         super::process_one_rtt_payload(sys, s.cont_out, &mut s.conns[idx], pn, payload, 1, &mut np);
+        s.dgrams_left = super::MAX_STEP_DATAGRAMS;
+        super::mux_deliver_datagrams(s, idx);
         let t = &s.conns[idx].one_rtt.ack_tracker;
         t.ranges[..t.count as usize]
             .iter()
@@ -5764,6 +5826,47 @@ pub mod test_helpers {
         conn.handshake.keys_set = true;
     }
 
+    /// The client's Finished has been read and found right on connection
+    /// `idx` (after `await_client_finished`): the next pump installs the
+    /// 1-RTT keys, which without a key schedule are those the slot has.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `QuicState`; `idx < MAX_CONNS`.
+    pub unsafe fn finished_read(state: *mut u8, idx: usize) {
+        (*(state as *mut QuicState)).conns[idx].driver.hs_state =
+            super::HandshakeState::DeriveAppKeys;
+    }
+
+    /// Make connection `idx` (after `await_client_finished`) wait for the
+    /// client's Finished with a transcript and a key schedule of its own, and
+    /// seal that Finished as Handshake packet `pn`. The client's 1-RTT
+    /// packets that follow are `peer_one_rtt_packet`'s: the slot has the keys
+    /// that its handshake is about to install.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `QuicState`; `idx < MAX_CONNS`.
+    pub unsafe fn client_finished(state: *mut u8, idx: usize, pn: u64, out: &mut [u8]) -> usize {
+        let conn = &mut (*(state as *mut QuicState)).conns[idx];
+        let suite = conn.driver.suite;
+        let hl = suite.hash_len();
+        let transcript = super::Transcript::new(suite.hash_alg());
+        let hash = transcript.current_hash();
+        let mut ks = super::KeySchedule::new(suite);
+        let key = ks.compute_finished(&ks.client_hs_secret);
+        let verify = ks.finished_verify_data(&key[..hl], &hash[..hl]);
+        ks.derive_app_secrets(&conn.driver.server_finished_hash[..hl]);
+        conn.one_rtt.read_keys = secret_to_keys(&ks.client_app_secret[..hl]);
+        conn.driver.is_server = true;
+        conn.driver.transcript = Some(transcript);
+        conn.driver.key_schedule = Some(ks);
+        conn.driver.hs_state = super::HandshakeState::RecvClientFinished;
+        // CRYPTO at offset 0: the message's header, then the verify data.
+        let mut frame = [0u8; 7 + 48];
+        frame[..7].copy_from_slice(&[0x06, 0, 4 + hl as u8, 20, 0, 0, hl as u8]);
+        frame[7..7 + hl].copy_from_slice(&verify[..hl]);
+        seal_from_client(state, idx, 1, pn, &frame[..7 + hl], out)
+    }
+
     /// The client's packet number `pn` at `level` (0 Initial, 1 Handshake)
     /// carrying `payload`, under the keys `await_client_finished` installed.
     ///
@@ -5799,16 +5902,16 @@ pub mod test_helpers {
     }
 
     /// Whether connection `idx` has read packet `pn` of `level` (0 Initial,
-    /// 1 Handshake).
+    /// 1 Handshake, 2 1-RTT).
     ///
     /// # Safety
     /// `state` points to an initialised `QuicState`; `idx < MAX_CONNS`.
     pub unsafe fn has_read(state: *const u8, idx: usize, level: u8, pn: u64) -> bool {
         let conn = &(*(state as *const QuicState)).conns[idx];
-        let space = if level == 0 {
-            &conn.initial
-        } else {
-            &conn.handshake
+        let space = match level {
+            0 => &conn.initial,
+            1 => &conn.handshake,
+            _ => &conn.one_rtt,
         };
         space.ack_tracker.contains(pn)
     }
@@ -5875,6 +5978,7 @@ pub mod test_helpers {
         pub next_cid_seq: u64,
         pub failed_with: Option<u64>,
         pub bytes_in_flight: u64,
+        pub congestion_window: u64,
         pub send_dgram_max: u16,
         pub peer_phase_acked: bool,
         pub ecdh_public: [u8; 65],
@@ -5915,6 +6019,7 @@ pub mod test_helpers {
             next_cid_seq: c.next_cid_seq,
             failed_with: (c.phase == ConnPhase::Errored).then_some(c.close_error),
             bytes_in_flight: c.bytes_in_flight,
+            congestion_window: c.congestion_window,
             send_dgram_max: c.send_dgram_max,
             peer_phase_acked: c.peer_phase_acked,
             ecdh_public: c.driver.ecdh_public,
@@ -5962,14 +6067,34 @@ pub mod test_helpers {
         }
     }
 
-    /// Whether connection `idx` has an outbound DATAGRAM staged (the app
-    /// wrote a MSG_QUIC_DATAGRAM_TX the encoder accepted).
+    /// Whether connection `idx` holds a datagram its application gave that
+    /// no packet has carried yet.
     ///
     /// # Safety
     /// `state` points to an initialised `QuicState`.
     pub unsafe fn dgram_tx_pending(state: *const u8, idx: usize) -> bool {
         let s = &*(state as *const QuicState);
-        idx < MAX_CONNS && s.conns[idx].dgram_tx_pending
+        idx < MAX_CONNS && !s.conns[idx].dgram_tx.is_empty()
+    }
+
+    /// Datagrams given and never sent, and datagrams received and never
+    /// read, on every connection since construction.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `QuicState`.
+    pub unsafe fn datagrams_dropped(state: *const u8) -> (u32, u32) {
+        let s = &*(state as *const QuicState);
+        (s.dgrams_unsent, s.dgrams_unread)
+    }
+
+    /// Set connection `idx`'s congestion window, for a test about what a
+    /// small one lets out.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `QuicState`; `idx < MAX_CONNS`.
+    pub unsafe fn set_congestion_window(state: *mut u8, idx: usize, bytes: u64) {
+        let s = &mut *(state as *mut QuicState);
+        s.conns[idx].congestion_window = bytes;
     }
 
     /// The spare-CID state: `None` before one is issued, `Some(true)` once a
@@ -6554,6 +6679,15 @@ pub mod test_helpers {
         (*(state as *mut QuicState)).conns[idx].one_rtt_pkts_since_phase = n;
     }
 
+    /// How many 1-RTT packets connection `idx` counts as sent in its
+    /// current key phase.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `QuicState`; `idx < MAX_CONNS`.
+    pub unsafe fn pkts_since_phase(state: *const u8, idx: usize) -> u32 {
+        (*(state as *const QuicState)).conns[idx].one_rtt_pkts_since_phase
+    }
+
     /// Set how many packets have failed authentication at connection
     /// `idx`, for a test at the AEAD integrity limit.
     ///
@@ -6734,6 +6868,7 @@ pub mod test_helpers {
             c.recv_ip = c.peer.ip;
             c.recv_port = c.peer.port;
         }
+        s.dgrams_left = super::MAX_STEP_DATAGRAMS;
         drain_inbound_one(s, idx)
     }
 
@@ -6753,6 +6888,26 @@ pub mod test_helpers {
             k += 1;
         }
         n
+    }
+
+    /// The receive half of connection `idx`'s bidirectional stream `id`:
+    /// the offset of the next byte in order, the bytes in order the
+    /// application has not taken, and whether anything is held past a gap.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `QuicState`; `idx < MAX_CONNS`.
+    pub unsafe fn stream_recv_view(
+        state: *const u8,
+        idx: usize,
+        id: u64,
+    ) -> Option<(u64, usize, bool)> {
+        let c = &(*(state as *const QuicState)).conns[idx];
+        let recv = &c
+            .bidi_streams
+            .iter()
+            .find(|st| st.allocated && st.stream_id == id)?
+            .recv;
+        Some((recv.off, recv.len, recv.ahead()))
     }
 
     /// Largest 1-RTT packet number connection `idx` has received.
@@ -6832,7 +6987,7 @@ pub mod test_helpers {
     /// # Safety
     /// `state` points to an initialised `QuicState`; `idx < MAX_CONNS`.
     pub unsafe fn cont_quiesced(state: *const u8, idx: usize) -> bool {
-        (*(state as *const QuicState)).conns[idx].cont_quiesced
+        (*(state as *const QuicState)).conns[idx].cont_quiesce == super::Quiesce::Stopped
     }
 
     /// Whether the directory has ever granted connection `idx`'s numbers

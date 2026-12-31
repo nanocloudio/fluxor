@@ -194,18 +194,25 @@ modules:
 - Each canvas sink (`wasm_browser_canvas`, `wasm_browser_present`,
   `wasm_browser_gpu`) says which surface is its own with its `surface`
   param, the surface's `id`. A page with one display needs neither.
+- A surface has one picture. When a 2D sink and a GPU sink name the same one,
+  the page shows whichever presented last. `draw_raster`'s `gpu` variant
+  relies on this: its frames come from the GPU or from the processor
+  ([displays.md](../guides/displays.md#drawing-on-a-gpu)).
 - The lowest surface is opaque, and so is one with a `surface_input`. Any
   other keeps its alpha, so the page shows what is under it; the browser puts
   the canvases together and no pixel of one passes through another's producer.
+  The alpha of `wasm_browser_canvas` is straight; that of the two GPU sinks is
+  premultiplied.
 - A surface with a `surface_input` shows only in the hole the picture above
   it left for that raster input. It is hidden until a frame places it, and
   again when a frame leaves it out. `draw_raster` with `placed` set draws
   such a picture and says where the holes are
-  ([displays.md](../guides/displays.md#placed-surfaces)); the shell's
-  canvas sink takes those records on its `placement` port (§4.2), and the
-  page cuts the part they name to the surface's canvas, then moves, scales
-  and clips the canvas to match (`createDisplayStack` in `host_shims.js`). A surface without one fills
-  the display.
+  ([displays.md](../guides/displays.md#placed-surfaces)). The 2D sink takes
+  those records on its `placement` port (§4.2), and a frame that
+  `wasm_browser_present` shows brings its own (§4.4). The page cuts the part
+  they name to the surface's canvas, then moves, scales and clips the canvas to
+  match (`createDisplayStack` in `host_shims.js`). A surface without a
+  `surface_input` fills the display.
 - The top surface takes the pointer, carries the accessibility mirror, and
   is the one the surface traits measure. A `fullscreen` host action (§4.8)
   shows the whole display.
@@ -318,17 +325,33 @@ server answers a path with a query), the kernel runs off the main thread:
 `fluxor-worker.js` loads `host_shims.js` inside a Web Worker (with a
 minimal `window` / `document` stub) and runs `kernel_init` plus the
 `kernel_step` pump there. The page keeps the `AudioContext` and input capture;
-each display surface's canvas is transferred to the worker as an
-`OffscreenCanvas`, so WebGPU present and the 2D canvas sink (§4.2) paint
-worker-side; the worker posts the page where a picture places the surfaces
-under it. The
-accessibility mirror (§4.8) is DOM and stays on the page: the worker
-posts it each checked batch. PCM crosses to the page by
-`postMessage`, and the page pushes the live audio-clock lead back to
-the worker on a ~10 ms timer so the audio-paced sink keeps draining as
-the clock advances. This keeps a CPU-bound core from monopolising the
-page: audio scheduling, GPU promise completion, presentation, and
-input stay live on the main thread.
+each display surface's canvases are transferred to the worker as
+`OffscreenCanvas`es, so WebGPU present and the 2D canvas sink (§4.2) paint
+worker-side. A canvas is painted in 2D or by the GPU, never both, so each
+surface has two, and the worker posts the page which to show, once its
+picture is on it. It also posts where a picture places the surfaces under
+it, naming the canvas the picture is on. The page keeps what it is told of a
+canvas it does not show, and applies it as it shows that canvas, so a
+surface changes canvas and moves what is under it in one task.
+
+A picture painted in the worker does not reach the screen through the page,
+though, and nothing ties the two together. The worker posts the places as it
+paints the picture. The browser takes the picture from the worker when it is
+ready to, usually by the worker's next refresh, and a busy worker or a busy
+browser puts that off. So while a picture and the surfaces under it move, those
+surfaces can lie beside their holes: for a refresh or so as a rule, for longer
+on a busy machine, and there is no number of refreshes that it stays within.
+They are in their holes again once the browser has caught up, and a picture that
+rests lies exactly over them. With the kernel on the page's own thread both
+change in one task, so a graph whose surfaces should not be seen beside their
+holes as they move runs there.
+
+The accessibility mirror (§4.8) is DOM and stays on the page: the worker posts
+it each checked batch. PCM crosses to the page by `postMessage`, and the
+page pushes the live audio-clock lead back to the worker on a ~10 ms timer
+so the audio-paced sink keeps draining as the clock advances. This keeps a
+CPU-bound core from monopolising the page: audio scheduling, GPU promise
+completion, presentation, and input stay live on the main thread.
 
 Input is captured on the page in either mode, into one queue per input
 class (`__fluxor_<class>_queue`: keyboard, pointer, button, gamepad, action,
@@ -375,7 +398,8 @@ host_canvas_present(ptr, len, width: u32, height: u32, format: u32,
 host_canvas_layers(records, len)
 
 // GPU-resident present (wasm_browser_present, §4.4): one video_scanout frame
-// record, copied on the page device from the texture its lease names.
+// record, copied on the page device from the texture its lease names, and
+// behind it the VideoPlacement records it brings, which the module has checked.
 // Answers a DISPOSITION_*: 1 presented, 3 dropped, 4 refused; or 0 for a frame
 // with a time, which waits for its refresh.
 host_present_frame(frame, frame_len, width: u32, height: u32) -> i32
@@ -455,7 +479,7 @@ host_image_decode_close
 host_image_request_open / host_image_request_push /   // the codec's
 host_image_request_decode / host_image_request_extent // exchange half
 
-// Generic GPU surfaces (§4.4). One adapter and one device serve both.
+// Generic GPU surfaces (§4.4). One adapter and one device serve them all.
 host_gpu_raster_*                          // pipelines, buffers, passes, draw, frame
 host_gpu_service_*                         // the GPU contract's device half
 
@@ -525,8 +549,8 @@ Media, transport, and diagnostics:
 | `wasm_browser_canvas`   | `pixels` in (`VideoRaster`); optional `placement` in (`VideoPlacement`) | §4.2 |
 | `wasm_browser_image_codec` | `encoded` in (`OctetStream`) → `pixels` out (`VideoRaster`); `request_in` (`ExchangeRequest`) → `response_out` (`ExchangeResponse`) | §4.3 |
 | `wasm_browser_gpu`      | `commands` in (`OctetStream`); params `width`, `height` (default 800 × 600), `surface` | §4.4 |
-| `wasm_browser_compute`  | `commands` in (`GpuCommand`), `outcomes` out (`GpuOutcome`); optional `scanout` out (`VideoScanout`) and `scanout_outcomes` in (`VideoScanoutOutcome`) | §4.4 |
-| `wasm_browser_present`  | `frames` in (`VideoScanout`), `outcomes` out (`VideoScanoutOutcome`); params `width`, `height`, `surface` | the GPU-resident display sink; §4.4 |
+| `wasm_browser_compute`  | `commands` in (`GpuCommand`), `outcomes` out (`GpuOutcome`); optional `scanout` out (`VideoScanout`) and `scanout_outcomes` in (`VideoScanoutOutcome`); params `resident_mb` (default 128), `staging_kb` (default 8192) | one for each client; §4.4 |
+| `wasm_browser_present`  | `frames` in (`VideoScanout`), `outcomes` out (`VideoScanoutOutcome`); params `width`, `height`, `extent`, `surface` | the GPU-resident display sink; §4.4 |
 | `wasm_browser_websocket`| `tx` in / `rx` out (`OctetStream`) | §4.5 |
 | `wasm_browser_ws`       | `open_in` in, `ws_in` in (`WsFrame`), `ws_out` out (`WsFrame`), `event_out` out | §4.5 |
 | `host_browser_fetch`    | `bytes` out (`OctetStream`); optional `progress` out (`TransferProgress`) | §4.6 |
@@ -609,10 +633,13 @@ it.
 `placement` port takes the `VideoPlacement` records of a picture with
 surfaces under it (`crates/fluxor-abi/src/contracts/video_placement.rs`):
 one set ahead of each frame on `pixels`, saying where each surface shows.
-The module holds a frame until its set has come, checks the records, and
-hands them over with the frame, so the picture and what is under it move
-together. A set with a record the contract refuses places nothing, and is
-counted with the refused frames.
+The module takes a frame's set as the frame's last region arrives, checks the
+records, and hands them over with the frame, so the picture and what is under
+it move together, or nearly so in [worker mode](#worker-mode). It does not wait
+for a set: the producer writes each before the frame it belongs to, and a frame
+that finds none is shown over the surfaces as they are. After a frame it
+refused, the module takes the newest set that has come. A set with a record the
+contract refuses places nothing; it is counted and logged.
 
 The port declares the facts `formats = [rgb565, rgba8]` and
 `regions = [damage, bands]`, so a producer that declares what it sends
@@ -678,31 +705,70 @@ shaders as data and describes the work as a command stream.
   output commit and epochs are the shared cores; the JavaScript half
   owns device objects and nothing else.
 
-Both draw from **one adapter and one device** for the whole page.
+A contract provider serves one client. A page with several clients has a
+`wasm_browser_compute` for each, with its own `resident_mb` and `staging_kb`
+([gpu_contract.md](gpu_contract.md#13-budgets)) and, where the client shows
+something, its own `wasm_browser_present`
+([gpu_contract.md](gpu_contract.md#15-composition) has a graph of two). The
+page keeps the device objects of each instance apart and ends them with it.
+Each instance takes about 1 MB of the page's memory for its buffers and tables,
+beside what any module's instance takes.
+
+All of them draw from **one adapter and one device** for the whole page.
 WebGPU resources belong to the device that created them, so a second
 device would be a disjoint resource world: a buffer a compute shader
 wrote could not be bound as raster geometry without a CPU round trip at
 every hand-off. Sharing a device does not merge the surfaces'
-capabilities or oblige either to own a swapchain — it only makes the
+capabilities or oblige any to own a swapchain — it only makes the
 hand-off expressible.
 
-Sharing a device also shares its end. When the device is lost, or a
-contract reset destroys it, every surface on the page sees the same
-loss: the contract provider reports it as a new epoch and opens a
-successor; the raster surface initialises again, and refuses commands
-naming pipelines, targets or buffers until the app sends them again.
+Sharing a device also shares its end. When the device is lost, every surface
+on the page sees the same loss: each contract provider reports it as a new
+epoch and asks for a successor, waiting between attempts when the browser gives
+none ([gpu_contract.md](gpu_contract.md#14-faults-and-recovery)); the raster
+surface initialises again, and refuses commands naming pipelines, targets or
+buffers until the app sends them again. A contract reset is not a loss: it ends
+the objects of the provider that was asked, and the device and every other
+surface go on.
 
 - **Present** (`wasm_browser_present`, `capabilities = ["video.scanout",
   "display.scanout"]`, `transfer = "device_copy"`): the display sink of the
   contract's presentation hand-off. When `wasm_browser_compute` has its
   `scanout` ports wired to this sink, it advertises
   `FEATURE_PRESENT_HANDOFF`. It forwards each export once its render has
-  completed, and lodges the frame's lease with the page device
-  (`host_gpu_service_lease`). The sink resolves the lease there and copies
-  the leased texture into its WebGPU canvas on the same device: no pixel
-  reaches CPU-visible memory, and completion means queued. Each frame gets
-  one outcome back. The provider then drops the lease and lets the storage
-  go. A device loss ends every lease and advances the sink's generation.
+  completed, and lodges the frame's lease with the page
+  (`host_gpu_service_lease`). The sink resolves the lease there, among those of
+  the provider the frame names, and copies the leased texture into its WebGPU
+  canvas on the same device: no pixel reaches CPU-visible memory, and
+  completion means queued. Each frame gets one outcome back. The provider then
+  drops the lease and lets the storage go. A device loss ends every lease and
+  advances the sink's generation; a contract reset ends the leases of its own
+  provider and leaves the generation as it is.
+
+  The canvas is `width` by `height`, and a frame of another extent is answered
+  stale. With `extent: frame` those are the largest extent instead, and the
+  canvas takes each frame's own, as the 2D sink's does.
+
+  A frame may say where the page's other display surfaces show through its
+  picture: `VideoPlacement` records follow its own record, one set of up to 720
+  bytes. The module checks them and hands them to the page with the frame, and
+  the page moves those surfaces as it shows it; [worker mode](#worker-mode) says
+  how near the two come there. A frame that is answered stale,
+  dropped or refused moves none, one that waits for its time keeps its set until
+  then, and one that brings no set leaves them where they are. A set with a
+  record the contract refuses places nothing; it is counted and logged. A record
+  that is no frame is passed over with as many bytes behind it as it says its set
+  has, and is counted and logged as well.
+
+  A page learns of a lost device only when the browser reports it, so the last
+  frames given to that device may be answered presented and never show, and yet
+  have moved the surfaces under them. The next picture puts those in its holes.
+
+  The canvas takes a frame's extent before it has a texture to copy to, and a
+  change of extent empties it. If the browser then gives no texture, the frame is
+  answered dropped and the canvas stays empty until the next one. The producer
+  whose newest frame that was sends it again, as `draw_raster` does: once, and
+  after that it draws on the processor.
 
   A frame that names a time (in the kernel's microseconds) waits on the page,
   up to four at once, and is copied in the animation frame callback of its
@@ -1330,9 +1396,12 @@ A browser-host integration is healthy when:
   record constants, the key and wheel constants) equal the contract's:
   each is declared on a line naming the contract constant it stands
   for, and `fluxor ci` compares them.
-- `fluxor ci` has no browser. The `wasm-host-shims (node)` phase drives
-  the real host files against a small DOM; a screen reader, an input
-  method and a phone keyboard are checked by hand.
+- `fluxor ci` drives the real host files against a small DOM in its
+  `wasm-host-shims (node)` phase. Its `gpu-browser` phase runs a headless
+  Chromium on a software adapter, for the GPU contract and for
+  `draw_raster`'s `gpu` variant, and reports itself skipped where Chromium
+  or Mesa's lavapipe is not installed. A screen reader, an input method and
+  a phone keyboard are checked by hand.
 - Every wasm extern, the kernel's and each surface module's, has a matching
   `host_*` shim entry, and the shims behave as the modules above rely on when
   driven from

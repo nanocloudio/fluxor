@@ -265,6 +265,9 @@ type Answer = std::result::Result<Option<Rc<ModuleArtifact>>, String>;
 /// Resolves the modules of one graph (or one project's stacks and packages).
 pub struct ModuleResolver {
     spec: ResolverSpec,
+    /// The runtime of the graph's target. `None` where only the ABI is
+    /// known, or neither.
+    runtime: Option<String>,
     pins: Rc<Vec<Pin>>,
     store: Rc<OnceCell<std::result::Result<crate::oci_store::OciStore, String>>>,
     cache: RefCell<HashMap<(String, Option<String>), Answer>>,
@@ -328,10 +331,46 @@ impl ModuleResolver {
                 install_root,
                 ..spec
             },
+            runtime: None,
             pins: Rc::new(pins),
             store: Rc::new(OnceCell::new()),
             cache: RefCell::new(HashMap::new()),
         })
+    }
+
+    /// This resolver for a graph that runs under `runtime`, which decides
+    /// between the builds of a type that share an ABI ([`Self::runs_here`]).
+    fn under(self, runtime: Option<&str>) -> Self {
+        ModuleResolver {
+            runtime: runtime.map(str::to_string),
+            ..self
+        }
+    }
+
+    /// Whether a build for the runtimes of `mask` runs where the graph does:
+    /// under its runtime, or, where only the ABI is known, under one that
+    /// loads it. For a member with neither it is its own node's to say.
+    fn runs_here(&self, mask: u16) -> bool {
+        match (&self.runtime, &self.spec.abi) {
+            (Some(rt), _) => crate::runtime_abi::runtime(rt).is_none_or(|r| mask & r.bit != 0),
+            (None, Abi::Module(abi)) => crate::runtime_abi::mask_on_abi(mask, abi),
+            (None, Abi::Unplaced) => true,
+        }
+    }
+
+    /// Refuse the variant `m` describes where it does not run and another
+    /// variant of the type does. An artefact of it an earlier build left on
+    /// the shelf is no answer.
+    fn refuse_variant_elsewhere(&self, type_name: &str, m: &Manifest) -> Result<()> {
+        let place = self
+            .runtime
+            .as_deref()
+            .or(self.spec.abi.name())
+            .unwrap_or_default();
+        match m.variant_refusal(type_name, place, &|mask| self.runs_here(mask)) {
+            Some(why) => Err(Error::Config(why)),
+            None => Ok(()),
+        }
     }
 
     /// The resolver for one graph: the project anchored at the config, the
@@ -388,6 +427,7 @@ impl ModuleResolver {
             store_dir: None,
             package,
         })
+        .map(|r| r.under(target.map(|t| t.runtime())))
     }
 
     /// The resolver a launch of a package resolves its graph with: the
@@ -407,6 +447,7 @@ impl ModuleResolver {
             store_dir: None,
             package: Some(dir.to_path_buf()),
         })
+        .map(|r| r.under(Some(target.runtime())))
     }
 
     /// The resolver for a project's own stacks and packages: no graph
@@ -432,6 +473,7 @@ impl ModuleResolver {
                 shelf: None,
                 ..self.spec.clone()
             },
+            runtime: None,
             pins: Rc::clone(&self.pins),
             store: Rc::clone(&self.store),
             cache: RefCell::new(HashMap::new()),
@@ -452,7 +494,8 @@ impl ModuleResolver {
     }
 
     /// `(T, V)` resolved: `Ok(None)` when nothing pins the type family and
-    /// no root has `T`.
+    /// no root has `T`. A `V` that does not run where the graph does, though
+    /// other variants of `T` do, is refused naming those.
     pub fn resolve(
         &self,
         type_name: &str,
@@ -464,7 +507,12 @@ impl ModuleResolver {
         }
         let answer = self
             .resolve_uncached(type_name, variant)
-            .map(|a| a.map(Rc::new))
+            .and_then(|a| {
+                if let Some(a) = &a {
+                    self.refuse_variant_elsewhere(type_name, &a.manifest)?;
+                }
+                Ok(a.map(Rc::new))
+            })
             .map_err(|e| match e {
                 Error::Config(m) | Error::Module(m) => m,
                 other => other.to_string(),
@@ -783,6 +831,8 @@ impl ModuleResolver {
             }
         }
         if via_bare && default_variant(&artifact.manifest) != variant {
+            // Its project has no artefact of it to pin for this target.
+            self.refuse_variant_elsewhere(type_name, &artifact.manifest)?;
             return Err(Error::Config(format!(
                 "module '{type_name}' is pinned as {type_name}, not as {key}"
             )));
@@ -1266,6 +1316,8 @@ struct Candidate {
     /// The variant's name; `None` for a type that declares no variants.
     name: Option<String>,
     default: bool,
+    /// The runtimes it is built for.
+    hardware_targets: u16,
     capabilities: std::collections::BTreeSet<String>,
     ports: std::collections::BTreeSet<String>,
 }
@@ -1328,6 +1380,7 @@ fn candidates(m: &Manifest) -> Vec<Candidate> {
         return vec![Candidate {
             name: None,
             default: true,
+            hardware_targets: m.hardware_targets,
             capabilities,
             ports,
         }];
@@ -1337,6 +1390,7 @@ fn candidates(m: &Manifest) -> Vec<Candidate> {
         .map(|v| Candidate {
             name: Some(v.name.clone()),
             default: v.default,
+            hardware_targets: v.hardware_targets,
             capabilities: capabilities
                 .iter()
                 .filter(|c| !v.omit_capabilities.contains(*c))
@@ -1351,17 +1405,27 @@ fn candidates(m: &Manifest) -> Vec<Candidate> {
         .collect()
 }
 
-/// The build of module type `ty` that covers `needs` and omits none of
-/// `wired`, and that no other such build is smaller than: `None` for the
-/// default build. With `named`, that variant is checked instead of chosen.
+/// The build of module type `ty` that runs where the graph does (`runs`, by
+/// its runtimes), covers `needs` and omits none of `wired`, and that no other
+/// such build is smaller than: `None` for the default build. With `named`,
+/// that variant is checked instead of chosen.
 fn choose(
     ty: &str,
     m: &Manifest,
     needs: &[Need],
     wired: &std::collections::BTreeSet<String>,
     named: Option<&str>,
+    runs: &dyn Fn(u16) -> bool,
 ) -> std::result::Result<Option<String>, String> {
-    let all = candidates(m);
+    let (here, elsewhere): (Vec<Candidate>, Vec<Candidate>) = candidates(m)
+        .into_iter()
+        .partition(|c| runs(c.hardware_targets));
+    // A type with no build here at all is the placement check's to refuse.
+    let (all, elsewhere) = if here.is_empty() {
+        (elsewhere, Vec::new())
+    } else {
+        (here, elsewhere)
+    };
     let fits = |c: &Candidate| -> std::result::Result<(), String> {
         if let Some(n) = c.lacks(needs) {
             return Err(format!(
@@ -1392,7 +1456,7 @@ fn choose(
             all.iter()
                 .all(|c| c.lacks(std::slice::from_ref(*n)).is_some())
         });
-        return Err(match unprovided {
+        let why = match unprovided {
             Some(n) => format!(
                 "`{}`, which {} requires, is provided by no build of module type '{ty}'",
                 n.capability, n.by
@@ -1405,7 +1469,22 @@ fn choose(
                     .collect::<Vec<_>>()
                     .join("; ")
             ),
-        });
+        };
+        let other: String = elsewhere
+            .iter()
+            .filter(|c| fits(c).is_ok())
+            .map(|c| {
+                let on: Vec<&str> = crate::runtime_abi::runtimes_in(c.hardware_targets)
+                    .map(|r| r.id)
+                    .collect();
+                format!(
+                    "; {} covers it and runs on {} alone",
+                    c.label(),
+                    on.join(", ")
+                )
+            })
+            .collect();
+        return Err(why + &other);
     }
     let minimal: Vec<&&Candidate> = covering
         .iter()
@@ -1436,7 +1515,9 @@ pub fn chosen_variants(
     config: &serde_json::Value,
     r: &ModuleResolver,
 ) -> Result<Vec<ChosenVariant>> {
-    chosen_variants_by(config, &|ty, variant| r.resolve(ty, variant))
+    chosen_variants_by(config, &|ty, variant| r.resolve(ty, variant), &|mask| {
+        r.runs_here(mask)
+    })
 }
 
 /// Write [`chosen_variants`] into `config`: each instance a requirement
@@ -1479,10 +1560,12 @@ pub fn apply_chosen(config: &mut serde_json::Value, chosen: &[ChosenVariant]) {
 /// A way of resolving a module type's build, by type and variant.
 type ResolveBuild<'a> = dyn Fn(&str, Option<&str>) -> Result<Option<Rc<ModuleArtifact>>> + 'a;
 
-/// [`chosen_variants`] over any way of resolving a type's build.
+/// [`chosen_variants`] over any way of resolving a type's build, and of
+/// telling from its runtimes whether one runs where the graph does.
 fn chosen_variants_by(
     config: &serde_json::Value,
     resolve: &ResolveBuild<'_>,
+    runs: &dyn Fn(u16) -> bool,
 ) -> Result<Vec<ChosenVariant>> {
     use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
@@ -1595,7 +1678,7 @@ fn chosen_variants_by(
             }
         }
         let variant =
-            choose(ty, &artifact.manifest, &needs, &wired, named).map_err(Error::Config)?;
+            choose(ty, &artifact.manifest, &needs, &wired, named, runs).map_err(Error::Config)?;
         if named.is_some() {
             continue;
         }
@@ -1711,13 +1794,127 @@ mod variant_choice_tests {
     fn chosen_for(config: &serde_json::Value, engine: &str) -> Result<Vec<ChosenVariant>> {
         let eng = artifact("eng", engine);
         let cli = artifact("cli", CONSUMER);
-        chosen_variants_by(config, &|ty, _| {
+        let resolve = |ty: &str, _: Option<&str>| -> Result<Option<Rc<ModuleArtifact>>> {
             Ok(match ty {
                 "eng" => Some(eng.clone()),
                 "cli" => Some(cli.clone()),
                 _ => None,
             })
+        };
+        chosen_variants_by(config, &resolve, &|_| true)
+    }
+
+    /// An engine for two chips and every process host, whose `wide` build
+    /// has all it can do and is for the process hosts, and whose `regex`
+    /// build is for all but one of the chips.
+    const PLACED: &str = "version = \"0.1.0\"\n\
+        hardware_targets = [\"rp2350\", \"bcm2712\", \"process\"]\n\
+        capabilities = [\"eng.regex\", \"eng.big_int\"]\n\n\
+        [[ports]]\nname = \"result\"\ndirection = \"output\"\ncontent_type = \"OctetStream\"\n\n\
+        [[ports]]\nname = \"debug\"\ndirection = \"output\"\ncontent_type = \"OctetStream\"\n\n\
+        [[variant]]\nname = \"plain\"\nfeatures = []\ndefault = true\n\
+        omit_capabilities = [\"eng.big_int\"]\n\n\
+        [[variant]]\nname = \"regex\"\nfeatures = [\"regex\"]\n\
+        hardware_targets = [\"bcm2712\", \"process\"]\n\
+        omit_capabilities = [\"eng.big_int\"]\nomit_ports = [\"debug\"]\n\n\
+        [[variant]]\nname = \"wide\"\nfeatures = [\"wide\"]\n\
+        hardware_targets = [\"process\"]\n";
+
+    /// A resolver for a graph on `abi`, under `runtime` where that is known,
+    /// over a project in `dir` whose tree has [`PLACED`] as `eng`, with an
+    /// artefact of every build on the shelf.
+    fn placed(dir: &Path, abi: &str, runtime: Option<&str>) -> ModuleResolver {
+        let module = dir.join("modules/app/eng");
+        let shelf = dir.join("shelf");
+        for d in [&module, &shelf] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(module.join("manifest.toml"), PLACED).unwrap();
+        for name in ["eng", "eng-regex", "eng-wide"] {
+            std::fs::write(shelf.join(format!("{name}.fmod")), b"built").unwrap();
+        }
+        ModuleResolver::new(ResolverSpec {
+            project_root: dir.to_path_buf(),
+            abi: Abi::Module(abi.into()),
+            shelf: Some(shelf),
+            search_paths: Vec::new(),
+            install_root: None,
+            store_dir: Some(dir.join("store")),
+            package: None,
         })
+        .unwrap()
+        .under(runtime)
+    }
+
+    /// The choice is among the builds that run on the graph's target: one
+    /// for another runtime is not chosen though it shares the ABI, and is
+    /// named when it alone would have done.
+    #[test]
+    fn a_variant_for_another_target_is_not_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = |abi: &str, runtime: &str, requires: &str| {
+            let wired = json!([{"from": "e.result", "to": "sink.in"}]);
+            chosen_variants(
+                &graph(json!([requires]), wired),
+                &placed(dir.path(), abi, Some(runtime)),
+            )
+            .map(|c| variant_of(&c, "e"))
+        };
+        assert_eq!(
+            on("aarch64", "bcm2712", "eng.regex").unwrap(),
+            Some("regex".into())
+        );
+        assert_eq!(
+            on("thumbv8m", "rp2350", "eng.regex").unwrap(),
+            None,
+            "the smaller `regex` build is not for this chip"
+        );
+        let host = crate::test_host::host_runtime();
+        assert_eq!(
+            on("aarch64", host, "eng.big_int").unwrap(),
+            Some("wide".into())
+        );
+        let e = on("aarch64", "bcm2712", "eng.big_int")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("is provided by no build of module type 'eng'")
+                && e.contains(&format!(
+                    "variant 'wide' covers it and runs on {host} alone"
+                )),
+            "{e}"
+        );
+    }
+
+    /// A graph that names a variant on a target it is not built for is told
+    /// which variants run there, whatever the shelf holds; the runtime
+    /// decides where it is known, and the ABI where it is not.
+    #[test]
+    fn a_named_variant_for_another_target_is_refused_naming_those_for_this_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::test_host::host_runtime();
+        for (abi, runtime) in [("aarch64", Some("bcm2712")), ("thumbv8m", None)] {
+            let r = placed(dir.path(), abi, runtime);
+            let e = message(r.require("e", "eng", Some("wide")).unwrap_err());
+            let place = runtime.unwrap_or(abi);
+            assert!(
+                e.starts_with("module 'e' (type 'eng'): variant 'wide' of eng")
+                    && e.contains(&format!("runs on `{host}`, not on `{place}`"))
+                    && e.contains("'plain' (the default)"),
+                "{e}"
+            );
+            assert_eq!(e.contains("'regex'"), abi == "aarch64", "{e}");
+            r.require("e", "eng", None).expect("the default runs there");
+            r.unplaced()
+                .require("e", "eng", Some("wide"))
+                .expect("a member of another node is that node's to place");
+        }
+        for runtime in [Some(host), None] {
+            let a = placed(dir.path(), "aarch64", runtime)
+                .require("e", "eng", Some("wide"))
+                .expect("its own target");
+            assert!(a.is_built());
+        }
     }
 
     /// One engine instance `e` whose `prog` output requires `requires`.

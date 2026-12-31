@@ -15,6 +15,8 @@
 //!   has one beyond `std::env::current_exe`;
 //! * `PLAYWRIGHT_CHROMIUM`: where a Playwright Chromium revision directory
 //!   holds its browser on this host, if Playwright ships one for it;
+//! * `WINDOW_TEST`: the script that shows a GPU client's picture in a window
+//!   of this host's, and the programs it opens the window with, if there is one;
 //! * `root`: where the host keeps its sealing root key: `open()` it,
 //!   `make(given)` one, say why it is `absent()`, whether it `is_accounts_own()`
 //!   and its `recovery_file()`, `recover(code)` it and `renew_code()`.

@@ -108,7 +108,7 @@ host that holds the privilege the node was started with.
 | Identity | No provider runs as the host's most privileged user. A provider holding a secret runs under an identity of its own that the runtime cannot inspect. |
 | Child | The spawner's own name for a provider it started; `SIGNAL` and `EXITED` name children, never the host's process identifiers. |
 | Records | The node image is authoritative: it came from the operator before the runtime existed, and its signature, when the host has a signing root, guards it at rest. The spawner's records are that image's, fixed for its session: a live add carries no host provider (the kernel refuses one, and so does the composer), and host providers enter with the node image, at boot or by a signed image-slot update followed by a session restart. |
-| Link | A channel between two providers whose pair the image declares (a record's `link` argument names its peer's module) (`fluxor_contracts::host_lane::link`). Each such provider starts with a **link channel** from the spawner beside its lane; at each start of either provider while the other runs, the spawner makes a fresh link and hands one end to each over their link channels (`PEER`), so a provider that starts again is linked again and the peer that stayed learns of it from the spawner. A link whose other end closes takes what its peer said over it with it. The workload provider hands the network provider each owner's host process and a handle that administers the owner's own network, opened inside the owner's own namespaces; the runtime never holds either end of a link, nor a link channel. |
+| Link | A channel between two providers whose pair the image declares (`fluxor_contracts::host_lane::link`, [links](#links)). Each such provider starts with a **link channel** from the spawner beside its lane; at each start of either provider while the other runs, the spawner makes a fresh link and hands one end to each over their link channels (`PEER`), so a provider that starts again is linked again and the peer that stayed learns of it from the spawner. A link whose other end closes takes what its peer said over it with it. The runtime never holds either end of a link, nor a link channel. |
 
 | Kind | From | Meaning |
 |---|---|---|
@@ -118,7 +118,7 @@ host that holds the privilege the node was started with.
 | `REFUSED` | spawner | not started: unknown record, told words, absent binary, pin, identity, start, handles, protocol |
 | `EXITED` | spawner | a child ended, and its status |
 | `SIGNAL` | runtime | end a child: `TERM` or `KILL`, nothing else |
-| `PEER` | spawner, on a provider's link channel | a fresh link to the provider's peer, replacing any it held |
+| `PEER` | spawner, on a provider's link channel | a fresh link to one of the provider's peers, named by its place in the provider's list of them, replacing any it held to that one |
 
 A provider that ends without being asked to — not the run's terminal, not
 stopped by the runtime, not one that ended its work with its inputs — is
@@ -136,6 +136,58 @@ The new instance's link is the spawner's to make. A provider whose lane
 ends without the runtime's `STOP` treats it as the runtime's crash: what it
 set up on the host is left for the next start's collection, as if it had
 been killed with the runtime.
+
+## Links
+
+Two pairs of providers are linked, each declared in its own way.
+
+**The workload provider and the network provider.** The workload provider's
+`link` argument names the module whose provider is its peer. It hands that
+provider each owner's host process and a handle that administers the owner's
+own network, opened inside the owner's own domain.
+
+**A provider that draws and one that shows.** A module's manifest names the
+outputs that are links:
+
+```toml
+[host_provider]
+channels = [{ output = "scanout", entry = "VideoScanout:len32@4+80:800" }]
+links = ["scanout"]
+```
+
+The wiring makes the pair. When `scanout` of instance `scene` leads to
+`frames` of instance `screen`, the composer tells the provider of `scene`
+`instance=scene peers=scanout:screen` and that of `screen`
+`instance=screen peers=frames:scene`. A provider with several links has a
+pair for each, at most eight, and knows a peer by its place in that list. A
+module with no link is told neither word, and an output of `links` that the
+graph leaves unwired makes none.
+
+The spawner reads the pairs from these words alone, so the composer refuses,
+by name, an output of `links` that leads anywhere but straight to one input of
+one other module a host provider realises. That excludes
+
+- a module that is code, a tee among them, and two inputs, which would be
+  given a tee;
+- an input that another output feeds too;
+- a second link between the same two modules, in either direction, and a
+  module's link to itself.
+
+The records still cross on the two lanes, through the graph. The link carries
+only what the runtime must not hold: memory that both processes have open on
+one GPU. The drawing provider makes up to three pictures and hands each over
+once. After that a message says which side holds a picture, and only that side
+touches it.
+
+| Kind | From | Meaning |
+|---|---|---|
+| `PICTURE` | drawing provider, with one handle | a picture's size, format, bytes, GPU and driver, and its memory; the showing provider holds it |
+| `FILLED` | drawing provider | the picture is the frame of this lease, or the picture that tests the path; the showing provider holds it |
+| `FREE` | showing provider | the picture is the drawing provider's again |
+| `REFUSED` | showing provider | the picture is forgotten, and why: another GPU or driver, a driver that cannot share, a size or format it does not show, or a test picture that arrived wrong |
+
+Neither side waits on the other's work on the GPU. Each waits for its own
+before it gives the picture away, so a side that ends keeps nobody waiting.
 
 ## Open sets
 

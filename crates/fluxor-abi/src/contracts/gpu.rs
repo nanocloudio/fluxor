@@ -300,9 +300,10 @@ pub const OP_RELEASE_FENCE: u16 = 0x0051;
 /// releases the reservation; after dispatch it can only suppress publication
 /// until the device finishes. The disposition says which happened.
 pub const OP_CANCEL: u16 = 0x0060;
-/// Wait for physical quiescence of this owner's work. Payload: empty. The
-/// fence completes only when the device has actually finished — channel
-/// drainage alone does not prove a GPU is idle.
+/// Wait for the end of everything accepted before this request, whoever
+/// asked for it. Payload: empty. The fence completes only when the device
+/// has actually finished that work — channel drainage alone does not prove a
+/// GPU is idle. What is accepted later does not hold it back.
 pub const OP_DRAIN: u16 = 0x0061;
 /// Reset the device. Payload: `[scope u8][pad u8×3]`. Terminates every
 /// affected accepted request, bumps the device epoch and invalidates all
@@ -313,7 +314,12 @@ pub const OP_RESET: u16 = 0x0062;
 /// [`EXPORT_SURFACE_LEN`] bytes:
 /// `[view u64][width u32][height u32][format u32][colour_space u32]`
 /// `[producer_fence u64][sink_generation u32][0 u32]`
-/// `[damage_x u32][damage_y u32][damage_w u32][damage_h u32][time u64]`.
+/// `[damage_x u32][damage_y u32][damage_w u32][damage_h u32][time u64]`,
+/// and behind them nothing, or the set of `video_placement` records that says
+/// where the surfaces under the picture show. The set goes to the sink with
+/// the frame (`video_scanout`, THE SET). One that does not measure is refused
+/// with [`REASON_MALFORMED`], and any by a provider that keeps none with
+/// [`REASON_UNSUPPORTED_FEATURE`].
 ///
 /// `producer_fence` names the live fence whose completion publishes the
 /// view, so an export can be admitted before the render finishes;
@@ -321,7 +327,8 @@ pub const OP_RESET: u16 = 0x0062;
 /// own fence waits on it and completes when the frame has been forwarded to
 /// the sink: the export-completion fence and the render fence stay two
 /// fences. Answered with [`OUT_HANDLE`] (the surface) and [`OUT_SURFACE`]
-/// (the `video_scanout` frame record the sink is sent); later, once, with
+/// (the `video_scanout` frame record the sink is sent, without the set);
+/// later, once, with
 /// [`OUT_SURFACE_RETIRED`] carrying the sink's outcome.
 pub const OP_EXPORT_SURFACE: u16 = 0x0070;
 /// Release a surface. Payload: `[surface u64]`. Refused with
@@ -329,7 +336,7 @@ pub const OP_EXPORT_SURFACE: u16 = 0x0070;
 /// has, the release is accepted and the slot, with the storage it retains,
 /// is reclaimed when the sink's outcome arrives.
 pub const OP_RELEASE_SURFACE: u16 = 0x0071;
-/// Payload bytes of [`OP_EXPORT_SURFACE`].
+/// Payload bytes of [`OP_EXPORT_SURFACE`] ahead of its set.
 pub const EXPORT_SURFACE_LEN: usize = 64;
 
 // ── Submission items (u8 sub-opcode inside OP_SUBMIT) ───────────────────
@@ -492,7 +499,8 @@ pub const OUT_FAILED: u16 = 0x8004;
 pub const OUT_CANCELLED: u16 = 0x8005;
 /// The device epoch was lost or reset; every outstanding fence terminates
 /// here and every handle of the old epoch is invalid. Payload:
-/// `[old_epoch u32][new_epoch u32][reason u16][pad u16][blast u32]`.
+/// `[old_epoch u32][new_epoch u32][reason u16][pad u16][blast u32]`. An
+/// `old_epoch` of 0, which no device has, says that the provider has started.
 pub const OUT_DEVICE_LOST: u16 = 0x8006;
 /// Capability record — see [`CAPS_LEN`] and the `caps_*` offsets below.
 pub const OUT_CAPS: u16 = 0x8007;
@@ -506,7 +514,8 @@ pub const OUT_RESULT: u16 = 0x8008;
 pub const OUT_HANDLE: u16 = 0x8009;
 /// The frame record a surface export sends its sink: a `video_scanout`
 /// frame, [`video_scanout::FRAME_LEN`] bytes. Carries the opaque lease, never
-/// the producer's view or fence handles.
+/// the producer's view or fence handles, and the length of the set the sink
+/// is sent behind it, not the set.
 pub const OUT_SURFACE: u16 = 0x800A;
 /// One page of the program catalogue. Payload:
 /// `[generation u32][next_cursor u32][entry_count u32][pad u32][entries…]`,
@@ -535,7 +544,8 @@ pub const CANCEL_PRE_DISPATCH: u8 = 1;
 /// The device had already started; the work ran to completion and only its
 /// publication was suppressed. Cancellation cannot un-run a dispatch.
 pub const CANCEL_SUPPRESSED: u8 = 2;
-/// A dependency of this work was cancelled, so it never became runnable.
+/// A dependency of this work was cancelled, so nothing it made is
+/// published.
 pub const CANCEL_DEPENDENCY: u8 = 3;
 
 // ── Reject / failure reasons ────────────────────────────────────────────
@@ -3203,8 +3213,8 @@ impl SurfaceExport {
     }
 }
 
-/// `OP_EXPORT_SURFACE` — see [`OP_EXPORT_SURFACE`] for the layout.
-pub fn req_export_surface(out: &mut [u8], corr: u64, e: &SurfaceExport) -> Option<usize> {
+/// The fields of an `OP_EXPORT_SURFACE` payload.
+fn export_fields(e: &SurfaceExport) -> [u8; EXPORT_SURFACE_LEN] {
     let mut p = [0u8; EXPORT_SURFACE_LEN];
     le::put_u64(&mut p, 0, e.view);
     le::put_u32(&mut p, 8, e.width);
@@ -3218,7 +3228,36 @@ pub fn req_export_surface(out: &mut [u8], corr: u64, e: &SurfaceExport) -> Optio
     le::put_u32(&mut p, 48, e.damage[2]);
     le::put_u32(&mut p, 52, e.damage[3]);
     le::put_u64(&mut p, 56, e.time);
-    encode_record(out, OP_EXPORT_SURFACE, corr, &p)
+    p
+}
+
+/// `OP_EXPORT_SURFACE` — see [`OP_EXPORT_SURFACE`] for the layout.
+pub fn req_export_surface(out: &mut [u8], corr: u64, e: &SurfaceExport) -> Option<usize> {
+    encode_record(out, OP_EXPORT_SURFACE, corr, &export_fields(e))
+}
+
+/// [`req_export_surface`] of a picture with surfaces under it. `set` is one
+/// whole set of `video_placement` records, which says where they show, or
+/// that none does; empty, the request is the one that says nothing of them.
+pub fn req_export_surface_over(
+    out: &mut [u8],
+    corr: u64,
+    e: &SurfaceExport,
+    set: &[u8],
+) -> Option<usize> {
+    let body = EXPORT_SURFACE_LEN.checked_add(set.len())?;
+    if body > MAX_PAYLOAD as usize {
+        return None;
+    }
+    let record = out.get_mut(..HEADER_LEN + body)?;
+    let (head, payload) = record.split_first_chunk_mut::<HEADER_LEN>()?;
+    let (fields, behind) = payload.split_first_chunk_mut::<EXPORT_SURFACE_LEN>()?;
+    *head = Header::new(OP_EXPORT_SURFACE, body as u32, corr).encode();
+    *fields = export_fields(e);
+    for (to, from) in behind.iter_mut().zip(set) {
+        *to = *from;
+    }
+    Some(HEADER_LEN + body)
 }
 
 // ── Submission item encoders ────────────────────────────────────────────

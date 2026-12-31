@@ -286,14 +286,11 @@ impl GpuDevice<'_> {
         // does not exist until this validation passes — which is why the
         // wait graph is acyclic by construction.
         let mut waits = [NO_SLOT; MAX_WAITS];
-        let mut wait_gens = [0u16; MAX_WAITS];
-        for i in 0..wait_count {
+        for (i, wait) in waits.iter_mut().enumerate().take(wait_count) {
             let h = le::u64_at(p, waits_off + i * 8).ok_or((REASON_MALFORMED, 0))?;
-            let idx = self
+            *wait = self
                 .check_handle(h, KIND_FENCE, owner)
                 .map_err(|r| (r, 0))?;
-            waits[i] = idx;
-            wait_gens[i] = handle_generation(h);
         }
 
         // The plan scratch is the caller's, lent out of the tables for the
@@ -308,7 +305,7 @@ impl GpuDevice<'_> {
             items,
             &mut *scratch,
             ceiling,
-            (&waits[..wait_count], &wait_gens[..wait_count]),
+            &waits[..wait_count],
             reserve,
         );
         self.t.plan = scratch;
@@ -333,7 +330,7 @@ impl GpuDevice<'_> {
         items: &[u8],
         scratch: &mut [PlanEntry],
         ceiling: usize,
-        (waits, wait_gens): (&[u16], &[u16]),
+        waits: &[u16],
         reserve: usize,
     ) -> Result<u16, (u16, u32)> {
         // Walk the item list twice: once to validate everything, once (in the
@@ -362,7 +359,6 @@ impl GpuDevice<'_> {
         {
             let f = &mut self.t.fences[fence as usize];
             f.waits[..waits.len()].copy_from_slice(waits);
-            f.wait_gens[..waits.len()].copy_from_slice(wait_gens);
             f.wait_count = waits.len() as u8;
         }
         for e in plan.entries() {
@@ -958,13 +954,22 @@ impl GpuDevice<'_> {
         if len == 0 {
             return Err((REASON_MALFORMED, 0));
         }
-        let (s_res, _) = self.resolve_read_range(src, owner, 0, len)?;
-        let (d_res, _) = self.resolve_write_range(dst, owner, 0, len)?;
+        let (s_res, s_off) = self.resolve_read_range(src, owner, 0, len)?;
+        let (d_res, d_off) = self.resolve_write_range(dst, owner, 0, len)?;
+        check_whole_words(&[s_off, d_off, len])?;
         if s_res == d_res {
             return Err((REASON_ALIASED_OUTPUT, 0));
         }
         let s = self.t.resources[s_res as usize];
         let d = self.t.resources[d_res as usize];
+        for (res, usage) in [(&s, USAGE_COPY_SRC), (&d, USAGE_COPY_DST)] {
+            if res.kind != KIND_BUFFER {
+                return Err((REASON_BAD_KIND, res.kind as u32));
+            }
+            if res.usage & usage == 0 {
+                return Err((REASON_USAGE_DENIED, usage));
+            }
+        }
         plan.add_read(s_res, s.generation, self.candidate_pending(s_res))?;
         plan.add_write(d_res, d.generation, d.usage & USAGE_CANDIDATE != 0)?;
         plan.add_object(KIND_VIEW, handle_index(src), handle_generation(src))?;
@@ -1149,8 +1154,17 @@ impl GpuDevice<'_> {
         if write && res.sealed {
             return Err((REASON_SEALED, 0));
         }
-        let span = copy_buffer_span(format, aspect, bc, extent, self.limits.row_pitch_align)
-            .map_err(|r| (r, 0))?;
+        // Laid out from the buffer's start, which is where a device counts from.
+        let in_buffer = BufferCopy {
+            offset: v
+                .offset
+                .checked_add(bc.offset)
+                .ok_or((REASON_BAD_RANGE, 0))?,
+            ..*bc
+        };
+        let align = self.limits.row_pitch_align;
+        let span =
+            copy_buffer_span(format, aspect, &in_buffer, extent, align).map_err(|r| (r, 0))?;
         let end = bc.offset.checked_add(span).ok_or((REASON_BAD_RANGE, 0))?;
         if end > v.length {
             return Err((REASON_BAD_RANGE, 0));
@@ -1869,7 +1883,9 @@ pub const fn copy_block_bytes(format: u32, aspect: u8) -> Option<u32> {
 
 /// Bytes the buffer side of a texture copy spans from its offset, after
 /// checking its layout: offset block-aligned, `bytes_per_row` a multiple of
-/// `row_align` and wide enough, `rows_per_image` tall enough.
+/// `row_align` and wide enough, `rows_per_image` tall enough. Either may be 0,
+/// for none, where only one row or one image is copied; one that is stated
+/// holds for that too.
 pub fn copy_buffer_span(
     format: u32,
     aspect: u8,
@@ -1895,11 +1911,11 @@ pub fn copy_buffer_span(
     }
     let row_bytes = blocks_w * block;
     let bpr = bc.bytes_per_row as u64;
-    if (rows > 1 || depth > 1) && bpr < row_bytes {
+    if (rows > 1 || depth > 1 || bpr != 0) && bpr < row_bytes {
         return Err(REASON_BAD_RANGE);
     }
     let rpi = bc.rows_per_image as u64;
-    if depth > 1 && rpi < rows {
+    if (depth > 1 || rpi != 0) && rpi < rows {
         return Err(REASON_BAD_RANGE);
     }
     let image = bpr.checked_mul(rpi).ok_or(REASON_BAD_RANGE)?;

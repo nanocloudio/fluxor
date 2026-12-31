@@ -761,6 +761,16 @@ name = "fluxor-contracts"
 version = "0.0.1"
 
 [[package]]
+name = "fluxor-gpu-picture"
+version = "0.0.1"
+dependencies = [
+ "ash",
+ "libc",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "fluxor-host-lane"
 version = "0.0.1"
 dependencies = [
@@ -814,9 +824,12 @@ version = "0.0.1"
 dependencies = [
  "fluxor-abi",
  "fluxor-contracts",
+ "fluxor-gpu-picture",
  "fluxor-host-lane",
  "fluxor-sdk",
  "pollster",
+ "proc-macro2",
+ "syn",
  "wgpu",
 ]
 
@@ -879,10 +892,15 @@ version = "0.0.1"
 dependencies = [
  "fluxor-abi",
  "fluxor-contracts",
+ "fluxor-gpu-picture",
  "fluxor-host-lane",
  "fluxor-sdk",
  "libc",
+ "pollster",
+ "proc-macro2",
  "softbuffer",
+ "syn",
+ "wgpu",
  "winit",
 ]
 

@@ -1,0 +1,48 @@
+version = "1.0.0"
+hardware_targets = ["bcm2712", "process"]
+# Every record is stamped with the wall-clock time it was read.
+timer_class = "wall_clock"
+
+# Reads the records `stamp_source` makes at the far end of a channel, and
+# writes one row for each on `rows`, in the order they came. The rows are the
+# whole account: how late a record was, which are missing, which came twice and
+# which came after a newer one are all read off them.
+#
+#   [0x51][44:2 LE][channel:1][flags:1][len:2 LE]
+#         [number:8 LE][calendar_ms:8 LE][clock_us:8 LE]
+#         [read_calendar_ms:8 LE][read_clock_us:8 LE]
+#
+# - `len` is the record's length, header included; `number`, `calendar_ms` and
+#   `clock_us` are the ones it carries.
+# - the two `read_` times are this graph's own two clocks as the record was
+#   read, taken in the source's order (its manifest says why).
+# - `flags` is 0 for a record that is what the source wrote. Bit 0: its first
+#   byte names another channel. Bit 1: a byte of it is not the source's. Bit 2:
+#   it is shorter than a record's header, and what its row says of it is 0.
+#
+# A row the output has no room for holds the next record in the input: nothing
+# is read that is not written down.
+#
+# ─── Parameters (TLV) ──────────────────────────────────────────────────
+# | Tag | Name    | Type | Default | Description |
+# |-----|---------|------|---------|-------------|
+# | 1   | channel | u8   | 0       | The source whose records these are, and the rows' `channel`. |
+
+[[ports]]
+name = "records"
+direction = "input"
+content_type = "OctetStream"
+required = true
+buffer_size = 16384
+
+[[ports]]
+name = "rows"
+direction = "output"
+content_type = "OctetStream"
+required = true
+max_record = 47
+buffer_size = 16384
+
+# Module-scope observability — exempt.
+[observability]
+exempt = "measurement fixture; its rows are the observable"

@@ -1104,6 +1104,7 @@ mod tests {
             args: Vec::new(),
             overload: "block".to_string(),
             privileges: Vec::new(),
+            links: Vec::new(),
         });
         let names = vec![crate::test_host::host_net().to_string()];
         let manifests = HashMap::from([(crate::test_host::host_net().to_string(), net)]);

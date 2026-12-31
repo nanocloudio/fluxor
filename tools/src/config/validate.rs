@@ -3043,8 +3043,9 @@ const VALUES_TAKEN_IN: &[(&str, &str, &str, &str)] = &[("video.draw", "damage", 
 /// fan-in stands.
 ///
 /// Fan-in onto an input that declares `one_producer` is refused whatever it
-/// carries: its module tells devices apart by numbers each producer gives
-/// out, and two producers give out the same ones.
+/// carries: its module follows numbers each producer gives out (a pad's
+/// slot, a GPU request's correlation), and two producers give out the same
+/// ones.
 ///
 /// FAILS OPEN on a module whose manifest could not be resolved, like
 /// [`validate_port_capabilities`] and for the same reason.
@@ -3092,9 +3093,9 @@ pub fn validate_port_facts(
             if let Some(first) = into_one.insert(to, from) {
                 return Err(Error::Config(format!(
                     "`{to}` takes one producer (`one_producer`), but `{first}` and `{from}` \
-                     are both wired to it. It tells devices apart by the numbers its producer \
-                     gives them, and two producers give out the same ones. Wire one, or the \
-                     second to an input of its own.",
+                     are both wired to it. It follows the numbers its producer gives out, and \
+                     two producers give out the same ones. Wire one, and the second to an input \
+                     of its own or to another instance of the module.",
                 )));
             }
         }

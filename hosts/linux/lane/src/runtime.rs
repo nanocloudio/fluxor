@@ -297,6 +297,8 @@ struct RtLane {
     taken: u64,
     /// The owner is freed: nothing is open for it, whatever is still said.
     forgotten: bool,
+    /// Its events cannot go on ([`Lane::lane_blocked`]).
+    blocked: bool,
 }
 
 /// What a provider that has ended left of a dynamic lane.
@@ -340,6 +342,9 @@ pub struct Lane {
     contracts: Vec<(ServedContract, usize)>,
     down: Vec<Option<Producer>>,
     up: Vec<Option<Consumer>>,
+    /// Per port, its records from the provider cannot go on
+    /// ([`Lane::port_blocked`]).
+    up_blocked: Vec<bool>,
     calls: Vec<Pending>,
     /// Requesters refused for want of a slot, longest waiting first.
     waiting: Vec<Waiting>,
@@ -472,6 +477,7 @@ impl Lane {
             contracts: Vec::new(),
             down: Vec::new(),
             up: Vec::new(),
+            up_blocked: vec![false; spec.ports.len()],
             calls: Vec::new(),
             waiting: Vec::new(),
             owed: VecDeque::new(),
@@ -690,22 +696,47 @@ impl Lane {
         self.answered
     }
 
+    /// Say whether the caller takes nothing off port `i`'s ring from the
+    /// provider for now: a record of it is in the caller's hands and cannot
+    /// go on, or nothing reads the port. While it does not, what that ring
+    /// holds, and what comes on it, is no news ([`Lane::arm_doorbells`]).
+    pub fn port_blocked(&mut self, i: usize, blocked: bool) {
+        if let Some(b) = self.up_blocked.get_mut(i) {
+            *b = blocked;
+        }
+    }
+
+    /// As [`Lane::port_blocked`], for the events of dynamic lane `key`.
+    pub fn lane_blocked(&mut self, key: u8, blocked: bool) {
+        if let Some(l) = self.lanes.iter_mut().find(|l| l.key == key) {
+            l.blocked = blocked;
+        }
+    }
+
     /// Mark this side asleep on every ring the provider produces into, so
     /// its next record rings the doorbell, then look at each once more:
-    /// whether a record is already waiting (the caller does not sleep).
+    /// whether a record is already waiting (the caller does not sleep). A
+    /// ring whose records cannot go on ([`Lane::port_blocked`]) is left
+    /// unmarked and not looked at: the caller reads it on once they can.
     pub fn arm_doorbells(&mut self) -> bool {
         if self.closed {
             return false;
         }
         let mut waiting = false;
-        for c in self.up.iter_mut().flatten() {
+        for (i, c) in self.up.iter_mut().enumerate() {
+            let Some(c) = c else {
+                continue;
+            };
+            if self.up_blocked.get(i).is_some_and(|&b| b) {
+                continue;
+            }
             c.set_waiting();
             if !matches!(c.ready(), Ok(false)) {
                 c.clear_waiting();
                 waiting = true;
             }
         }
-        for l in &mut self.lanes {
+        for l in self.lanes.iter_mut().filter(|l| !l.blocked) {
             l.up.set_waiting();
             if !matches!(l.up.ready(), Ok(false)) {
                 l.up.clear_waiting();
@@ -979,6 +1010,50 @@ impl Lane {
             .get(i)
             .filter(|_| i < self.ports)
             .map(|le| &le.entry)
+    }
+
+    /// The longest record port `i`'s ring takes now, 0 when full: closed, or
+    /// with no such port, the lane takes none. The provider only frees room,
+    /// so a record up to this long is taken when it is sent next, and the
+    /// room left then is at least this less what the record takes of the
+    /// ring ([`ring::footprint`]).
+    pub fn room(&self, i: usize) -> usize {
+        if self.closed || i >= self.ports {
+            return 0;
+        }
+        match self.down.get(i) {
+            Some(Some(p)) => p.view().longest(),
+            _ => 0,
+        }
+    }
+
+    /// [`Lane::room`], for a caller that has a record of `len` bytes to send
+    /// and leaves it where it waits when there is less: the provider then
+    /// rings once it has freed some. A ring whose index is not one a
+    /// provider could have written closes the lane, as a send into it does.
+    pub fn ask_room(&mut self, i: usize, len: usize) -> usize {
+        let room = self.room(i);
+        if room >= len || self.closed || i >= self.ports {
+            return room;
+        }
+        let Some(Some(p)) = self.down.get_mut(i) else {
+            return 0;
+        };
+        p.set_room_waiting();
+        // A spoilt index reads as a full ring, which would be waited for in
+        // vain: to commit nothing is to have the index checked alone.
+        if p.commit(None, None) == Err(Push::Hostile) {
+            self.close();
+            return 0;
+        }
+        // Room freed before the mark could be seen rang nobody.
+        let room = self.room(i);
+        if room >= len {
+            if let Some(Some(p)) = self.down.get(i) {
+                p.clear_room_waiting();
+            }
+        }
+        room
     }
 
     /// Commit `rec` to the provider on port `i`. `Err(Push::Full)` leaves
@@ -1626,6 +1701,7 @@ impl Lane {
             open: OpenSet::default(),
             taken: 0,
             forgotten: false,
+            blocked: false,
         });
         Ok(())
     }

@@ -655,12 +655,14 @@ pub fn run(project_root: &Path, skip: &SkipSet, verbose: bool) -> Result<Vec<Pha
         });
     }
 
-    // ───── the GPU conformance script in a real browser ──────────────────
+    // ───── the browser's GPU provider in a real browser ──────────────────
     //
     // The browser's WebGPU provider runs the conformance script in headless
     // Chromium on SwiftShader, and must pass its oracle; the native suite
-    // runs the same script on lavapipe, and the two images must be the same
-    // bytes. Skipped, naming what to install, without a Chromium.
+    // runs the same script on lavapipe, and must pass it too. Then
+    // `draw_raster`'s `gpu` build draws the `VideoDraw` vectors there: each
+    // shows the picture its file states, and the GPU drew every frame of it.
+    // Skipped, naming what to install, without a Chromium.
     if kernel_workspace {
         results.push(if skip.cargo {
             skipped("gpu-browser")
@@ -785,6 +787,16 @@ pub fn run(project_root: &Path, skip: &SkipSet, verbose: bool) -> Result<Vec<Pha
             })
         }),
         Err(e) => results.push(run_step("project-e2e", verbose, move || Err(e))),
+    }
+
+    // ───── a window under a Wayland compositor ───────────────────────────
+    //
+    // The script that shows a GPU client's picture in a window opens it under
+    // a compositor and on Xvfb, and without the compositor on Xvfb alone: its
+    // pass then says nothing of Wayland. So what it lacks is reported skipped,
+    // naming what to install.
+    if !skip.cargo {
+        results.extend(missing_compositor(project_root));
     }
 
     // ───── cargo integration tests ───────────────────────────────────────
@@ -975,15 +987,14 @@ fn lavapipe_icd() -> Option<PathBuf> {
     })
 }
 
-/// Run the process host's native GPU suite on Mesa's software rasteriser,
-/// which it must open, then on the loader's own adapter.
+/// Run the process host's native GPU suites on Mesa's software rasteriser,
+/// which they must open, then on the loader's own adapter: the provider's, that
+/// of the pictures two processes share, and that of the picture a display puts
+/// together.
 fn run_gpu_native(project_root: &Path, verbose: bool) -> PhaseResult {
     const NAME: &str = "gpu-native";
-    let dir = project_root
-        .join("hosts")
-        .join(crate::test_host::host())
-        .join("gpu");
-    if !dir.join("tests/native.rs").is_file() {
+    let host = project_root.join("hosts").join(crate::test_host::host());
+    if !host.join("gpu/tests/native.rs").is_file() {
         return PhaseResult {
             name: NAME,
             status: PhaseStatus::Skipped,
@@ -1002,7 +1013,15 @@ fn run_gpu_native(project_root: &Path, verbose: bool) -> PhaseResult {
         };
     };
     run_step(NAME, verbose, || {
-        for pinned in [true, false] {
+        let suites = [
+            ("gpu", "native"),
+            ("picture", "two_processes"),
+            ("window", "compose"),
+        ];
+        for (pinned, (dir, suite)) in [true, false]
+            .into_iter()
+            .flat_map(|pinned| suites.map(|suite| (pinned, suite)))
+        {
             let mut cmd = Command::new("cargo");
             cmd.args([
                 "test",
@@ -1010,11 +1029,11 @@ fn run_gpu_native(project_root: &Path, verbose: bool) -> PhaseResult {
                 "--target",
                 HARNESS_TARGET,
                 "--test",
-                "native",
+                suite,
                 "--",
                 "--nocapture",
             ])
-            .current_dir(&dir);
+            .current_dir(host.join(dir));
             let label = if pinned {
                 cmd.env("VK_DRIVER_FILES", &icd)
                     .env("FLUXOR_GPU_ADAPTER", "llvmpipe");
@@ -1023,6 +1042,7 @@ fn run_gpu_native(project_root: &Path, verbose: bool) -> PhaseResult {
                 cmd.env_remove("FLUXOR_GPU_ADAPTER");
                 "on the loader's adapter"
             };
+            let label = format!("{suite} {label}");
             let out = cmd
                 .output()
                 .map_err(|e| format!("cargo: spawn failed: {e}"))?;
@@ -1044,7 +1064,8 @@ fn run_gpu_native(project_root: &Path, verbose: bool) -> PhaseResult {
 
 /// Run the GPU conformance script in headless Chromium on SwiftShader and,
 /// through the native suite, on lavapipe: both must pass its oracle, with
-/// every optional profile the script exercises.
+/// every optional profile the script exercises. Then have the page's GPU draw
+/// the `VideoDraw` vectors for `draw_raster`.
 fn run_gpu_browser(project_root: &Path, verbose: bool) -> PhaseResult {
     const NAME: &str = "gpu-browser";
     let skip = |message: &str| PhaseResult {
@@ -1081,7 +1102,7 @@ fn run_gpu_browser(project_root: &Path, verbose: bool) -> PhaseResult {
                 return Err(format!("in the browser, {key} is not {want}: {}", v.line));
             }
         }
-        if !v.adapter.to_ascii_lowercase().contains("swiftshader") {
+        if !crate::gpu_browser::is_swiftshader(&v.adapter) {
             return Err(format!(
                 "the page's adapter is not SwiftShader but `{}`",
                 v.adapter
@@ -1100,6 +1121,15 @@ fn run_gpu_browser(project_root: &Path, verbose: bool) -> PhaseResult {
         eprintln!(
             "[ci] {NAME}: {} and lavapipe pass, {same} ({} / {native})",
             v.adapter, v.digest
+        );
+        let drawn =
+            crate::gpu_browser::draw_in_browser(project_root, &browser, &self_invoke, verbose)
+                .map_err(|why| format!("draw_raster on the page's GPU: {why}"))?;
+        eprintln!(
+            "[ci] {NAME}: the page's GPU draws draw_raster's vectors to the byte, {} runs; not \
+             run, their streams name packs the page does not hold: {}",
+            drawn.runs,
+            drawn.left_out.join(", ")
         );
         Ok(())
     })
@@ -3191,6 +3221,34 @@ pub(crate) fn run_test_scripts(
         parallel,
         verbose,
     )
+}
+
+/// What this machine lacks of the programs [`crate::hosts::WINDOW_TEST`] opens
+/// its window with, in a project with that script. They are looked for where
+/// the script does: in the folder `LABWC_ROOT` names when it is set, else on
+/// the path.
+fn missing_compositor(project_root: &Path) -> Option<PhaseResult> {
+    let (script, programs) = crate::hosts::WINDOW_TEST?;
+    if !project_root.join(script).is_file() {
+        return None;
+    }
+    let dirs: Vec<PathBuf> = match std::env::var_os("LABWC_ROOT").filter(|d| !d.is_empty()) {
+        Some(root) => vec![Path::new(&root).join("bin")],
+        None => std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect(),
+    };
+    let missing: Vec<&str> = programs
+        .into_iter()
+        .filter(|program| !dirs.iter().any(|d| d.join(program).is_file()))
+        .collect();
+    (!missing.is_empty()).then(|| PhaseResult {
+        name: "window (labwc)",
+        status: PhaseStatus::Skipped,
+        elapsed_ms: 0,
+        message: format!(
+            "{} not installed: {script} opens no window under Wayland",
+            missing.join(", ")
+        ),
+    })
 }
 
 /// Run each configured setup script, as [`run_test_scripts`] runs the

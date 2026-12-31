@@ -75,7 +75,8 @@
 //   peer_ip        [16] peer_port u16  (IPv6, or IPv4 IPv4-mapped)
 //   connection IDs: our_cid_seq u64, next_cid_seq u64,
 //     alt_cid (u8 len + bytes), alt_cid_seq u64,
-//     alt flags u8 (bit0 issued, bit1 NEW_CONNECTION_ID owed),
+//     frame flags u8 (bit0 spare issued, bit1 NEW_CONNECTION_ID owed,
+//     bit2 HANDSHAKE_DONE owed, by a server alone),
 //     peer_cid_seq u64, spare_peer_cid (u8 len + bytes), spare_seq u64,
 //     peer_dcid_seq u64,
 //     retire_count u8, then count × seq u64
@@ -130,7 +131,11 @@
 // standby does not inherit is the primary's view of the path, so activation
 // restarts congestion control and the round-trip estimate. A connection in
 // the middle of a path validation is not exported: the peer's address is not
-// yet settled.
+// yet settled. Neither is one that holds stream bytes past a gap: the record
+// carries bytes in order only, and the peer, told those arrived, does not
+// send them again. Both are answered STATUS_NOT_READY: a paired connection
+// takes no more bytes past a gap, and a quiesce lets the peer's packets in
+// until the gaps have filled, so the cut asked for again is taken.
 
 use abi::contracts::net::session_ctrl as sc;
 
@@ -141,12 +146,15 @@ pub const CONT_FLOW_ID_BYTES: usize = 16;
 /// event, not steady-state, and each shadow is a full connection's worth
 /// of state.
 pub const MAX_SHADOW_SLOTS: usize = 2;
-/// Largest checkpoint record the codec produces / accepts. Sized to hold
-/// the full connection state: six bidi (4096 send + 1500 receive) and nine
-/// uni (256+256) stream buffers, the 1-RTT CRYPTO send buffer, the retained
-/// last-emitted packet, the sealed secret set, and the fixed header, with
-/// headroom.
+/// Largest checkpoint record the codec produces / accepts: the fixed
+/// header, the sealed secret set, the 1-RTT CRYPTO send buffer, the retained
+/// last-emitted packet, and some 40 KiB of what the stream buffers hold,
+/// unacknowledged and undelivered. They can hold more; a cut waits until
+/// they do not ([`cut_waits`]).
 pub const CHECKPOINT_RECORD_MAX: usize = 49152;
+/// Bytes of the stream buffers a record has room for beside everything else
+/// it carries.
+const CHECKPOINT_STREAM_BYTES: usize = 40 * 1024;
 /// Labelled vault key the continuity secrets are sealed under.
 pub const CONT_LABEL: &[u8] = b"quic-continuity";
 /// Bytes the vault adds to a sealed plaintext: a 12-byte nonce and a
@@ -583,8 +591,8 @@ fn record_sha256(data: &[u8]) -> [u8; 32] {
 /// Encode connection `idx`'s continuity state into the scratch as the
 /// checkpoint of generation `ckpt_gen`, sealing its secret set under the
 /// `quic-continuity` key. Returns the record length, or 0 on refusal
-/// (handshake-in-progress / closing state, vault refusal, or an oversize
-/// record).
+/// (handshake-in-progress / closing state, stream bytes held past a gap,
+/// vault refusal, or an oversize record).
 unsafe fn serialize_checkpoint(
     s: &mut QuicState,
     idx: usize,
@@ -596,15 +604,15 @@ unsafe fn serialize_checkpoint(
         return 0;
     }
     // A handshake-in-progress or closing/errored connection has no
-    // exportable steady-state lifecycle, and one whose peer address is
-    // mid-validation has no settled path to hand over.
+    // exportable steady-state lifecycle, one whose peer address is
+    // mid-validation has no settled path to hand over, and bytes past a gap
+    // have no place in the record.
     {
         let c = &s.conns[idx];
         if !matches!(c.phase, ConnPhase::Established)
             || !c.handshake_confirmed
             || !c.peer_validated
-            || c.path_validating
-            || c.old_path_validating
+            || c.unsettled()
             || c.peer_cid_starved
             || c.one_rtt.secret_len == 0
             || c.psk_identity_len as usize > MAX_TICKET_LEN
@@ -636,7 +644,9 @@ unsafe fn serialize_checkpoint(
     w.u64(c.next_cid_seq);
     w.cid(&c.alt_cid, c.alt_cid_len);
     w.u64(c.alt_cid_seq);
-    w.u8(u8::from(c.alt_cid_issued) | u8::from(c.new_cid_tx_pending) << 1);
+    w.u8(u8::from(c.alt_cid_issued)
+        | u8::from(c.owes_new_connection_id()) << 1
+        | u8::from(c.owes_handshake_done()) << 2);
     w.u64(c.peer_cid_seq);
     w.cid(&c.spare_peer_cid, c.spare_peer_cid_len);
     w.u64(c.spare_peer_cid_seq);
@@ -795,17 +805,17 @@ unsafe fn serialize_checkpoint(
             w.u32(st.app.handle);
             w.u64(st.send.base);
             w.u64(st.send.sent);
-            w.u64(st.recv_off);
+            w.u64(st.recv.off);
             w.u8(if st.send.fin { 1 } else { 0 });
-            w.u8(if st.recv_fin { 1 } else { 0 });
+            w.u8(if st.recv.fin { 1 } else { 0 });
             w.u64(st.flow.send_max_data);
             w.u64(st.flow.recv_max_data);
             w.u64(st.flow.recv_consumed);
             w.u16(st.send.len as u16);
             w.bytes(&st.send.buf[..st.send.len]);
-            let rl = st.recv_buf_len.min(st.recv_buf.len());
+            let rl = st.recv.len.min(st.recv.buf.len());
             w.u16(rl as u16);
-            w.bytes(&st.recv_buf[..rl]);
+            w.bytes(&st.recv.buf[..rl]);
         }
         k += 1;
     }
@@ -819,17 +829,17 @@ unsafe fn serialize_checkpoint(
             w.u32(st.app.handle);
             w.u64(st.send.base);
             w.u64(st.send.sent);
-            w.u64(st.recv_off);
+            w.u64(st.recv.off);
             w.u8(if st.send.fin { 1 } else { 0 });
-            w.u8(if st.recv_fin { 1 } else { 0 });
+            w.u8(if st.recv.fin { 1 } else { 0 });
             w.u64(st.flow.send_max_data);
             w.u64(st.flow.recv_max_data);
             w.u64(st.flow.recv_consumed);
             w.u16(st.send.len as u16);
             w.bytes(&st.send.buf[..st.send.len]);
-            let rl = st.recv_buf_len.min(st.recv_buf.len());
+            let rl = st.recv.len.min(st.recv.buf.len());
             w.u16(rl as u16);
-            w.bytes(&st.recv_buf[..rl]);
+            w.bytes(&st.recv.buf[..rl]);
         }
         k += 1;
     }
@@ -956,12 +966,16 @@ unsafe fn import_checkpoint(
         None => return sc::STATUS_CORRUPT,
     }
     rd_u64!(conn.alt_cid_seq);
-    let alt_flags = match r.u8() {
-        Some(v) if v <= 3 => v,
+    let known = if conn.is_server { 7 } else { 3 };
+    let frame_flags = match r.u8() {
+        Some(v) if v <= known => v,
         _ => return sc::STATUS_CORRUPT,
     };
-    conn.alt_cid_issued = alt_flags & 1 != 0;
-    conn.new_cid_tx_pending = alt_flags & 2 != 0;
+    conn.alt_cid_issued = frame_flags & 1 != 0;
+    conn.new_cid_tx_pending = frame_flags & 2 != 0;
+    // The frame ends the client's use of its Handshake keys, and nothing
+    // later stands in for it: sent once more, unless it was acknowledged.
+    conn.pending_handshake_done = frame_flags & 4 != 0;
     rd_u64!(conn.peer_cid_seq);
     match r.cid(&mut conn.spare_peer_cid) {
         Some(n) => conn.spare_peer_cid_len = n,
@@ -1072,6 +1086,9 @@ unsafe fn import_checkpoint(
             return sc::STATUS_CORRUPT;
         }
         conn.one_rtt.ack_tracker.ranges[ai] = AckRange { low, high };
+        // Which numbers the primary had stopped keeping is not in the
+        // record; none below the lowest range is taken here.
+        conn.one_rtt.ack_tracker.floor = low;
         ai += 1;
     }
     conn.one_rtt.ack_tracker.count = arc;
@@ -1328,7 +1345,7 @@ fn import_sealed_set(conn: &mut QuicConnection, hl: usize, pt: &[u8]) -> u8 {
             Some(v) => v as usize,
             None => return sc::STATUS_CORRUPT,
         };
-        if kind == 1 && rl > 256 || kind == 2 && rl > 1500 {
+        if kind == 1 && rl > UNI_RECV_BUF || kind == 2 && rl > BIDI_RECV_BUF {
             return sc::STATUS_CORRUPT;
         }
         let rbytes = match r.take(rl) {
@@ -1346,14 +1363,14 @@ fn import_sealed_set(conn: &mut QuicConnection, hl: usize, pt: &[u8]) -> u8 {
             st.stream_id = stream_id;
             st.app.handle = handle;
             st.app.open_sent = true;
-            st.recv_off = recv_off;
-            st.recv_fin = recv_fin;
+            st.recv.off = recv_off;
+            st.recv.fin = recv_fin;
             st.flow.send_max_data = f_send;
             st.flow.recv_max_data = f_recv;
             st.flow.recv_consumed = f_cons;
             import_send_half(&mut st.send, send_base, send_sent, send_fin, sbytes);
-            st.recv_buf[..rl].copy_from_slice(rbytes);
-            st.recv_buf_len = rl;
+            st.recv.buf[..rl].copy_from_slice(rbytes);
+            st.recv.len = rl;
             uni_i += 1;
         } else {
             if bidi_i >= MAX_BIDI_STREAMS {
@@ -1366,14 +1383,14 @@ fn import_sealed_set(conn: &mut QuicConnection, hl: usize, pt: &[u8]) -> u8 {
             st.stream_id = stream_id;
             st.app.handle = handle;
             st.app.open_sent = true;
-            st.recv_off = recv_off;
-            st.recv_fin = recv_fin;
+            st.recv.off = recv_off;
+            st.recv.fin = recv_fin;
             st.flow.send_max_data = f_send;
             st.flow.recv_max_data = f_recv;
             st.flow.recv_consumed = f_cons;
             import_send_half(&mut st.send, send_base, send_sent, send_fin, sbytes);
-            st.recv_buf[..rl].copy_from_slice(rbytes);
-            st.recv_buf_len = rl;
+            st.recv.buf[..rl].copy_from_slice(rbytes);
+            st.recv.len = rl;
             bidi_i += 1;
         }
         si += 1;
@@ -1438,11 +1455,6 @@ unsafe fn activate_shadow(
     c.session_gen = session_gen;
     c.phase = ConnPhase::Established;
     c.cont_epoch = new_epoch;
-    // A retained read phase is retained from now: the window the primary
-    // was counting is not this host's clock.
-    if c.one_rtt.prev_read_valid {
-        c.one_rtt.prev_read_since_ms = dev_millis(&*s.syscalls);
-    }
     // Resume the send reservation at the directory's floor, fenced by the
     // new epoch. Every number below it belonged to the old owner's blocks
     // and is never re-emitted; the first emission waits for the directory's
@@ -1451,6 +1463,18 @@ unsafe fn activate_shadow(
     c.send_pn_res = NonceReservation::resume(new_epoch, floor);
     c.pn_res_durable = true;
     c.one_rtt.next_send_pn = floor;
+    // A limit the primary raised may not have reached the peer, and a peer
+    // at the one it knows of waits for it: each is told again (RFC 9000
+    // §13.3). A unidirectional stream of ours has none to tell.
+    c.max_data_tx_pending = true;
+    c.max_streams_tx_pending = true;
+    c.max_streams_uni_tx_pending = true;
+    for st in c.bidi_streams.iter_mut().filter(|st| st.allocated) {
+        st.flow.recv_max_data_tx_pending = true;
+    }
+    for st in c.uni_streams.iter_mut().filter(|st| st.allocated) {
+        st.flow.recv_max_data_tx_pending = !st.locally_initiated;
+    }
     // This host's path to the peer starts from initial congestion and RTT
     // state (RFC 9002 §B.3, §5.3); nothing it sends is in flight yet.
     c.bytes_in_flight = 0;
@@ -1714,11 +1738,35 @@ fn epoch_check(conn: &QuicConnection, epoch: u32) -> Result<(), u8> {
     }
 }
 
+/// Whether a cut has to wait for the peer's next packets, or for the
+/// application to read: something here has no place in a record
+/// ([`QuicConnection::unsettled`]), or the stream buffers hold more than one
+/// has room for.
+fn cut_waits(c: &QuicConnection) -> bool {
+    c.unsettled() || c.stream_bytes_held() > CHECKPOINT_STREAM_BYTES
+}
+
+/// Let the quiesce `c` was asked for take effect, unless something here has
+/// yet to drain: what a cut waits for, bytes the application has not been
+/// given, or bytes it wrote that have not been sent. A stopped connection
+/// reads no more packets, so what they would settle has to be settled first.
+/// It only gets less ([`Quiesce::Draining`]), so this ends when the peer and
+/// the application have done their part, and with the connection if they
+/// never do.
+fn quiesce_settle(c: &mut QuicConnection) {
+    if c.cont_quiesce == Quiesce::Draining && !cut_waits(c) && c.stream_bytes_waiting() == (0, 0) {
+        c.cont_quiesce = Quiesce::Stopped;
+    }
+}
+
 /// QUIESCE_BEGIN / QUIESCE_STATUS on the primary. BEGIN stops the
-/// connection's application traffic: inbound 1-RTT packets are dropped
-/// unread, nothing is delivered and writes wait, while what is already
-/// staged drains. Both report the drained state; the pending counters are
-/// the outbound / inbound stream bytes still buffered, on every stream.
+/// connection's application traffic: its writes wait and no new stream
+/// bytes are taken from the peer, and once what is here has drained
+/// ([`quiesce_settle`]) inbound 1-RTT packets are dropped unread. Both
+/// report whether it has; the pending counters are
+/// [`QuicConnection::stream_bytes_waiting`]. The coordinator asks again
+/// until it has, and nothing here waits on a timer: a connection that is
+/// draining goes on answering its peer.
 unsafe fn cont_apply_quiesce(s: &mut QuicState, payload: &[u8], begin: bool) {
     if payload.len() < sc::FLOW_HEADER_LEN {
         return;
@@ -1734,34 +1782,15 @@ unsafe fn cont_apply_quiesce(s: &mut QuicState, payload: &[u8], begin: bool) {
         cont_reply(s, &flow, epoch, sc::CR_QUIESCED, st, &[]);
         return;
     }
-    if begin {
-        s.conns[idx].cont_quiesced = true;
+    let c = &mut s.conns[idx];
+    if begin && c.cont_quiesce == Quiesce::No {
+        c.cont_quiesce = Quiesce::Draining;
     }
-    let (out_pending, in_pending) = {
-        let c = &s.conns[idx];
-        let mut op: u32 = c.stream_send.len as u32;
-        let mut ip: u32 = c.stream_recv_buf_len as u32;
-        let mut k = 0;
-        while k < MAX_BIDI_STREAMS {
-            op += c.bidi_streams[k].send.len as u32;
-            ip += c.bidi_streams[k].recv_buf_len as u32;
-            k += 1;
-        }
-        k = 0;
-        while k < MAX_UNI_STREAMS {
-            op += c.uni_streams[k].send.len as u32;
-            ip += c.uni_streams[k].recv_buf_len as u32;
-            k += 1;
-        }
-        (op, ip)
-    };
-    let drained = if out_pending == 0 && in_pending == 0 {
-        1u8
-    } else {
-        0u8
-    };
+    quiesce_settle(c);
+    let (out_pending, in_pending) = c.stream_bytes_waiting();
+    let drained = out_pending == 0 && in_pending == 0 && !cut_waits(c);
     let mut body = [0u8; 9];
-    body[0] = drained;
+    body[0] = u8::from(drained);
     body[1..5].copy_from_slice(&out_pending.to_le_bytes());
     body[5..9].copy_from_slice(&in_pending.to_le_bytes());
     cont_reply(s, &flow, epoch, sc::CR_QUIESCED, sc::STATUS_OK, &body);
@@ -1806,6 +1835,11 @@ unsafe fn cont_apply_cut_export(s: &mut QuicState, payload: &[u8]) {
     {
         return;
     }
+    if cut_waits(&s.conns[idx]) {
+        // Not yet, and the coordinator asks again.
+        cont_reply(s, &flow, epoch, sc::CR_CUT, sc::STATUS_NOT_READY, &[]);
+        return;
+    }
     // Each checkpoint of a flow has its own generation, above every one
     // before it, so a delta or a record is never mistaken for another
     // checkpoint's. Taken before the record is built: the seal binds it.
@@ -1823,6 +1857,11 @@ unsafe fn cont_apply_cut_export(s: &mut QuicState, payload: &[u8]) {
         return;
     }
     s.conns[idx].cont_export_gen = ckpt_gen;
+    if s.conns[idx].cont_quiesce == Quiesce::Draining {
+        // What had yet to drain is in the record, and from here it is the
+        // successor's to deliver and to send.
+        s.conns[idx].cont_quiesce = Quiesce::Stopped;
+    }
     if s.conns[idx].cont_profile == sc::PROFILE_PLANNED {
         // The record above carries this host's high-water as the floor the
         // standby resumes from. That is a promise about this host: it
@@ -2153,7 +2192,7 @@ pub unsafe fn mirror_abandon(sys: &SyscallTable, cont_out: i32, conn: &mut QuicC
 /// anything, is the caller's.
 fn mirror_end(conn: &mut QuicConnection) {
     conn.cont_mirror = false;
-    conn.cont_quiesced = false;
+    conn.cont_quiesce = Quiesce::No;
     conn.cont_horizon_since_ms = 0;
     // A held packet spent a packet number, so it is owed to the peer
     // whatever became of the mirror: nothing confirms it now, which is
@@ -2292,21 +2331,26 @@ unsafe fn cont_service(s: &mut QuicState) {
 
 /// Promote a connection to its next 1-RTT key phase: current keys and
 /// secrets become the previous phase's, the pre-derived next phase becomes
-/// current, and the phase after that is derived. One definition, because
-/// the standby applying a mirrored flip and the primary that flipped must
-/// arrive at identical keys.
+/// current, and the phase after that is derived. One definition for an
+/// update begun here, one the peer began and one the mirror tells of,
+/// because the standby and the primary must arrive at identical keys.
 pub fn promote_key_phase(c: &mut QuicConnection) {
     let hl = c.one_rtt.secret_len as usize;
     if hl == 0 {
         return;
     }
-    // The outgoing read phase is retained, as it is when the primary
-    // rotates: a peer's packet still under it may arrive out of order, and
-    // a standby that could not open it would fail the connection for a
-    // reordering the primary would have tolerated.
+    // The outgoing read phase is retained: a peer's packet still under it
+    // may arrive out of order. Until one of the new phase has arrived, such
+    // a packet is one the peer sent before it saw the update (RFC 9001
+    // §6.2), not a violation of §6.4.
     c.one_rtt.prev_read_keys = c.one_rtt.read_keys;
     c.one_rtt.prev_read_valid = true;
     c.phase_first_recv_pn = u64::MAX;
+    // Whichever side began it, this one begins no other until the peer has
+    // acknowledged a packet sent under the new keys (§6.1).
+    c.key_update_awaiting_ack = true;
+    c.key_update_first_pn = c.one_rtt.next_send_pn;
+    c.one_rtt_pkts_since_phase = 0;
     c.one_rtt.read_keys = c.one_rtt.next_read_keys;
     let nr = c.one_rtt.next_read_secret;
     c.one_rtt.read_secret[..hl].copy_from_slice(&nr[..hl]);
@@ -2357,7 +2401,7 @@ unsafe fn cont_apply_relayed(s: &mut QuicState, payload: &[u8]) {
     c.cont_last_digest = [0; 32];
     c.cont_abandon_pending = false;
     if c.cont_profile == sc::PROFILE_CRASH_CONTINUOUS {
-        c.cont_quiesced = false;
+        c.cont_quiesce = Quiesce::No;
     }
 }
 
@@ -2427,6 +2471,10 @@ unsafe fn cont_apply_delta(s: &mut QuicState, payload: &[u8]) {
                 if pn.wrapping_add(1) > sh.conn.one_rtt.next_send_pn {
                     sh.conn.one_rtt.next_send_pn = pn.wrapping_add(1);
                 }
+                // What one key may seal is bounded (RFC 9001 §6.6), whoever
+                // seals it: the shadow goes on under the primary's.
+                sh.conn.one_rtt_pkts_since_phase =
+                    sh.conn.one_rtt_pkts_since_phase.saturating_add(1);
                 // Keep the shadow's floor at or above what it has now seen
                 // emitted; the delta stream raises it as the primary goes.
                 let floor = sh
@@ -2458,7 +2506,6 @@ unsafe fn cont_apply_delta(s: &mut QuicState, payload: &[u8]) {
             // the primary reports, or the two have parted and the shadow is
             // worthless.
             promote_key_phase(&mut sh.conn);
-            sh.conn.one_rtt.prev_read_since_ms = dev_millis(&*s.syscalls);
             if data.first().map(|b| b & 1) != Some(sh.conn.one_rtt.key_phase) {
                 cont_reply(
                     s,

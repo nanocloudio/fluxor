@@ -1,10 +1,13 @@
 //! Native GPU compute and raster over wgpu/Vulkan, headless — the device
 //! behind a graph's `linux_gpu`.
 //!
-//! The generic GPU contract on a real device, with no display, no swapchain
-//! and no window: a graph builds and runs here on a Pi 5's V3D exactly as it
-//! does on a workstation's discrete card, because nothing in the path touches
-//! presentation.
+//! The generic GPU contract on a real device, with no swapchain and no
+//! window: a graph builds and runs here on a Pi 5's V3D exactly as it does on
+//! a workstation's discrete card, because nothing in the path touches
+//! presentation. A display the graph wires is another process, which this one
+//! shares pictures in GPU memory with: a frame the graph exports is copied
+//! into one of them on the device, and the display shows it from there
+//! (`scanout.rs`). Without a display none is made, and an export is refused.
 //!
 //! ## The split
 //!
@@ -45,15 +48,20 @@
 //! adapter reports, narrowed further to the questions this provider answers:
 //! a format whose bytes cannot be copied is not offered at all, depth formats
 //! are offered as attachments only, and stencil, multisampling, timestamps,
-//! subgroups and shared surfaces stay absent because none of them is
-//! executed here — a union of what wgpu could do would make the capability
-//! record worthless.
+//! subgroups and surfaces shared with another owner stay absent because none
+//! of them is executed here — a union of what wgpu could do would make the
+//! capability record worthless. The hand-off to a display is advertised once a
+//! picture drawn here was read there as it was drawn, and requests wait until
+//! that is known.
 
 use std::collections::HashMap;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 use fluxor_abi::wire::le;
 use fluxor_sdk::gpu as gpu_wire;
+
+use crate::scanout::{Answer, Ask, Scanout};
 
 // ── Sizing ──────────────────────────────────────────────────────────────
 
@@ -63,6 +71,8 @@ const MAX_PROGRAMS: usize = 64;
 const MAX_PIPELINES: usize = 64;
 const MAX_FENCES: usize = 256;
 const MAX_SURFACES: usize = 4;
+/// The sets of `video_placement` records that the surfaces bring.
+const SET_BYTES: usize = MAX_SURFACES * gpu_wire::video_scanout::PLACEMENT_MAX;
 /// References one fence may hold: every resource and object a submission
 /// reaches, including through the lists it executes.
 const REFS_PER_FENCE: usize = 64;
@@ -76,11 +86,26 @@ const CMD_BUF: usize = gpu_wire::MAX_RECORD + 64 * 1024;
 /// Outcome ring, sized to hold several maximal readback chunks so a consumer
 /// draining once per step never stalls the device on one large result.
 const RING_BYTES: usize = 512 * 1024;
+/// Outcome bytes a caller holds before a step adds no more to them. What the
+/// step would have added waits in the ring, and a full ring admits nothing.
+const OUTCOMES_HELD: usize = 2 * crate::OUTCOME_PIECE;
+/// Readback bytes one outcome carries at most: with them it is as long as a
+/// lane record, which carries whole outcomes.
+const RESULT_BYTES: usize = crate::OUTCOME_PIECE - gpu_wire::HEADER_LEN - gpu_wire::RESULT_PREFIX;
 /// Assembly buffer for one chunked program pack at a time.
 const PACK_BUF: usize = 1024 * 1024;
 /// Row pitch a buffer side of a texture copy is laid out with. wgpu's copy
 /// alignment, published rather than hidden behind a staging copy.
-const ROW_PITCH_ALIGN: u32 = 256;
+pub(crate) const ROW_PITCH_ALIGN: u32 = 256;
+/// Upload bytes that share one queue submission at most, where the staging
+/// budget allows it: a gathered upload holds its staging until its fence ends.
+const GATHERED_UPLOAD_BYTES: u64 = 4 * 1024 * 1024;
+/// How long gathered uploads wait for another job before they go to the
+/// queue. Longer than the gap between two pieces of one frame's commands, and
+/// what a consumer waits at most for an upload that nothing follows.
+const GATHER_UPLOADS: std::time::Duration = std::time::Duration::from_millis(2);
+/// Buffer-to-texture copies recorded into one command buffer at most.
+const TEXTURE_FILL_RUN: usize = 64;
 
 const OWNER: u16 = 0;
 
@@ -264,9 +289,35 @@ enum ExecItem {
     EndPass,
 }
 
+/// The request a job answers: its fence slot, and that slot's generation.
+///
+/// An answer comes back steps later, and by then a device reset may have
+/// ended the request and given its slot to another. The generation tells them
+/// apart, so a late answer ends nothing but the request it is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ticket {
+    pub(crate) slot: u16,
+    pub(crate) generation: u16,
+}
+
+impl Ticket {
+    pub(crate) fn of(dev: &gpu_wire::GpuDevice<'_>, slot: u16) -> Self {
+        Self {
+            slot,
+            generation: dev.fence(slot).map_or(0, |f| f.generation),
+        }
+    }
+
+    /// Whether the slot is still this request's.
+    fn stands(self, dev: &gpu_wire::GpuDevice<'_>) -> bool {
+        dev.fence(self.slot)
+            .is_some_and(|f| f.generation == self.generation && f.state != gpu_wire::FENCE_FREE)
+    }
+}
+
 enum Job {
     CreateResource {
-        fence: u16,
+        fence: Ticket,
         slot: u16,
         /// The slot the core filled: kind, size, usage and, for a texture,
         /// its whole shape. A texture is a texture here, not a buffer, which
@@ -274,22 +325,24 @@ enum Job {
         res: gpu_wire::ResourceSlot,
     },
     CreateSampler {
-        fence: u16,
+        fence: Ticket,
         slot: u16,
         desc: gpu_wire::SamplerDesc,
     },
+    /// Destroy the object of a slot the core has given up, which nothing in
+    /// flight reaches. Answers nothing of its own: the request that retired
+    /// the handle ends at its admission.
     DestroyResource {
-        fence: u16,
         slot: u16,
     },
     LoadProgram {
-        fence: u16,
+        fence: Ticket,
         slot: u16,
         wgsl: String,
         entry: String,
     },
     CreatePipeline {
-        fence: u16,
+        fence: Ticket,
         slot: u16,
         program: u16,
         /// The program's binding declarations, which the bind-group layout
@@ -300,36 +353,44 @@ enum Job {
         raster: Option<Box<gpu_wire::RasterState>>,
     },
     ReleaseProgram {
-        fence: u16,
+        fence: Ticket,
         slot: u16,
     },
+    /// Drop the pipeline of a slot the core has given up, like
+    /// [`Job::DestroyResource`] and with no answer either.
     ReleasePipeline {
-        fence: u16,
         slot: u16,
     },
     Upload {
-        fence: u16,
+        fence: Ticket,
         slot: u16,
         offset: u64,
         bytes: Vec<u8>,
     },
+    /// Hand the uploads gathered so far to the queue now: something waits for
+    /// their fences. Answers nothing of its own.
+    FlushUploads,
     Submit {
-        fence: u16,
+        fence: Ticket,
         items: Vec<ExecItem>,
     },
     Readback {
-        fence: u16,
+        fence: Ticket,
         slot: u16,
         offset: u64,
         len: u32,
     },
     Drain {
-        fence: u16,
+        fence: Ticket,
     },
-    /// Prove quiescence, then drop every device object of the old epoch.
+    /// Prove quiescence, then drop every device object of the old epoch. The
+    /// pictures shared with a display are none of them, and stay. Answers the
+    /// request that asked for it, where one did.
     Reset {
-        fence: u16,
+        fence: Option<Ticket>,
     },
+    /// Something for the pictures shared with a display.
+    Picture(Ask),
 }
 
 enum Done {
@@ -337,24 +398,31 @@ enum Done {
     Ready(Box<AdapterFacts>),
     /// The adapter could not be opened. The provider stays refusing.
     Unavailable(String),
+    /// The device is lost, and why. The first of these counts, and nothing
+    /// after it does: wgpu takes what a lost device is given without an
+    /// error, and does none of it.
+    Lost(String),
     Completed {
-        fence: u16,
+        fence: Ticket,
         gpu_nanos: u64,
     },
     Failed {
-        fence: u16,
+        fence: Ticket,
         reason: u16,
         detail: u32,
     },
     PipelineReady {
+        fence: Ticket,
         slot: u16,
         ok: bool,
     },
     Bytes {
-        fence: u16,
+        fence: Ticket,
         offset: u64,
         bytes: Vec<u8>,
     },
+    /// The answer to a [`Job::Picture`].
+    Picture(Answer),
 }
 
 /// What the opened adapter can actually do, read off the adapter rather than
@@ -367,6 +435,31 @@ struct AdapterFacts {
 
 // ── Module state ────────────────────────────────────────────────────────
 
+/// The thread that owns the adapter, waited for when dropped.
+///
+/// It closes the device as it ends, which unloads the driver. A process that
+/// left its `main` meanwhile would run the driver's exit handlers in code
+/// being unmapped.
+struct DeviceThread(Option<std::thread::JoinHandle<()>>);
+
+impl DeviceThread {
+    /// Whether it has ended, or never began.
+    fn has_ended(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+}
+
+impl Drop for DeviceThread {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            // A thread that panicked has said so, and has nothing to close.
+            let _ = thread.join();
+        }
+    }
+}
+
 /// A GPU provider: command bytes in, outcome bytes out.
 pub struct GpuProvider {
     /// Set once the worker answers with an adapter's facts. Nothing is
@@ -374,13 +467,28 @@ pub struct GpuProvider {
     live: bool,
     /// The adapter could not be opened and never will be in this process.
     unavailable: bool,
+    /// Why the device is lost, once it is ([`Self::lost`]).
+    lost: Option<String>,
     /// The adapter's name and its driver, once it is open.
     adapter: Option<(String, String)>,
 
     to_worker: Sender<Job>,
     from_worker: Receiver<Done>,
+    /// Behind `to_worker`, whose end is what ends the thread: fields are
+    /// dropped in this order.
+    device_thread: DeviceThread,
+
+    /// The pictures shared with the display `scanout` leads to; `None`
+    /// without one ([`Self::share_pictures`]).
+    scanout: Option<Scanout>,
+    /// Whether it is known if frames reach that display. No request is
+    /// admitted before: its client reads in the capability record how to show
+    /// what it draws.
+    settled: bool,
 
     limits: gpu_wire::DeviceLimits,
+    /// Which start of the provider this is, as its capability record says.
+    provider_epoch: u32,
 
     cmd: Vec<u8>,
     cmd_len: u32,
@@ -393,6 +501,7 @@ pub struct GpuProvider {
     pipelines: Vec<gpu_wire::PipelineSlot>,
     fences: Vec<gpu_wire::FenceSlot>,
     surfaces: Vec<gpu_wire::SurfaceSlot>,
+    surface_sets: Vec<u8>,
     fence_refs: Vec<gpu_wire::FenceRef>,
     plan: Vec<gpu_wire::PlanEntry>,
     lists: Vec<gpu_wire::ItemListSlot>,
@@ -410,7 +519,7 @@ pub struct GpuProvider {
     deferred: HashMap<u16, Vec<ExecItem>>,
     /// Readbacks the worker has answered but whose bytes have not all reached
     /// the outcome ring: `(fence, offset, bytes, sent)`.
-    pending_bytes: Vec<(u16, u64, Vec<u8>, usize)>,
+    pending_bytes: Vec<(Ticket, u64, Vec<u8>, usize)>,
 }
 
 /// Chunked program packs on their way to the worker: the one being
@@ -440,48 +549,60 @@ struct ItemLists {
 
 mod worker {
     use super::{
-        AdapterFacts, Bind, Bound, BufferLoc, ColourOut, Done, ExecItem, Job, TextureLoc,
-        ViewShape, ITEM_LIST_BYTES, ROW_PITCH_ALIGN,
+        AdapterFacts, Bind, Bound, BufferLoc, ColourOut, Done, ExecItem, Job, TextureLoc, Ticket,
+        ViewShape, GATHERED_UPLOAD_BYTES, GATHER_UPLOADS, ITEM_LIST_BYTES, ROW_PITCH_ALIGN,
+        TEXTURE_FILL_RUN,
     };
+    use std::cell::Cell;
     use std::collections::HashMap;
-    use std::sync::mpsc::{Receiver, Sender};
+    use std::ops::Range;
+    use std::os::fd::OwnedFd;
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 
     use fluxor_abi::wire::le;
+    use fluxor_gpu_picture as picture;
     use fluxor_sdk::gpu as w;
 
-    /// Open an adapter and serve jobs until the channel closes.
+    use crate::copies;
+    use crate::scanout::{Answer, Ask, Shape, Source, TEST};
+
+    thread_local! {
+        /// Whether this thread's device is lost. Every call to the device is
+        /// made on this thread, so the driver says it here, or a wait here
+        /// does not end ([`unfinished`]).
+        static LOST: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether the device is lost, with `out` told. The driver's own word is
+    /// there already where it gave one, and of two the first counts.
+    fn is_lost(out: &Sender<Done>) -> bool {
+        let lost = LOST.get();
+        if lost {
+            let why = "it hangs: work it was given did not end";
+            let _ = out.send(Done::Lost(why.to_string()));
+        }
+        lost
+    }
+
+    /// Open an adapter and serve jobs until the channel closes or the device
+    /// is lost.
     ///
     /// Every error here becomes a structured outcome rather than a panic: a
     /// GPU that will not open is a capability the graph must be told about,
-    /// not a reason to take the process down.
+    /// not a reason to take the process down. One that was open and is lost
+    /// is such a reason ([`Done::Lost`]). A driver that says so in a wait has
+    /// wgpu panic besides, which ends this thread after its word is sent.
     pub fn run(jobs: Receiver<Job>, out: Sender<Done>, resident_bytes: u64, staging_bytes: u64) {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
-            // wgpu's indirect-call validation rewrites each indirect record
-            // with a compute dispatch recorded into the same command buffer as
-            // the draw or dispatch that reads it, which is the in-buffer
-            // compute-to-consumer ordering some drivers do not honour. The
-            // contract leaves out-of-range record contents to the hardware,
-            // and Vulkan's robust buffer access, which wgpu enables wherever the
-            // adapter has it, keeps the reads they drive in bounds.
-            flags: wgpu::InstanceFlags::from_build_config()
-                .difference(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL),
-            ..Default::default()
-        });
-        // Headless: no compatible surface is requested, and none is needed.
-        // A graph must build where no display server exists.
-        let adapter =
-            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-            })) {
-                Ok(a) => a,
-                Err(e) => {
-                    let _ = out.send(Done::Unavailable(format!("no Vulkan adapter: {e}")));
-                    return;
-                }
-            };
+        // The one a display opens too, chosen without naming a surface: a
+        // graph must build where no display server exists.
+        let opened = picture::instance().and_then(|vulkan| picture::choose(&vulkan));
+        let adapter = match opened {
+            Ok(a) => a,
+            Err(why) => {
+                let _ = out.send(Done::Unavailable(why));
+                return;
+            }
+        };
         let info = adapter.get_info();
         let a = adapter.limits();
         let downlevel = adapter.get_downlevel_capabilities().flags;
@@ -525,7 +646,7 @@ mod worker {
                 label: Some("fluxor-gpu"),
                 required_features,
                 required_limits: wanted,
-                memory_hints: Default::default(),
+                memory_hints: picture::MEMORY_HINTS,
                 trace: wgpu::Trace::Off,
             })) {
                 Ok(pair) => pair,
@@ -541,6 +662,13 @@ mod worker {
         device.on_uncaptured_error(Box::new(|e| {
             fluxor_host_lane::error!("wgpu: {e}");
         }));
+        // Called once, from within the call that finds the device lost: what
+        // is said here goes ahead of whatever that call's job is answered.
+        let told = out.clone();
+        device.set_device_lost_callback(move |_, why| {
+            LOST.set(true);
+            let _ = told.send(Done::Lost(why));
+        });
 
         // The DEVICE's limits and features, not the adapter's. The adapter
         // says what it could do; the device says what it was created to
@@ -564,6 +692,9 @@ mod worker {
                 fluxor_host_lane::warn!("format {id}: copies are not exact; withdrawn");
                 *fact = 0;
             }
+            if is_lost(&out) {
+                return;
+            }
         }
         let _ = out.send(Done::Ready(Box::new(AdapterFacts {
             name: info.name.clone(),
@@ -578,8 +709,34 @@ mod worker {
         };
         let mut modules: HashMap<u16, (wgpu::ShaderModule, String)> = HashMap::new();
         let mut objects = DeviceObjects::default();
+        let mut uploads = Uploads::new(staging_bytes);
+        let mut pictures: HashMap<u8, wgpu::Texture> = HashMap::new();
 
-        while let Ok(job) = jobs.recv() {
+        // The end of the jobs, or of the device.
+        while !is_lost(&out) {
+            let job = if uploads.queued {
+                match jobs.recv_timeout(GATHER_UPLOADS) {
+                    Ok(job) => job,
+                    Err(RecvTimeoutError::Timeout) => {
+                        uploads.flush(&ctx, &out);
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        uploads.flush(&ctx, &out);
+                        break;
+                    }
+                }
+            } else {
+                match jobs.recv() {
+                    Ok(job) => job,
+                    Err(_) => break,
+                }
+            };
+            // Whatever follows an upload finds its bytes in place, and none
+            // of it shares a submission with them.
+            if !matches!(job, Job::Upload { .. }) {
+                uploads.flush(&ctx, &out);
+            }
             let answer = match job {
                 Job::CreateResource { fence, slot, res } => settle(
                     fence,
@@ -595,15 +752,13 @@ mod worker {
                     }),
                 ),
 
-                Job::DestroyResource { fence, slot } => {
+                Job::DestroyResource { slot } => {
                     if let Some(b) = objects.buffers.remove(&slot) {
                         b.destroy();
                     }
-                    if let Some(t) = objects.textures.remove(&slot) {
-                        t.texture.destroy();
-                    }
+                    objects.drop_texture(slot);
                     objects.samplers.remove(&slot);
-                    settle(fence, Ok(()))
+                    continue;
                 }
 
                 Job::LoadProgram {
@@ -631,7 +786,11 @@ mod worker {
                     raster,
                 } => {
                     let Some((module, entry)) = modules.get(&program) else {
-                        let _ = out.send(Done::PipelineReady { slot, ok: false });
+                        let _ = out.send(Done::PipelineReady {
+                            fence,
+                            slot,
+                            ok: false,
+                        });
                         let _ = out.send(Done::Failed {
                             fence,
                             reason: w::REASON_BAD_HANDLE,
@@ -648,7 +807,11 @@ mod worker {
                     match built.filter(|_| err.is_none()) {
                         Some(pipe) => {
                             objects.pipelines.insert(slot, pipe);
-                            let _ = out.send(Done::PipelineReady { slot, ok: true });
+                            let _ = out.send(Done::PipelineReady {
+                                fence,
+                                slot,
+                                ok: true,
+                            });
                             settle(fence, Ok(()))
                         }
                         None => {
@@ -657,7 +820,11 @@ mod worker {
                             if let Some(e) = err {
                                 fluxor_host_lane::warn!("pipeline {slot}: {e}");
                             }
-                            let _ = out.send(Done::PipelineReady { slot, ok: false });
+                            let _ = out.send(Done::PipelineReady {
+                                fence,
+                                slot,
+                                ok: false,
+                            });
                             settle(fence, Err((w::REASON_BAD_PROGRAM, 0)))
                         }
                     }
@@ -670,9 +837,9 @@ mod worker {
                     settle(fence, Ok(()))
                 }
 
-                Job::ReleasePipeline { fence, slot } => {
+                Job::ReleasePipeline { slot } => {
                     objects.pipelines.remove(&slot);
-                    settle(fence, Ok(()))
+                    continue;
                 }
 
                 Job::Upload {
@@ -680,10 +847,27 @@ mod worker {
                     slot,
                     offset,
                     bytes,
-                } => settle(
-                    fence,
-                    ctx.scoped(|| upload(&ctx, &objects, slot, offset, &bytes)),
-                ),
+                } => {
+                    let range = offset..offset + bytes.len() as u64;
+                    // Of two writes to the same bytes the later one stands,
+                    // which two submissions in order make certain.
+                    if uploads.touches(slot, &range) {
+                        uploads.flush(&ctx, &out);
+                    }
+                    uploads.queued = true;
+                    match ctx.scoped(|| upload(&ctx, &objects, slot, offset, &bytes)) {
+                        Ok(()) => {
+                            uploads.gather(fence, slot, range);
+                            if uploads.full() {
+                                uploads.flush(&ctx, &out);
+                            }
+                            continue;
+                        }
+                        Err(e) => settle(fence, Err(e)),
+                    }
+                }
+
+                Job::FlushUploads => continue,
 
                 Job::Submit { fence, items } => {
                     // Scoped, because wgpu reports encoder and bind-group
@@ -697,7 +881,7 @@ mod worker {
                     // reporting a CPU reading as one.
                     let r = ctx.scoped(|| record_and_submit(&ctx, &mut objects, &items));
                     if let Err((reason, _)) = r {
-                        fluxor_host_lane::warn!("submission {fence}: reason {reason}");
+                        fluxor_host_lane::warn!("submission {}: reason {reason}", fence.slot);
                     }
                     settle(fence, r)
                 }
@@ -723,8 +907,7 @@ mod worker {
                 Job::Drain { fence } => {
                     // Physical quiescence, not "the channel is empty": the
                     // device is polled to completion before the fence answers.
-                    let _ = device.poll(wgpu::PollType::Wait);
-                    settle(fence, Ok(()))
+                    settle(fence, ctx.quiesce())
                 }
 
                 Job::Reset { fence } => {
@@ -734,7 +917,7 @@ mod worker {
                     // finished would free memory the GPU is still reading. A
                     // timeout on its own frees nothing precisely because it
                     // proves nothing about this poll.
-                    let quiesced = device.poll(wgpu::PollType::Wait).is_ok();
+                    let quiesced = ctx.quiesce().is_ok();
                     for (_, b) in objects.buffers.drain() {
                         b.destroy();
                     }
@@ -749,10 +932,12 @@ mod worker {
                     // pipeline cache keyed on the old epoch's identities.
                     objects.pipelines.clear();
                     modules.clear();
-                    // The device would not drain: its memory stays
-                    // quarantined in the driver rather than being handed back
-                    // for reuse, and the caller is told the reset did not
-                    // happen.
+                    let Some(fence) = fence else {
+                        continue;
+                    };
+                    // The device would not drain, and is lost: its memory
+                    // stays with the driver until this process has ended, and
+                    // the caller is told the reset did not happen.
                     settle(
                         fence,
                         if quiesced {
@@ -762,13 +947,18 @@ mod worker {
                         },
                     )
                 }
+
+                Job::Picture(ask) => match share(&ctx, &adapter, &objects, &mut pictures, ask) {
+                    Some(answer) => Done::Picture(answer),
+                    None => continue,
+                },
             };
             let _ = out.send(answer);
         }
     }
 
     /// A fence's answer from an operation's result.
-    fn settle(fence: u16, r: Result<(), (u16, u32)>) -> Done {
+    fn settle(fence: Ticket, r: Result<(), (u16, u32)>) -> Done {
         match r {
             Ok(()) => Done::Completed {
                 fence,
@@ -782,6 +972,75 @@ mod worker {
         }
     }
 
+    /// Uploads written to the queue and not yet submitted.
+    ///
+    /// A queued write sits in a staging belt until some submission carries it,
+    /// and a belt entry is not what an upload's fence promises: [`flush`]
+    /// submits the belt with no commands beside it and waits, so a completion
+    /// is reported true of the device. A run of uploads shares that one
+    /// submission and wait. They never share a submission with the work that
+    /// reads them: the belt's copies would be ordered before that work by
+    /// barriers alone, which drivers that run copies, vertex and compute work
+    /// on separate hardware queues do not all honour.
+    ///
+    /// [`flush`]: Uploads::flush
+    struct Uploads {
+        /// The fence each upload answers, and the slot and bytes it wrote.
+        gathered: Vec<(Ticket, u16, Range<u64>)>,
+        /// Whether the staging belt may hold a write. Set before the first is
+        /// made: an upload that fails part way leaves writes behind it, and
+        /// they must not ride in a later submission either.
+        queued: bool,
+        /// Bytes gathered, and the most that may be.
+        bytes: u64,
+        most: u64,
+    }
+
+    impl Uploads {
+        /// At most half the staging budget is gathered, so uploads still
+        /// arriving have the other half to be admitted into.
+        fn new(staging_bytes: u64) -> Self {
+            Self {
+                gathered: Vec::new(),
+                queued: false,
+                bytes: 0,
+                most: GATHERED_UPLOAD_BYTES.min(staging_bytes / 2),
+            }
+        }
+
+        /// Whether a gathered upload wrote any byte of `range` of `slot`.
+        fn touches(&self, slot: u16, range: &Range<u64>) -> bool {
+            self.gathered
+                .iter()
+                .any(|(_, s, r)| *s == slot && r.start < range.end && range.start < r.end)
+        }
+
+        fn gather(&mut self, fence: Ticket, slot: u16, range: Range<u64>) {
+            self.bytes += range.end - range.start;
+            self.gathered.push((fence, slot, range));
+        }
+
+        fn full(&self) -> bool {
+            self.bytes >= self.most
+        }
+
+        /// Submit what is queued, wait for it, and answer every fence.
+        fn flush(&mut self, ctx: &Ctx<'_>, out: &Sender<Done>) {
+            if !self.queued {
+                return;
+            }
+            let r = ctx.scoped(|| {
+                ctx.queue.submit([]);
+                ctx.quiesce()
+            });
+            for (fence, _, _) in self.gathered.drain(..) {
+                let _ = out.send(settle(fence, r));
+            }
+            self.queued = false;
+            self.bytes = 0;
+        }
+    }
+
     /// The device and its queue, and the one adapter fact recording needs.
     struct Ctx<'a> {
         device: &'a wgpu::Device,
@@ -791,20 +1050,44 @@ mod worker {
         vertex_storage: bool,
     }
 
+    /// A wait that did not end within wgpu's bound: the work has not run, and
+    /// the device takes no more. Only the end of this process ends the work
+    /// and lets go of what it can reach.
+    fn unfinished(_: wgpu::PollError) -> (u16, u32) {
+        LOST.set(true);
+        (w::REASON_TIMEOUT, 0)
+    }
+
+    /// Wait for everything submitted so far. An error is work that has not
+    /// run, and the fence that waited says so rather than completing: a
+    /// submission that lost the device returned as any other does.
+    fn wait_for(device: &wgpu::Device) -> Result<(), (u16, u32)> {
+        if LOST.get() {
+            return Err((w::REASON_DEVICE_LOST, 0));
+        }
+        device
+            .poll(wgpu::PollType::Wait)
+            .map(|_| ())
+            .map_err(unfinished)
+    }
+
     impl Ctx<'_> {
+        /// What a copy into a texture is made with.
+        fn gpu(&self) -> copies::Gpu<'_> {
+            copies::Gpu {
+                device: self.device,
+                queue: self.queue,
+            }
+        }
+
+        /// [`wait_for`] this device.
+        fn quiesce(&self) -> Result<(), (u16, u32)> {
+            wait_for(self.device)
+        }
+
         /// Run `f` inside a validation scope, so an error wgpu raises
         /// asynchronously becomes this operation's failure rather than a log
         /// line after the caller was told it succeeded.
-        /// Wait for everything submitted so far. A device that does not
-        /// finish within wgpu's bound has not run the work, and the fence
-        /// that waited says so rather than completing.
-        fn quiesce(&self) -> Result<(), (u16, u32)> {
-            self.device
-                .poll(wgpu::PollType::Wait)
-                .map(|_| ())
-                .map_err(|_| (w::REASON_TIMEOUT, 0))
-        }
-
         fn scoped(&self, f: impl FnOnce() -> Result<(), (u16, u32)>) -> Result<(), (u16, u32)> {
             self.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let r = f();
@@ -830,8 +1113,32 @@ mod worker {
         /// Depth attachments of passes that ask the provider for one. Such
         /// an attachment is pass-local and nothing outside a pass can name
         /// it, so it is kept here keyed by extent and reused rather than
-        /// allocated per pass.
+        /// allocated per pass, for as long as there is a texture of that
+        /// extent.
         pub depths: HashMap<(u32, u32), wgpu::Texture>,
+    }
+
+    impl DeviceObjects {
+        /// Give up the texture in `slot`, and with the last one of its extent
+        /// the depth attachment kept for them. The client's budget counts
+        /// textures and not these, so none outlasts what it is counted by.
+        fn drop_texture(&mut self, slot: u16) {
+            let Some(t) = self.textures.remove(&slot) else {
+                return;
+            };
+            t.texture.destroy();
+            let extent = (t.width, t.height);
+            if self
+                .textures
+                .values()
+                .any(|o| (o.width, o.height) == extent)
+            {
+                return;
+            }
+            if let Some(depth) = self.depths.remove(&extent) {
+                depth.destroy();
+            }
+        }
     }
 
     /// A texture, with the shape the contract created it with.
@@ -937,9 +1244,11 @@ mod worker {
     ///
     /// `COPY_DST` is added wherever the format permits it: an upload is a
     /// queue write, and a texture nothing can put bytes into is not a
-    /// resource any graph wants.
+    /// resource any graph wants. So is `COPY_SRC`: a frame is copied from to
+    /// be shown, and a copy of a texture's last texel takes the one before it
+    /// along ([`copies`]).
     fn texture_usage(usage: u32, allowed: wgpu::TextureUsages) -> wgpu::TextureUsages {
-        let mut u = wgpu::TextureUsages::COPY_DST;
+        let mut u = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
         if usage & w::USAGE_TEXTURE_SAMPLE != 0 {
             u |= wgpu::TextureUsages::TEXTURE_BINDING;
         }
@@ -948,9 +1257,6 @@ mod worker {
         }
         if usage & w::USAGE_STORAGE != 0 {
             u |= wgpu::TextureUsages::STORAGE_BINDING;
-        }
-        if usage & (w::USAGE_COPY_SRC | w::USAGE_MAP_READ) != 0 {
-            u |= wgpu::TextureUsages::COPY_SRC;
         }
         u & allowed
     }
@@ -978,8 +1284,11 @@ mod worker {
             u |= wgpu::BufferUsages::INDIRECT;
         }
         // An indirect buffer is a copy source too: a dispatch's grid record
-        // is read off the device before the dispatch is recorded.
-        if usage & (w::USAGE_COPY_SRC | w::USAGE_MAP_READ | w::USAGE_INDIRECT) != 0 {
+        // is read off the device before the dispatch is recorded. So is a
+        // frame, which is copied from to be shown.
+        let copied_from =
+            w::USAGE_COPY_SRC | w::USAGE_MAP_READ | w::USAGE_INDIRECT | w::USAGE_SCANOUT;
+        if usage & copied_from != 0 {
             u |= wgpu::BufferUsages::COPY_SRC;
         }
         u
@@ -1038,7 +1347,9 @@ mod worker {
             usage: texture_usage(r.usage, allowed),
             view_formats: &[],
         });
-        if ctx
+        if r.dimension == w::TEXTURE_DIM_3D {
+            copies::clear_volume(ctx.gpu(), &texture).map_err(unfinished)?;
+        } else if ctx
             .device
             .features()
             .contains(wgpu::Features::CLEAR_TEXTURE)
@@ -1707,9 +2018,10 @@ mod worker {
     ///
     /// Order is the caller's, not an optimiser's: a provider that hoisted
     /// every copy to the end would silently change what the work computes.
-    /// The items are cut into segments — a run of dispatches, one copy, one
-    /// render pass — and each segment is its own queue submission, waited on
-    /// before the next is recorded. Barriers inside one command buffer are
+    /// The items are cut into segments — a run of dispatches, a run of
+    /// buffer-to-texture copies, any other one copy, one render pass — and
+    /// each segment is its own queue submission, waited on before the next is
+    /// recorded. Barriers inside one command buffer are
     /// what Vulkan promises orders a dispatch's writes before a later draw's
     /// vertex fetch or an indirect read; drivers that schedule compute and
     /// render jobs on separate hardware queues do not all honour them, and a
@@ -1741,17 +2053,8 @@ mod worker {
                     enc.copy_buffer_to_buffer(s, *src_offset, d, *dst_offset, *len);
                     i += 1;
                 }
-                ExecItem::BufferToTexture {
-                    src,
-                    dst,
-                    extent: e,
-                } => {
-                    enc.copy_buffer_to_texture(
-                        buffer_copy(objects, *src)?,
-                        texel_copy(objects, *dst)?,
-                        extent(*e),
-                    );
-                    i += 1;
+                ExecItem::BufferToTexture { .. } => {
+                    i = record_texture_fills(ctx, objects, &mut enc, items, i)?;
                 }
                 ExecItem::TextureToBuffer {
                     src,
@@ -1770,11 +2073,14 @@ mod worker {
                     dst,
                     extent: e,
                 } => {
-                    enc.copy_texture_to_texture(
+                    copies::from_texture(
+                        ctx.gpu(),
+                        &mut enc,
                         texel_copy(objects, *src)?,
                         texel_copy(objects, *dst)?,
                         extent(*e),
-                    );
+                    )
+                    .map_err(unfinished)?;
                     i += 1;
                 }
                 ExecItem::BeginPass { .. } | ExecItem::BeginPassExt { .. } => {
@@ -1792,6 +2098,60 @@ mod worker {
             ctx.quiesce()?;
         }
         Ok(())
+    }
+
+    /// Record a run of buffer-to-texture copies, answering the index after
+    /// the run.
+    ///
+    /// A copy of the run reads only buffers and writes only textures, so none
+    /// reads what another wrote. The run ends before a copy into texels it
+    /// already writes, so it means the same in whatever order its copies are
+    /// carried out, and asks the driver for no ordering inside it. A copy that
+    /// goes by way of a texture of its own is a run of one.
+    fn record_texture_fills(
+        ctx: &Ctx<'_>,
+        objects: &DeviceObjects,
+        enc: &mut wgpu::CommandEncoder,
+        items: &[ExecItem],
+        start: usize,
+    ) -> Result<usize, (u16, u32)> {
+        let mut filled: Vec<(TextureLoc, [u32; 3])> = Vec::new();
+        for item in items[start..].iter().take(TEXTURE_FILL_RUN) {
+            let ExecItem::BufferToTexture {
+                src,
+                dst,
+                extent: e,
+            } = item
+            else {
+                break;
+            };
+            if filled.iter().any(|(d, size)| overlap(d, *size, dst, *e)) {
+                break;
+            }
+            let (to, size) = (texel_copy(objects, *dst)?, extent(*e));
+            let alone = copies::by_texture(&to, size);
+            if alone && !filled.is_empty() {
+                break;
+            }
+            copies::from_buffer(ctx.gpu(), enc, buffer_copy(objects, *src)?, to, size)
+                .map_err(unfinished)?;
+            filled.push((*dst, *e));
+            if alone {
+                break;
+            }
+        }
+        Ok(start + filled.len())
+    }
+
+    /// Whether two boxes of texels, each `(origin, size)`, share any of a
+    /// mip level of one texture.
+    fn overlap(a: &TextureLoc, a_size: [u32; 3], b: &TextureLoc, b_size: [u32; 3]) -> bool {
+        a.slot == b.slot
+            && a.mip == b.mip
+            && (0..3).all(|i| {
+                u64::from(a.origin[i]) < u64::from(b.origin[i]) + u64::from(b_size[i])
+                    && u64::from(b.origin[i]) < u64::from(a.origin[i]) + u64::from(a_size[i])
+            })
     }
 
     /// Record a run of dispatches in one compute pass, answering the index
@@ -1850,7 +2210,9 @@ mod worker {
     /// opens its own segment, so every earlier write has completed and the
     /// record is final, and a direct dispatch of the counts read is the
     /// same work on every driver — including those whose indirect compute
-    /// path waits on the record's memory and never returns.
+    /// path waits on the record's memory and never returns. On V3D the
+    /// kernel driver waits for ever, likely because the record shares a
+    /// memory object with what the dispatch binds.
     fn grid(
         ctx: &Ctx<'_>,
         objects: &DeviceObjects,
@@ -2236,8 +2598,9 @@ mod worker {
         Some(out)
     }
 
-    /// Write bytes at an absolute offset into a buffer, or into a texture in
-    /// the contract's layout.
+    /// Queue bytes to be written at an absolute offset into a buffer, or into
+    /// a texture in the contract's layout. [`Uploads::flush`] hands them to
+    /// the device.
     fn upload(
         ctx: &Ctx<'_>,
         objects: &DeviceObjects,
@@ -2246,18 +2609,11 @@ mod worker {
         bytes: &[u8],
     ) -> Result<(), (u16, u32)> {
         if let Some(t) = objects.textures.get(&slot) {
-            upload_texture(ctx, t, offset, bytes)?;
-        } else {
-            ctx.queue
-                .write_buffer(buffer(objects, slot)?, offset, bytes);
+            return upload_texture(ctx, t, offset, bytes);
         }
-        // Flush it and wait. A queued write sits in a staging belt until some
-        // submission carries it, and a belt entry is not what this fence
-        // promises: the empty submit hands the copy to the queue now, and
-        // the wait makes the completion reported true of the device — and
-        // the bytes final before any later submission reads them.
-        ctx.queue.submit([]);
-        ctx.quiesce()
+        ctx.queue
+            .write_buffer(buffer(objects, slot)?, offset, bytes);
+        Ok(())
     }
 
     /// A texture upload, split at subresource boundaries. Each piece must
@@ -2285,7 +2641,8 @@ mod worker {
             let rows = ((hi - lo) / s.row) as u32;
             let src = (s.start + lo - offset) as usize;
             let len = (hi - lo) as usize;
-            ctx.queue.write_texture(
+            copies::write(
+                ctx.gpu(),
                 wgpu::TexelCopyTextureInfo {
                     texture: &t.texture,
                     mip_level: s.mip,
@@ -2297,17 +2654,14 @@ mod worker {
                     aspect: wgpu::TextureAspect::All,
                 },
                 &bytes[src..src + len],
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(s.row as u32),
-                    rows_per_image: None,
-                },
+                s.row as u32,
                 wgpu::Extent3d {
                     width: s.width,
                     height: (rows * bh).min(s.height - first_row * bh),
                     depth_or_array_layers: 1,
                 },
-            );
+            )
+            .map_err(unfinished)?;
         }
         Ok(())
     }
@@ -2338,9 +2692,7 @@ mod worker {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        if ctx.device.poll(wgpu::PollType::Wait).is_err() {
-            return Err((w::REASON_DEVICE_LOST, 0));
-        }
+        ctx.quiesce()?;
         match rx.recv() {
             Ok(Ok(())) => {}
             _ => return Err((w::REASON_TIMEOUT, 0)),
@@ -2449,6 +2801,160 @@ mod worker {
         Ok(out)
     }
 
+    // ── Pictures shared with a display ──────────────────────────────────
+
+    /// Do what is asked of the pictures a display has open too, by slot. The
+    /// GPU has ended its work on a picture when this returns: nothing makes
+    /// the display's work wait for this process's.
+    fn share(
+        ctx: &Ctx<'_>,
+        adapter: &wgpu::Adapter,
+        objects: &DeviceObjects,
+        pictures: &mut HashMap<u8, wgpu::Texture>,
+        ask: Ask,
+    ) -> Option<Answer> {
+        match ask {
+            Ask::Identify => Some(Answer::Identity(picture::identity(adapter))),
+            Ask::Make { link, slot, shape } => {
+                // The one it replaces goes first, so that no moment holds both.
+                pictures.remove(&slot);
+                let made = make_picture(ctx, shape).map(|(texture, handle, bytes)| {
+                    pictures.insert(slot, texture);
+                    (handle, bytes)
+                });
+                Some(Answer::Made {
+                    link,
+                    slot,
+                    shape,
+                    made,
+                })
+            }
+            Ask::DrawTest { link, slot } => {
+                let drawn = match pictures.get(&slot) {
+                    Some(p) => ctx
+                        .scoped(|| draw_test(ctx, p))
+                        .map_err(|(reason, _)| format!("it was not drawn (reason {reason})")),
+                    None => Err("there is none to draw in".to_string()),
+                };
+                Some(Answer::Drawn { link, slot, drawn })
+            }
+            Ask::Fill { link, slot, from } => {
+                let filled = match pictures.get(&slot) {
+                    Some(p) => ctx.scoped(|| copy_frame(ctx, objects, p, from)),
+                    None => Err((w::REASON_BAD_HANDLE, u32::from(slot))),
+                };
+                Some(Answer::Filled { link, slot, filled })
+            }
+            Ask::Drop { slot } => {
+                pictures.remove(&slot);
+                None
+            }
+        }
+    }
+
+    fn make_picture(ctx: &Ctx<'_>, shape: Shape) -> Result<(wgpu::Texture, OwnedFd, u64), String> {
+        let format = texture_format(shape.format)
+            .ok_or_else(|| format!("format {} is none a picture has", shape.format))?;
+        let shape = picture::Shape {
+            width: shape.width,
+            height: shape.height,
+            format,
+        };
+        picture::make(ctx.device, shape).map_err(|fault| fault.to_string())
+    }
+
+    /// Draw the picture that tries the path to the display in `p`, which the
+    /// display has just given back.
+    fn draw_test(ctx: &Ctx<'_>, p: &wgpu::Texture) -> Result<(), (u16, u32)> {
+        // Its rows are as long as a copy wants them, with nothing between.
+        const _: () = assert!(TEST.width * 4 == ROW_PITCH_ALIGN);
+        let pixels: Vec<u8> = (0..TEST.height)
+            .flat_map(|y| (0..TEST.width).flat_map(move |x| picture::test_pixel(x, y)))
+            .collect();
+        let src = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: pixels.len() as u64,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        src.slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(&pixels);
+        src.unmap();
+        // As for an upload: the bytes are in place before anything reads them.
+        ctx.queue.submit([]);
+        ctx.quiesce()?;
+        fill_picture(ctx, p, |enc| {
+            enc.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &src,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(ROW_PITCH_ALIGN),
+                        rows_per_image: Some(TEST.height),
+                    },
+                },
+                p.as_image_copy(),
+                p.size(),
+            );
+            Ok(())
+        })?;
+        src.destroy();
+        Ok(())
+    }
+
+    /// Copy the frame at `from` into the picture `p`.
+    fn copy_frame(
+        ctx: &Ctx<'_>,
+        objects: &DeviceObjects,
+        p: &wgpu::Texture,
+        from: Source,
+    ) -> Result<(), (u16, u32)> {
+        fill_picture(ctx, p, |enc| {
+            match from {
+                Source::Buffer { slot, offset } => {
+                    let from = BufferLoc {
+                        slot,
+                        offset,
+                        // Four bytes a pixel, in either format a picture has.
+                        bytes_per_row: p.width() * 4,
+                        rows_per_image: 0,
+                    };
+                    let from = buffer_copy(objects, from)?;
+                    enc.copy_buffer_to_texture(from, p.as_image_copy(), p.size());
+                }
+                Source::Texture { slot, mip, layer } => {
+                    let from = TextureLoc {
+                        slot,
+                        mip,
+                        origin: [0, 0, layer],
+                        aspect: w::ASPECT_COLOUR,
+                    };
+                    let from = texel_copy(objects, from)?;
+                    enc.copy_texture_to_texture(from, p.as_image_copy(), p.size());
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Write the picture `p`, which is this process's turn to, with the one
+    /// copy that `copy` records, and wait for it. The copy writes all of the
+    /// picture: what it held is another frame's, and V3D spoils what lies
+    /// beside a rectangle copied into a large picture.
+    fn fill_picture(
+        ctx: &Ctx<'_>,
+        p: &wgpu::Texture,
+        copy: impl FnOnce(&mut wgpu::CommandEncoder) -> Result<(), (u16, u32)>,
+    ) -> Result<(), (u16, u32)> {
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        picture::take(&mut enc, p);
+        copy(&mut enc)?;
+        picture::give(&mut enc, p);
+        ctx.queue.submit([enc.finish()]);
+        ctx.quiesce()
+    }
+
     // ── Capability facts ────────────────────────────────────────────────
 
     /// Whether a 16×16 texture of `id` returns, through a buffer-to-texture
@@ -2485,7 +2991,7 @@ mod worker {
         // The mapped bytes reach the buffer through a queued write; it is
         // complete before anything reads it.
         queue.submit([]);
-        if device.poll(wgpu::PollType::Wait).is_err() {
+        if wait_for(device).is_err() {
             return false;
         }
         let dst = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2523,7 +3029,7 @@ mod worker {
         let mut enc = device.create_command_encoder(&Default::default());
         enc.copy_buffer_to_texture(layout(&src), texture.as_image_copy(), extent);
         queue.submit([enc.finish()]);
-        let mut waited = device.poll(wgpu::PollType::Wait).is_ok();
+        let mut waited = wait_for(device).is_ok();
         let mut enc = device.create_command_encoder(&Default::default());
         enc.copy_texture_to_buffer(texture.as_image_copy(), layout(&dst), extent);
         queue.submit([enc.finish()]);
@@ -2532,7 +3038,7 @@ mod worker {
         dst.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        waited &= device.poll(wgpu::PollType::Wait).is_ok();
+        waited &= wait_for(device).is_ok();
         let exact = !refused && waited && matches!(rx.recv(), Ok(Ok(()))) && {
             let got = dst.slice(..).get_mapped_range();
             (0..u64::from(SIDE)).all(|y| {
@@ -2693,12 +3199,14 @@ mod worker {
                     features |= w::FEATURE_FIRST_INSTANCE;
                 }
             }
-            // Still not advertised, because still not executed here: shared
-            // surfaces, subgroups, preemption, stencil, depth clamp,
-            // multisampling, read-write storage textures, compressed
-            // families — and timestamps: the adapter may carry
+            // Still not advertised, because still not executed here: surfaces
+            // shared with another owner, subgroups, preemption, stencil,
+            // depth clamp, multisampling, read-write storage textures,
+            // compressed families — and timestamps: the adapter may carry
             // `TIMESTAMP_QUERY`, but this provider places no query and every
-            // completion reports `gpu_nanos` of zero.
+            // completion reports `gpu_nanos` of zero. The hand-off to a
+            // display is no fact of the adapter's alone, and is added once it
+            // is known (`GpuProvider::follow_display`).
             l.features = features;
             l.features2 = 0;
 
@@ -2734,6 +3242,10 @@ mod worker {
             // the adapter will happily let a graph allocate until the system
             // dies.
             l.max_resident_bytes = resident_bytes.min(l.max_alloc_bytes.saturating_mul(64));
+            // No one allocation can take more than the whole budget, and a
+            // request that asks for it is refused as too large, not as one
+            // that may fit later.
+            l.max_alloc_bytes = l.max_alloc_bytes.min(l.max_resident_bytes);
             l.max_staging_bytes = staging_bytes;
             l.max_scratch_bytes = l.max_resident_bytes;
             l.max_queue_depth = 64;
@@ -2781,19 +3293,23 @@ impl GpuProvider {
         let (to_worker, jobs) = std::sync::mpsc::channel::<Job>();
         let (results, from_worker) = std::sync::mpsc::channel::<Done>();
 
-        if let Err(e) = std::thread::Builder::new()
+        let device_thread = std::thread::Builder::new()
             .name("gpu-device".into())
             .spawn(move || worker::run(jobs, results, resident_bytes, staging_bytes))
-        {
-            fluxor_host_lane::error!("cannot spawn the device thread: {e}");
-        }
+            .inspect_err(|e| fluxor_host_lane::error!("cannot spawn the device thread: {e}"))
+            .ok();
 
         Self {
             live: false,
             unavailable: false,
+            lost: None,
             adapter: None,
             to_worker,
             from_worker,
+            device_thread: DeviceThread(device_thread),
+            scanout: None,
+            settled: true,
+            provider_epoch: 1,
             // Until the adapter answers, these size nothing that runs: no
             // request is admitted before `live`.
             limits: gpu_wire::DeviceLimits::baseline(),
@@ -2807,6 +3323,7 @@ impl GpuProvider {
             pipelines: vec![gpu_wire::PipelineSlot::EMPTY; MAX_PIPELINES],
             fences: vec![gpu_wire::FenceSlot::EMPTY; MAX_FENCES],
             surfaces: vec![gpu_wire::SurfaceSlot::EMPTY; MAX_SURFACES],
+            surface_sets: vec![0u8; SET_BYTES],
             fence_refs: vec![gpu_wire::FenceRef::EMPTY; MAX_FENCES * REFS_PER_FENCE],
             plan: vec![gpu_wire::PlanEntry::EMPTY; REFS_PER_FENCE],
             lists: vec![gpu_wire::ItemListSlot::EMPTY; MAX_ITEM_LISTS],
@@ -2837,6 +3354,18 @@ impl GpuProvider {
     #[must_use]
     pub fn unavailable(&self) -> bool {
         self.unavailable
+    }
+
+    /// Why the device is lost, once it is: the driver says so, it has not
+    /// finished work within the bound wgpu waits, or its thread has ended.
+    /// Nothing is taken, done or answered from then on. A client's reset is
+    /// no loss.
+    ///
+    /// A process has one device, so the provider ends with it. The next start
+    /// tells the client ([`Self::begin`]) and links to the display afresh.
+    #[must_use]
+    pub fn lost(&self) -> Option<&str> {
+        self.lost.as_deref()
     }
 
     /// The adapter's name and its driver (`driver (driver info)`), once it
@@ -2887,18 +3416,37 @@ impl GpuProvider {
     /// buffered, dispatch what has become runnable, and append outcome records
     /// to `out`.
     ///
-    /// `out` grows by whole records only. A consumer decoding a byte FIFO
-    /// cannot recover from half a header.
+    /// `out` grows by whole records only: a consumer decoding a byte FIFO
+    /// cannot recover from half a header. It holds what the caller has not
+    /// handed on yet, and once that is two outcome pieces a step adds nothing
+    /// to it: the outcomes wait in the ring ([`Self::holds_outcomes`]), then
+    /// the requests in the command buffer, then their producer.
+    ///
+    /// Nothing is admitted until the adapter is open and, with a display on
+    /// `scanout`, until it is known whether frames reach it. Once the device
+    /// is lost a step does nothing ([`Self::lost`]).
     pub fn step(&mut self, out: &mut Vec<u8>) {
-        self.apply_worker_results();
+        if self.lost.is_none() {
+            self.apply_worker_results();
+        }
+        if self.lost.is_some() {
+            return;
+        }
         if self.unavailable {
             self.refuse_buffered(out);
             return;
         }
-        if !self.live {
+        self.follow_display();
+        if !self.live || !self.settled {
             return;
         }
         self.pump(out);
+    }
+
+    /// Whether outcomes wait for the caller to hand on what it holds.
+    #[must_use]
+    pub fn holds_outcomes(&self) -> bool {
+        self.out.pending > 0 || self.saved.out_len > 0
     }
 
     /// Answer every buffered request with a rejection, because no device will
@@ -2909,12 +3457,19 @@ impl GpuProvider {
             &mut self.cmd_len,
             &mut self.faulted,
             gpu_wire::REASON_DEVICE_LOST,
-            |bytes| {
-                out.extend_from_slice(bytes);
-                bytes.len() as i32
-            },
+            |bytes| hand_over(out, bytes),
         );
     }
+}
+
+/// Give the caller a run of whole outcome records, unless it holds
+/// [`OUTCOMES_HELD`] already. Answers how many bytes it took: all or none.
+fn hand_over(out: &mut Vec<u8>, bytes: &[u8]) -> i32 {
+    if out.len() >= OUTCOMES_HELD {
+        return 0;
+    }
+    out.extend_from_slice(bytes);
+    bytes.len() as i32
 }
 
 /// The device's tables, borrowed for one step.
@@ -2941,10 +3496,176 @@ macro_rules! tables {
 }
 
 impl GpuProvider {
+    /// Take `incarnation` as this start's and announce it: the first bytes in
+    /// `out` say `OUT_DEVICE_LOST`, before an adapter is open and whether or
+    /// not one will be. Whoever reads them may hold handles of an earlier
+    /// start, which ended with it, and requests that start never answered.
+    /// Both epochs are this start's own, so what was meant for that one does
+    /// not pass for something of this one's.
+    pub fn begin(&mut self, incarnation: [u8; 16], out: &mut Vec<u8>) {
+        let [a, b, c, d, e, f, ..] = incarnation;
+        self.provider_epoch = u32::from_le_bytes([a, b, c, d]);
+        let mut announced = [0u8; gpu_wire::RESERVE_LOST];
+        let n = self.with_device(|dev| {
+            dev.begin(u16::from_le_bytes([e, f]));
+            dev.drain_outcomes(&mut announced)
+        });
+        out.extend_from_slice(&announced[..n]);
+    }
+
+    /// Give the device's broker what the sink of `scanout` says of a frame.
+    pub fn scanout_outcome(&mut self, rec: &[u8]) {
+        if let Some(s) = &mut self.scanout {
+            s.outcome(rec);
+        }
+        self.with_device(|dev| dev.scanout_outcome(rec));
+    }
+
+    /// `scanout` leads to a display, which a link comes to
+    /// ([`Self::linked`]): find out whether this GPU shares pictures with it,
+    /// and take no request before that is known. No clock ends the wait: a
+    /// display that does not start is started again, and this client has
+    /// nowhere else to show what it draws.
+    pub fn share_pictures(&mut self) {
+        self.scanout = Some(Scanout::new());
+        self.settled = false;
+        ask_worker(&mut self.scanout, &self.to_worker);
+    }
+
+    /// Advertise the hand-off to the display if frames reach it, by the one
+    /// way they go: a copy on the device. Before the first request that is
+    /// one more fact of the device. After it the client has read the facts
+    /// already, so when another link gives another answer the device is
+    /// announced again.
+    fn follow_display(&mut self) {
+        let Some(presents) = self.scanout.as_ref().and_then(Scanout::presents) else {
+            return;
+        };
+        let advertised = self.limits.features & gpu_wire::FEATURE_PRESENT_HANDOFF != 0;
+        if presents {
+            self.limits.features |= gpu_wire::FEATURE_PRESENT_HANDOFF;
+            self.limits.present_transfer = gpu_wire::video_scanout::TRANSFER_DEVICE_COPY;
+        } else {
+            self.limits.features &= !gpu_wire::FEATURE_PRESENT_HANDOFF;
+            self.limits.present_transfer = gpu_wire::video_scanout::TRANSFER_UNPROVEN;
+        }
+        if self.settled && presents != advertised {
+            self.announce_again();
+        }
+        self.settled = true;
+    }
+
+    /// End the device's epoch for the client, who then holds nothing and asks
+    /// for the facts. What the worker made in it goes as at a reset, before
+    /// anything the next one asks for.
+    fn announce_again(&mut self) {
+        self.with_device(|dev| dev.bump_epoch(gpu_wire::NO_SLOT));
+        self.deferred.clear();
+        self.items.ready.clear();
+        self.items.assembling.clear();
+        self.packs.source.clear();
+        // A worker that is gone took its objects with it, and is reported by
+        // the next job that carries a fence.
+        let _ = self.to_worker.send(Job::Reset { fence: None });
+    }
+
+    /// The display runs, and is linked.
+    pub fn linked(&mut self) {
+        if let Some(s) = &mut self.scanout {
+            s.linked();
+        }
+        ask_worker(&mut self.scanout, &self.to_worker);
+    }
+
+    /// The display's link has ended. The frames it had not answered are
+    /// answered as dropped.
+    pub fn unlinked(&mut self) {
+        let mut scanout = self.scanout.take();
+        if let Some(s) = &mut scanout {
+            self.with_device(|dev| s.unlinked(dev));
+        }
+        self.scanout = scanout;
+        ask_worker(&mut self.scanout, &self.to_worker);
+    }
+
+    /// The display says `msg` on its link. An error is a message this side
+    /// cannot go on from.
+    pub fn display_says(
+        &mut self,
+        msg: &[u8],
+        handle: Option<OwnedFd>,
+    ) -> Result<(), &'static str> {
+        let Some(s) = &mut self.scanout else {
+            return Err("a message, and no picture is shared with it");
+        };
+        s.said(msg, handle)?;
+        ask_worker(&mut self.scanout, &self.to_worker);
+        Ok(())
+    }
+
+    /// The next message for the display, and the handle that goes with it,
+    /// until [`Self::message_sent`].
+    #[must_use]
+    pub fn message(&self) -> Option<(&[u8], Option<BorrowedFd<'_>>)> {
+        self.scanout.as_ref()?.message()
+    }
+
+    /// The link has taken the message.
+    pub fn message_sent(&mut self) {
+        if let Some(s) = &mut self.scanout {
+            s.sent();
+        }
+    }
+
+    /// The next record for `scanout`, a frame's with the set it brings, until
+    /// [`Self::frame_sent`]. The messages there are go first: they tell the
+    /// display where the frame is.
+    #[must_use]
+    pub fn frame(&self) -> Option<&[u8]> {
+        self.scanout.as_ref()?.frame()
+    }
+
+    /// `scanout` has taken the record.
+    pub fn frame_sent(&mut self) {
+        if let Some(s) = &mut self.scanout {
+            s.frame_sent();
+        }
+    }
+
+    /// Run `f` on the device over this provider's tables, and keep what it
+    /// changed.
+    fn with_device<R>(&mut self, f: impl FnOnce(&mut gpu_wire::GpuDevice<'_>) -> R) -> R {
+        let mut dev = gpu_wire::GpuDevice::restore(
+            tables!(
+                &mut self.resources,
+                &mut self.views,
+                &mut self.programs,
+                &mut self.pipelines,
+                &mut self.fences,
+                &mut self.surfaces,
+                &mut self.ring,
+                &mut self.fence_refs,
+                &mut self.plan,
+                &mut self.lists,
+                &mut self.list_refs
+            ),
+            self.limits,
+            gpu_wire::BACKEND_WGPU_NATIVE,
+            self.provider_epoch,
+            self.saved,
+        )
+        .with_surface_sets(&mut self.surface_sets);
+        let r = f(&mut dev);
+        self.saved = dev.save();
+        r
+    }
+
     /// Drain the worker's answers and apply them to the device.
     fn apply_worker_results(&mut self) {
         let st = self;
         let mut batch: Vec<Done> = Vec::new();
+        // Asked first: all that a thread said is there once it has ended.
+        let ended = st.device_thread.has_ended();
         loop {
             match st.from_worker.try_recv() {
                 Ok(Done::Ready(facts)) => {
@@ -2968,19 +3689,28 @@ impl GpuProvider {
                 Ok(Done::Unavailable(why)) => {
                     fluxor_host_lane::warn!("no GPU: {why}");
                     st.unavailable = true;
+                    if let Some(s) = &mut st.scanout {
+                        s.no_gpu();
+                    }
+                    return;
+                }
+                Ok(Done::Lost(why)) => {
+                    st.lost = Some(why);
                     return;
                 }
                 Ok(msg) => batch.push(msg),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    if !st.unavailable && !st.live {
-                        fluxor_host_lane::error!(
-                            "the device thread ended before opening an adapter"
-                        );
-                        st.unavailable = true;
-                    }
-                    break;
-                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        if ended && st.live {
+            st.lost = Some("its thread ended".to_string());
+            return;
+        }
+        if ended && !st.unavailable {
+            fluxor_host_lane::error!("the device thread ended before opening an adapter");
+            st.unavailable = true;
+            if let Some(s) = &mut st.scanout {
+                s.no_gpu();
             }
         }
         if batch.is_empty() {
@@ -2988,7 +3718,10 @@ impl GpuProvider {
         }
 
         let Self {
+            to_worker,
+            scanout,
             limits,
+            provider_epoch,
             ring,
             resources,
             views,
@@ -2996,6 +3729,7 @@ impl GpuProvider {
             pipelines,
             fences,
             surfaces,
+            surface_sets,
             fence_refs,
             plan,
             lists,
@@ -3011,18 +3745,24 @@ impl GpuProvider {
             ),
             *limits,
             gpu_wire::BACKEND_WGPU_NATIVE,
-            1,
+            *provider_epoch,
             *saved,
-        );
+        )
+        .with_surface_sets(surface_sets);
         for msg in batch {
             match msg {
-                Done::Completed { fence, gpu_nanos } => dev.complete(fence, gpu_nanos),
+                Done::Completed { fence, .. }
+                | Done::Failed { fence, .. }
+                | Done::PipelineReady { fence, .. }
+                | Done::Bytes { fence, .. }
+                    if !fence.stands(&dev) => {}
+                Done::Completed { fence, gpu_nanos } => dev.complete(fence.slot, gpu_nanos),
                 Done::Failed {
                     fence,
                     reason,
                     detail,
-                } => dev.fail(fence, reason, detail),
-                Done::PipelineReady { slot, ok } => dev.mark_pipeline_ready(slot, ok),
+                } => dev.fail(fence.slot, reason, detail),
+                Done::PipelineReady { slot, ok, .. } => dev.mark_pipeline_ready(slot, ok),
                 // The bytes exist; getting them into the ring may take several
                 // steps, and until they are all there the fence is not finished.
                 Done::Bytes {
@@ -3030,10 +3770,16 @@ impl GpuProvider {
                     offset,
                     bytes,
                 } => pending_bytes.push((fence, offset, bytes, 0)),
-                Done::Ready(_) | Done::Unavailable(_) => {}
+                Done::Picture(answer) => {
+                    if let Some(s) = scanout {
+                        s.answered(answer, &mut dev);
+                    }
+                }
+                Done::Ready(_) | Done::Unavailable(_) | Done::Lost(_) => {}
             }
         }
         *saved = dev.save();
+        ask_worker(scanout, to_worker);
     }
 
     /// Admit what is buffered, dispatch what has become runnable, and append
@@ -3045,7 +3791,9 @@ impl GpuProvider {
     fn pump(&mut self, sink: &mut Vec<u8>) {
         let Self {
             to_worker,
+            scanout,
             limits,
+            provider_epoch,
             cmd,
             cmd_len,
             ring,
@@ -3056,6 +3804,7 @@ impl GpuProvider {
             pipelines,
             fences,
             surfaces,
+            surface_sets,
             fence_refs,
             plan,
             lists,
@@ -3077,23 +3826,30 @@ impl GpuProvider {
             ),
             *limits,
             gpu_wire::BACKEND_WGPU_NATIVE,
-            1,
+            *provider_epoch,
             *saved,
-        );
-        // The caller owns the transport; whole records are appended and always
-        // accepted, so the staging cursor never has to hold a partial run.
-        let mut write = |bytes: &[u8]| -> i32 {
-            sink.extend_from_slice(bytes);
-            bytes.len() as i32
-        };
+        )
+        .with_surface_sets(surface_sets);
+        if let Some(s) = scanout {
+            s.count(&mut dev);
+        }
+        // The caller owns the transport. It takes a run of whole records or
+        // refuses it, so the staging cursor never has to hold a partial run.
+        let mut write = |bytes: &[u8]| hand_over(sink, bytes);
 
         // Results the device already has must reach the ring before more work is
         // taken on, or a large readback would be starved by fresh submissions.
         drain_pending_bytes(&mut dev, pending_bytes);
         gpu_wire::flush_outcomes(&mut dev, out_buf, out, &mut write);
 
+        // What the last answers made runnable was admitted before anything
+        // that is admitted now, and goes first.
+        dispatch(&mut dev, scanout, to_worker, deferred);
+        destroy_freed(&mut dev, to_worker);
+
         let mut state = Translate {
             to_worker,
+            scanout,
             packs,
             items,
             deferred,
@@ -3104,40 +3860,21 @@ impl GpuProvider {
             cmd,
             cmd_len,
             faulted,
-            |dev, record, work| translate(dev, &mut state, record, work),
+            |dev, record, work| {
+                let goes_on = translate(dev, &mut state, record, work);
+                // A reset ends the count of what is resident, and leaves the
+                // shared pictures: they are in it again before the next request.
+                if let Some(s) = &mut *state.scanout {
+                    s.count(dev);
+                }
+                goes_on
+            },
         );
 
-        // Dependencies settle, then anything now runnable goes to the device.
-        dev.advance();
-        while let Some(fence) = dev.next_ready() {
-            dev.mark_running(fence);
-            let op = dev.fence(fence).map_or(0, |f| f.op);
-            let sent = if let Some(items) = deferred.remove(&fence) {
-                to_worker.send(Job::Submit { fence, items }).is_ok()
-            } else if op == gpu_wire::OP_DRAIN {
-                to_worker.send(Job::Drain { fence }).is_ok()
-            } else if op == gpu_wire::OP_RESET {
-                to_worker.send(Job::Reset { fence }).is_ok()
-            } else if op == gpu_wire::OP_SUBMIT {
-                // A submission whose plan is gone cannot be reported as done: the
-                // work never reached the queue, and completing it here would be
-                // the one failure mode a caller has no way to detect. The provider
-                // has lost the ability to run it, which is what device-lost means
-                // to a caller that is holding the fence.
-                dev.fail(fence, gpu_wire::REASON_DEVICE_LOST, 0);
-                true
-            } else {
-                // Nothing to run: the request was handled at admission and the
-                // device is waiting for a completion that will never come.
-                dev.complete(fence, 0);
-                true
-            };
-            if !sent {
-                dev.fail(fence, gpu_wire::REASON_DEVICE_LOST, 0);
-            }
-        }
-
+        dispatch(&mut dev, scanout, to_worker, deferred);
         drain_pending_bytes(&mut dev, pending_bytes);
+        // What ended since the last look gave up its slots too.
+        destroy_freed(&mut dev, to_worker);
         gpu_wire::flush_outcomes(&mut dev, out_buf, out, &mut write);
         // Saved last: draining is what advances the ring's cursor, and a save
         // taken before it would roll that cursor back and re-emit every record.
@@ -3145,12 +3882,24 @@ impl GpuProvider {
     }
 }
 
+/// Hand the device thread what the shared pictures need of it.
+fn ask_worker(scanout: &mut Option<Scanout>, to_worker: &Sender<Job>) {
+    let Some(s) = scanout else {
+        return;
+    };
+    for ask in s.asks() {
+        // A worker that is gone took the pictures with it.
+        let _ = to_worker.send(Job::Picture(ask));
+    }
+}
+
 /// Move readback bytes into the outcome ring in bounded chunks, completing a
 /// fence only once every byte it owes has landed there.
 fn drain_pending_bytes(
     dev: &mut gpu_wire::GpuDevice<'_>,
-    pending: &mut Vec<(u16, u64, Vec<u8>, usize)>,
+    pending: &mut Vec<(Ticket, u64, Vec<u8>, usize)>,
 ) {
+    pending.retain(|(fence, ..)| fence.stands(dev));
     let mut i = 0;
     while i < pending.len() {
         let (fence, offset, bytes, sent) = &mut pending[i];
@@ -3159,13 +3908,16 @@ fn drain_pending_bytes(
             // Sized to what the ring will take now, not to a constant: a chunk
             // the ring cannot hold is re-offered at the same size next step,
             // so a fixed chunk turns a slow readback into a stalled one.
-            let room = dev.max_result_chunk();
+            let room = dev.max_result_chunk().min(RESULT_BYTES);
             if room == 0 {
                 break;
             }
             let chunk = (bytes.len() - *sent).min(room);
-            progressed =
-                dev.push_result(*fence, *offset + *sent as u64, &bytes[*sent..*sent + chunk]);
+            progressed = dev.push_result(
+                fence.slot,
+                *offset + *sent as u64,
+                &bytes[*sent..*sent + chunk],
+            );
             if progressed {
                 *sent += chunk;
             }
@@ -3173,7 +3925,7 @@ fn drain_pending_bytes(
         if *sent >= bytes.len() {
             // Every owed byte is in the ring, so the fence can finish. Doing
             // this earlier would report a result the consumer cannot read.
-            dev.complete(*fence, 0);
+            dev.complete(fence.slot, 0);
             pending.remove(i);
         } else {
             // The ring is full. Leave the rest here and retry next step —
@@ -3183,13 +3935,102 @@ fn drain_pending_bytes(
     }
 }
 
-/// What translation needs beside the device: the worker, the pack and list
-/// assembly, and the plans waiting on their dependencies.
+/// Settle dependencies, and hand the worker what is runnable, in the order it
+/// was admitted.
+fn dispatch(
+    dev: &mut gpu_wire::GpuDevice<'_>,
+    scanout: &mut Option<Scanout>,
+    to_worker: &Sender<Job>,
+    deferred: &mut HashMap<u16, Vec<ExecItem>>,
+) {
+    dev.advance();
+    let mut next = 0;
+    let mut frames_wait = false;
+    while let Some(fence) = dev.ready_from(next) {
+        let (op, order) = dev.fence(fence).map_or((0, next), |f| (f.op, f.order));
+        if op == gpu_wire::OP_EXPORT_SURFACE {
+            // It stays ready until its frame is on its way, and is passed
+            // over. One that waits holds up the frames behind it and no other
+            // work.
+            next = order + 1;
+            if let Some(s) = scanout {
+                frames_wait = frames_wait || !s.export(fence, dev);
+            }
+            continue;
+        }
+        dev.mark_running(fence);
+        let ticket = Ticket::of(dev, fence);
+        let job = if let Some(items) = deferred.remove(&fence) {
+            Job::Submit {
+                fence: ticket,
+                items,
+            }
+        } else if op == gpu_wire::OP_DRAIN {
+            Job::Drain { fence: ticket }
+        } else if op == gpu_wire::OP_RESET {
+            Job::Reset {
+                fence: Some(ticket),
+            }
+        } else if op == gpu_wire::OP_SUBMIT {
+            // A submission whose plan is gone cannot be reported as done: the
+            // work never reached the queue, and completing it here would be
+            // the one failure mode a caller has no way to detect. The provider
+            // has lost the ability to run it, which is what device-lost means
+            // to a caller that is holding the fence.
+            dev.fail(fence, gpu_wire::REASON_DEVICE_LOST, 0);
+            continue;
+        } else {
+            // Nothing to run: the request was handled at admission and the
+            // device is waiting for a completion that will never come.
+            dev.complete(fence, 0);
+            continue;
+        };
+        if to_worker.send(job).is_err() {
+            dev.fail(fence, gpu_wire::REASON_DEVICE_LOST, 0);
+        }
+    }
+    // The copies of frames, ahead of what may destroy the resources they
+    // read.
+    ask_worker(scanout, to_worker);
+}
+
+/// Have the worker destroy the object of every slot the core has given up:
+/// of a handle retired with nothing in flight, or of one whose last user has
+/// ended since. The core gives a slot out again only once it is named here,
+/// so the object is gone before another is made in its place.
+fn destroy_freed(dev: &mut gpu_wire::GpuDevice<'_>, to_worker: &Sender<Job>) {
+    while let Some(slot) = dev.take_freed() {
+        // A worker that is gone took its objects with it, and is reported by
+        // the next job that carries a fence.
+        let _ = to_worker.send(Job::DestroyResource { slot });
+    }
+    while let Some(slot) = dev.take_freed_pipeline() {
+        let _ = to_worker.send(Job::ReleasePipeline { slot });
+    }
+}
+
+/// What translation needs beside the device: the worker, the frames on their
+/// way to a display, the pack and list assembly, and the plans waiting on
+/// their dependencies.
 struct Translate<'a> {
     to_worker: &'a Sender<Job>,
+    scanout: &'a mut Option<Scanout>,
     packs: &'a mut ProgramPacks,
     items: &'a mut ItemLists,
     deferred: &'a mut HashMap<u16, Vec<ExecItem>>,
+}
+
+/// Give the worker the job `fence` waits for.
+fn send(
+    to_worker: &Sender<Job>,
+    dev: &mut gpu_wire::GpuDevice<'_>,
+    fence: u16,
+    job: impl FnOnce(Ticket) -> Job,
+) {
+    dev.mark_running(fence);
+    if to_worker.send(job(Ticket::of(dev, fence))).is_err() {
+        dev.fail(fence, gpu_wire::REASON_DEVICE_LOST, 0);
+    }
 }
 
 /// Turn one admitted request into an owned job for the worker.
@@ -3212,20 +4053,14 @@ fn translate(
     } = &mut *st.packs;
     let to_worker = st.to_worker;
     // A fence slot is reused as soon as it is released, and a plan left
-    // under its index outlives it: the fence that never reached
-    // `next_ready` — cancelled, or poisoned by a dependency — left one
-    // behind, and the next fence at that index would find it and submit
-    // another request's work. So the index is cleared the moment it names
-    // something new, before the arms below put anything under it.
+    // under its index outlives it: the fence that `dispatch` never came to
+    // — cancelled, or poisoned by a dependency — left one behind, and the
+    // next fence at that index would find it and submit another request's
+    // work. So the index is cleared the moment it names something new,
+    // before the arms below put anything under it.
     if let Some(fence) = work.fence() {
         st.deferred.remove(&fence);
     }
-    let send = |dev: &mut gpu_wire::GpuDevice<'_>, fence: u16, job: Job| {
-        dev.mark_running(fence);
-        if to_worker.send(job).is_err() {
-            dev.fail(fence, gpu_wire::REASON_DEVICE_LOST, 0);
-        }
-    };
     // Settled here, with nothing for the device to do.
     let settle = |dev: &mut gpu_wire::GpuDevice<'_>, fence: u16, r: Result<(), (u16, u32)>| {
         dev.mark_running(fence);
@@ -3246,23 +4081,30 @@ fn translate(
                 dev.fail(fence, gpu_wire::REASON_BAD_HANDLE, u32::from(slot));
                 return true;
             };
-            send(dev, fence, Job::CreateResource { fence, slot, res });
+            send(to_worker, dev, fence, |fence| Job::CreateResource {
+                fence,
+                slot,
+                res,
+            });
             true
         }
 
         Work::CreateSampler { fence, slot, desc } => {
-            send(dev, fence, Job::CreateSampler { fence, slot, desc });
+            send(to_worker, dev, fence, |fence| Job::CreateSampler {
+                fence,
+                slot,
+                desc,
+            });
             true
         }
 
-        Work::DestroyResource { fence, slot } => {
-            // The handle is retired already; the object goes only once nothing
-            // in flight can still reach it.
-            if dev.resource_free_pending(slot) || dev.resource(slot).is_none_or(|r| !r.live) {
-                send(dev, fence, Job::DestroyResource { fence, slot });
-            } else {
-                settle(dev, fence, Ok(()));
-            }
+        Work::DestroyResource { fence, .. } | Work::ReleasePipeline { fence, .. } => {
+            // The handle is retired, which is all the request is answered
+            // for. The object goes now, or after the last work in flight that
+            // reaches it: a submission still waiting for its dependencies
+            // names its pipelines by slot.
+            destroy_freed(dev, to_worker);
+            settle(dev, fence, Ok(()));
             true
         }
 
@@ -3298,16 +4140,12 @@ fn translate(
                 ) {
                     (Ok(wgsl), Ok(entry)) => {
                         program_source.insert(slot, (wgsl.to_string(), entry.to_string()));
-                        send(
-                            dev,
+                        send(to_worker, dev, fence, |fence| Job::LoadProgram {
                             fence,
-                            Job::LoadProgram {
-                                fence,
-                                slot,
-                                wgsl: wgsl.to_string(),
-                                entry: entry.to_string(),
-                            },
-                        );
+                            slot,
+                            wgsl: wgsl.to_string(),
+                            entry: entry.to_string(),
+                        });
                     }
                     _ => {
                         // WGSL is text. Bytes that are not text are not WGSL,
@@ -3354,28 +4192,22 @@ fn translate(
             } else {
                 None
             };
-            send(
-                dev,
+            send(to_worker, dev, fence, |fence| Job::CreatePipeline {
                 fence,
-                Job::CreatePipeline {
-                    fence,
-                    slot,
-                    program,
-                    bindings,
-                    raster,
-                },
-            );
+                slot,
+                program,
+                bindings,
+                raster,
+            });
             true
         }
 
         Work::ReleaseProgram { fence, slot } => {
             program_source.remove(&slot);
-            send(dev, fence, Job::ReleaseProgram { fence, slot });
-            true
-        }
-
-        Work::ReleasePipeline { fence, slot } => {
-            send(dev, fence, Job::ReleasePipeline { fence, slot });
+            send(to_worker, dev, fence, |fence| Job::ReleaseProgram {
+                fence,
+                slot,
+            });
             true
         }
 
@@ -3390,16 +4222,12 @@ fn translate(
                 dev.fail(fence, gpu_wire::REASON_MALFORMED, 0);
                 return true;
             };
-            send(
-                dev,
+            send(to_worker, dev, fence, |fence| Job::Upload {
                 fence,
-                Job::Upload {
-                    fence,
-                    slot: resource,
-                    offset,
-                    bytes: bytes.to_vec(),
-                },
-            );
+                slot: resource,
+                offset,
+                bytes: bytes.to_vec(),
+            });
             true
         }
 
@@ -3409,16 +4237,12 @@ fn translate(
             offset,
             len,
         } => {
-            send(
-                dev,
+            send(to_worker, dev, fence, |fence| Job::Readback {
                 fence,
-                Job::Readback {
-                    fence,
-                    slot: resource,
-                    offset,
-                    len,
-                },
-            );
+                slot: resource,
+                offset,
+                len,
+            });
             true
         }
 
@@ -3429,10 +4253,19 @@ fn translate(
             ..
         } => {
             match plan_submission(dev, st.items, record, items_offset, items_len) {
-                // Held until its dependencies settle: the record it was
-                // decoded from is gone by then, so the plan has to outlive it.
+                // It goes to the worker now, so that what is admitted after
+                // it comes after it, unless it waits. One that does is held
+                // until its dependencies settle: the record it was decoded
+                // from is gone by then, so the plan has to outlive it.
                 Some(items) => {
                     st.deferred.insert(fence, items);
+                    dispatch(dev, st.scanout, to_worker, st.deferred);
+                    if st.deferred.contains_key(&fence) {
+                        // It may wait for uploads that would otherwise wait
+                        // for more of their kind. A worker that is gone is
+                        // reported by the job that carries the submission.
+                        let _ = to_worker.send(Job::FlushUploads);
+                    }
                 }
                 None => dev.fail(fence, gpu_wire::REASON_BAD_HANDLE, 0),
             }
@@ -3461,10 +4294,17 @@ fn translate(
             st.items.ready.remove(&slot);
             st.items.assembling.remove(&slot);
             settle(dev, fence, Ok(()));
+            // A resource destroyed while the list named it goes with the
+            // list, and what is admitted next may need its slot.
+            destroy_freed(dev, to_worker);
             true
         }
 
-        Work::Drain { .. } => true,
+        Work::Drain { .. } => {
+            // A drain waits for every upload before it.
+            let _ = to_worker.send(Job::FlushUploads);
+            true
+        }
 
         Work::Cancel { fence, .. } => {
             // No preemption is advertised, so there is nothing to ask the
@@ -3494,14 +4334,13 @@ fn translate(
             false
         }
 
-        Work::ExportSurface { fence, .. } => {
-            // No presentation hand-off is advertised: this provider has no
-            // sink wired, so admission refuses an export before it gets here.
-            dev.fail(
-                fence,
-                gpu_wire::REASON_UNSUPPORTED_FEATURE,
-                gpu_wire::FEATURE_PRESENT_HANDOFF,
-            );
+        Work::ExportSurface { fence, slot } => {
+            // It waits for the work that draws the frame, and then for a
+            // picture to copy it into (`dispatch`). Without a display none is
+            // admitted.
+            if let Some(s) = &mut *st.scanout {
+                s.exported(Ticket::of(dev, fence), slot, dev);
+            }
             true
         }
     }

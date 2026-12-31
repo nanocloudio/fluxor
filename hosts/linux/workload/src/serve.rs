@@ -36,7 +36,7 @@ use fluxor_abi::platform::linux::host_process as hp;
 use fluxor_abi::platform::linux::host_process::session as s;
 use fluxor_abi::registry::{host_process, workload};
 use fluxor_host_lane::control::{gate, lane, Gate, OwnerFact};
-use fluxor_host_lane::link::Link;
+use fluxor_host_lane::link::{Link, OWNERS};
 use fluxor_host_lane::open_set::Item;
 use fluxor_host_lane::provider::{Call, Handler, Identity, Outbox, Poll, Reply, Wake};
 
@@ -356,8 +356,8 @@ impl WorkloadProvider {
         let Some(l) = self.link.as_mut() else {
             return false;
         };
-        let held = l.peer().is_some();
-        if !l.renew() {
+        let held = l.peer(OWNERS).is_some();
+        if l.renew() & (1 << OWNERS) == 0 {
             return false;
         }
         if held {

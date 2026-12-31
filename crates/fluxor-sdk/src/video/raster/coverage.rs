@@ -9,13 +9,14 @@
 //! Lengths are in fx (1/64 pixel). Pixel `p` spans `[64p, 64p + 64)` and its
 //! centre is at `64p + 32`.
 
-use super::round::{quantise, Euclid};
+use super::atlas::Digest;
+use super::round::Euclid;
+use super::rules::{corner_small, coverage_at, join_small, quantise, SMALL};
 use fluxor_abi::contracts::video_draw::{ArcBand as ArcBandRecord, Radii, Rect};
 
 /// One pixel, in fx.
 pub const PIXEL: i64 = 64;
-/// Full coverage of a `corner` or `join` answer.
-pub const WHOLE: u32 = 64;
+pub use super::rules::{Shape, WHOLE};
 
 /// The square root of `v`, rounded down.
 pub fn isqrt(v: u64) -> u32 {
@@ -54,42 +55,10 @@ fn isqrt32(v: u32) -> u32 {
     root
 }
 
-/// Lengths below this many fx (512 pixels) square and sum inside 32 bits.
-const SMALL: u32 = 1 << 15;
 /// Edges within this many fx of the origin (2^20 pixels), with pixels
 /// `0..NEAR_PIXELS`, keep every sum `Shape::at` makes inside `i32`.
 const NEAR: i32 = 1 << 26;
 pub(super) const NEAR_PIXELS: u32 = 1 << 20;
-
-/// `corner` for a circular corner of radius `r` with `r`, `dx` and `dy` all
-/// below `SMALL`: the same answer from 32-bit arithmetic. `dx² + dy²` is
-/// below 2^31 and `(r + 32)²` below 2^32. Past the two early answers the
-/// distance lies in `r − 31..=r + 31`, so its root is found from `r − 32`
-/// (or 0 for a radius under half a pixel) in six steps.
-fn corner_small(r: u32, dx: u32, dy: u32) -> u32 {
-    let q = dx * dx + dy * dy;
-    let outside = r + 32;
-    if q >= outside * outside {
-        return 0;
-    }
-    let mut root = 0;
-    if r >= 32 {
-        let whole = r - 31;
-        if q < whole * whole {
-            return WHOLE;
-        }
-        root = r - 32;
-    }
-    let mut bit = 32;
-    while bit != 0 {
-        let next = root + bit;
-        if next * next <= q {
-            root = next;
-        }
-        bit >>= 1;
-    }
-    (outside - root).min(WHOLE)
-}
 
 /// `atan(k / 64)` for `k = 0..=64` in 1/65,536 turn: the table `atan2`
 /// interpolates. `ATAN[64]` is an eighth of a turn.
@@ -193,7 +162,7 @@ pub fn corner(rx: i32, ry: i32, dx: i32, dy: i32) -> u32 {
     }
     let (dx, dy) = (dx.max(0), dy.max(0));
     if rx == ry && ((rx | dx | dy) as u32) < SMALL {
-        return corner_small(rx as u32, dx as u32, dy as u32);
+        return corner_small(rx, ry, dx, dy);
     }
     let (mut rx, mut ry) = (rx as u64, ry as u64);
     let (mut dx, mut dy) = (dx as u64, dy as u64);
@@ -251,16 +220,18 @@ pub fn join(horizontal: i32, vertical: i32, ex: i32, ey: i32) -> u32 {
     if vertical <= 0 {
         return WHOLE;
     }
-    // Widths and distances below `SMALL`: each product is inside 2^30 and
-    // their difference inside `i32`.
     if ((horizontal | vertical) as u32) < SMALL && (ex.unsigned_abs() | ey.unsigned_abs()) < SMALL {
-        let e = ex * horizontal - ey * vertical;
-        return (e.div_by(horizontal + vertical) + 32).clamp(0, WHOLE as i32) as u32;
+        return join_small(horizontal, vertical, ex, ey);
     }
     let (h, v) = (i64::from(horizontal), i64::from(vertical));
     let e = i64::from(ex) * h - i64::from(ey) * v;
     let sum = h + v;
     (e.div_by(sum) + 32).clamp(0, WHOLE as i64) as u32
+}
+
+/// [`join`] of distances of any size.
+pub(super) fn join_far(horizontal: i32, vertical: i32, ex: i64, ey: i64) -> u32 {
+    join(horizontal, vertical, clamp_fx(ex), clamp_fx(ey))
 }
 
 /// The columns of one pixel row a shape reaches: `lo..hi` may be covered,
@@ -322,83 +293,10 @@ fn clamp_fx(v: i64) -> i32 {
     v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
-/// A rectangle with rounded corners, placed in device space.
-///
-/// The functions below make one; they keep the radii inside the overlap
-/// rule and the two private facts true to the edges. The fields are public
-/// to be read.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Shape {
-    pub x0: i32,
-    pub y0: i32,
-    pub x1: i32,
-    pub y1: i32,
-    /// `[rx, ry]` for the top-left, top-right, bottom-right and bottom-left
-    /// corners, after the overlap rule; a square corner is `[0, 0]`.
-    pub radii: [[i32; 2]; 4],
-    rounded: bool,
-    /// Every edge is within `NEAR` of the origin.
-    near: bool,
-}
-
 /// Whether the four edges are all within `NEAR` of the origin.
 fn near(x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
     let within = |v: i32| v.unsigned_abs() <= NEAR as u32;
     within(x0) && within(y0) && within(x1) && within(y1)
-}
-
-/// The body of `Shape::at` in the integer type `$t`: `i64` for any shape
-/// and pixel, `i32` for a near shape and a pixel in `0..NEAR_PIXELS`, where
-/// every sum is inside ±2^27 (a corner's radii reach no further than the
-/// opposite edge).
-macro_rules! coverage_at {
-    ($t:ty, $shape:expr, $px:expr, $py:expr) => {{
-        let s: &Shape = $shape;
-        const ONE: $t = PIXEL as $t;
-        let (left, top) = (<$t>::from($px) * ONE, <$t>::from($py) * ONE);
-        let (x0, y0) = (<$t>::from(s.x0), <$t>::from(s.y0));
-        let (x1, y1) = (<$t>::from(s.x1), <$t>::from(s.y1));
-        let ax = x1.min(left + ONE) - x0.max(left);
-        let ay = y1.min(top + ONE) - y0.max(top);
-        if ax <= 0 || ay <= 0 {
-            return 0;
-        }
-        let area = ax as u32 * ay as u32;
-        if !s.rounded {
-            return quantise(area);
-        }
-        let (cx, cy) = (left + ONE / 2, top + ONE / 2);
-        let r = |c: usize, axis: usize| <$t>::from(s.radii[c][axis]);
-        // The corner whose square holds the centre, with the centre's
-        // distance from the ellipse's centre toward that corner.
-        let (c, dx, dy) = if r(0, 0) > 0 && cx < x0 + r(0, 0) && cy < y0 + r(0, 1) {
-            (0, x0 + r(0, 0) - cx, y0 + r(0, 1) - cy)
-        } else if r(1, 0) > 0 && cx > x1 - r(1, 0) && cy < y0 + r(1, 1) {
-            (1, cx - (x1 - r(1, 0)), y0 + r(1, 1) - cy)
-        } else if r(2, 0) > 0 && cx > x1 - r(2, 0) && cy > y1 - r(2, 1) {
-            (2, cx - (x1 - r(2, 0)), cy - (y1 - r(2, 1)))
-        } else if r(3, 0) > 0 && cx < x0 + r(3, 0) && cy > y1 - r(3, 1) {
-            (3, x0 + r(3, 0) - cx, cy - (y1 - r(3, 1)))
-        } else {
-            return quantise(area);
-        };
-        let inside = corner(s.radii[c][0], s.radii[c][1], dx as i32, dy as i32);
-        if inside == 0 {
-            return 0;
-        }
-        // The edges opposite the corner.
-        let far_x = if c == 0 || c == 3 {
-            (x1 - left).clamp(0, ONE)
-        } else {
-            (left + ONE - x0).clamp(0, ONE)
-        } as u32;
-        let far_y = if c < 2 {
-            (y1 - top).clamp(0, ONE)
-        } else {
-            (top + ONE - y0).clamp(0, ONE)
-        } as u32;
-        quantise(inside * far_x * far_y / 64)
-    }};
 }
 
 /// The body of `Shape::reach` in the integer type `$t`, on the terms of
@@ -628,6 +526,20 @@ impl Shape {
         self.x0 >= self.x1 || self.y0 >= self.y1
     }
 
+    /// Say which shape this is, its pixels counted from `origin`.
+    pub(super) fn describe(&self, [ox, oy]: [i32; 2], to: &mut Digest) {
+        let (x, y) = (i64::from(ox) * PIXEL, i64::from(oy) * PIXEL);
+        to.numbers([
+            i64::from(self.x0) - x,
+            i64::from(self.y0) - y,
+            i64::from(self.x1) - x,
+            i64::from(self.y1) - y,
+        ]);
+        for radii in self.radii {
+            to.numbers(radii.map(i64::from));
+        }
+    }
+
     /// Whether every edge is within 2^26 fx of the origin: the arithmetic
     /// on a pixel in `0..NEAR_PIXELS` then fits `i32`.
     pub(super) fn near(&self) -> bool {
@@ -699,9 +611,9 @@ impl Shape {
     /// Any other pixel takes the exact area of the rectangle in it.
     pub fn at(&self, px: i32, py: i32) -> u32 {
         if self.near && (px as u32) < NEAR_PIXELS && (py as u32) < NEAR_PIXELS {
-            coverage_at!(i32, self, px, py)
+            coverage_at!(i32, corner, self, px, py)
         } else {
-            coverage_at!(i64, self, px, py)
+            coverage_at!(i64, corner, self, px, py)
         }
     }
 }
@@ -776,6 +688,17 @@ impl ArcBand {
         };
         a.bounds = a.reach_box();
         a
+    }
+
+    /// Say which arc this is, its pixels counted from `origin`.
+    pub(super) fn describe(&self, [ox, oy]: [i32; 2], to: &mut Digest) {
+        let [cx, cy] = self.centre;
+        to.numbers([cx - i64::from(ox) * PIXEL, cy - i64::from(oy) * PIXEL]);
+        for radii in [self.inner, self.outer] {
+            to.numbers(radii.map(i64::from));
+        }
+        to.numbers(self.from);
+        to.numbers(self.to);
     }
 
     /// No pixel is covered: an outer radius of 0.

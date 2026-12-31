@@ -721,9 +721,10 @@ impl SessionGrants {
 // ── Session wire ────────────────────────────────────────────────────────────
 //
 // Frames use the `[msg_type:1][len:2 LE][payload]` header the net contracts
-// share (net_proto, datagram, packet, session_ctrl, mux), in a range disjoint
-// from all of them, so one channel may carry a protocol's own frames and
-// these.
+// share (net_proto, datagram, packet, session_ctrl, mux), with values none of
+// those uses, so one channel may carry a protocol's own frames and these.
+// `net::stream_retx` does use them (0xD0..=0xD2): a channel that carries its
+// frames carries none of these.
 
 /// Frame header bytes.
 pub const FRAME_HDR: usize = 3;

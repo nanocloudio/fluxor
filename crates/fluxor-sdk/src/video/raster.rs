@@ -14,6 +14,18 @@
 //!   records the frame's `Index` says reach those rows. A band is 8-bit red,
 //!   green and blue; `Band::row_rgb565` and `Band::row_rgba8` convert a
 //!   finished row to an output format.
+//! - `Target` is what a `Painter` draws on: a record resolves to items, once
+//!   for every machine, and each item's pixels are the target's to write. A
+//!   `Band` is the one a processor walks row by row.
+//! - `Scene` is the `Target` that writes a frame down for a GPU: a record for
+//!   each item and, for each square of 16 × 16 pixels, the list of those that
+//!   reach it (`layout`). A shader draws a square by reading its list and
+//!   giving each pixel what `rules` gives it. `Textures` keeps the pictures
+//!   and marks it draws with, and says what to copy into them.
+//! - `rules` is what a pixel becomes: coverage, a border's owner, a scaled
+//!   picture's texels, and every blend. No target holds a second copy of
+//!   them: a GPU is given the translation `fluxor_tools::shader_rules` makes
+//!   of the file.
 //! - `Input` holds one raster input a SURFACE record places: the regions
 //!   of a `VideoRaster` stream read into the consumer's two buffers.
 //! - `layers` answers where a display puts the raster inputs it shows
@@ -40,19 +52,25 @@
 
 #![deny(clippy::float_arithmetic)]
 
+pub mod atlas;
 pub mod band;
 pub mod band_cache;
 pub mod coverage;
 pub mod filter;
 pub mod ingest;
 pub mod input;
+pub mod layout;
 pub mod paint;
 pub mod path;
 pub mod replay;
 pub mod resources;
 pub mod round;
+mod rows;
+pub mod rules;
+pub mod scene;
 pub mod shade;
 pub mod source;
+pub mod target;
 pub mod whole;
 
 /// Move `len` bytes of `buf` from `from` down to `to` (`to <= from`).
@@ -86,6 +104,7 @@ fn copy_down(buf: &mut [u8], from: usize, len: usize, to: usize) -> bool {
     true
 }
 
+pub use atlas::Textures;
 pub use band::{Band, BAND_BPP, GROUP_BPP};
 pub use band_cache::BandCache;
 pub use coverage::Shape;
@@ -94,6 +113,10 @@ pub use input::Input;
 pub use paint::{Painter, Saved, Short};
 pub use replay::{intersect, layers, replay, surface_reach, Entry, Index, Layers};
 pub use resources::{Held, Slot, Store};
+pub use scene::{Atlas, Scene};
 pub use shade::{Inverse, Param, Sample, Shader};
-pub use source::{GlyphPictures, NoSurfaces, Resources, Strike, Surfaces, TexelFormat, Texels};
+pub use source::{
+    GlyphPictures, NoSurfaces, Origin, Resources, Strike, Surfaces, TexelFormat, Texels,
+};
+pub use target::Target;
 pub use whole::{Direct, Picture, Plain, Rows};

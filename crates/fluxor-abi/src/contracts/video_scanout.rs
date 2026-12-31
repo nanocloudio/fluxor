@@ -27,6 +27,11 @@
 // through the exporter's device, on the device the lease belongs to; a sink
 // on another device needs an explicit copy or readback adapter.
 //
+// Exporters count their leases alike. `provider_epoch` is the number an
+// exporter's host gave it, which tells its frames from those of any other
+// that they could be taken for: a provider beside it, or the same one before
+// it was started again. It is 0 from an exporter that was given none.
+//
 // ORDER. A frame is forwarded only once the work that renders it has
 // completed, so a sink never waits on, or polls for, a producer dependency
 // of its own.
@@ -41,12 +46,23 @@
 // A frame with no time (0) is shown as it comes, and so is every frame by a
 // sink that cannot wait for a refresh.
 //
+// THE SET. A picture may leave holes for the surfaces it is shown over
+// (`video_placement`). Its frame then says where each of them shows:
+// `placement` bytes of records follow the frame record, one whole set. The
+// sink moves those surfaces as it shows the frame, so a frame it does not show
+// moves none. 0 says nothing about them, and they stay where they are; a frame
+// that places nothing brings the set that says so. The exporter passes the
+// records on as it was given them, and the sink checks them
+// ([`placement_set`]).
+//
 // FRAME
 //
 //   [0..4]    magic           FRAME_MAGIC
-//   [4..8]    0               u32
+//   [4..8]    placement       u32  bytes of the set that follows this
+//                                  record: 0, or whole `video_placement`
+//                                  records, PLACEMENT_MAX at most
 //   [8..16]   lease           u64  opaque, exporter-minted
-//   [16..20]  provider_epoch  u32  the exporter's adapter incarnation
+//   [16..20]  provider_epoch  u32  the exporter's number (THE LEASE)
 //   [20..24]  device_epoch    u32  the exporter's device epoch
 //   [24..28]  sink_generation u32  the sink configuration the frame targets
 //   [28..32]  width           u32
@@ -94,6 +110,7 @@
 // measured, and a frame record is never rewritten after it is sent to claim
 // what a sink later observed.
 
+use crate::contracts::video_placement::{Set, LAYERS_MAX, RECORD_SIZE};
 use crate::wire::le;
 
 /// `"VSFR"`.
@@ -103,10 +120,15 @@ pub const OUTCOME_MAGIC: u32 = u32::from_le_bytes(*b"VSOC");
 
 pub const FRAME_LEN: usize = 80;
 pub const OUTCOME_LEN: usize = 48;
+/// Bytes of the longest set a frame brings.
+pub const PLACEMENT_MAX: usize = LAYERS_MAX * RECORD_SIZE;
+/// Bytes of the longest frame, its set included.
+pub const FRAME_MAX: usize = FRAME_LEN + PLACEMENT_MAX;
 
 /// Byte offsets of a frame record.
 pub mod frame {
     pub const MAGIC: usize = 0;
+    pub const PLACEMENT: usize = 4;
     pub const LEASE: usize = 8;
     pub const PROVIDER_EPOCH: usize = 16;
     pub const DEVICE_EPOCH: usize = 20;
@@ -175,6 +197,8 @@ pub const COMPLETION_DISPLAYED: u8 = 3;
 /// A decoded frame record.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Frame {
+    /// Bytes of the set behind the record, 0 for none.
+    pub placement: u32,
     pub lease: u64,
     pub provider_epoch: u32,
     pub device_epoch: u32,
@@ -195,6 +219,7 @@ impl Frame {
     pub fn encode(&self) -> [u8; FRAME_LEN] {
         let mut b = [0u8; FRAME_LEN];
         le::put_u32(&mut b, frame::MAGIC, FRAME_MAGIC);
+        le::put_u32(&mut b, frame::PLACEMENT, self.placement);
         le::put_u64(&mut b, frame::LEASE, self.lease);
         le::put_u32(&mut b, frame::PROVIDER_EPOCH, self.provider_epoch);
         le::put_u32(&mut b, frame::DEVICE_EPOCH, self.device_epoch);
@@ -214,17 +239,17 @@ impl Frame {
         b
     }
 
-    /// Decode and check a frame record: magic, reserved bytes, a non-empty
-    /// extent, damage inside it, and transfer bits that are allocated.
+    /// Decode and check a frame record: magic, a set that measures, a
+    /// non-empty extent, damage inside it, and transfer bits that are
+    /// allocated. The set itself is [`placement_set`]'s.
     #[must_use]
     pub fn decode(b: &[u8]) -> Option<Self> {
-        if b.len() < FRAME_LEN || le::u32_at(b, frame::MAGIC)? != FRAME_MAGIC {
+        if b.len() < FRAME_LEN {
             return None;
         }
-        if le::u32_at(b, 4)? != 0 {
-            return None;
-        }
+        whole_len(b)?;
         let f = Self {
+            placement: le::u32_at(b, frame::PLACEMENT)?,
             lease: le::u64_at(b, frame::LEASE)?,
             provider_epoch: le::u32_at(b, frame::PROVIDER_EPOCH)?,
             device_epoch: le::u32_at(b, frame::DEVICE_EPOCH)?,
@@ -252,6 +277,44 @@ impl Frame {
         }
         Some(f)
     }
+}
+
+/// Whether `len` bytes can be a frame's set: none, or whole records and no
+/// more of them than a set has.
+#[must_use]
+pub const fn placement_fits(len: usize) -> bool {
+    len <= PLACEMENT_MAX && len.is_multiple_of(RECORD_SIZE)
+}
+
+/// The bytes of the frame `b` begins, its set included. Its first eight say
+/// so; `None` for fewer, for another record, and for a set that does not
+/// measure.
+#[must_use]
+pub fn whole_len(b: &[u8]) -> Option<usize> {
+    if le::u32_at(b, frame::MAGIC)? != FRAME_MAGIC {
+        return None;
+    }
+    let placement = le::u32_at(b, frame::PLACEMENT)? as usize;
+    placement_fits(placement).then_some(FRAME_LEN + placement)
+}
+
+/// The set in `records`, the `placement` bytes behind a frame record. `None`
+/// for one that is to place nothing because it is spoilt: a record is refused
+/// (`video_placement`), or the set ends anywhere but at its last one.
+#[must_use]
+pub fn placement_set(records: &[u8]) -> Option<Set> {
+    let mut set = Set::EMPTY;
+    let mut ended = false;
+    let mut rest = records;
+    while let Some((record, behind)) = rest.split_first_chunk::<RECORD_SIZE>() {
+        // One behind the end would begin another set.
+        if ended {
+            return None;
+        }
+        ended = set.take(record);
+        rest = behind;
+    }
+    (ended && rest.is_empty() && !set.spoilt()).then_some(set)
 }
 
 /// Whether a damage rectangle is non-empty and lies inside `width × height`.

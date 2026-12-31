@@ -359,10 +359,11 @@ configuration:
 - Key updates follow RFC 9001 §6: a second update before a packet of the
   current phase has been acknowledged, or a packet of the retired phase
   numbered above the current one's first, ends the connection with
-  `KEY_UPDATE_ERROR`; the sender rotates before `AEAD_CONFIDENTIALITY_LIMIT`
-  packets under one key and the receiver ends the connection at the
-  `AEAD_INTEGRITY_LIMIT` of failed authentications (`AEAD_LIMIT_REACHED`
-  when neither is possible).
+  `KEY_UPDATE_ERROR`. This endpoint too begins no update before a packet of
+  the current phase has been acknowledged, whichever side began that phase.
+  The sender rotates before `AEAD_CONFIDENTIALITY_LIMIT` packets under one
+  key and the receiver ends the connection at the `AEAD_INTEGRITY_LIMIT` of
+  failed authentications (`AEAD_LIMIT_REACHED` when neither is possible).
 - A connection slot taken again before its ephemeral key was renewed
   draws a fresh one: no key pair serves two connections.
 - A receiver holds the sender to its windows (RFC 9000 §4): data past a

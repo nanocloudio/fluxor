@@ -60,16 +60,16 @@ aead = "on_wire_sequence"
 # | 5   | require_retry      | u8   | 0       | Server: demand a Retry token.  |
 # | 6   | enable_0rtt        | u8   | 0       | Refused when set: this transport carries no early data; a cached ticket resumes a dial in one round trip without it. |
 # | 9   | verify_peer        | u8   | 0       | Server: client authentication. 0 asks no client for a certificate; 1 sends CertificateRequest and refuses a client that presents none, or one whose chain does not verify to `trust` for client authentication; 2 sends it and admits a client answering with an empty Certificate, whose session then reports no peer identity. A server with 1 or 2 needs `trust`, and neither issues nor accepts session tickets: every client re-authenticates in full. Client: the `ca_dns` profile; see `peer_auth`. A client asked for a certificate presents `cert_file`/`key_file`, or an empty Certificate without them. |
-# | 11  | trace_sample_permille | u16 | per-target | Span head-sampling rate (‰).   |
+# | 11  | trace_sample_permille | u16 | 50      | Span head-sampling rate (‰).   |
 # | 12  | disable_migration  | u8   | 0       | Advertise disable_active_migration. |
 # | 15  | ecdh_bits_per_step | u16  | 256     | Key-agreement ladder chunk per step (a CertificateVerify signature is metered by the step budget). |
 # | 16  | ticket_rotate_s    | u32  | 3600    | Ticket-sealing key rotation.   |
-# | 17  | key_update_pkts    | u32  | 0       | RFC 9001 §6 key-update knob: initiate a 1-RTT key update after this many packets in the current phase (0 = never), once the handshake is confirmed and any prior update is acknowledged. Reservations are not reset on key update (§8.3). |
+# | 17  | key_update_pkts    | u32  | 0       | RFC 9001 §6 key-update knob: initiate a 1-RTT key update after this many packets in the current phase (0 = only at the AEAD confidentiality limit, §6.6), once the handshake is confirmed and any prior update is acknowledged. Reservations are not reset on key update (§8.3). |
 # | 19  | trust              | str  | —       | Trust anchors (one certificate or a bundle): an absolute path read at runtime, or `${file:<path>}` embedded at build (not on a process host). |
 # | 20  | authority          | str  | 127.0.0.1:4443 | Client-mode peer as `host[:port]`: a DNS name the datagram provider resolves, or a dotted-quad v4 literal; port defaults to 4443. The one address-bearing client parameter: where datagrams go, the SNI the ClientHello carries (a name only), the identity the peer's certificate must hold (dNSName for a name, iPAddress for a literal), and the key a session ticket resumes under. A v6 literal is refused at construction (the datagram surface is v4-only). |
 # | 26  | verify_hostname    | str  | —       | The peer's expected name, overriding `authority`: the SNI and the dNSName the leaf must hold (a proxy, or a pinned host reached by address). At most 64 bytes, else refused at construction. |
 # | 27  | alpn               | str  | —       | Comma-separated ALPN tokens (1..=24 printable bytes each, 64 in all, else refused at construction); set, the framed mux surface. |
-# | 28  | rx_budget          | u8   | per-target | Datagrams read from `net_in` per step (aarch64 32, MCU 2); 0 takes the target's figure. |
+# | 28  | rx_budget          | u8   | 0       | Datagrams read from `net_in` per step; 0 is 32. |
 # | 29  | peer_auth          | u8   | 0       | Client peer-authentication profile: `ca_dns` (2) verifies the server chain to `trust` and its name to `authority`/`verify_hostname`; `insecure_no_verify` (255) encrypts to the peer without authenticating it and logs so at construction. A client with neither (`none`, 0) refuses to construct. |
 #
 # A path parameter is read through the `fs` contract after construction
@@ -135,13 +135,19 @@ content_type = "OctetStream"
 
 # Module-scope observability. Optional output appended after the declared
 # ports (out[3]); wired to `observe.telemetry` when the debug stack's
-# observe overlay is on. Emits cumulative byte counters; no-op when
+# observe overlay is on. Emits cumulative counters; no-op when
 # unwired.
 [observability]
 # Application-stream bytes carried by QUIC (excludes handshake/ack overhead):
 # bytes_in  = stream data delivered inbound to app_out (peer → app)
 # bytes_out = stream data ingested from app_in (app → peer)
-metrics = ["bytes_in", "bytes_out"]
+# Datagrams, whose data the two above count as well:
+# datagrams_unsent = given by the application and never sent: replaced under
+#                    its key or pushed out while it waited, or larger than the
+#                    session takes
+# datagrams_unread = received, and no application was there to read it or its
+#                    channel was full
+metrics = ["bytes_in", "bytes_out", "datagrams_unsent", "datagrams_unread"]
 # Span 0: one `quic.connection` span per server-accepted connection
 # (accept -> close), SERVER kind, rooting its own trace. Minted at accept when
 # the telemetry port is wired and the connection is head-sampled; emitted by the

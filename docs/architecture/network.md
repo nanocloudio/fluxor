@@ -2181,6 +2181,24 @@ left of its timer: the activated connection ends at that remainder unless
 the client is heard first, and from then on runs the negotiated timeout —
 never the standby's own `idle_timeout_ms`, which the client never saw.
 
+The record carries stream bytes in order only. A connection that is not
+paired keeps bytes that arrive past a gap and acknowledges them; from
+PAIR_PREPARE on it takes no more of those, and leaves them for the client to
+send again. What it held by then has to settle first. So QUIESCE_BEGIN does
+not stop `quic` at once: the application's writes wait and no new stream
+bytes are taken, but packets are read and answered until every gap below an
+acknowledged byte has filled, a path the client moved to is proven, what the
+application wrote has been sent and what has arrived is delivered. Then
+inbound packets are dropped unread. The reply's `drained` is 0 until that
+has happened, and QUIESCE_STATUS is how the coordinator learns that it has.
+Bytes sent and not acknowledged are not waited for: the record carries them
+and the successor sends them again. A CUT_EXPORT to `quic`, which the
+anchor's CHECKPOINT_BEGIN becomes, that meets a gap, an unproven path or more
+stream bytes than a record holds (`CHECKPOINT_STREAM_BYTES`) is answered
+NOT_READY: nothing is given up by it, and it is asked again. A client that
+never fills its gap holds the move back for as long as its connection lasts;
+ABORT gives the move up and the connection serves on.
+
 The flow is `tc_flow_id_quic` of the server's connection ID, by which `quic`
 binds an established connection at PAIR_PREPARE. The packet-number rule is
 `quic`'s: a takeover resumes above every number the primary could have used
@@ -2235,9 +2253,10 @@ up to `sessions` peers at once, one session each, named by the key
 fingerprint its transport verified). With `resume`
 it is also ordered and reliable across sessions:
 
-- every record on every channel is numbered from 1 within the sender's
-  incarnation (16 random bytes drawn at construction) and kept in a bounded
-  retained window (`window`) until the receiver acknowledges it (`ACK`); a
+- every record on every channel but the lossy ones is numbered from 1 within
+  the sender's incarnation (16 random bytes drawn at construction) and kept
+  in a bounded retained window (`window`) until the receiver acknowledges it
+  (`ACK`); a
   full window stops reading the channel's input, so back pressure reaches
   the producer;
 - a session that ends takes nothing with it: the next one's `HELLO` says,
@@ -2318,7 +2337,12 @@ sample stays at or above `min_rtt`. An ACK-only packet owes
 no acknowledgement of its own (RFC 9000 §13.2.1), so two `quic`s never
 answer each other's acknowledgements back and forth.
 
-Resume does not run beside an exchange endpoint, and a peer that restarted
+Resume covers the reliable channels. Beside an exchange endpoint it leaves
+the endpoint's own two alone (a session's end ends its exchanges, and their
+requester issues them again), and a channel marked `:lossy` is never resumed:
+its records are sent once, in a datagram where the `mux` session's
+`max_datagram` allows and in order on the stream otherwise, and are numbered
+afresh in each session (`mesh.md`, Transport). A peer that restarted
 is not replay-checked (its streams are renumbered, so a record it had
 received but not acknowledged is delivered again). A QUIC connection moves
 under `TRANSPORT_CONTINUITY` through `quic_continuity` (above).

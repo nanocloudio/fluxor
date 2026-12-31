@@ -43,9 +43,10 @@ instance that does not fit is refused at construction.
 
 ## Channels
 
-The `channels` table, `content_type:framing:max_record;…`, names each
-channel's content type, how its records are delimited on the local ports
-and its largest record. Channel `N` is the port pair `chN` (in) and
+The `channels` table, `content_type:framing:max_record[:lossy];…`, names each
+channel's content type, how its records are delimited on the local ports,
+its largest record and whether it is lossy ([Lossy
+channels](#lossy-channels)). Channel `N` is the port pair `chN` (in) and
 `chN_rx` (out). Both ends exchange tables when a session opens and refuse
 the session on any difference.
 
@@ -69,10 +70,59 @@ construction. A record is
 reassembled whole before any byte of it is delivered; one over its maximum
 is refused and counted, never truncated. Every channel has its own credit,
 so a stalled consumer holds up its own channel and no other, and nothing is
-dropped under backpressure. A record whose sending had begun when its
-session ended is lost and counted; one not yet begun waits for the next
-session. The `session` output says when a session opens and ends
+dropped under backpressure (a lossy channel is the exception). A record whose
+sending had begun when its session ended is lost and counted; one not yet
+begun waits for the next session. The `session` output says when a session opens and ends
 (`crates/fluxor-abi/src/contracts/mesh/remote_session.rs`).
+
+## Lossy channels
+
+A channel marked `:lossy` carries state of which only the newest record
+counts: where a stick is, where a camera points, where everybody is. A record
+of it never waits for an older one.
+
+```yaml
+channels: "OctetStream:tlv16:256:lossy; OctetStream:tlv16:4096"
+```
+
+- **Whole and once.** Each record crosses in one frame (`LATEST`,
+  `[number:8][record]`), is sent once, and is never sent again. It takes no
+  credit and nothing acknowledges it.
+- **Two forms.** On `mux` a record is a datagram of its own when the session's
+  datagrams hold the longest lossy record of the table (`max_datagram` in
+  `MSG_MUX_SESSION_OPENED`, which must reach that record and 12 bytes more).
+  Otherwise, and always on `net`, the records go in order on the channel's
+  stream, where a lost packet delays the ones behind it. The form is chosen
+  when a session opens and holds for all its lossy channels, each end for what
+  it sends. The `session` output says which: `MSG_SESSION_FORM` follows the
+  session's `MSG_SESSION_UP`.
+- **The newest wins.** A record the carrier has no room for is held, one for
+  each session, until there is room or a newer one replaces it. In the datagram
+  form the channel's index is the datagram's key, so `quic` replaces a datagram
+  it has not sent the same way. On the far side a consumer that is behind
+  finds the newest record waiting, and the one before it is dropped. A record
+  is written to `chN_rx` in one write, so the edge must hold a whole one,
+  prefix included.
+- **Never backwards.** Records are numbered from 1 in each session. One whose
+  number is not above the last one taken is refused, so nothing late or
+  repeated is delivered after something newer.
+- **The producer is never held.** `chN` is read whether or not a session is
+  open. What is read with no session is dropped, what is held ends with its
+  session, and a new session starts with the first record written after it
+  opened. A consumer that needs the state at once has its peer send it on
+  `MSG_SESSION_UP`.
+- **Loss is not reported on the channel.** The [counters](#counters) say how
+  much was missed. A record that changes something for good belongs on a
+  reliable channel.
+
+A lossy record is at most 1000 bytes (`LOSSY_RECORD_MAX`), its own header
+included and the `peer_tag` prefix not. A longer `max_record`, a `bytes`
+channel and an exchange's content types are refused at construction. Both ends
+mark the same channels lossy or the tables differ and the session is refused.
+
+On a stream, a lossy frame that breaks these rules ends the session: a stream
+delivers what was sent in order, so the peer is broken. In a datagram it may
+be the network's doing, so it is dropped and counted.
 
 ## Sessions
 
@@ -128,6 +178,8 @@ one session.
 
 The `session` output reports open while any session is
 (`MSG_SESSION_UP`, `MSG_SESSION_DOWN`): the current state, never a stale one.
+With a lossy channel each `MSG_SESSION_UP` is followed by the form that
+session sends lossy records in (`MSG_SESSION_FORM`).
 Under `peer_tag` it also reports each session by its peer's fingerprint and
 its ordinal (`MSG_PEER_UP`, `MSG_PEER_DOWN`), so a consumer that keeps what
 each peer holds can let one peer's go while the others carry on:
@@ -194,7 +246,9 @@ so a session that ends ends the exchanges it carried exactly as without
 `resume` ([Session loss](#session-loss)): the far side ABORTs each still
 open to the provider, the near side writes LINK DOWN and then UP once the
 next session opens, and the reissue is a new exchange to the provider. The
-channels beside it resume across the same reconnect, record for record. The
+channels beside it resume across the same reconnect, record for record. A
+lossy channel is not resumed either: it has no `next` in the trailer, and its
+numbers start again with each session. The
 endpoint's records are unnumbered `BEGIN`s inside the resume session, are
 never acknowledged, and its channels have no `next` in the `HELLO` trailer.
 One link therefore carries both a stream that must not lose a record and an
@@ -202,8 +256,11 @@ exchange that must not be performed twice unknowingly.
 
 On `mux` each channel is a stream of the QUIC session and every stream's
 `HELLO` carries the same trailer, fixed when the session attached. The
-trailer arrives on every stream but is applied once per session, before any
-record of the session goes.
+trailer arrives on every stream and is applied before any record of the
+session goes; on a stream whose table comes after the session has opened it is
+only checked. The side that opened the streams takes the first record or proof
+of life behind any table as the peer being open, since streams do not wait for
+each other.
 A QUIC session that ends takes its streams and what was on them; the next
 session's streams resume each channel exactly as on `net`.
 
@@ -372,15 +429,25 @@ The exchange contract's LINK is the requester's whole account of a session.
 `x_refused` (requests the far side answered itself: `BUSY`, `TOO_LARGE`, `REFUSED`),
 `x_aborted` (ABORTs written for exchanges a session left open),
 `x_discarded` (records an endpoint dropped as belonging to an ended
-exchange). Per instance: `sessions` (opened, ever), `sessions_replaced`,
+exchange). Per lossy channel, reported as metrics under the channel's index:
+`sent` (handed to the transport, once per session), `delivered` (written to
+`chN_rx`), `missed` (numbers passed over when a newer record arrived: lost on
+the way, or replaced before they were sent), `dropped` (read with no session to
+go to, replaced here by a newer one, or held when the session ended) and
+`refused` (over the maximum, or arrived early, late, repeated or malformed; a
+datagram that names no lossy channel is counted under `__other__`). Per
+instance: `sessions` (opened, ever), `sessions_replaced`,
 `sessions_refused`, `peers_refused`, `peers_evicted`, `peers_expired`; per channel `unrouted` (`peer_tag`
 records whose prefix named no session) and `lost`.
 
 ## Limitations
 
-- `resume` resumes the `channels` entries, never an exchange endpoint's: an
-  exchange a session leaves open ends with it and is issued again. Across a
+- `resume` resumes the reliable `channels` entries, never a lossy one or an
+  exchange endpoint's: an exchange a session leaves open ends with it and is
+  issued again. Across a
   peer's restart a resumed channel is at least once, not exactly once.
+- On `mux`, a lossy record in a datagram that arrives ahead of every table is
+  dropped, so the first of a session may be missing on the side that opened it.
 - One exchange endpoint per instance, and one requester per near endpoint.
 - Several sessions are a `net` listener's; `mux` carries one.
 - Under `resume` across several sessions a peer that never returns holds a

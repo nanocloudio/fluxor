@@ -12,6 +12,14 @@ use std::process::Command;
 /// Where a Playwright Chromium revision directory holds its browser.
 pub const PLAYWRIGHT_CHROMIUM: Option<&str> = Some("chrome-linux/chrome");
 
+/// The script that shows a GPU client's picture in a window, and what it opens
+/// that window under Wayland with: the compositor, the program that stands in
+/// for its user, and the one that reads its screen.
+pub const WINDOW_TEST: Option<(&str, [&str; 3])> = Some((
+    "tests/host/linux_gpu_window_e2e.sh",
+    ["labwc", "wlrctl", "grim"],
+));
+
 /// Deliver `signal` to the child spawned from `cmd` the moment this process
 /// dies (`PR_SET_PDEATHSIG`). Without it, a caller that kills (or
 /// `timeout`s) the CLI orphans the runtime, which then runs its scheduler

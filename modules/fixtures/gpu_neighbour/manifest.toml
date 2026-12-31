@@ -1,0 +1,88 @@
+version = "1.0.0"
+hardware_targets = ["wasm", "process"]
+timer_class = "agnostic"
+
+# A second GPU client: one that shares the machine's GPU with the client a
+# graph is about, each through a provider of its own. Every round it uploads
+# a pattern, copies it on the GPU, reads it back and compares every byte, and
+# where its provider has a display it shows the pattern as a picture that
+# moves (`mod.rs` states each texel). Wired beside a client under test it
+# shows whether one takes from the other; under a drawn interface it is the
+# picture the interface lies over.
+#
+# `fault` and `faults` have it go wrong on purpose. A fault is a number:
+#
+#   0  none
+#   1  break its stream: send what is no record
+#   2  ask for more memory than its provider has, and for more than is left
+#   3  stop reading what its provider says, and keep asking
+#   4  reset its device
+#
+# After 1 and 3 it does nothing more. After 2 and 4 its rounds go on.
+#
+# With `traits` wired it draws for that surface alone: it begins no round until
+# the surface says that it is seen, nor while it is hidden, and its picture has
+# the surface's size, within the range of `width` and `height`. When the
+# surface is seen again or has another size, and when a new device is set up,
+# a round begins at once, also past the last of `rounds`.
+#
+# Its lines:
+#
+#   [gpu_neighbour] ready                    its first device is set up
+#   [gpu_neighbour] round <n>, shown <m>     each tenth round, and how many
+#                                            pictures its display has shown
+#   [gpu_neighbour] fault <n>: <what came of it>
+#   [gpu_neighbour] lost                     its device ended, not by fault 4
+#   [gpu_neighbour] back                     the next one is set up
+#   [gpu_neighbour] hidden: <n> rounds, shown <m>, <c> by a copy on the GPU
+#                                            the surface is not seen
+#   [gpu_neighbour] seen                     it is
+#   [gpu_neighbour] size <w>x<h>             the next picture has another size
+#   [gpu_neighbour] over: <n> rounds, shown <m>, <c> by a copy on the GPU
+#                                            all of `rounds`: it does nothing
+#                                            more, or with `traits` wired waits
+#                                            for a reason to draw again
+#   [gpu_neighbour] FAIL <why>               and it does nothing more
+#
+# `width` and `height` are the picture's, until `traits` states a size;
+# `round_ms` is the pause between two rounds, and `rounds` how many there are,
+# 0 for no end.
+
+[[ports]]
+name = "outcomes"
+direction = "input"
+content_type = "GpuOutcome"
+required = true
+# Each outcome is whole as it comes: waiting for more would only make it late.
+wake_bytes = 1
+# A round's largest is the tile read back, 16 KiB.
+buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
+
+# Faults to commit, a byte each, in place of or after the one `fault` names:
+# each comes as soon as the round in hand is over.
+[[ports]]
+name = "faults"
+index = 1
+direction = "input"
+content_type = "OctetStream"
+required = false
+wake_bytes = 1
+
+# The surface the picture is for (`abi::contracts::input::surface_traits`): a
+# display's `traits`, or what its authority says.
+[[ports]]
+name = "traits"
+index = 2
+direction = "input"
+content_type = "SurfaceTraits"
+required = false
+
+[[ports]]
+name = "commands"
+direction = "output"
+content_type = "GpuCommand"
+required = true
+buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
+
+[observability]
+exempt = "a fixture — its log lines are what it has to say"

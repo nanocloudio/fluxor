@@ -16,6 +16,8 @@
 //!   room in that channel's reassembly ring and the sender never exceeds
 //!   it, so a large or stalled record holds up its own channel and no
 //!   other, and nothing is dropped under backpressure.
+//! - A channel marked `:lossy` is the exception: of its records only the
+//!   newest counts, so none waits for an older one (below, Lossy channels).
 //! - The transport authenticates. `transport: net` speaks `net_proto` to
 //!   the clear side of `tls` (or to a network provider directly, with
 //!   `require_peer: 0`); `transport: mux` speaks the mux contract to `quic`,
@@ -101,6 +103,33 @@
 //! its session has ended would say nothing true, so it is not written; the
 //! end is.
 //!
+//! ## Lossy channels
+//!
+//! A lossy channel carries state of which only the newest matters. Each
+//! record is numbered when it is taken off its input and goes out whole, once:
+//! on `mux` as a datagram when the session's datagrams hold the longest lossy
+//! record of the table, otherwise in order on the channel's stream, and on
+//! `net` always in the one stream. The form is chosen when a session opens
+//! and is the same for all its lossy channels.
+//!
+//! - Its input is always read. A record taken while no session is open, or
+//!   whose prefix names no peer with one, is dropped, so the producer is
+//!   never held and no session starts with old state.
+//! - A record the carrier has no room for is held until it has, or until a
+//!   newer one takes its place. A datagram's key is its channel, so the
+//!   transport replaces its own unsent ones the same way.
+//! - The receiver takes a record only when its number is above the last one's
+//!   and hands it over in one write. When the consumer is behind it holds the
+//!   newest and drops the one before.
+//! - What is held either way ends with the session and is counted. Numbers
+//!   start again with the next.
+//! - `resume` does not cover it, and it takes no credit.
+//!
+//! A frame that breaks these rules on a stream is a broken peer, since a
+//! stream delivers what was sent in order: the session is refused. In a
+//! datagram it may be the network's doing — late, repeated, from before both
+//! ends were open — so it is dropped and counted, and the session goes on.
+//!
 //! ## Exchange endpoint
 //!
 //! With `exchange` set, the instance also carries one exchange
@@ -149,8 +178,8 @@ use fluxor_rt::*;
 
 pub mod wire;
 use wire::{
-    Entry, Event, Parser, Table, BEGIN_PREFIX, FRAME_HDR, HDR_MAX, INCARNATION_LEN, MAX_CHANNELS,
-    RBEGIN_PREFIX,
+    Entry, Event, Parser, Table, BEGIN_PREFIX, FRAME_HDR, HDR_MAX, INCARNATION_LEN, LATEST_PREFIX,
+    LOSSY_RECORD_MAX, MAX_CHANNELS, PORT_CHANNELS, RBEGIN_PREFIX,
 };
 
 // ── Ceilings ────────────────────────────────────────────────────────────────
@@ -269,6 +298,14 @@ const TX_BUF: usize = TX_PREFIX + FRAME_HDR + RBEGIN_PREFIX + FRAGMENT_MAX;
 const WINDOW_RECORDS: u32 = 4;
 /// `resume`: records one step takes from a channel's input into its window.
 const INGEST_PER_STEP: usize = 32;
+/// Records one step takes from a lossy channel's input beyond those its turns
+/// at the carrier took.
+const LATEST_PER_STEP: usize = 32;
+/// Least time between two reports of the lossy channels' counters.
+const TLM_PERIOD_MS: u32 = 5_000;
+// A lossy record is never cut, so the longest must fit one stream write.
+const _: () =
+    assert!(FRAME_HDR + LATEST_PREFIX + LOSSY_RECORD_MAX <= mux::MUX_QUIC_STREAM_SEND_MAX);
 /// `retain_ms` as declared when the graph names none: derived from
 /// `keepalive_ms` and `redial_ms` at construction (`retain_default`).
 const RETAIN_DERIVED: u32 = 0xFFFF_FFFF;
@@ -393,6 +430,52 @@ struct Chan {
     pub resent: u32,
     /// `peer_tag`: records whose prefix named no peer this side holds.
     pub unrouted: u32,
+    // Lossy; see `Lossy`. `records_sent` and `records_delivered` count its
+    // records too, `refused_oversize` those refused for their length.
+    missed: u32,
+    dropped: u32,
+    refused: u32,
+}
+
+/// What a lossy channel did with its records, over every session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Lossy {
+    /// Handed to the transport, once for each session a record goes to.
+    pub sent: u32,
+    /// Written to the local output.
+    pub delivered: u32,
+    /// Numbers passed over: records the peer sent, or dropped unsent, that had
+    /// not arrived when a newer one did.
+    pub missed: u32,
+    /// Dropped here: read with no session to go to, replaced by a newer one
+    /// before the transport or the consumer took it, or held when its session
+    /// ended.
+    pub dropped: u32,
+    /// Refused: over the channel's maximum, or arrived early, late, repeated
+    /// or malformed.
+    pub refused: u32,
+}
+
+/// A lossy channel as one peer's session carries it: at most one whole record
+/// waiting each way, the newest.
+#[repr(C)]
+struct Latest {
+    /// The record not yet sent: where it lies in the pool, and its length, 0
+    /// for none. Its number is `out_number`.
+    out_at: u32,
+    out_len: u32,
+    /// The number of the last record taken for this session.
+    out_number: u64,
+    /// The record not yet delivered: where it lies (its prefix ahead of it),
+    /// and its length, 0 for none.
+    in_at: u32,
+    in_len: u32,
+    /// The last record taken from this session's peer.
+    in_number: u64,
+    /// Where the next record is put together, and the number it came under.
+    next_at: u32,
+    next_number: u64,
 }
 
 /// One channel as one peer's session carries it.
@@ -441,6 +524,10 @@ struct PeerChan {
     /// acknowledgement is owed.
     rx_next: u64,
     ack_owed: bool,
+    /// A lossy channel's records, in place of the ring and the window. One
+    /// arriving on the stream is counted in `rx_len`, `rx_have` and
+    /// `rx_active` as any other.
+    latest: Latest,
 }
 
 /// One peer: what this instance holds for it across its sessions.
@@ -525,6 +612,10 @@ struct Link {
     /// transport last said they may go.
     mux_sent: u32,
     mux_limit: u32,
+    /// `mux`: the most data one datagram of the session carries, 0 for none.
+    max_datagram: u16,
+    /// Lossy records go in datagrams on this session, fixed when it opens.
+    datagrams: bool,
     /// When an attaching session is given up on; see `SETUP_TIMEOUT_MS`.
     setup_deadline_ms: u32,
     last_rx_ms: u32,
@@ -769,6 +860,15 @@ pub struct State {
     /// The state the `session` output last carried: open, and its ordinal.
     reported_open: bool,
     reported_session: u32,
+    /// The form of the session last reported is still to be written (a table
+    /// with a lossy channel).
+    form_owed: bool,
+    /// Datagrams that named no lossy channel, or were no whole frame.
+    strays: u32,
+    /// The lossy channels' counters and `strays` as last reported, and when.
+    tlm_sent: [Lossy; PORT_CHANNELS],
+    tlm_strays: u32,
+    tlm_at_ms: u32,
     // Exchange endpoint (`table.side`). Its request channel is
     // `table.exchange_at`, its response channel the next.
     /// Near: `NS_*`.
@@ -820,6 +920,23 @@ impl State {
     /// to) and delivered.
     pub fn chans_records(&self, i: usize) -> (u32, u32) {
         (self.chans[i].records_sent, self.chans[i].records_delivered)
+    }
+
+    /// What lossy channel `i` did with its records.
+    pub fn chans_lossy(&self, i: usize) -> Lossy {
+        let c = &self.chans[i];
+        Lossy {
+            sent: c.records_sent,
+            delivered: c.records_delivered,
+            missed: c.missed,
+            dropped: c.dropped,
+            refused: c.refused.wrapping_add(c.refused_oversize),
+        }
+    }
+
+    /// Datagrams that named no lossy channel, or were no whole frame.
+    pub fn datagram_strays(&self) -> u32 {
+        self.strays
     }
 
     /// `retain_ms` as resolved at construction (0: for ever).
@@ -895,10 +1012,19 @@ fluxor_rt::name_table!(
     TABLE_ERRORS = [
         b"[remote_channel] refusing to construct: `channels` is empty",
         b"[remote_channel] refusing to construct: `channels` names more than PORT_CHANNELS",
-        b"[remote_channel] refusing to construct: a `channels` entry is not content_type:framing:max_record",
+        b"[remote_channel] refusing to construct: a `channels` entry is not content_type:framing:max_record[:lossy]",
         b"[remote_channel] refusing to construct: a `channels` content type is empty, too long, or not alphanumeric",
         b"[remote_channel] refusing to construct: a `channels` framing is not tlv16, len32, len16@<off>+<add>, len32@<off>+<add> (header within 64 bytes), mailbox or bytes",
         b"[remote_channel] refusing to construct: a `channels` max_record is outside what its framing and MAX_RECORD admit",
+    ]
+);
+
+// Indexed by `wire::LossyError`.
+fluxor_rt::name_table!(
+    LOSSY_ERRORS = [
+        b"[remote_channel] refusing to construct: a `lossy` channel's max_record is over LOSSY_RECORD_MAX, the most that is sure to fit one datagram",
+        b"[remote_channel] refusing to construct: a `bytes` channel has no records, so it cannot be `lossy`",
+        b"[remote_channel] refusing to construct: an exchange's channels cannot be `lossy`: every record of an exchange counts",
     ]
 );
 
@@ -1014,10 +1140,11 @@ fn is_x(s: &State, i: usize) -> bool {
 }
 
 /// Whether channel `i` is numbered, retained and resumed: every channel
-/// under `resume` but the exchange endpoint's two, whose exchanges a
-/// session's end ends (`x_peer_ended`) for the requester to issue again.
+/// under `resume` but the lossy ones, whose old records nobody wants, and the
+/// exchange endpoint's two, whose exchanges a session's end ends
+/// (`x_peer_ended`) for the requester to issue again.
 fn resumes(s: &State, i: usize) -> bool {
-    s.table.resume && !is_x(s, i)
+    s.table.resume && s.table.resumes(i)
 }
 
 /// Bytes of fingerprint prefix channel `i`'s local records carry.
@@ -1148,7 +1275,9 @@ fn dial_target(s: &State) -> net_proto::Target<'_> {
 /// a reassembly ring, and under `resume` a retained window. An exchange
 /// channel carries records one way, so it has only the half it uses: a send
 /// stage where this side sends, rings and a delivery stage where it
-/// receives. `false` when the whole needs more than `REASSEMBLY_BYTES`.
+/// receives. A lossy channel has a send stage, and per peer the record not yet
+/// sent, the one not yet delivered and the one being put together. `false`
+/// when the whole needs more than `REASSEMBLY_BYTES`.
 fn carve_pool(s: &mut State) -> bool {
     let mut at: u64 = 0;
     let peers = s.n_peers as usize;
@@ -1159,6 +1288,24 @@ fn carve_pool(s: &mut State) -> bool {
         let tag = tag_len(s, i) as u64;
         let mailbox = e.framing == wire::framing::MAILBOX;
         let resumed = resumes(s, i);
+        if s.table.is_lossy(i) {
+            s.chans[i].staged = true;
+            s.chans[i].tx_stage = (at + tag) as u32;
+            at += tag + max;
+            for p in 0..peers {
+                let lt = &mut s.peers[p].chans[i].latest;
+                lt.out_at = at as u32;
+                at += max;
+                lt.in_at = (at + tag) as u32;
+                at += tag + max;
+                lt.next_at = (at + tag) as u32;
+                at += tag + max;
+            }
+            if at > REASSEMBLY_BYTES as u64 {
+                return false;
+            }
+            continue;
+        }
         s.chans[i].staged = mailbox || peers > 1;
         if s.chans[i].staged && dir != DIR_RECV {
             s.chans[i].tx_stage = (at + tag) as u32;
@@ -1410,6 +1557,7 @@ unsafe fn start_attach(s: &mut State, l: usize) {
     lk.open_pending = false;
     lk.mux_sent = 0;
     lk.mux_limit = 0;
+    lk.datagrams = false;
     lk.peer = NO_PEER;
     lk.fp_len = 0;
     lk.listed = true;
@@ -1673,7 +1821,8 @@ fn drop_retained(s: &mut State, p: usize) {
 }
 
 /// Transport session `l` serves peer slot `p` from now: fix what this
-/// side's table will say, and start every channel's credit afresh.
+/// side's table will say, and start every channel's credit, and a lossy
+/// one's numbers, afresh.
 fn attach_peer(s: &mut State, l: usize, p: usize) {
     s.links[l].peer = p as u8;
     let e = &mut s.peers[p];
@@ -1689,6 +1838,8 @@ fn attach_peer(s: &mut State, l: usize, p: usize) {
         pc.hello_owed = false;
         pc.credit_owed = 0;
         pc.tx_credit = 0;
+        pc.latest.out_number = 0;
+        pc.latest.in_number = 0;
     }
 }
 
@@ -1750,6 +1901,10 @@ fn peer_ended(s: &mut State, p: usize) {
     let resume = s.table.resume;
     let several = s.n_peers > 1;
     for i in 0..n_channels(s) {
+        if s.table.is_lossy(i) {
+            latest_ended(s, p, i);
+            continue;
+        }
         let resumed = resumes(s, i);
         let pc = &mut s.peers[p].chans[i];
         if pc.rx_active {
@@ -1817,6 +1972,19 @@ fn peer_ended(s: &mut State, p: usize) {
         e.used = false;
         e.fp_len = 0;
     }
+}
+
+/// Lossy channel `i`'s share of a session ending: what it held for the peer,
+/// and what the consumer had not taken from it, is dropped. By the time there
+/// is another session it would be old.
+fn latest_ended(s: &mut State, p: usize, i: usize) {
+    let pc = &mut s.peers[p].chans[i];
+    pc.rx_active = false;
+    let held = u32::from(pc.latest.out_len != 0) + u32::from(pc.latest.in_len != 0);
+    pc.latest.out_len = 0;
+    pc.latest.in_len = 0;
+    let c = &mut s.chans[i];
+    c.dropped = c.dropped.wrapping_add(held);
 }
 
 /// The exchange endpoint's share of a session ending. Nothing an exchange
@@ -1940,13 +2108,44 @@ unsafe fn maybe_open(s: &mut State, l: usize) {
             pc.hello_rx && !pc.hello_owed
         })
     };
-    if !all {
+    if all {
+        open_session(s, l);
+    }
+}
+
+/// `mux`: something only an open peer sends has come on transport session `l`.
+/// The accepting side opens first: it has this side's table from every stream
+/// and has answered on each, so when this side has one of those answers, each
+/// the whole table, it knows all the rest will say. The session opens here too
+/// rather than wait for streams that do not wait for each other; the answers
+/// still on their way are checked as they come (`on_hello`).
+unsafe fn open_behind_peer(s: &mut State, l: usize) {
+    let lk = &s.links[l];
+    if lk.phase != PH_HELLO || !lk.local_init {
         return;
     }
+    let p = lk.peer as usize;
+    let mut answered = false;
+    for i in 0..n_channels(s) {
+        let pc = &s.peers[p].chans[i];
+        if pc.hello_owed {
+            return;
+        }
+        answered |= pc.hello_rx;
+    }
+    if answered {
+        open_session(s, l);
+    }
+}
+
+/// Open transport session `l`, its peer's table known to be this side's.
+unsafe fn open_session(s: &mut State, l: usize) {
+    let p = s.links[l].peer as usize;
     for i in 0..n_channels(s) {
         let max = s.chans[i].entry.max_record;
         s.peers[p].chans[i].tx_credit = max + RECORD_CHARGE;
     }
+    s.links[l].datagrams = fits_datagrams(s, l);
     s.links[l].phase = PH_OPEN;
     s.sessions = s.sessions.wrapping_add(1);
     if reports_peers(s) {
@@ -1955,6 +2154,16 @@ unsafe fn maybe_open(s: &mut State, l: usize) {
         e.up_owed = true;
     }
     log(s, 3, b"[remote_channel] session open");
+}
+
+/// Whether transport session `l` carries lossy records in datagrams: every
+/// one the table admits must fit. A session with some records in datagrams and
+/// some on the stream would let a small one overtake a large one.
+fn fits_datagrams(s: &State, l: usize) -> bool {
+    s.transport == TRANSPORT_MUX
+        && s.table
+            .lossy_max()
+            .is_some_and(|max| FRAME_HDR + LATEST_PREFIX + max <= s.links[l].max_datagram as usize)
 }
 
 /// A peer's table arrived on transport session `l` (`net`: the whole
@@ -1969,6 +2178,11 @@ unsafe fn on_hello(s: &mut State, l: usize, body: &[u8]) -> bool {
         );
         return false;
     };
+    if s.links[l].phase == PH_OPEN {
+        // The session opened on another stream's table (`open_behind_peer`).
+        // Its resume point was applied then, and records have moved since.
+        return true;
+    }
     match resume {
         Some(r) => on_resume(s, l, &r),
         None => true,
@@ -1978,9 +2192,9 @@ unsafe fn on_hello(s: &mut State, l: usize, body: &[u8]) -> bool {
 /// The peer's resume trailer: where each of its streams to us stands, and
 /// where it holds ours.
 unsafe fn on_resume(s: &mut State, l: usize, r: &wire::Resume) -> bool {
-    // The resumed channels, which the trailer covers: the exchange
-    // endpoint's two follow them and start every session afresh.
-    let nch = s.table.resumed();
+    // The trailer covers the resumed channels: a lossy one, and the exchange
+    // endpoint's two, start every session afresh.
+    let nch = n_channels(s);
     let p = s.links[l].peer as usize;
     // Its streams. A sender this side has not heard from under that
     // incarnation starts its numbering afresh.
@@ -1995,7 +2209,9 @@ unsafe fn on_resume(s: &mut State, l: usize, r: &wire::Resume) -> bool {
         }
         s.peers[p].peer_inc = r.incarnation;
         for i in 0..nch {
-            s.peers[p].chans[i].rx_next = 1;
+            if resumes(s, i) {
+                s.peers[p].chans[i].rx_next = 1;
+            }
         }
     }
     // Ours.
@@ -2006,6 +2222,9 @@ unsafe fn on_resume(s: &mut State, l: usize, r: &wire::Resume) -> bool {
         // went with the slot, counted lost then. Number on from where it
         // stands, so it takes what comes next as the next record.
         for i in 0..nch {
+            if !resumes(s, i) {
+                continue;
+            }
             let pc = &mut s.peers[p].chans[i];
             pc.rt_base = r.next[i].max(1);
             pc.sent_high = pc.rt_base - 1;
@@ -2018,6 +2237,9 @@ unsafe fn on_resume(s: &mut State, l: usize, r: &wire::Resume) -> bool {
     } else if r.held == s.incarnation {
         let mut again = 0u32;
         for i in 0..nch {
+            if !resumes(s, i) {
+                continue;
+            }
             let pc = &s.peers[p].chans[i];
             let next = r.next[i];
             // The peer can neither expect a record we never took (it would
@@ -2046,12 +2268,18 @@ unsafe fn on_resume(s: &mut State, l: usize, r: &wire::Resume) -> bool {
         // It never saw our streams under this incarnation: everything we
         // retain for it is new to it, numbered from 1.
         for i in 0..nch {
+            if !resumes(s, i) {
+                continue;
+            }
             let pc = &mut s.peers[p].chans[i];
             pc.rt_base = 1;
             pc.sent_high = 0;
         }
     }
     for i in 0..nch {
+        if !resumes(s, i) {
+            continue;
+        }
         let pc = &mut s.peers[p].chans[i];
         pc.cur_at = 0;
         pc.cur_seq = pc.rt_base;
@@ -2180,7 +2408,25 @@ unsafe fn on_event(s: &mut State, l: usize, ev: Event<'_>, stream_channel: Optio
         };
     }
     let p = lp as usize;
-    let open = s.links[l].phase == PH_OPEN;
+    let open = match stream_channel {
+        None => s.links[l].phase == PH_OPEN,
+        // Nothing goes ahead of a stream's own table, whatever has come on
+        // the others.
+        Some(c) if !s.peers[p].chans[c].hello_rx => false,
+        Some(_) => {
+            if matches!(
+                ev,
+                Event::Begin(..)
+                    | Event::RBegin(..)
+                    | Event::Latest(..)
+                    | Event::Ack(..)
+                    | Event::Ping
+            ) {
+                open_behind_peer(s, l);
+            }
+            s.links[l].phase == PH_OPEN
+        }
+    };
     match ev {
         Event::None => true,
         Event::Error => {
@@ -2362,7 +2608,7 @@ unsafe fn on_event(s: &mut State, l: usize, ev: Event<'_>, stream_channel: Optio
                 }
                 return false;
             }
-            on_begin(s, l, ch, len, stream_channel)
+            on_begin(s, l, ch, len, stream_channel, open)
         }
         Event::Begin(ch, _)
             if open && channel_of(s, ch, stream_channel).is_some_and(|c| resumes(s, c)) =>
@@ -2375,7 +2621,8 @@ unsafe fn on_event(s: &mut State, l: usize, ev: Event<'_>, stream_channel: Optio
             );
             false
         }
-        Event::Begin(ch, len) => on_begin(s, l, ch, len, stream_channel),
+        Event::Begin(ch, len) => on_begin(s, l, ch, len, stream_channel, open),
+        Event::Latest(ch, len, number) => on_latest(s, l, ch, len, number, stream_channel, open),
         Event::Data(ch, bytes) => {
             let Some(c) = channel_of(s, ch, stream_channel) else {
                 refuse(
@@ -2395,6 +2642,9 @@ unsafe fn on_event(s: &mut State, l: usize, ev: Event<'_>, stream_channel: Optio
                     b"[remote_channel] refused: bytes outside a record",
                 );
                 return false;
+            }
+            if s.table.is_lossy(c) {
+                return on_latest_bytes(s, l, p, c, bytes);
             }
             if pc.ring_used as u64 + bytes.len() as u64 > pc.ring_cap as u64 {
                 refuse(
@@ -2456,6 +2706,7 @@ unsafe fn on_begin(
     ch: u8,
     len: u32,
     stream_channel: Option<usize>,
+    open: bool,
 ) -> bool {
     let p = s.links[l].peer as usize;
     let Some(c) = channel_of(s, ch, stream_channel) else {
@@ -2476,9 +2727,18 @@ unsafe fn on_begin(
         );
         return false;
     }
+    if s.table.is_lossy(c) {
+        refuse(
+            s,
+            l,
+            wire::refuse::PROTOCOL,
+            b"[remote_channel] refused: a record without a number on a lossy channel",
+        );
+        return false;
+    }
     let entry = s.chans[c].entry;
     let pc = &s.peers[p].chans[c];
-    if s.links[l].phase != PH_OPEN || pc.rx_active {
+    if !open || pc.rx_active {
         refuse(
             s,
             l,
@@ -2522,6 +2782,153 @@ unsafe fn on_begin(
     pc.rx_have = 0;
     pc.rx_active = true;
     true
+}
+
+/// Lossy record `number`, of `len` bytes, starts on channel byte `ch` of
+/// transport session `l`'s stream. The parser has refused an empty one.
+unsafe fn on_latest(
+    s: &mut State,
+    l: usize,
+    ch: u8,
+    len: u32,
+    number: u64,
+    stream_channel: Option<usize>,
+    open: bool,
+) -> bool {
+    let p = s.links[l].peer as usize;
+    let Some(c) = channel_of(s, ch, stream_channel).filter(|&c| s.table.is_lossy(c)) else {
+        refuse(
+            s,
+            l,
+            wire::refuse::PROTOCOL,
+            b"[remote_channel] refused: a lossy record for no lossy channel",
+        );
+        return false;
+    };
+    if !open {
+        refuse(
+            s,
+            l,
+            wire::refuse::PROTOCOL,
+            b"[remote_channel] refused: record out of sequence",
+        );
+        return false;
+    }
+    let entry = s.chans[c].entry;
+    if len > entry.max_record {
+        refuse(
+            s,
+            l,
+            wire::refuse::OVERSIZE,
+            b"[remote_channel] refused: record over the channel maximum",
+        );
+        return false;
+    }
+    if number <= s.peers[p].chans[c].latest.in_number {
+        refuse(
+            s,
+            l,
+            wire::refuse::SEQUENCE,
+            b"[remote_channel] refused: a lossy record no newer than the last on its stream",
+        );
+        return false;
+    }
+    let pc = &mut s.peers[p].chans[c];
+    pc.rx_len = len;
+    pc.rx_have = 0;
+    pc.rx_active = true;
+    pc.latest.next_number = number;
+    true
+}
+
+/// Bytes of the lossy record arriving on channel `c`'s stream, within its
+/// length.
+unsafe fn on_latest_bytes(s: &mut State, l: usize, p: usize, c: usize, bytes: &[u8]) -> bool {
+    let pc = &mut s.peers[p].chans[c];
+    let at = (pc.latest.next_at + pc.rx_have) as usize;
+    s.pool[at..at + bytes.len()].copy_from_slice(bytes);
+    pc.rx_have += bytes.len() as u32;
+    if pc.rx_have < pc.rx_len {
+        return true;
+    }
+    pc.rx_active = false;
+    let (len, number) = (pc.rx_len as usize, pc.latest.next_number);
+    if !next_agrees(s, p, c, len) {
+        refuse(
+            s,
+            l,
+            wire::refuse::PROTOCOL,
+            b"[remote_channel] refused: a record whose header disagrees with its length",
+        );
+        return false;
+    }
+    accept_latest(s, p, c, len, number);
+    true
+}
+
+/// A datagram arrived on `mux` transport session `l`. What it may not be is
+/// dropped and counted: datagrams have no order, so none of it says the peer
+/// is broken.
+unsafe fn on_datagram(s: &mut State, l: usize, d: &[u8]) {
+    let Some((ch, number, record)) = wire::latest_parts(d) else {
+        s.strays = s.strays.wrapping_add(1);
+        return;
+    };
+    let c = ch as usize;
+    if !s.table.is_lossy(c) {
+        s.strays = s.strays.wrapping_add(1);
+        return;
+    }
+    let max = s.chans[c].entry.max_record as usize;
+    let mut taken = record.len() <= max;
+    if taken {
+        open_behind_peer(s, l);
+        taken = s.links[l].phase == PH_OPEN;
+    }
+    if taken {
+        let p = s.links[l].peer as usize;
+        let pc = &s.peers[p].chans[c];
+        // A record part-way in on the stream holds the place this one would
+        // take; no peer sends in both forms.
+        taken = !pc.rx_active && number > pc.latest.in_number;
+        if taken {
+            let at = pc.latest.next_at as usize;
+            s.pool[at..at + record.len()].copy_from_slice(record);
+            taken = next_agrees(s, p, c, record.len());
+        }
+        if taken {
+            s.links[l].last_rx_ms = dev_millis(&*s.syscalls) as u32;
+            accept_latest(s, p, c, record.len(), number);
+        }
+    }
+    if !taken {
+        s.chans[c].refused = s.chans[c].refused.wrapping_add(1);
+    }
+}
+
+/// Whether the record of `len` bytes put together on lossy channel `c` from
+/// peer `p` says, in its own header, that length (`on_event`, `Data`). One of
+/// a framing without a header says nothing.
+fn next_agrees(s: &State, p: usize, c: usize, len: usize) -> bool {
+    let entry = &s.chans[c].entry;
+    let hl = entry.header_len();
+    let at = s.peers[p].chans[c].latest.next_at as usize;
+    hl == 0 || (len >= hl && entry.record_len(&s.pool[at..at + hl]) == len as u64)
+}
+
+/// The record put together on lossy channel `c` from peer `p` is newer than
+/// the last: it takes the place of one the consumer has not taken.
+unsafe fn accept_latest(s: &mut State, p: usize, c: usize, len: usize, number: u64) {
+    let lt = &mut s.peers[p].chans[c].latest;
+    let passed = number - lt.in_number - 1;
+    let replaced = lt.in_len != 0;
+    lt.in_number = number;
+    lt.in_len = len as u32;
+    core::mem::swap(&mut lt.in_at, &mut lt.next_at);
+    let ch = &mut s.chans[c];
+    ch.missed = ch.missed.wrapping_add(passed as u32);
+    ch.dropped = ch.dropped.wrapping_add(u32::from(replaced));
+    deliver_lossy(s, c);
 }
 
 /// Feed transport session `l`'s carrier bytes through its parser (`slot`
@@ -2613,6 +3020,10 @@ unsafe fn deliver(s: &mut State) {
         if s.chans[i].output < 0 {
             continue;
         }
+        if s.table.is_lossy(i) {
+            deliver_lossy(s, i);
+            continue;
+        }
         loop {
             let c = &s.chans[i];
             let p = if c.deliver_peer != NO_PEER {
@@ -2633,6 +3044,58 @@ unsafe fn deliver(s: &mut State) {
             s.chans[i].deliver_rr = ring_next(p + 1, peers) as u8;
         }
     }
+}
+
+/// Hand over the record lossy channel `i` holds from each session, starting
+/// past the one served last, so a session that never stops sending does not
+/// keep another's from the output.
+unsafe fn deliver_lossy(s: &mut State, i: usize) {
+    let peers = s.n_peers as usize;
+    let from = s.chans[i].deliver_rr as usize;
+    for k in 0..peers {
+        let p = ring_next(from + k, peers);
+        if s.peers[p].chans[i].latest.in_len == 0 {
+            continue;
+        }
+        if !deliver_latest(s, i, p) {
+            return;
+        }
+        s.chans[i].deliver_rr = ring_next(p + 1, peers) as u8;
+    }
+}
+
+/// Write the record lossy channel `i` holds from peer `p`, its prefix first,
+/// in one write: a part of it on the output could not be taken back for a
+/// newer one. False when the output has no room; its drain wakes the step
+/// that writes whatever is newest then.
+unsafe fn deliver_latest(s: &mut State, i: usize, p: usize) -> bool {
+    let sys = &*s.syscalls;
+    let output = s.chans[i].output;
+    if output < 0 {
+        return false;
+    }
+    let tag = tag_len(s, i);
+    let fp = rx_stamp(s, p);
+    let lt = &mut s.peers[p].chans[i].latest;
+    let (at, total) = (lt.in_at as usize - tag, tag + lt.in_len as usize);
+    s.pool[at..at + tag].copy_from_slice(&fp[..tag]);
+    let r = (sys.channel_write)(output, s.pool.as_ptr().add(at), total);
+    if r == answer::RETRY || r == 0 {
+        return false;
+    }
+    lt.in_len = 0;
+    let c = &mut s.chans[i];
+    if r == total as i32 {
+        c.records_delivered = c.records_delivered.wrapping_add(1);
+    } else {
+        c.refused = c.refused.wrapping_add(1);
+        log(
+            s,
+            1,
+            b"[remote_channel] the output cannot take a record this size; record refused",
+        );
+    }
+    true
 }
 
 /// Deliver the front record of peer `p`'s ring on channel `i`. True when
@@ -3008,17 +3471,22 @@ unsafe fn mux_input(s: &mut State) {
         let session = mux::session_id(p);
         let attached = s.links[0].phase >= PH_ATTACHING;
         match msg {
-            mux::MSG_MUX_SESSION_OPENED if plen >= 4 + mux::SESSION_OPENED_BODY_MIN => {
-                if attached || p[4] != mux::STATUS_OK {
-                    if p[4] == mux::STATUS_OK {
+            mux::MSG_MUX_SESSION_OPENED => {
+                let Some(o) = mux::session_opened_parts(p) else {
+                    continue;
+                };
+                if attached || o.status != mux::STATUS_OK {
+                    if o.status == mux::STATUS_OK {
                         // One session at a time.
                         close_unused(s, session);
                     }
                     continue;
                 }
                 forget_close(s, session);
-                s.links[0].session = session;
-                s.links[0].local_init = p[5] & mux::SESSION_FLAG_LOCAL_INIT != 0;
+                let lk = &mut s.links[0];
+                lk.session = session;
+                lk.local_init = o.flags & mux::SESSION_FLAG_LOCAL_INIT != 0;
+                lk.max_datagram = o.max_datagram;
                 start_attach(s, 0);
             }
             mux::MSG_MUX_SESSION_CLOSED | mux::MSG_MUX_SESSION_ERROR
@@ -3124,6 +3592,7 @@ unsafe fn mux_input(s: &mut State) {
                 copy[..data.len()].copy_from_slice(data);
                 feed(s, 0, Some(i), &copy[..data.len()]);
             }
+            mux::MSG_MUX_DATAGRAM_RX => on_datagram(s, 0, &p[mux::SESSION_ID_BYTES..]),
             mux::MSG_MUX_SESSION_CREDIT => {
                 if let Some((_, limit)) = mux::session_credit_parts(p) {
                     s.links[0].mux_limit = limit;
@@ -3696,9 +4165,212 @@ unsafe fn send_streamed(s: &mut State, i: usize) -> bool {
     true
 }
 
+/// Lossy channel `i`'s turn at the carrier: the record held for each session
+/// that has room by now, or with none the next one off its input. Frames
+/// written.
+unsafe fn send_lossy(s: &mut State, i: usize) -> usize {
+    let frames = send_latest_all(s, i);
+    if frames > 0 {
+        return frames;
+    }
+    take_latest(s, i).unwrap_or(0)
+}
+
+/// Read what is left on every lossy input, whatever the sessions and the
+/// carrier are doing, so that what is held is the newest there is and a
+/// producer with no session to reach is not held up. Its next write wakes the
+/// step that reads on; a budget spent wakes it here.
+unsafe fn drain_lossy(s: &mut State) {
+    if s.table.lossy == 0 {
+        return;
+    }
+    let mut spent = false;
+    for i in 0..PORT_CHANNELS {
+        if !s.table.is_lossy(i) {
+            continue;
+        }
+        let mut left = LATEST_PER_STEP;
+        while left > 0 && take_latest(s, i).is_some() {
+            left -= 1;
+        }
+        spent |= left == 0;
+    }
+    if spent {
+        dev_wake_self(&*s.syscalls);
+    }
+}
+
+/// Take the next record off lossy channel `i`'s input for the sessions it
+/// goes to. `None` when no whole one is there, else the frames written: a
+/// record refused, dropped or held writes none.
+unsafe fn take_latest(s: &mut State, i: usize) -> Option<usize> {
+    let sys = &*s.syscalls;
+    let c = &s.chans[i];
+    let input = c.input;
+    if input < 0 {
+        return None;
+    }
+    if c.entry.framing == wire::framing::MAILBOX {
+        // As in `take`: one whole buffer, or nothing when it is larger.
+        let tag = tag_len(s, i);
+        let (at, max) = (c.tx_stage as usize - tag, c.entry.max_record as usize + tag);
+        let n = (sys.channel_read)(input, s.pool.as_mut_ptr().add(at), max);
+        if n == answer::INVALID {
+            dev_channel_flush(sys, input);
+            let c = &mut s.chans[i];
+            c.refused_oversize = c.refused_oversize.wrapping_add(1);
+            log(
+                s,
+                1,
+                b"[remote_channel] record over the channel maximum refused",
+            );
+            return Some(0);
+        }
+        if n <= 0 {
+            return None;
+        }
+        let n = n as usize;
+        if n <= tag {
+            // A prefix with no record behind it.
+            s.chans[i].refused = s.chans[i].refused.wrapping_add(1);
+            return Some(0);
+        }
+        s.chans[i].tag[..tag].copy_from_slice(&s.pool[at..at + tag]);
+        return Some(offer_latest(s, i, n - tag));
+    }
+    if c.tx_state == TX_DISCARD {
+        return discard_rest(s, i).then_some(0);
+    }
+    if c.tx_state != TX_FILL {
+        if !read_head(s, i) {
+            return None;
+        }
+        let Some(len) = head_len(s, i) else {
+            return Some(0);
+        };
+        let c = &mut s.chans[i];
+        let hl = c.entry.header_len();
+        let stage = c.tx_stage as usize;
+        s.pool[stage..stage + hl].copy_from_slice(&c.tx_hdr[..hl]);
+        c.tx_len = len;
+        c.tx_read = hl as u64;
+        c.tx_mask = 0;
+        c.tx_state = TX_FILL;
+    }
+    fill(s, i);
+    if s.chans[i].tx_state == TX_FILL {
+        return None;
+    }
+    let len = s.chans[i].tx_len as usize;
+    Some(offer_latest(s, i, len))
+}
+
+/// The record of `len` bytes in lossy channel `i`'s stage goes to every open
+/// session, or the one its prefix names: numbered, it takes the place of the
+/// one still held for that session, and goes out if there is room. Frames
+/// written.
+unsafe fn offer_latest(s: &mut State, i: usize, len: usize) -> usize {
+    let open = open_mask(s);
+    let mask = if tag_len(s, i) > 0 {
+        let t = s.chans[i].tag;
+        route(s, &t, open)
+    } else {
+        open
+    };
+    if mask == 0 {
+        s.chans[i].dropped = s.chans[i].dropped.wrapping_add(1);
+        return 0;
+    }
+    let from = s.chans[i].tx_stage as usize;
+    for p in 0..s.n_peers as usize {
+        if mask & (1 << p) == 0 {
+            continue;
+        }
+        let lt = &mut s.peers[p].chans[i].latest;
+        let to = lt.out_at as usize;
+        for k in 0..len {
+            s.pool[to + k] = s.pool[from + k];
+        }
+        let replaced = lt.out_len != 0;
+        lt.out_len = len as u32;
+        lt.out_number += 1;
+        let c = &mut s.chans[i];
+        c.dropped = c.dropped.wrapping_add(u32::from(replaced));
+    }
+    send_latest_all(s, i)
+}
+
+/// Put out the record lossy channel `i` holds for each session that has room
+/// for it. Frames written.
+unsafe fn send_latest_all(s: &mut State, i: usize) -> usize {
+    let peers = s.n_peers as usize;
+    let mut frames = 0;
+    for k in 0..peers {
+        let p = ring_next(s.prr as usize + k, peers);
+        if send_latest(s, p, i) {
+            frames += 1;
+        }
+    }
+    frames
+}
+
+/// Put out the record lossy channel `i` holds for peer `p`, whole. False when
+/// it holds none or there is no room: the transport's drain, or the stream's
+/// next credit, wakes the step that tries again.
+unsafe fn send_latest(s: &mut State, p: usize, i: usize) -> bool {
+    let len = s.peers[p].chans[i].latest.out_len as usize;
+    if len == 0 || !peer_open(s, p) || !flush_tx(s) {
+        return false;
+    }
+    let l = s.peers[p].link as usize;
+    let body = FRAME_HDR + LATEST_PREFIX + len;
+    let datagram = s.links[l].datagrams;
+    if !datagram && carrier_room(s, l, i) < body {
+        return false;
+    }
+    let at = if datagram {
+        3 + mux::DATAGRAM_SEND_PREFIX
+    } else {
+        TX_PREFIX
+    };
+    let lt = &mut s.peers[p].chans[i].latest;
+    let from = lt.out_at as usize;
+    wire::header(
+        wire::KIND_LATEST,
+        i as u8,
+        LATEST_PREFIX + len,
+        &mut s.tx[at..],
+    );
+    let number_at = at + FRAME_HDR;
+    let record_at = number_at + LATEST_PREFIX;
+    s.tx[number_at..record_at].copy_from_slice(&lt.out_number.to_le_bytes());
+    s.tx[record_at..record_at + len].copy_from_slice(&s.pool[from..from + len]);
+    lt.out_len = 0;
+    let c = &mut s.chans[i];
+    c.records_sent = c.records_sent.wrapping_add(1);
+    if !datagram {
+        send_staged(s, l, Some(i), body);
+        return true;
+    }
+    // Not through `send_staged`: a datagram takes no stream credit, and one
+    // that may never arrive does not put off the keepalive.
+    let plen = mux::DATAGRAM_SEND_PREFIX + body;
+    s.tx[0] = mux::CMD_MUX_DATAGRAM_SEND;
+    s.tx[1..3].copy_from_slice(&(plen as u16).to_le_bytes());
+    mux::put_session_id(&mut s.tx[3..], s.links[l].session);
+    s.tx[3 + mux::SESSION_ID_BYTES] = i as u8;
+    s.tx_len = (3 + plen) as u16;
+    s.tx_link = l as u8;
+    flush_tx(s);
+    true
+}
+
 /// Advance channel `i`'s sends: take records off its input, and put out a
 /// fragment to each session owed one. Frames written.
 unsafe fn send_channel(s: &mut State, i: usize) -> usize {
+    if s.table.is_lossy(i) {
+        return send_lossy(s, i);
+    }
     if resumes(s, i) {
         ingest(s, i);
         return send_retained_all(s, i);
@@ -4697,6 +5369,10 @@ pub unsafe extern "C" fn module_new(
             }
         }
     };
+    if let Err(e) = wire::check_lossy(&s.table) {
+        log(s, 1, LOSSY_ERRORS.get(e as usize));
+        return answer::INVALID;
+    }
     let bytes = (0..n_channels(s)).any(|i| s.table.entries[i].framing == wire::framing::BYTES);
     if bytes && (s.n_peers > 1 || s.peer_tag != 0) {
         return refuse_construct(s, b"[remote_channel] refusing to construct: a `bytes` channel has no records to merge, route or prefix, so it needs one session and no `peer_tag`");
@@ -4715,10 +5391,10 @@ pub unsafe extern "C" fn module_new(
         // the session attached: applying it once per stream is applying it
         // once, before any record of the session is sent.
         // An exchange endpoint's own two channels are not resumed (their
-        // exchanges end with a session and are issued again), so `resume`
-        // needs a `channels` entry of its own to resume.
+        // exchanges end with a session and are issued again), nor is a lossy
+        // one, so `resume` needs another `channels` entry to resume.
         if s.table.resumed() == 0 {
-            return refuse_construct(s, b"[remote_channel] refusing to construct: `resume` resumes the `channels` entries, and there are none (an exchange endpoint's channels are not resumed)");
+            return refuse_construct(s, b"[remote_channel] refusing to construct: `resume` resumes the `channels` entries, and there are none (an exchange endpoint's channels and a `lossy` one are not resumed)");
         }
         if s.n_peers > 1 && s.require_peer == 0 {
             return refuse_construct(s, b"[remote_channel] refusing to construct: `resume` across several sessions keeps each peer's streams by its verified identity, so it needs `require_peer`");
@@ -4857,17 +5533,19 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     if flush_tx(s) && send_control(s) {
         send_records(s);
     }
+    drain_lossy(s);
     report_session(s);
     report_peers(s);
+    report_lossy(s, now);
     arm(s, now);
     StepReturn::Continue
 }
 
 /// Arm the step's wake at the earliest clock this module tests: the next
-/// dial or bind, each link's setup deadline and keepalive, and the expiry
-/// of a peer with no session. Input, drain after a refused write, and a
-/// budget cut short ([`dev_wake_self`] where the cut happens) wake it
-/// besides.
+/// dial or bind, each link's setup deadline and keepalive, the expiry of a
+/// peer with no session, and the next report of lossy counters that moved.
+/// Input, drain after a refused write, and a budget cut short
+/// ([`dev_wake_self`] where the cut happens) wake it besides.
 unsafe fn arm(s: &State, now: u32) {
     let mut wait = u32::MAX;
     let mut until = |at: u32| {
@@ -4904,6 +5582,9 @@ unsafe fn arm(s: &State, now: u32) {
                 until(e.gone_ms.wrapping_add(keep));
             }
         }
+    }
+    if lossy_moved(s) {
+        until(s.tlm_at_ms.wrapping_add(TLM_PERIOD_MS));
     }
     if wait != u32::MAX {
         dev_wake_in(&*s.syscalls, wait.min(WAIT_MAX_MS) * 1000);
@@ -4960,24 +5641,100 @@ unsafe fn keepalive(s: &mut State, l: usize, now: u32) {
 /// of the last one that opened. A frame the output cannot take now is
 /// written on a later step, as whatever the state is by then: a consumer
 /// needs the session it may send on, not a history of them.
+///
+/// With a lossy channel, an open session's frame is followed by its form,
+/// which waits for the output as long as that session is the one reported.
 unsafe fn report_session(s: &mut State) {
     if s.session_out < 0 {
         return;
     }
     let open = s.open_sessions() > 0;
     let session = s.sessions;
-    if open == s.reported_open && (!open || session == s.reported_session) {
-        return;
-    }
-    // A session that opened and ended between two reports still ended:
-    // the frame for a closed state names the last session that opened.
-    let frame = remote_session::encode(open, session);
     let sys = &*s.syscalls;
-    if (sys.channel_write)(s.session_out, frame.as_ptr(), frame.len()) == frame.len() as i32 {
+    if open != s.reported_open || (open && session != s.reported_session) {
+        // A session that opened and ended between two reports still ended:
+        // the frame for a closed state names the last session that opened.
+        let frame = remote_session::encode(open, session);
+        if (sys.channel_write)(s.session_out, frame.as_ptr(), frame.len()) != frame.len() as i32 {
+            return;
+        }
         s.reported_open = open;
         s.reported_session = session;
+        s.form_owed = open && s.table.lossy != 0;
+    }
+    if s.form_owed {
+        // `mux`, the only carrier with datagrams, has the one session.
+        let form = if s.links[0].datagrams {
+            remote_session::Form::Datagrams
+        } else {
+            remote_session::Form::Ordered
+        };
+        let frame = remote_session::encode_form(session, form);
+        if (sys.channel_write)(s.session_out, frame.as_ptr(), frame.len()) == frame.len() as i32 {
+            s.form_owed = false;
+        }
     }
 }
+
+/// Whether the counters of a table with a lossy channel differ from what was
+/// last reported.
+fn lossy_moved(s: &State) -> bool {
+    s.table.lossy != 0
+        && (s.strays != s.tlm_strays
+            || (0..PORT_CHANNELS).any(|i| s.table.is_lossy(i) && s.chans_lossy(i) != s.tlm_sent[i]))
+}
+
+/// Report the lossy channels' counters at most once per `TLM_PERIOD_MS`, and
+/// only those of a channel where one moved; `arm` holds the window a report not
+/// yet due falls in. Every record of a reliable channel arrives or ends its
+/// session, so there only the bytes are worth counting, and the transport
+/// counts those.
+unsafe fn report_lossy(s: &mut State, now: u32) {
+    if !lossy_moved(s) || now.wrapping_sub(s.tlm_at_ms) < TLM_PERIOD_MS {
+        return;
+    }
+    s.tlm_at_ms = now;
+    let sys = &*s.syscalls;
+    let me = dev_self_index(sys);
+    let on = me >= 0 && dev_telemetry_enabled(sys);
+    let t = dev_micros(sys);
+    let emit = |id: usize, dim: u16, value: u32| {
+        let sample = DimSample {
+            kind: abi::contracts::telemetry::METRIC_COUNTER,
+            id: id as u16,
+            dim,
+            value: u64::from(value),
+        };
+        dev_telemetry_metric_dim(sys, -1, me as u16, t, sample);
+    };
+    for i in 0..PORT_CHANNELS {
+        let c = s.chans_lossy(i);
+        if !s.table.is_lossy(i) || c == s.tlm_sent[i] {
+            continue;
+        }
+        s.tlm_sent[i] = c;
+        if on {
+            let row = [c.sent, c.delivered, c.missed, c.dropped, c.refused];
+            for (id, v) in row.into_iter().enumerate() {
+                emit(id, i as u16, v);
+            }
+        }
+    }
+    if s.strays != s.tlm_strays {
+        s.tlm_strays = s.strays;
+        if on {
+            // Of no channel, so under the instrument's other series.
+            emit(
+                METRIC_REFUSED,
+                abi::contracts::telemetry::DIM_OTHER,
+                s.strays,
+            );
+        }
+    }
+}
+
+/// `refused`'s position in the manifest's `metrics`.
+const METRIC_REFUSED: usize = 4;
 
 /// Whether the `session` output names each session's peer: `peer_tag`, so
 /// the local side tells peers apart, and an output to say it on.

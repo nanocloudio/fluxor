@@ -17,6 +17,16 @@ hardware_targets = ["wasm"]
 # endpoint is lost or replaced (the page device ending); a frame for another
 # generation or extent is answered stale, with the current ones.
 #
+# A frame may say where the page's other display surfaces show through its
+# picture (`VideoPlacement` records behind the frame's own). They move in the
+# refresh that shows the frame, and a frame that is not shown moves none. A
+# set the contract refuses places nothing, and is counted and warned of.
+#
+# With `extent: frame` the canvas takes the extent of each frame, up to
+# `width` by `height`, as the canvas sink (`wasm_browser_canvas`) takes its
+# regions': for a producer whose picture changes size, and one whose frames
+# the two sinks show by turns.
+#
 # `surface` names the page's display surface the canvas goes on, by its
 # `presentation.surfaces` id; a page with one display needs none. A surface
 # over another is blended by its frames' alpha, premultiplied; the lowest,
@@ -32,6 +42,9 @@ name = "frames"
 direction = "input"
 content_type = "VideoScanout"
 required = true
+# A record of 80 bytes a frame, and 48 for each surface shown under it: no
+# picture passes here.
+rate_class_default = "transaction"
 # Each frame is whole as it comes, and wanted on the screen.
 wake_bytes = 1
 

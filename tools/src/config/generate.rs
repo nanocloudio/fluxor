@@ -930,10 +930,11 @@ fn generate_config_impl(
         r,
     )?;
 
-    // One record per edge, in wiring order: its index is its channel id. A
-    // lane's edge carries at least what the target's port declares, which
-    // its channel is sized for where a port's would be.
-    let lane_floor = |m: u16, direction: u8, index: u8| -> u32 {
+    // One record per edge, in wiring order: its index is its channel id. The
+    // kernel sizes a channel by what its ports declare, which it reads in the
+    // modules. A lane's target and a host provider are in none it holds, so
+    // an edge of theirs carries at least what their port declares.
+    let declared = |m: u16, direction: u8, index: u8| -> u32 {
         module_names
             .get(usize::from(m))
             .and_then(|n| manifests.get(n))
@@ -963,6 +964,21 @@ fn generate_config_impl(
                     buffer_bytes: edge_buffer_bytes.get(i).copied().unwrap_or(0),
                     ..graph::EdgeRecord::default()
                 };
+                let of_provider = |m: u16| {
+                    module_names
+                        .get(usize::from(m))
+                        .and_then(|n| manifests.get(n))
+                        .is_some_and(|mf| mf.host_provider.is_some())
+                };
+                if of_provider(to) {
+                    let direction = if to_port == 1 { 2 } else { 0 };
+                    let asks = declared(to, direction, to_port_index);
+                    record.buffer_bytes = record.buffer_bytes.max(asks);
+                }
+                if of_provider(from) {
+                    let asks = declared(from, 1, from_port);
+                    record.buffer_bytes = record.buffer_bytes.max(asks);
+                }
                 if let Some((l, key)) = lane_of_edge(&node_lanes, i) {
                     let lane = graph::Endpoint::Lane {
                         key,
@@ -972,13 +988,13 @@ fn generate_config_impl(
                     record.buffer_group = 0;
                     if to == l.module {
                         record.buffer_bytes =
-                            record.buffer_bytes.max(lane_floor(to, 0, to_port_index));
+                            record.buffer_bytes.max(declared(to, 0, to_port_index));
                         record.to = lane;
                         record.to_port = 0;
                         record.to_ctrl = false;
                     } else {
                         record.buffer_bytes =
-                            record.buffer_bytes.max(lane_floor(from, 1, from_port));
+                            record.buffer_bytes.max(declared(from, 1, from_port));
                         record.from = lane;
                         record.from_port = 0;
                     }

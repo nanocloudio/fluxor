@@ -39,6 +39,7 @@ name = "commands"
 direction = "input"
 content_type = "GpuCommand"
 required = true
+one_producer = true
 
 [[ports]]
 name = "outcomes"

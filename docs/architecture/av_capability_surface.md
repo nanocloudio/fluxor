@@ -25,8 +25,8 @@ AV pipelines move data on channels typed by `content_type`:
 | `VideoEncoded`  | Encoded video access units          | hardware decode, transcoders, broadcast packagers         |
 | `VideoDraw`     | Retained / replayable draw lists    | UI / layout, dashboards, remote-desktop UI (sources); `st7701s`, `draw_raster` (consumers) |
 | `VideoRaster`   | Raw pixel frames / regions          | image codecs, `draw_raster`, `wasm_browser_display_capture` (sources); the host's display window, `wasm_browser_canvas` (sinks); `st7701s` and `draw_raster` (surfaces a draw list places) |
-| `VideoPlacement` | Where the pictures under another one show | `draw_raster` with `placed` (source); `wasm_browser_canvas`, the host's display window (sinks) |
-| `VideoScanout`  | Present-ready frames to a paced sink| a GPU provider's exported frames → `wasm_browser_present`; compositor → HDMI / DSI sink, page-flip, vsync handoff. The record and its lease: `crates/fluxor-abi/src/contracts/video_scanout.rs`; outcomes return as `VideoScanoutOutcome` |
+| `VideoPlacement` | Where the pictures under another one show, for each frame of its `VideoRaster` | `draw_raster` with `placed` (source); `wasm_browser_canvas`, the host's display window (sinks) |
+| `VideoScanout`  | Present-ready frames to a paced sink| a GPU provider's exported frames → `wasm_browser_present` on a page, the host's display window on a process host; compositor → HDMI / DSI sink, page-flip, vsync handoff. The record, its lease and the placement set it may bring: `crates/fluxor-abi/src/contracts/video_scanout.rs`; outcomes return as `VideoScanoutOutcome` |
 | `MediaMuxed`    | Deliberate AV / timing / container  | recording, broadcast packaging, MP4 / TS streams          |
 
 Codec identity is not part of the surface family: a `content_type`
@@ -110,8 +110,9 @@ colours are sRGB `[r][g][b][a]`, not premultiplied.
   edge at its own pace, and a consumer that retains the frame's records
   redraws them when that picture changes. A display that can lay pictures
   over each other needs no redraw: the rasteriser leaves a hole and says
-  where it is (`VideoPlacement`,
-  [displays.md](../guides/displays.md#placed-surfaces)).
+  where it is, in `VideoPlacement` records beside its `VideoRaster` or behind
+  the record of a `VideoScanout` frame
+  ([displays.md](../guides/displays.md#placed-surfaces)).
 - **Paths.** A path is a resource: its bounding box, its command count
   and its worst-case flattened segment count, then `MOVE`, `LINE`,
   `QUAD`, `CUBIC` and `CLOSE` commands in `i32` fixed point. It is sent
@@ -197,21 +198,36 @@ colours are sRGB `[r][g][b][a]`, not premultiplied.
 
 The reference rasteriser is library code (`fluxor_sdk::video::raster`):
 integer arithmetic of stated width and no floating point, so one stream
-gives the same bytes on every target. Its consumers:
+gives the same bytes on every target.
+
+It is one implementation in three parts. The painter (`raster::paint`)
+resolves a record into items: placed, coloured and clipped. A target
+(`raster::Target`) writes an item's pixels: the one a processor uses,
+`Band`, walks them row by row, and `Scene` lists the items for a GPU's
+shader. What each pixel becomes, its coverage, the
+side of a border that owns it, a scaled picture's texels and every blend, is
+`raster/rules.rs`, and nothing else defines it. That file keeps to a part of
+Rust that WGSL shares, and `fluxor_tools::shader_rules` translates it, so a
+GPU can run the same rules. The translation refuses what the two languages
+would not agree on and names the line. The host GPU provider's tests run
+every rule both ways and allow no difference.
+
+The rasteriser's consumers:
 
 | Module | Draws into | Retains | Takes |
 |---|---|---|---|
 | `st7701s` (`draw`) | the panel, a band of `band_rows` rows at a time, again every refresh | two frames of `frame_bytes`; the frame shown changes whole at a refresh | default variant `panel`: every operation but `layer`, `mask` and `clip_path` (gradients of up to 16 stops); variant `full`: every operation, `layer_depth`, `mask_depth` and `clip_paths` its params (default 1 each), and `filter_reach`, `filter_results` and `filter_bytes` (no filter by default); damage `full`; one surface (`surface0`); paths of up to 1,024 commands and 8,192 segments; `refresh_mhz` and `dither` are its params ([displays.md](../guides/displays.md)) |
-| `draw_raster` (`draw`) | region rasters on `pixels`, a band at a time, when a frame commits or a surface changes | two frames of `frame_bytes`; its consumer holds the pixels | default variant `full`: every operation, gradients of up to 32 stops, `layer_depth`, `mask_depth` and `clip_paths` its params (default 4, 2, 8); variant `panel`: every operation but `layer`, `mask` and `clip_path` (16 stops); damage `full`, or any box with `damage: partial`, for an instance that holds no surfaces; up to 15 surfaces (`surfaces`, its param) and resource ids as its `max_resources` param states; paths of up to 4,096 commands and 16,384 segments; `dither` its param for RGB565 output; with `placed` (variant `full`) the surfaces are the display's to show, `pixels` is RGBA8 with a straight alpha, and `placement` says where they go |
+| `draw_raster` (`draw`) | region rasters on `pixels`, a band at a time, when a frame commits or a surface changes; variant `gpu` also whole frames on the GPU, shown by a display wired to its provider or read back onto `pixels` | two frames of `frame_bytes`; its consumer holds the pixels | default variant `full`: every operation, gradients of up to 32 stops, `layer_depth`, `mask_depth` and `clip_paths` its params (default 4, 2, 8); variant `gpu`: the same operations, drawn by the GPU behind `commands` where there is one, with `format` rgba8 and damage `full` alone; variant `panel`: every operation but `layer`, `mask` and `clip_path` (16 stops); damage `full`, or any box with `damage: partial`, for an instance that holds no surfaces; up to 15 surfaces (`surfaces`, its param) and resource ids as its `max_resources` param states; paths of up to 4,096 commands and 16,384 segments; `dither` its param for RGB565 output; with `placed` (variants `full` and `gpu`) the surfaces are the display's to show, `pixels` is RGBA8 with a straight alpha, and `placement` says where they go; a frame shown by a display wired to the `gpu` variant's provider has a premultiplied alpha and says it itself ([displays.md](../guides/displays.md#over-other-pictures)) |
 
 A consumer's groups, masks and clip paths draw through buffers of the
 band (a group buffer is four bytes a pixel, a mask or clip-path mask one),
-which only the `full` variant of each carries: each of its `layer_depth`,
-`mask_depth` and `clip_paths` params costs one buffer of 7,680 pixels (16
-rows of 480; for `draw_raster`, the band of its default `band_bytes`),
-stated as that variant's own `heap_per_param` terms, and an instance whose
-band is larger with any of them in use is refused at construction, naming
-the buffer. Every other Amendment C operation draws straight into the band;
+which the `full` variant of each carries, and `draw_raster`'s `gpu`: each of
+its `layer_depth`, `mask_depth` and `clip_paths` params costs one buffer of
+7,680 pixels (16 rows of 480; for `draw_raster`, the band of its default
+`band_bytes`), or of 61,440 in the `gpu` variant (32 rows of 1,920), stated
+as that variant's own `heap_per_param` terms, and an instance whose band is
+larger with any of them in use is refused at construction, naming the
+buffer. Every other Amendment C operation draws straight into the band;
 its PAINT slots (one of `gradient_stops` stops a `SAVE` level) are the
 instance's state. `dither = 1` ordered-dithers RGB565 output at the
 conversion (`Band::set_dither`).
@@ -307,11 +323,11 @@ build-time check on top of it.
 
 | Module | Role | Regions |
 |---|---|---|
-| `draw_raster` | producer | damage regions, a band at a time |
+| `draw_raster` | producer | damage regions, a band at a time; of rows read back from a GPU, at most two a frame |
 | `wasm_browser_image_codec` | producer | one whole-surface region a decoded picture; as an `exchange` provider, one record a request at natural size |
 | `wasm_browser_display_capture` | producer | one whole-surface region a captured frame |
 | `wasm_browser_canvas` | consumer | both kinds, RGB565 and RGBA8, up to its `width` x `height` |
-| the host's display window | consumer | both kinds, RGB565 and RGBA8, up to 4096 x 4096, on `pixels` and on each of `layer0` to `layer3`; file mode writes one PPM a presented frame |
+| the host's display window | consumer | both kinds, RGB565 and RGBA8, up to 4096 x 4096, on `pixels` and on each of `layer0` to `layer3`; a GPU provider's frames come as `VideoScanout` on `frames` and `frames0` to `frames3`; file mode writes one PPM a presented frame |
 | `draw_raster` (`surface0` to `surface14`) | consumer | both kinds, held whole for `SURFACE` records; the graph states how many inputs it uses (`surfaces`) and the bytes each holds |
 | `st7701s` (`surface0`) | consumer | both kinds, RGB565 and RGBA8, held whole up to `surface_bytes` for `SURFACE` records; shown scaled to the panel when `draw` is not wired. On an RP target the edge states its rate class (`rate: transaction`) |
 

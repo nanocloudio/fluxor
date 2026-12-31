@@ -13,25 +13,36 @@
 //! afterwards what became of it. The sink has no clock of its own, so a
 //! frame's time is in the kernel's microseconds.
 //!
+//! A frame may bring the set of layers under it (`video_placement`): where the
+//! page's other display surfaces show through its picture. The set is checked
+//! here and goes to the page with the frame, which moves those surfaces as it
+//! shows it. A spoilt set places nothing, and is counted.
+//!
 //! The configuration is the canvas extent from `width` and `height` and a
 //! generation that advances whenever the binding reports its endpoint lost or
 //! replaced; the rules for it are every sink's (`fluxor_sdk::video::scanout`).
+//! With `extent: frame` the two are the largest extent, and the canvas takes
+//! each frame's own.
 //! A frame for another generation or extent is answered stale, carrying the
 //! current ones, which is how its producer learns what to target.
 //!
-//! A record that does not decode names no lease to answer, so it is counted
-//! and skipped; every frame that decodes gets exactly one outcome. While an
-//! outcome is still being written, or as many frames wait as the sink keeps,
-//! no further frame is read.
+//! A record that does not decode names no lease to answer, so it is counted,
+//! told of, and passed over with as many bytes behind it as it says its set
+//! has, whether or not a set can have so many: the next record is read from
+//! its own first byte. Every frame that decodes gets exactly one outcome.
+//! While an outcome is still being written, or as many frames wait as the sink
+//! keeps, no further frame is read.
 
-#![no_std]
+#![cfg_attr(not(feature = "host-test"), no_std)]
 
 use core::ffi::c_void;
 
+use abi::contracts::video_placement::{self, Placement};
 use abi::contracts::video_scanout::{
-    Frame, Outcome, COMPLETION_QUEUED, DISPOSITION_PRESENTED, DISPOSITION_REFUSED, FRAME_LEN,
-    OUTCOME_LEN, TRANSFER_DEVICE_COPY,
+    frame, placement_set, whole_len, Frame, Outcome, COMPLETION_QUEUED, DISPOSITION_PRESENTED,
+    DISPOSITION_REFUSED, FRAME_LEN, FRAME_MAGIC, FRAME_MAX, OUTCOME_LEN, TRANSFER_DEVICE_COPY,
 };
+use abi::wire::le;
 use abi::SyscallTable;
 use fluxor_abi as abi;
 use fluxor_rt::*;
@@ -42,8 +53,8 @@ extern "C" {
     /// `presentation.surfaces` id; a length of 0 names none and takes the
     /// lowest. Answers 0, or `NOT_FOUND` when the page has no such surface.
     fn host_display_surface(ptr: *const u8, len: usize) -> i32;
-    /// Present one checked frame record on a `width` × `height` canvas.
-    /// Answers a `DISPOSITION_*`: presented, dropped or refused; or
+    /// Present one checked frame on a `width` × `height` canvas: its record,
+    /// and its set behind it. Answers a `DISPOSITION_*`: presented, dropped or refused; or
     /// [`HELD`] for a frame that waits for its refresh.
     fn host_present_frame(frame: *const u8, frame_len: usize, width: u32, height: u32) -> i32;
     /// Write at `lease` the lease of the next frame that has stopped waiting.
@@ -72,27 +83,33 @@ struct State {
     out_chan: i32,
     width: u16,
     height: u16,
+    /// Each frame's extent is the canvas's: `extent`.
+    follows: u8,
     /// The page's name for the surface it presents on.
     surface: [u8; SURFACE_MAX],
     surface_len: u8,
     /// The configuration frames must target: the canvas extent, the one
     /// mode this sink has, and its generation.
     sink: Sink,
-    /// A frame record arriving, and its bytes so far.
-    frame: [u8; FRAME_LEN],
-    frame_got: u8,
+    /// A frame arriving, its record and its set, and its bytes so far.
+    frame: [u8; FRAME_MAX],
+    frame_got: u16,
+    /// Bytes to pass over before the next record.
+    passing: u32,
     /// The outcome being written, and how much of it has gone.
     outcome: [u8; OUTCOME_LEN],
     outcome_sent: u8,
     outcome_pending: bool,
     /// Records that did not decode.
     malformed: u32,
+    /// Sets that were spoilt.
+    spoilt: u32,
     /// The frames the page keeps, and the mode each goes by.
     waiting: [Option<(Frame, u32)>; WAITING_MAX],
 }
 
 mod params_def {
-    use super::p_u16;
+    use super::{p_u16, p_u8};
     use super::{State, SURFACE_MAX};
 
     fluxor_rt::define_params! {
@@ -110,6 +127,9 @@ mod params_def {
                 for i in 0..n { s.surface[i] = *d.add(i); }
                 s.surface_len = n as u8;
             };
+
+        4, extent, u8, 0, enum { fixed = 0, frame = 1 }
+            => |s, d, len| { s.follows = p_u8(d, len, 0, 0); };
     }
 }
 
@@ -124,8 +144,8 @@ fn warn(sys: &SyscallTable, line: &[u8]) {
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`
 /// the config TLV blob of `params_len` bytes (may be null when it is empty).
-#[no_mangle]
-#[link_section = ".text.module_new"]
+#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
+#[cfg_attr(not(feature = "host-test"), link_section = ".text.module_new")]
 pub unsafe extern "C" fn module_new(
     in_chan: i32,
     out_chan: i32,
@@ -153,15 +173,18 @@ pub unsafe extern "C" fn module_new(
                 out_chan,
                 width: 0,
                 height: 0,
+                follows: 0,
                 surface: [0; SURFACE_MAX],
                 surface_len: 0,
                 sink: Sink::new(0, 0, TRANSFER_DEVICE_COPY, host_present_epoch()),
-                frame: [0; FRAME_LEN],
+                frame: [0; FRAME_MAX],
                 frame_got: 0,
+                passing: 0,
                 outcome: [0; OUTCOME_LEN],
                 outcome_sent: 0,
                 outcome_pending: false,
                 malformed: 0,
+                spoilt: 0,
                 waiting: [None; WAITING_MAX],
             },
         );
@@ -181,7 +204,12 @@ pub unsafe extern "C" fn module_new(
             warn(&*s.syscalls, b"[present] the page shows no such `surface`");
             return abi::registry::answer::NOT_FOUND;
         }
-        s.sink = Sink::new(
+        let sink = if s.follows != 0 {
+            Sink::following
+        } else {
+            Sink::new
+        };
+        s.sink = sink(
             s.width as u32,
             s.height as u32,
             TRANSFER_DEVICE_COPY,
@@ -191,8 +219,8 @@ pub unsafe extern "C" fn module_new(
     0
 }
 
-#[no_mangle]
-#[link_section = ".text.module_step"]
+#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
+#[cfg_attr(not(feature = "host-test"), link_section = ".text.module_step")]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the state `module_new` built, the step's alone for its duration.
     let st = unsafe { &mut *(state as *mut State) };
@@ -209,28 +237,56 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if st.waiting.iter().all(Option::is_some) {
             break;
         }
-        let got = st.frame_got as usize;
-        // SAFETY: `FRAME_LEN - got` writable bytes of `frame` from `got`.
-        let n = unsafe {
-            (sys.channel_read)(st.in_chan, st.frame.as_mut_ptr().add(got), FRAME_LEN - got)
+        let due = match st.passing {
+            0 => usize::from(st.frame_got)..frame_due(st),
+            n => 0..FRAME_MAX.min(n as usize),
         };
+        let room = st.frame.get_mut(due).unwrap_or(&mut []);
+        // SAFETY: `room.len()` writable bytes.
+        let n = unsafe { (sys.channel_read)(st.in_chan, room.as_mut_ptr(), room.len()) };
         if n <= 0 {
             break;
         }
-        st.frame_got = st.frame_got.saturating_add(n as u8);
-        if (st.frame_got as usize) < FRAME_LEN {
+        if st.passing > 0 {
+            st.passing = st.passing.saturating_sub(n as u32);
+            continue;
+        }
+        st.frame_got = st.frame_got.saturating_add(n as u16);
+        if usize::from(st.frame_got) < frame_due(st) {
             continue;
         }
         st.frame_got = 0;
         let Some(frame) = Frame::decode(&st.frame) else {
-            st.malformed = st.malformed.wrapping_add(1);
+            st.passing = left_behind(&st.frame);
+            st.malformed = st.malformed.saturating_add(1);
+            let text = b"[present] a record is no frame; passed over so far: ";
+            warn_counted(sys, text, st.malformed);
             continue;
         };
-        if let Some(outcome) = present(st, frame) {
+        if let Some(outcome) = present(sys, st, frame) {
             answer(st, &outcome);
         }
     }
     StepReturn::Continue
+}
+
+/// The bytes of the frame arriving: its record's until that is here, and then
+/// its set's as well, which the record measures.
+fn frame_due(st: &State) -> usize {
+    if usize::from(st.frame_got) < FRAME_LEN {
+        return FRAME_LEN;
+    }
+    whole_len(&st.frame).unwrap_or(FRAME_LEN)
+}
+
+/// The bytes still to come behind `record`, which is no frame: what it says
+/// its set has, when no set can have that many. One that a set can have is here
+/// already, and a record without the magic says nothing of what follows it.
+fn left_behind(record: &[u8]) -> u32 {
+    if le::u32_at(record, frame::MAGIC) != Some(FRAME_MAGIC) || whole_len(record).is_some() {
+        return 0;
+    }
+    le::u32_at(record, frame::PLACEMENT).unwrap_or(0)
 }
 
 /// Start writing `outcome`.
@@ -241,23 +297,72 @@ fn answer(st: &mut State, outcome: &Outcome) {
 }
 
 /// What became of one decoded frame, or `None` while it waits for its refresh.
-fn present(st: &mut State, frame: Frame) -> Option<Outcome> {
+fn present(sys: &SyscallTable, st: &mut State, mut frame: Frame) -> Option<Outcome> {
     // SAFETY: a host import with no arguments.
     st.sink.observe_endpoint(unsafe { host_present_epoch() });
     let mode = match st.sink.admit(&frame) {
         Ok(mode) => mode,
         Err(answer) => return Some(answer),
     };
-    let rec = frame.encode();
-    // SAFETY: a host import reading the `FRAME_LEN` bytes it is given.
-    let made =
-        unsafe { host_present_frame(rec.as_ptr(), rec.len(), st.sink.width, st.sink.height) };
+    if frame.placement != 0 && placement_set(set_of(st, &frame)).is_none() {
+        place_nothing(st, &mut frame);
+        st.spoilt = st.spoilt.saturating_add(1);
+        let text = b"[present] layers refused; sets refused so far: ";
+        warn_counted(sys, text, st.spoilt);
+    }
+    let (width, height) = st.sink.extent(&frame);
+    let whole = FRAME_LEN + frame.placement as usize;
+    let bytes = st.frame.get(..whole).unwrap_or(&[]);
+    // SAFETY: a host import reading the bytes it is given.
+    let made = unsafe { host_present_frame(bytes.as_ptr(), bytes.len(), width, height) };
     if made == HELD {
         let free = st.waiting.iter_mut().find(|slot| slot.is_none())?;
         *free = Some((frame, mode));
         return None;
     }
     Some(outcome_of(&st.sink, &frame, mode, made))
+}
+
+/// The set behind the record of `frame`, the frame in hand.
+fn set_of<'a>(st: &'a State, frame: &Frame) -> &'a [u8] {
+    let whole = FRAME_LEN + frame.placement as usize;
+    st.frame.get(FRAME_LEN..whole).unwrap_or(&[])
+}
+
+/// Give `frame`, the frame in hand, the set that places nothing.
+fn place_nothing(st: &mut State, frame: &mut Frame) {
+    frame.placement = video_placement::RECORD_SIZE as u32;
+    let none = video_placement::encode(&Placement {
+        // The frame has been admitted, so it is within the canvas.
+        surface_w: frame.width as u16,
+        surface_h: frame.height as u16,
+        last: true,
+        layer: None,
+    });
+    let bytes = frame.encode().into_iter().chain(none);
+    for (to, from) in st.frame.iter_mut().zip(bytes) {
+        *to = from;
+    }
+}
+
+/// Log `text` and `count` behind it, at the first and whenever the count has
+/// doubled.
+fn warn_counted(sys: &SyscallTable, text: &[u8], count: u32) {
+    /// Room for a text.
+    const TEXT_MAX: usize = 64;
+    /// Digits of the largest count.
+    const DIGITS: usize = 10;
+    if !count.is_power_of_two() {
+        return;
+    }
+    let mut line = [0u8; TEXT_MAX + DIGITS];
+    let len = text.len().min(TEXT_MAX);
+    for (to, from) in line.iter_mut().zip(text.iter().take(len)) {
+        *to = *from;
+    }
+    // SAFETY: `len` is at most `TEXT_MAX`, so `DIGITS` writable bytes follow.
+    let digits = unsafe { fmt_u32_raw(line.as_mut_ptr().add(len), count) };
+    warn(sys, line.get(..len + digits).unwrap_or(text));
 }
 
 /// What became of the next frame that has stopped waiting.

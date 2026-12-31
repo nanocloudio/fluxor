@@ -525,6 +525,9 @@ impl Script {
         }
         let at = self.at;
         match *outcome {
+            // A provider may announce its start this way, ahead of the answer
+            // to the first request. From there on a loss ends the script.
+            Outcome::DeviceLost { .. } if at == CAPS => {}
             Outcome::DeviceLost { .. } => {
                 self.fault = Some((at as u8, REASON_DEVICE_LOST));
             }

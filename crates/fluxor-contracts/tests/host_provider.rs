@@ -102,7 +102,9 @@ fn a_record_is_refused_whole() {
         encode(&spec(&[("X:bytes:8", NO_PORT, NO_PORT)])).err(),
         Some(RecordError::Channels)
     );
-    let many = [("X:bytes:8", 0u8, 0u8); 17];
+    let many = [("X:bytes:8", 0u8, 0u8); 32];
+    assert!(encode(&spec(&many)).is_ok(), "every port an edge can name");
+    let many = [("X:bytes:8", 0u8, 0u8); 33];
     assert_eq!(encode(&spec(&many)).err(), Some(RecordError::Channels));
 }
 

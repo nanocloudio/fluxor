@@ -122,8 +122,12 @@ self.onmessage = async (e) => {
       // The trap that ends the kernel follows, and says it has stopped; this
       // says why, first.
       onPanic: (msg) => { postMessage({ type: 'panic', msg }); postMessage({ type: 'stopped', reason: msg }); },
-      onCanvasFrame: (w, h, surface) => postMessage({ type: 'canvas-frame', w, h, surface }),
-      // Where the surfaces under that frame show: the page moves them.
+      // A picture, on canvas `which` of the surface's.
+      onCanvasFrame: (w, h, surface, which) => postMessage({ type: 'canvas-frame', w, h, surface, which }),
+      // Which of a surface's canvases has its picture: the page shows that.
+      onCanvasShown: (surface, which) => postMessage({ type: 'canvas-shown', surface, which }),
+      // Where the surfaces under that picture show: the page moves them once
+      // it shows the canvas the picture is on, `which` here too.
       onCanvasLayers: (msg) => postMessage({ type: 'canvas-layers', ...msg }),
       // The accessibility mirror is DOM, so it is on the page: what the
       // module says to it (`{ type: 'a11y', open }`, `{ type: 'a11y', bytes }`,
@@ -134,9 +138,9 @@ self.onmessage = async (e) => {
       onNavigate: (msg) => postMessage(msg),
       // The pads and their motors are the page's (`installGamepadPoller`).
       onGamepadRumble: (msg) => postMessage(msg),
-      // The OffscreenCanvas each display surface shows, for a GPU present or
-      // a 2D canvas: `[{ id, canvas }]` bottom to top, or the one of a page
-      // with a single display.
+      // The OffscreenCanvases of each display surface, one for a GPU present
+      // and one for a 2D canvas: `[{ id, canvas: [a, b] }]` bottom to top, or
+      // the one of a page with a single display.
       displays: m.displays,
       offscreenSurface: m.canvas,
       fetchUrlOverride: (req) => m.assetUrl || req,

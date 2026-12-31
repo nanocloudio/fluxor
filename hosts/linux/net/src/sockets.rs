@@ -334,6 +334,12 @@ const DG_REPLY_FROM_MAX: usize = 64;
 /// stopped, not slow, and its ids are not kept from every other lane.
 const CLOSED_UNREAD_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long the runtime may take to close its copy of an endpoint's socket
+/// once the endpoint is closed here ([`Sockets::closing_ports`]). A bind of
+/// the port after that is refused while the copy is open, as any taken port's
+/// is.
+const COPY_CLOSES_IN: Duration = Duration::from_secs(1);
+
 /// When the contract's grace interval, from now, is over.
 fn id_grace() -> std::time::Instant {
     std::time::Instant::now() + std::time::Duration::from_millis(u64::from(CLOSED_ID_GRACE_MS))
@@ -645,6 +651,9 @@ pub struct Sockets {
     /// Items whose socket the runtime was given to hold and that is closed
     /// here since: `(lane key, item)`.
     letgos: Vec<(u8, u64)>,
+    /// The ports of the endpoints closed here in the last [`COPY_CLOSES_IN`],
+    /// each with when: the runtime's copy of the socket may still have it.
+    closing_ports: Vec<(u16, std::time::Instant)>,
 }
 
 /// What a step hands on to a lane's runtime side ([`Sockets::drain_out`]).
@@ -708,8 +717,8 @@ impl Kept {
             Kept::ENDPOINT => control::socket_protocol(socket) == Some(libc::IPPROTO_UDP),
             _ => false,
         };
-        // A bind of port 0 is answered port 0, and kept so.
-        of_kind && (self.port == 0 || local_port(socket) == Some(self.port))
+        // A bind of port 0 is kept so: whichever port it was given is its own.
+        of_kind && (self.port == 0 || local_port(socket.as_raw_fd()) == Some(self.port))
     }
 }
 
@@ -730,13 +739,13 @@ fn listens(socket: &OwnedFd) -> bool {
     rc == 0 && on != 0
 }
 
-/// The local port of IPv4 socket `socket`; `None` for any other.
-fn local_port(socket: &OwnedFd) -> Option<u16> {
+/// The local port of IPv4 socket `fd`; `None` for any other.
+fn local_port(fd: RawFd) -> Option<u16> {
     // SAFETY: a plain structure of integers, for which zeroes are a value.
     let mut at: libc::sockaddr_in = unsafe { core::mem::zeroed() };
     let mut len = core::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
     // SAFETY: `at` and `len` are writable for the call.
-    let rc = unsafe { libc::getsockname(socket.as_raw_fd(), (&raw mut at).cast(), &mut len) };
+    let rc = unsafe { libc::getsockname(fd, (&raw mut at).cast(), &mut len) };
     (rc == 0 && i32::from(at.sin_family) == libc::AF_INET).then(|| u16::from_be(at.sin_port))
 }
 
@@ -1238,6 +1247,7 @@ impl Sockets {
             next_item: 1,
             keeps: Vec::new(),
             letgos: Vec::new(),
+            closing_ports: Vec::new(),
         }))
     }
 
@@ -1416,6 +1426,16 @@ impl Sockets {
         if c.state == 5 {
             self.resolving = self.resolving.saturating_sub(1);
         }
+        if c.is_endpoint() {
+            // The runtime's copy has the port until it has closed it: the
+            // socket gives way to the next bind from here.
+            share_port(c.fd, true);
+            let port = local_port(c.fd).unwrap_or(c.port);
+            let now = std::time::Instant::now();
+            self.closing_ports
+                .retain(|&(p, at)| p != port && now.duration_since(at) < COPY_CLOSES_IN);
+            self.closing_ports.push((port, now));
+        }
         for &fd in c.racing.iter().chain((c.fd >= 0).then_some(&c.fd)) {
             // SAFETY: descriptors this engine opened and owns.
             unsafe {
@@ -1431,6 +1451,13 @@ impl Sockets {
             self.let_go(usize::from(c.lane), c.item);
         }
         Item::gone(c.item)
+    }
+
+    /// Whether a copy of an endpoint closed here may still have `port`.
+    fn port_is_closing(&self, port: u16) -> bool {
+        self.closing_ports
+            .iter()
+            .any(|&(p, at)| p == port && at.elapsed() < COPY_CLOSES_IN)
     }
 
     /// What `lane`'s owner may claim (`control::gate` flags, its whole
@@ -1808,6 +1835,23 @@ fn close_lane_conns(st: &mut Sockets, lane: usize) {
         st.hold_slot = -1;
         st.hold_off = 0;
         st.hold_len = 0;
+    }
+}
+
+/// Datagram socket `fd`, and so every copy of it, shares its port with any
+/// other that does (`SO_REUSEADDR`), or with none. Of those on one port the
+/// newest gets what arrives.
+fn share_port(fd: RawFd, on: bool) {
+    let opt = i32::from(on);
+    // SAFETY: `opt` lives across the call, which reads its four bytes.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            &opt as *const i32 as *const libc::c_void,
+            4,
+        );
     }
 }
 
@@ -2424,18 +2468,8 @@ unsafe fn dg_cmd_bind(st: &mut Sockets, port: u16, tag: dgc::RequesterTag, lane:
         send_dg_bind_refused(st, lane, answer::TOO_MANY_OPEN, tag, item);
         return;
     }
-    // An endpoint just closed here is bound until the runtime has closed its
-    // copy: with this on both sockets the port is free at once, and what
-    // arrives goes to the newer.
-    let opt: i32 = 1;
-    libc::setsockopt(
-        fd,
-        libc::SOL_SOCKET,
-        libc::SO_REUSEADDR,
-        &opt as *const i32 as *const libc::c_void,
-        4,
-    );
     // Each datagram's arrival address, so its answer leaves from it.
+    let opt: i32 = 1;
     libc::setsockopt(
         fd,
         libc::IPPROTO_IP,
@@ -2449,13 +2483,30 @@ unsafe fn dg_cmd_bind(st: &mut Sockets, port: u16, tag: dgc::RequesterTag, lane:
     addr.sin_port = port.to_be();
     addr.sin_addr.s_addr = 0;
 
-    if libc::bind(
-        fd,
-        &addr as *const libc::sockaddr_in as *const libc::sockaddr,
-        core::mem::size_of::<libc::sockaddr_in>() as u32,
-    ) < 0
-    {
-        let host = fluxor_host_lane::answer::last_host_errno();
+    // 0, or the host's error.
+    let bind = || {
+        let bound = libc::bind(
+            fd,
+            &addr as *const libc::sockaddr_in as *const libc::sockaddr,
+            core::mem::size_of::<libc::sockaddr_in>() as u32,
+        );
+        if bound < 0 {
+            fluxor_host_lane::answer::last_host_errno()
+        } else {
+            0
+        }
+    };
+    let mut host = bind();
+    // An endpoint just closed here has the port until the runtime has closed
+    // its copy. That gives way ([`Sockets::free`]) to a socket that would too,
+    // so this one would, for the bind alone: an endpoint shares its port with
+    // nobody, and a port another has is refused.
+    if host == libc::EADDRINUSE && st.port_is_closing(port) {
+        share_port(fd, true);
+        host = bind();
+        share_port(fd, false);
+    }
+    if host != 0 {
         log::error!("[linux_net] UDP bind() failed on port {port} (host errno {host})");
         libc::close(fd);
         let answer = fluxor_host_lane::answer::answer_of(host);
@@ -2464,7 +2515,8 @@ unsafe fn dg_cmd_bind(st: &mut Sockets, port: u16, tag: dgc::RequesterTag, lane:
     }
     set_nonblocking(fd);
     let idx = slot as usize;
-    // `port` is recorded: the endpoint report and the bind gate both need it.
+    // `port` is recorded as it was asked for: an ephemeral source (port 0)
+    // claims nothing, so the endpoint report does not list it.
     st.conns[idx] = Conn {
         fd,
         conn_type: CONN_TYPE_UDP_BOUND,
@@ -2478,10 +2530,12 @@ unsafe fn dg_cmd_bind(st: &mut Sockets, port: u16, tag: dgc::RequesterTag, lane:
     st.watch(fd, idx, libc::EPOLLIN as u32);
     st.endpoint_bound(idx);
     st.keep(idx);
-    log::info!("[linux_net] UDP bound port {port} (slot {idx})");
+    // The port the socket has, which for a bind of port 0 the host chose.
+    let at = local_port(fd).unwrap_or(port);
+    log::info!("[linux_net] UDP bound port {at} (slot {idx})");
 
     // MSG_DG_BOUND (datagram contract): [ep_id][local_port][requester_tag].
-    let [e, p0, p1, t0, t1] = dgc::bound(idx as u8, port, tag);
+    let [e, p0, p1, t0, t1] = dgc::bound(idx as u8, at, tag);
     let item = st.item(idx);
     tell(st, lane, &[DG_MSG_BOUND, e, p0, p1, t0, t1], item);
 }

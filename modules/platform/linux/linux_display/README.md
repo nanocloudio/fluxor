@@ -7,6 +7,16 @@ also the window's input source: pointer, key and text records leave on its
 `pointer`, `keys` and `text` outputs. In headless mode a script plays that
 input instead, with no window system.
 
+`layer0` to `layer3` take the pictures a rasteriser leaves holes for, and
+`placement` says where each shows under the one on `pixels`.
+[Displays](../../../../docs/guides/displays.md) explains the wiring.
+
+`frames`, and `frames0` to `frames3` for the layers, take a GPU provider's
+frames instead of pixels, and answer each on the `outcomes` output of the same
+name. A display needs `pixels` or `frames`; one with neither, or with both
+forms of one layer, refuses to start. [GPU frames](#gpu-frames) says what
+becomes of them.
+
 ## A host provider
 
 The display runs out of the runtime's process: the build realises each instance
@@ -23,10 +33,22 @@ presentation code; the provider holds the window system.
 | `window`   | open a host window, show each frame, and send the window's input              |
 | `headless` | send the input the `events` script plays, and write each frame when `path` names a file |
 
-A window mode with no window system to open one on refuses the instance.
-The optional `traits` output states the extent presented and, in `window`
-and `headless` mode, the host actions the display carries out and those in
-force, for `linux_surface_traits`.
+A window mode with no window system to open one on refuses the instance, and
+one that loses its connection to the window system ends with the reason.
+
+The optional `traits` output states the extent presented, whether it is seen
+and, in `window` and `headless` mode, the host actions the display carries out
+and those in force, for `linux_surface_traits`:
+
+- In every mode the first record says `hidden` and the second that the surface
+  is seen. A window is seen once it has shown its first picture, which is black;
+  the other modes are at once.
+- A producer that draws when it starts and again when it is seen draws twice.
+  `file` and `headless` mode then write one file more, and a script's `frame N`
+  counts it.
+- Under X11 a window that is minimized or covered whole is `hidden`. Under
+  Wayland the compositor does not say so, and wants no pictures meanwhile.
+- A size that changes is stated too.
 
 ## Configuration
 
@@ -39,11 +61,14 @@ Configured via `[[params]]` in [manifest.toml](manifest.toml):
 | `width`  | u32  | 480 (range 1..=4096)                     | the window's first width, in surface pixels                   |
 | `height` | u32  | 480 (range 1..=4096)                     | the window's first height, in surface pixels                  |
 | `scale`  | u32  | 1 (range 1..=16)                         | window pixels per surface pixel, each way, in `window` mode   |
+| `resizable` | u8 | 0 (0 or 1)                              | 1: the window has the size its user gives it, in `window` mode |
 | `events` | str  | empty                                    | the script `headless` mode plays; its steps are listed in `hosts/linux/window/src/events.rs` |
 
 The stream states its surface: `width` and `height` size the window until
 the first frame arrives, and the window then takes the extent of the
-surface in the stream.
+surface in the stream. With `resizable: 1` it keeps the size its user gives it,
+and `traits` states that for the producer to draw at. A picture of another size
+shows from the top left corner on, and past it the window is black.
 
 ```yaml
 modules:
@@ -114,12 +139,106 @@ wiring:
   own pace. A new frame of one is shown at once, over the picture last
   shown; only the box it shows in is put together again.
 - A frame on `pixels` is shown when its records have arrived, and moves the
-  layers with it.
+  layers with it. One whose records are lost, as when the display starts again
+  in the middle of a stream, shows over the layers as they are, and the next one
+  takes the newest records.
 - A record that places a raster input above 3 is logged once and shows
-  nothing. A layer wired without `placement` is refused.
+  nothing. A display with a layer wired and neither `placement` nor `frames`
+  refuses to start.
 
-The display's own process puts the layers together, in memory; the module
-graph's step carries none of it.
+The display's own process puts the layers together, in memory or, with a GPU
+provider's frames wired, on the GPU; the module graph's step carries none of it.
+
+## GPU frames
+
+Wire `linux_gpu`'s `scanout` to `frames` and `outcomes` back to its
+`scanout_outcomes`, and the frames its client exports are shown without
+passing through the processor: the GPU provider's process and the display's
+have the same pictures open in GPU memory.
+
+```yaml
+wiring:
+  - from: gpu.scanout
+    to:   display.frames
+  - from: display.outcomes
+    to:   gpu.scanout_outcomes
+```
+
+- `file` and `headless` mode show each frame as it comes, at its own size, and
+  answer it `presented` by `device_copy`. Only what is written to a file is
+  read back from the GPU.
+- `window` mode draws them into the window on the GPU, at the window's refresh.
+  A frame without a time shows at the next one, each at one of its own. A frame
+  with a time shows at the refresh nearest to it on the runtime's clock, evenly
+  spaced, and those a later one overtakes are `dropped`. While one is due within
+  200 ms the display draws at every refresh: a film of 24 frames a second costs as
+  many pictures as the window has refreshes.
+- What comes on `pixels` and `layer0` to `layer3` shows at a refresh of that window
+  too. Of several pictures of one port between two refreshes, the newest shows.
+- Up to two frames of a port wait at the display and the others on their
+  channel. A frame without a time behind two with one therefore waits for the
+  first of them to end.
+- While a window is not seen, its frames wait. One with a time ends `dropped`
+  once a later one overtakes it.
+- `null` mode shows none: it opens no picture, and answers each frame `refused`.
+- Both processes must be on one GPU under one driver. The display compares the
+  first picture it is handed with what the provider was to draw, and the log
+  says what came of it.
+- With `pixels` wired too, the newest picture of the two is the one on top. A
+  picture that completes on `pixels` while a frame waits to be shown is the
+  older of the two, and shows only if that frame does not.
+- `frames_shown`, `frames_dropped`, `copied_bytes`, `uploaded_bytes` and
+  `readback_bytes` are the module's metrics.
+
+### An interface over a scene
+
+A frame on `frames` brings the set that places the layers under it, so an
+interface that `draw_raster` draws on a GPU with `placed: 1` shows over other
+pictures as one on `pixels` does. A layer is the frames of a GPU provider on
+`frames0` to `frames3`, or pixels on `layer0` to `layer3`. Every GPU client has
+a `linux_gpu` of its own:
+
+```yaml
+wiring:
+  - { from: raster.commands, to: raster_gpu.commands }
+  - { from: raster_gpu.outcomes, to: raster.outcomes }
+  - { from: raster_gpu.scanout, to: display.frames }
+  - { from: display.outcomes, to: raster_gpu.scanout_outcomes }
+  - { from: raster.pixels, to: display.pixels }
+  - { from: raster.placement, to: display.placement }
+  - { from: scene.commands, to: scene_gpu.commands }
+  - { from: scene_gpu.outcomes, to: scene.outcomes }
+  - { from: scene_gpu.scanout, to: display.frames0 }
+  - { from: display.outcomes0, to: scene_gpu.scanout_outcomes }
+```
+
+- The display puts everything together on the GPU: black, the layers from the
+  bottom, the picture on top. What comes as pixels goes there once for each new
+  picture, and shows as it does without a GPU, to the byte.
+- The colours of a GPU provider's picture are multiplied by its alpha already.
+  A layer's alpha is not used.
+- A frame of a layer that is placed nowhere is `presented` too, and shows once
+  it is placed. One that places layers itself is `refused`.
+- A frame that is not shown moves no layer.
+- When a provider ends, its last picture stays until another takes its place.
+- A display that finds no GPU, or whose GPU cannot draw into its window, puts
+  `pixels` and `layer0` to `layer3` together in memory, and answers each frame
+  `refused`.
+- A GPU that fails once it is open ends the display with the reason, and the
+  runtime starts it again.
+
+## Closing the window
+
+When the user closes the window, `traits` says that it is hidden and `closed`
+sends one record: 0, four bytes. The display runs on without the window, and
+answers its GPU providers and its metrics. A graph that is to end with its window
+wires the record to the program's exit:
+
+```yaml
+wiring:
+  - from: display.closed
+    to:   cli_out.exit_in
+```
 
 ## Window input
 

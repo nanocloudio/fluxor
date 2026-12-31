@@ -1973,6 +1973,35 @@ mod tests {
         publish_project_to_store(&pr, &[], false).unwrap();
         assert!(on_shelf("thumbv8m"));
 
+        // A variant built for fewer targets than its module: what an earlier
+        // build left of it on another shelf is neither published nor missed,
+        // and the tag it had there retires.
+        for abi in ["aarch64", "thumbv8m"] {
+            let shelf = pr.join("target/fluxor").join(abi).join("modules");
+            std::fs::write(shelf.join("kept-wide.fmod"), format!("{abi}-wide")).unwrap();
+        }
+        let wide_for = |targets: &str| {
+            std::fs::write(
+                dir.join("manifest.toml"),
+                format!(
+                    "version = \"0.1.0\"\nhardware_targets = [\"bcm2712\", \"rp2350\"]\n\n\
+                     [[variant]]\nname = \"plain\"\nfeatures = []\ndefault = true\n\n\
+                     [[variant]]\nname = \"wide\"\nfeatures = [\"wide\"]\n{targets}"
+                ),
+            )
+            .unwrap();
+        };
+        let wide_on = |abi: &str| store.resolve(&format!("{abi}/kept-wide:0.0.1")).is_ok();
+        wide_for("");
+        publish_project_to_store(&pr, &[], false).unwrap();
+        assert!(wide_on("aarch64") && wide_on("thumbv8m"));
+        wide_for("hardware_targets = [\"bcm2712\"]\n");
+        publish_project_to_store(&pr, &[], false).unwrap();
+        assert!(wide_on("aarch64") && !wide_on("thumbv8m"));
+        assert!(on_shelf("thumbv8m"), "the default variant's stays");
+        std::fs::remove_file(pr.join("target/fluxor/thumbv8m/modules/kept-wide.fmod")).unwrap();
+        publish_project_to_store(&pr, &[], false).expect("nothing is missing there");
+
         // The project stops declaring rp2350 altogether.
         declare("\"bcm2712\"");
         publish_project_to_store(&pr, &[], false).unwrap();

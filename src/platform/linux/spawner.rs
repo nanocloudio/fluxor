@@ -25,11 +25,12 @@
 //! It hands the runtime the image bytes it read, sealed, so both see one
 //! image, then serves the session until the runtime ends it. Its records
 //! are the image's, fixed for the session: a live add carries no host
-//! provider. Where the image declares a pair (a record's `link` argument
-//! naming another's module), it links them at each start of either while
-//! the other runs, handing the peer that stayed its new end itself; the
-//! workload provider's control-group subtree it makes and hands to the
-//! provider's identity.
+//! provider. Where the image declares a pair (two records whose `peers`
+//! words name each other's instance, or a record's `link` argument naming
+//! another's module), it links them at each start of either while the other
+//! runs, handing the peer that stayed its new end itself; the workload
+//! provider's control-group subtree it makes and hands to the provider's
+//! identity.
 
 #![allow(
     clippy::print_stderr,
@@ -123,7 +124,10 @@ pub fn main(args: Vec<OsString>) -> ! {
         f.provider_user.as_deref(),
         f.secret_provider_user.as_deref(),
     );
-    let links = links_of(&records);
+    let (links, unmade) = sp::Links::of(&records);
+    for why in unmade {
+        eprintln!("warning: fluxor-spawner: {why}");
+    }
     sp::Spawner::new(policy, std::sync::Arc::new(std::sync::Mutex::new(records)))
         .with_links(std::sync::Arc::new(std::sync::Mutex::new(links)))
         .serve(ctl);
@@ -417,49 +421,6 @@ fn capability_number(name: &str) -> Option<u32> {
     let upper = name.to_ascii_uppercase();
     let bare = upper.strip_prefix("CAP_").unwrap_or(&upper);
     NAMES.iter().position(|n| *n == bare).map(|n| n as u32)
-}
-
-/// The provider-to-provider links the image declares: a record whose
-/// argument names `link=<module>` is the peer of the record of that module
-/// (its `module_type` word), each pair once; the spawner links them afresh
-/// at each start of either while the other runs.
-fn links_of(records: &Records) -> sp::Links {
-    let module_of = |r: &Record| -> Option<String> {
-        fluxor_contracts::provider_args::parse(&r.args)
-            .ok()?
-            .into_iter()
-            .find(|(k, _)| k == fluxor_contracts::provider_args::MODULE)
-            .map(|(_, v)| v)
-    };
-    let mut links = sp::Links::new();
-    for (a, rec) in records {
-        let Ok(rec) = rec else { continue };
-        let Some(peer) = fluxor_contracts::provider_args::parse(&rec.args)
-            .ok()
-            .and_then(|w| w.into_iter().find(|(k, _)| k == "link").map(|(_, v)| v))
-        else {
-            continue;
-        };
-        let Some(b) = records.iter().find_map(|(b, r)| {
-            r.as_ref()
-                .ok()
-                .filter(|r| module_of(r).as_deref() == Some(peer.as_str()))
-                .map(|_| *b)
-        }) else {
-            eprintln!("warning: fluxor-spawner: `{}` links to `{peer}`, which the image carries no provider of", rec.runtime);
-            continue;
-        };
-        if links.contains_key(a) || links.contains_key(&b) {
-            continue;
-        }
-        if let Err(e) = links.declare(*a, b) {
-            eprintln!(
-                "warning: fluxor-spawner: the link of `{}` to `{peer}` was not made: {e}",
-                rec.runtime
-            );
-        }
-    }
-    links
 }
 
 /// The network provider's settings: the directories and instance name it

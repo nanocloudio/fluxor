@@ -314,6 +314,21 @@ termination of a stream is `CMD_MUX_STREAM_RESET` (0xB7) /
 each carrying an opaque application error code the provider never
 interprets. Peer identity is `MSG_MUX_PEER_IDENTITY` (0xC8).
 
+A session also carries unreliable datagrams, without a stream and outside
+all credit. `CMD_MUX_DATAGRAM_SEND` (0xB6) is `[session:4][key:1][data]`:
+at most `max_datagram` bytes of data, which `MSG_MUX_SESSION_OPENED` (0xC0)
+gives as its last field and which is 0 when the peer takes none.
+A datagram waits in the provider for room to be sent, and replaces the
+unsent one of its session with the same key. The key is a number the
+sender chooses, one for each flow whose newest datagram is the one that
+counts, and is not sent to the peer. When more keys wait than the provider
+has places for, the oldest datagram makes way. `MSG_MUX_DATAGRAM_RX` (0xC7)
+is `[session:4][data]`, delivered ahead of the session's stream data; one
+that finds the consumer's channel full is dropped, never kept to arrive
+late. Nothing answers a datagram: the provider counts those it did not send
+and those nobody read, and a consumer that has to know what arrived numbers
+its data.
+
 The surface is protocol-neutral and complete: the provider implements
 the whole lifecycle for every session it carries, whatever ALPN was
 negotiated. The negotiated ALPN itself crosses as opaque bytes on
@@ -326,8 +341,43 @@ The provider is the `quic` module. Its consumers are `remote_channel`, the
 profile restriction — and refuses an oversize write rather than
 truncating it. It keeps every byte it sends until the peer acknowledges
 it, and repairs a lost packet's STREAM, CRYPTO and control frames in new
-packets (RFC 9000 §13.3, RFC 9002); a packet whose STREAM data it could
-not take whole is left unacknowledged, so the peer sends it again.
+packets (RFC 9000 §13.3, RFC 9002): what it sends again is what was lost
+and not acknowledged since, never the bytes behind it that arrived.
+Stream bytes that arrive behind a gap are kept, up to `MAX_STREAM_RANGES`
+pieces for each stream and only within its receive buffer, and handed over
+in order once the gap fills. A packet whose STREAM data it could not take
+whole is left unacknowledged, so the peer sends it again. A connection that
+is paired for a takeover keeps nothing behind a gap, since the record its
+successor continues from carries bytes in order only; such a packet is left
+unacknowledged too. So is one of the single byte stream that a `quic` with no
+`alpn` carries.
+
+`quic` sends a datagram as an RFC 9221 DATAGRAM frame, once: a lost one is
+not repeated. It holds `MAX_HELD_DATAGRAMS` of a session, each until the
+packet that carries it has left. Of those that arrive, one step hands over
+at most `MAX_STEP_DATAGRAMS`, and no more once they have taken half the room
+in the consumer's channel: the rest is for the streams of every session. A
+packet left unacknowledged delivers none of its datagrams, for it comes
+again. Datagrams count toward the congestion window like everything else, and
+share it with the session's streams: from a
+session's datagram until `DATAGRAM_ROOM_MS` after it, stream data fills at
+most half the window, so that the next datagram still finds room after a
+loss has taken it to 7/10. One packet of stream data may always be in flight.
+Datagrams go into a packet first, and stream data takes the room they leave.
+When stream data waits and its last turn is two round trips ago or more, the
+next full packet is filled with it before any datagram leaves, so neither
+stalls the other. Its turn is such a packet, or one that left none of it
+waiting. A session that sends no datagram has the whole window for its
+streams.
+
+The congestion control of `quic` is the Reno-friendly region of CUBIC (RFC
+9438 §4.3 and §4.6) without the cubic function. The losses of one flight take
+the window to 7/10 once, never under two packets. It then grows by 9/17 of a
+packet a round trip until it is where the loss found it, and by a whole packet
+from there on. Where the minimum of two packets cut the reduction short it
+grows by whole packets at once. A window that is not used does not grow, in any
+session. Slow start, the recovery period and persistent congestion are those of
+RFC 9002 §7.
 
 ### Session Control Sideband
 

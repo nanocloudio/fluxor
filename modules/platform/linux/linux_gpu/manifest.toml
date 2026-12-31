@@ -1,13 +1,16 @@
 version = "1.0.0"
 hardware_targets = ["linux"]
-# Native GPU compute and raster over wgpu/Vulkan, headless.
+# Native GPU compute and raster over wgpu/Vulkan.
 #
 # The generic GPU contract (`crates/fluxor-abi/src/contracts/gpu.rs`) on a real
-# device, with no display, no swapchain and no window: a compute graph builds
-# and runs here on a Pi 5's V3D exactly as it does on a discrete card, because
-# nothing in the path touches presentation. Raster runs the same way — a pass
-# draws into a texture this provider owns, and reading that texture back is a
-# consumer's choice rather than a step in the path.
+# device, with no swapchain and no window: a compute graph builds and runs here
+# on a Pi 5's V3D exactly as it does on a discrete card, because nothing in the
+# path touches presentation. Raster runs the same way — a pass draws into a
+# texture this provider owns, and reading that texture back is a consumer's
+# choice rather than a step in the path. None of it needs a display. Where the
+# graph wires one to `scanout`, its provider is another process, and the two
+# share pictures in GPU memory: a frame reaches the display by one copy on the
+# device, and never through the processor.
 #
 # Validation, handles, views, sealing, residency, fences, dependency order,
 # candidate-output commit and epochs are the shared cores — the same code the
@@ -23,14 +26,20 @@ hardware_targets = ["linux"]
 capabilities = ["gpu.compute", "gpu.render"]
 
 # A host provider serves it, out of the runtime's process: the build realises
-# an instance as `fluxor-provider-gpu`, `commands` down
-# and `outcomes` up.
+# an instance as `fluxor-provider-gpu`, `commands` down and `outcomes` up. A
+# request is one record of the lane, and each lane record of `outcomes` ends
+# where an outcome does, so a provider that is started again reads and writes
+# from the head of one.
 [host_provider]
 runtime = "fluxor-provider-gpu"
 channels = [
-  { input = "commands", entry = "GpuCommand:bytes:32768" },
+  { input = "commands", entry = "GpuCommand:len32@4+16:65552" },
   { output = "outcomes", entry = "GpuOutcome:bytes:65536" },
+  { output = "scanout", entry = "VideoScanout:len32@4+80:800" },
+  { input = "scanout_outcomes", entry = "VideoScanoutOutcome:bytes:48" },
 ]
+# The display's provider is linked to this one, for the pictures they share.
+links = ["scanout"]
 args = ["resident_mb", "staging_kb"]
 # Work is never dropped: a full lane holds the producer.
 overload = "block"
@@ -40,9 +49,8 @@ privileges = ["display"]
 [capability_facts."gpu.compute"]
 backend  = "wgpu_native"
 readback = "yes"
-# No device-resident surface is handed to a sink. Importing one needs
-# dma-buf export and format/modifier negotiation this provider has not
-# demonstrated, and wgpu's availability is not evidence of either.
+# No device-resident surface is shared with another owner. Presenting to a
+# wired display is a separate hand-off (the `scanout` ports below), not this.
 shared_surface = "no"
 
 # Raster is composed independently of compute, so a graph that only draws and
@@ -60,12 +68,48 @@ name = "commands"
 direction = "input"
 content_type = "GpuCommand"
 required = true
+one_producer = true
+# The longest request, a header and 64 KiB, which the ring holds whole.
+max_record = 65552
+buffer_size = 131072
 
+# The runtime writes each lane record of the outcome stream whole, up to the
+# channel's 65,536 bytes above, and a readback's records fill it. The ring
+# holds one with the lengths it keeps beside it, whatever the consumer's port
+# asks for, and has room for the next while that one is read.
 [[ports]]
 name = "outcomes"
 direction = "output"
 content_type = "GpuOutcome"
 required = true
+max_record = 65536
+buffer_size = 131072
+
+# The display that shows what is drawn (`abi::contracts::video_scanout`),
+# wired straight to a frame input of its module: the build then links the two
+# providers. A record a frame, once its picture is where the display finds it,
+# and behind the record the set of layers the export brought.
+#
+# At each start of either, a small picture is drawn here and compared there,
+# pixel by pixel, and the log says how it went. Only if it was right does the
+# capability record advertise the hand-off (`FEATURE_PRESENT_HANDOFF`, by
+# `device_copy`), and until it is known requests wait on `commands`. With this
+# port unwired nothing is shared, no request waits, and an export is refused.
+[[ports]]
+name = "scanout"
+direction = "output"
+content_type = "VideoScanout"
+required = false
+# A record a frame, of at most 800 bytes.
+rate_class_default = "transaction"
+
+# What the display says became of each frame, which goes back to the producer
+# under its export. Wired when `scanout` is.
+[[ports]]
+name = "scanout_outcomes"
+direction = "input"
+content_type = "VideoScanoutOutcome"
+required = false
 
 # Memory budgets are a deployment decision, not an adapter fact: an adapter
 # will happily let a graph allocate until the host dies, so the ceiling that

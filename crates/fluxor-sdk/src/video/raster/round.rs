@@ -1,37 +1,13 @@
 //! The rounding rules: every division the rasteriser makes on a colour or a
 //! coverage value. A conforming rasteriser reproduces each bit for bit.
 
-/// `x / 255`, rounded to nearest, for `x` up to `255 × 255`. Halves cannot
-/// occur: 255 is odd.
-#[inline(always)]
-pub fn div255(x: u32) -> u32 {
-    (x + 127) / 255
-}
+use super::rules::{self, rgb565};
+pub use super::rules::{div255, quantise};
 
-/// A premultiplied channel `p` (at most `a`) divided by its alpha `a`,
-/// rounded to nearest: `(p × 255 + a / 2) / a`. Premultiplying the answer
-/// again, `div255(c × a)`, gives `p` back exactly. 0 for an alpha of 0.
+/// `rules::unpremultiplied` of a channel and an alpha that are bytes.
 #[inline]
 pub fn unpremultiplied(p: u8, a: u8) -> u8 {
-    let (p, a) = (u32::from(p), u32::from(a));
-    (p * 255 + a / 2).checked_div(a).unwrap_or(0).min(255) as u8
-}
-
-/// `div255` of two values at once, one in each half of a word: each half
-/// of `x` is up to `255 × 255`, and each half of the answer is its
-/// `div255`. `(t + (t >> 8)) >> 8` with `t = x + 128` is `x / 255` rounded
-/// to nearest over that range, and no half reaches 65,536 on the way, so
-/// nothing carries from one into the other.
-#[inline(always)]
-pub fn div255_pair(x: u32) -> u32 {
-    let t = x + 0x0080_0080;
-    ((t + ((t >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF
-}
-
-/// An area in 1/4096 pixel (`0..=4096`) as a coverage `0..=255`.
-#[inline(always)]
-pub fn quantise(area: u32) -> u32 {
-    (area * 255 + 2048) >> 12
+    rules::unpremultiplied(u32::from(p), u32::from(a)) as u8
 }
 
 /// Euclidean division that cannot panic: every divisor the rasteriser
@@ -104,10 +80,7 @@ pub fn to_rgb565(r: u8, g: u8, b: u8) -> u16 {
 /// One RGB565 pixel as 8-bit red, green and blue.
 #[inline(always)]
 pub fn from_rgb565(p: u16) -> [u8; 3] {
-    let p = u32::from(p);
-    let r = ((p >> 11) * 255 + 15) / 31;
-    let g = (((p >> 5) & 63) * 255 + 31) / 63;
-    let b = ((p & 31) * 255 + 15) / 31;
+    let [r, g, b, _] = rgb565(u32::from(p));
     [r as u8, g as u8, b as u8]
 }
 

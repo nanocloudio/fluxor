@@ -15,6 +15,19 @@ hardware_targets = ["wasm"]
 # would be a disjoint resource world: a compute output could not be bound as
 # raster geometry without a CPU round trip at every hand-off.
 #
+# A page may have several of these, one for each client. Each has tables, a
+# ring and budgets of its own, and the page keeps the objects of each apart.
+# The device, its queue and its loss are common to all of them.
+#
+# Memory budgets are a deployment decision, not an adapter fact: a browser
+# does not say what a page may hold, so the ceilings that admission enforces
+# are params. `resident_mb` is the memory the instance's resources may take
+# together, in MiB (1 to 65536, 128 by default). `staging_kb` is the bytes of
+# uploads and readbacks that may be under way at once, in KiB (64 to 1048576,
+# 8192 by default). A resource larger than the whole budget is refused as
+# `OVERSIZE`, and one that does not fit beside what is held as
+# `RESOURCE_EXHAUSTED`. Nothing adds up the budgets of several instances.
+#
 # Nothing here blocks: adapter acquisition, pipeline compilation, submission
 # completion and buffer mapping are polled across steps, because a cooperative
 # step cannot wait for a driver and a synchronous pipeline create would stall
@@ -42,6 +55,7 @@ name = "commands"
 direction = "input"
 content_type = "GpuCommand"
 required = true
+one_producer = true
 # A request is whole as it comes: waiting for more would only make it late.
 wake_bytes = 1
 
@@ -61,6 +75,9 @@ name = "scanout"
 direction = "output"
 content_type = "VideoScanout"
 required = false
+# A record of 80 bytes a frame, and 48 for each surface shown under it: no
+# picture passes here.
+rate_class_default = "transaction"
 
 [[ports]]
 name = "scanout_outcomes"

@@ -27,6 +27,7 @@ use fluxor_abi::contracts::video_draw::{self as vd, path as vpath, Record, Trans
 use fluxor_sdk::archive::inflate::Inflate;
 use fluxor_sdk::video::raster::path::{coverage, flatten, Cells, Fill, Place};
 use fluxor_sdk::video::raster::resources::picture_scale;
+use fluxor_sdk::video::raster::round::unpremultiplied;
 use fluxor_sdk::video::raster::{
     Band, GlyphPictures, NoSurfaces, Painter, Resources, Saved, Shape, Strike, Texels,
 };
@@ -1026,14 +1027,6 @@ fn paints_current(pack: &pp::Pack, entry: &pp::Entry) -> bool {
     })
 }
 
-/// `p` of a premultiplied pixel of alpha `a`, unpremultiplied: `min(255,
-/// (p × 255 + a / 2) / a)`, 0 where `a` is 0 (`video_draw` GROUPS, the
-/// bake identity).
-fn unpremultiply(p: u8, a: u8) -> u8 {
-    let (p, a) = (u32::from(p), u32::from(a));
-    (p * 255 + a / 2).checked_div(a).unwrap_or(0).min(255) as u8
-}
-
 /// One rgba8 strike of a `COLR` font, after its ids and its reserved
 /// entries at `entries`: each glyph's picture drawn by the core as `GLYPHS`
 /// draws it at `ppem` with its origin on a whole pixel — the run's colour
@@ -1197,9 +1190,9 @@ fn write_colr_strike(
                     let p = &row[x * 4..x * 4 + 4];
                     let a = p[3];
                     let px = [
-                        unpremultiply(p[0], a),
-                        unpremultiply(p[1], a),
-                        unpremultiply(p[2], a),
+                        unpremultiplied(p[0], a),
+                        unpremultiplied(p[1], a),
+                        unpremultiplied(p[2], a),
                         a,
                     ];
                     out.buf[dst + x * 4..dst + x * 4 + 4].copy_from_slice(&px);

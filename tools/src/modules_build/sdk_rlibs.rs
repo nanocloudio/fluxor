@@ -97,6 +97,10 @@ const CRATES: [ModuleCrate; 4] = [
     },
 ];
 
+/// The environment variable that names the directory of generated text while a
+/// module compiles: `include_str!(concat!(env!("FLUXOR_GENERATED"), "/..."))`.
+const GENERATED_ENV: &str = "FLUXOR_GENERATED";
+
 /// The rlibs for one module ABI, and the assembly each was compiled to.
 pub struct SdkLibs {
     dir: PathBuf,
@@ -116,6 +120,12 @@ impl SdkLibs {
             args.push(format!("{}={}", c.name, rlib.display()));
         }
         args
+    }
+
+    /// Where a module finds the text made of the crates' sources
+    /// ([`generate`]), as the environment variable its `env!` names.
+    pub fn env(&self) -> (&'static str, PathBuf) {
+        (GENERATED_ENV, self.dir.join("generated"))
     }
 
     /// The rlibs, for the module link.
@@ -301,8 +311,43 @@ fn check_cfg(c: &ModuleCrate) -> [String; 2] {
     ]
 }
 
+/// What tells the maker of the generated text from another: a digest of its
+/// source. Part of what a module was built with (`compile_key`).
+pub fn generator() -> &'static str {
+    static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DIGEST.get_or_init(|| {
+        let digest = Sha256::digest(include_bytes!("../shader_rules.rs"));
+        digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+    })
+}
+
+/// Write the text made of the crates' sources to `dir`:
+///
+/// - `raster_shared.wgsl`, `raster_scene.wgsl` and `raster_plain.wgsl`, the
+///   rasteriser's shader ([`crate::shader_rules::scene`]).
+///
+/// A staged tree that has none of a text's sources gets no such text.
+fn generate(project_root: &Path, dir: &Path) -> Result<()> {
+    let sdk = CRATES.iter().find(|c| c.dir_name == "fluxor-sdk");
+    let Some(raster) = sdk
+        .and_then(|c| crate_dir(project_root, c))
+        .map(|d| d.join("src/video/raster"))
+        .filter(|d| d.join("scene.wgsl").is_file())
+    else {
+        return Ok(());
+    };
+    for (name, text) in crate::shader_rules::scene(&raster).map_err(Error::Module)? {
+        let path = dir.join(name);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(&path, &text)?;
+        }
+    }
+    Ok(())
+}
+
 /// Build (or find current) the four rlibs for `spec` under
-/// `<out_root>/<abi>/sdk/`.
+/// `<out_root>/<abi>/sdk/`, and the text made of their sources.
 pub fn ensure(
     project_root: &Path,
     out_root: &Path,
@@ -319,6 +364,7 @@ pub fn ensure(
         rlibs: Vec::new(),
         asm: Vec::new(),
     };
+    generate(project_root, &libs.env().1)?;
     // Each crate's stamp folds in the ones before it: a changed dependency
     // is a changed compile.
     let mut chain = Sha256::new();

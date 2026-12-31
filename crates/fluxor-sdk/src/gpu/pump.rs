@@ -16,11 +16,12 @@
 //     exactly the offset already received. Two interleaved loads spliced into
 //     one buffer would produce an artifact whose digest check passes on bytes
 //     nobody sent.
-//   - **Outcome bytes are staged, not re-drained.** Channel writes are
-//     all-or-nothing; a run the channel would not take is retried from where
-//     it stopped. Re-draining the ring instead would need the ring's cursor
-//     rolled back, and a provider that rolls it back at the wrong moment
-//     emits every record twice.
+//   - **Outcome bytes are staged, not re-drained.** The outcomes are one
+//     stream of bytes, and a record may be longer than the channel holds: a
+//     run goes as far as there is room and is retried from where it stopped.
+//     Re-draining the ring instead would need the ring's cursor rolled back,
+//     and a provider that rolls it back at the wrong moment emits every
+//     record twice.
 //   - **A provider with no device still answers.** Discarding the requests it
 //     cannot run would leave a consumer waiting on outcomes that can never
 //     come, which is indistinguishable from a provider that is merely slow.
@@ -129,7 +130,8 @@ pub enum PackChunk {
 ///
 /// One assembly buffer, one load: a second concurrent load is refused rather
 /// than interleaved, because the alternative is an artifact assembled from two
-/// producers' bytes that nonetheless passes its own digest check.
+/// producers' bytes that nonetheless passes its own digest check. A load whose
+/// program is gone, released or lost with its device, holds the buffer no more.
 pub fn absorb_pack_chunk(
     dev: &mut GpuDevice<'_>,
     cur: &mut PackCursor,
@@ -140,7 +142,10 @@ pub fn absorb_pack_chunk(
     bytes: &[u8],
 ) -> PackChunk {
     if chunk_offset == 0 {
-        if cur.active && cur.slot != slot {
+        let loading = cur.active
+            && dev.program(cur.slot).is_some_and(|p| p.live)
+            && dev.program_outstanding(cur.slot) != 0;
+        if loading && cur.slot != slot {
             dev.fail(fence, REASON_RESOURCE_EXHAUSTED, 0);
             return PackChunk::Failed(REASON_RESOURCE_EXHAUSTED);
         }

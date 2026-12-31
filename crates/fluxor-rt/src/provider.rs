@@ -455,6 +455,20 @@ pub unsafe fn dev_channel_writable(sys: &SyscallTable, handle: i32) -> i32 {
     u32::from_le_bytes(out).min(i32::MAX as u32) as i32
 }
 
+/// Write as much of the front of `bytes` as the channel's ring takes now: how
+/// much that was, 0 for none, or a negative answer. For a stream whose
+/// consumer joins what it reads: a write lands whole or not at all, so one
+/// larger than the ring never would. The channel wakes the producer it was
+/// short of room for.
+#[inline(always)]
+pub unsafe fn dev_channel_write_part(sys: &SyscallTable, handle: i32, bytes: &[u8]) -> i32 {
+    let room = dev_channel_writable(sys, handle);
+    if room <= 0 {
+        return room;
+    }
+    (sys.channel_write)(handle, bytes.as_ptr(), bytes.len().min(room as usize))
+}
+
 /// The unread bytes of the record at the head of the channel
 /// (`kernel_abi::channel::RECORD_LEN`): the consumer. `RETRY` when nothing
 /// is buffered.

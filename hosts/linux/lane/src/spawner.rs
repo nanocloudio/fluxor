@@ -13,10 +13,10 @@
 //! | Identity | [`Policy`]: a root spawner starts providers under a named non-root user (`PR_SET_KEEPCAPS` across `setgroups`/`setresgid`/`setresuid`, then the record's capabilities made ambient) with the groups of its privileges ([`crate::privilege`]); a secret-holding provider under a user of its own, executed from a copy it cannot read, so it is non-dumpable from its first instruction |
 //! | Child | a number the spawner issues; `SIGNAL` reaches the process through the spawner's own `pidfd`/unreaped child, never a pid the runtime names |
 //! | Records | the image the spawner read, fixed for its session: no message adds one |
-//! | Link | for a pair of records the image declares (`link=<module>` in a record's argument), each provider's link channel at its descriptor 4 (a `SOCK_SEQPACKET` pair whose other end the spawner keeps while it runs), and at each start of either while the other runs a fresh `SOCK_SEQPACKET` link pair, one end to each over their link channels (`PEER`) ([`Links`], [`crate::link`]) |
+//! | Link | for each pair of records the image declares ([`Links::of`]), each provider's link channel at its descriptor 4 (a `SOCK_SEQPACKET` pair whose other end the spawner keeps while it runs), and at each start of either while the other runs a fresh `SOCK_SEQPACKET` link pair, one end to each over their link channels (`PEER`) ([`Links`], [`crate::link`]) |
 //! | Control group | a subtree the policy gives a provider (the workload provider's), made by the spawner, owned by the provider's identity, the provider started in its `provider` leaf ([`prepare_cgroup`]) |
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CString, OsString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -79,12 +79,16 @@ pub fn binding(name: &str) -> Binding {
         "fluxor-provider-hsm" => &["FLUXOR_HSM_USER_PIN", "SOFTHSM2_CONF"],
         // The search path its rule tool is found on.
         "fluxor-provider-net" => &["PATH"],
-        // The window system's sockets and the session's authority.
+        // The window system's sockets and the session's authority; and what
+        // the GPU provider is passed, so that both open the same driver.
         "fluxor-provider-window" => &[
             "DISPLAY",
             "WAYLAND_DISPLAY",
             "XDG_RUNTIME_DIR",
             "XAUTHORITY",
+            "VK_ICD_FILENAMES",
+            "VK_DRIVER_FILES",
+            "XDG_DATA_DIRS",
         ],
         // The sound server a device library may route through, and where
         // its per-user configuration lies.
@@ -184,20 +188,52 @@ pub type Records = HashMap<RecordRef, Result<Record, String>>;
 /// image declares, and the spawner's end of each running provider's link
 /// channel.
 ///
-/// Each start of a record with a peer gets a link channel of its own; when
-/// its peer runs then (its channel is held), the spawner makes a fresh link
-/// and hands one end to each over their channels (`PEER`), so a provider
-/// that restarts is linked again and the peer that stayed is told so by the
-/// spawner. A record whose peer is not running gets its link when the peer
-/// starts.
+/// A record has a list of peers, one at each of its places. Each start of a
+/// record with peers gets a link channel of its own; for each peer that runs
+/// then (its channel is held), the spawner makes a fresh link and hands one
+/// end to each over their channels (`PEER`, with the place the other stands
+/// at), so a provider that restarts is linked again and the peer that stayed
+/// is told so by the spawner. A record whose peer is not running gets that
+/// link when the peer starts. Both ends are handed before the runtime is
+/// answered that the provider started, so a link is there to be read before
+/// any record that either sends the other through the runtime.
 #[derive(Default)]
 pub struct Links {
-    /// Each record's peer, both ways.
-    peers: HashMap<RecordRef, RecordRef>,
+    /// Each record's list: at each place, the peer and the place this record
+    /// has in the peer's list.
+    peers: HashMap<RecordRef, BTreeMap<u8, (RecordRef, u8)>>,
     /// The spawner's end of the link channel of each record that runs, with
     /// the child it was made for (`None`: a peer outside the session, held
     /// until the session ends).
     channels: HashMap<RecordRef, (Option<u32>, Control)>,
+}
+
+/// The longest the spawner waits to hand a link to a provider that does not
+/// read its link channel: a stopped provider holds up no other's start.
+const HAND_WAIT: Duration = Duration::from_millis(1);
+
+/// What a record of the image says of its links, by the words of its
+/// argument.
+struct Declared<'a> {
+    record: RecordRef,
+    runtime: &'a str,
+    words: Vec<(String, String)>,
+    /// Its `peers`, `(port, instance)` each.
+    peers: Vec<(String, String)>,
+}
+
+impl Declared<'_> {
+    fn word(&self, name: &str) -> Option<&str> {
+        let (_, v) = self.words.iter().find(|(k, _)| k == name)?;
+        Some(v)
+    }
+
+    /// The place the peer called `instance` has in the list, which names no
+    /// peer twice.
+    fn place_of(&self, instance: &str) -> Option<u8> {
+        let at = self.peers.iter().position(|(_, peer)| peer == instance)?;
+        u8::try_from(at).ok()
+    }
 }
 
 impl Links {
@@ -205,14 +241,130 @@ impl Links {
         Links::default()
     }
 
-    /// Declare records `a` and `b` peers. `Err` when either already has
-    /// one: a record has one peer.
-    pub fn declare(&mut self, a: RecordRef, b: RecordRef) -> Result<(), String> {
-        if a == b || self.peers.contains_key(&a) || self.peers.contains_key(&b) {
-            return Err("a record has one peer, never itself".into());
+    /// The links the `records` of an image declare, and for each that could
+    /// not be made, why. A pair is declared in one of two ways:
+    ///
+    /// - each of the two names the other's instance: its own in its
+    ///   `instance` word, the other's in its `peers` word, and it stands in
+    ///   the other's list where that list names it;
+    /// - one names the other's module in its `link` word, the module being
+    ///   what the other's `module_type` word says: each is the first in the
+    ///   other's list, and has no other peer.
+    pub fn of(records: &Records) -> (Links, Vec<String>) {
+        use fluxor_contracts::provider_args::{self, INSTANCE, MODULE, PEERS};
+        let mut links = Links::new();
+        let mut unmade = Vec::new();
+        let mut all = Vec::new();
+        for (record, r) in records {
+            let Ok(r) = r else { continue };
+            let Ok(words) = provider_args::parse(&r.args) else {
+                continue;
+            };
+            let peers = words
+                .iter()
+                .find(|(k, _)| k == PEERS)
+                .map_or(Ok(Vec::new()), |(_, v)| provider_args::peers(v));
+            all.push(Declared {
+                record: *record,
+                runtime: &r.runtime,
+                words,
+                peers: peers.unwrap_or_else(|why| {
+                    unmade.push(format!("`{}` is linked to no peer: {why}", r.runtime));
+                    Vec::new()
+                }),
+            });
         }
-        self.peers.insert(a, b);
-        self.peers.insert(b, a);
+        let called = |instance: &str| {
+            let mut found = all.iter().filter(|d| d.word(INSTANCE) == Some(instance));
+            match (found.next(), found.next()) {
+                (Some(d), None) => Some(d),
+                _ => None,
+            }
+        };
+        for a in &all {
+            for (port, peer) in &a.peers {
+                let made = a
+                    .word(INSTANCE)
+                    .filter(|&me| called(me).is_some())
+                    .ok_or_else(|| "it has no instance name of its own".to_string())
+                    .and_then(|me| {
+                        let b = called(peer.as_str())
+                            .ok_or("the image carries no one provider of that instance")?;
+                        let (Some(at_a), Some(at_b)) = (a.place_of(peer), b.place_of(me)) else {
+                            return Err("that one does not name this one as a peer".to_string());
+                        };
+                        // Met from both sides, and declared from one.
+                        if me > peer.as_str() {
+                            return Ok(());
+                        }
+                        links.declare(a.record, at_a, b.record, at_b)
+                    });
+                if let Err(why) = made {
+                    unmade.push(format!(
+                        "the link of `{}` from its port `{port}` to `{peer}` was not made: {why}",
+                        a.runtime
+                    ));
+                }
+            }
+        }
+        for a in &all {
+            let Some(module) = a.word("link") else {
+                continue;
+            };
+            let Some(b) = all.iter().find(|b| b.word(MODULE) == Some(module)) else {
+                unmade.push(format!(
+                    "`{}` links to `{module}`, which the image carries no provider of",
+                    a.runtime
+                ));
+                continue;
+            };
+            if links.contains_key(&a.record) || links.contains_key(&b.record) {
+                continue;
+            }
+            let owners = crate::link::OWNERS;
+            if let Err(why) = links.declare(a.record, owners, b.record, owners) {
+                unmade.push(format!(
+                    "the link of `{}` to `{module}` was not made: {why}",
+                    a.runtime
+                ));
+            }
+        }
+        (links, unmade)
+    }
+
+    /// Declare records `a` and `b` peers: `b` stands at `at_a` in `a`'s
+    /// list, and `a` at `at_b` in `b`'s. `Err` for a record and itself, for
+    /// two that are peers already, and for a place that is taken or that a
+    /// list does not have.
+    pub fn declare(
+        &mut self,
+        a: RecordRef,
+        at_a: u8,
+        b: RecordRef,
+        at_b: u8,
+    ) -> Result<(), String> {
+        use fluxor_contracts::host_lane::link::PEERS_MAX;
+        if a == b {
+            return Err("a record is no peer of itself".into());
+        }
+        for (r, at, peer) in [(&a, at_a, &b), (&b, at_b, &a)] {
+            if usize::from(at) >= PEERS_MAX {
+                return Err(format!(
+                    "place {at} is past the {PEERS_MAX} peers a record has"
+                ));
+            }
+            let Some(list) = self.peers.get(r) else {
+                continue;
+            };
+            if list.contains_key(&at) {
+                return Err(format!("a record has one peer at place {at}"));
+            }
+            if list.values().any(|(p, _)| p == peer) {
+                return Err("two records have one link".into());
+            }
+        }
+        self.peers.entry(a).or_default().insert(at_a, (b, at_b));
+        self.peers.entry(b).or_default().insert(at_b, (a, at_a));
         Ok(())
     }
 
@@ -221,39 +373,53 @@ impl Links {
         self.peers.contains_key(r)
     }
 
-    /// A link channel for a start of `r`, when `r` has a peer: the end the
-    /// provider is given. The spawner's end is held once the start is
-    /// [`Links::started`].
-    fn channel_for(&self, r: &RecordRef) -> std::io::Result<Option<(Control, OwnedFd)>> {
+    /// A link channel for a start of `r`, when `r` has a peer: the
+    /// spawner's end, which is held once the start is [`Links::started`],
+    /// and the end the provider is given.
+    pub fn channel_for(&self, r: &RecordRef) -> std::io::Result<Option<(Control, OwnedFd)>> {
         if !self.peers.contains_key(r) {
             return Ok(None);
         }
-        Control::pair().map(Some)
+        let (ours, theirs) = Control::pair()?;
+        ours.limit_sends(HAND_WAIT)?;
+        Ok(Some((ours, theirs)))
     }
 
-    /// `r`'s start as `child` holds the link channel `ours`: link it to its
-    /// peer when the peer runs. A peer that cannot be told (gone since)
-    /// leaves `r` unlinked until the peer starts again.
-    fn started(&mut self, r: RecordRef, child: Option<u32>, ours: Control) {
-        let Some(peer) = self.peers.get(&r).copied() else {
+    /// `r`'s start as `child` holds the link channel `ours`: link it to
+    /// each of its peers that runs. A peer that cannot be told (gone, and
+    /// not yet [`Links::ended`]) leaves the two unlinked until it starts
+    /// again.
+    pub fn started(&mut self, r: RecordRef, child: Option<u32>, ours: Control) {
+        let Some(list) = self.peers.get(&r) else {
             return;
         };
-        if let Some((_, theirs)) = self.channels.get(&peer) {
-            match crate::link::pair() {
-                Ok((a, b)) => {
-                    let _ = crate::link::send_peer(&ours, &a);
-                    let _ = crate::link::send_peer(theirs, &b);
-                }
-                Err(e) => crate::warn!("[spawner] a link pair was not made: {e}"),
+        for (&at, (peer, its_at)) in list {
+            let Some((_, theirs)) = self.channels.get(peer) else {
+                continue;
+            };
+            // The peer first: when it takes nothing, `r` is handed no link
+            // whose other end has closed already. Both ends are closed here
+            // once sent, so each side sees the other's close.
+            let made = crate::link::pair().and_then(|(a, b)| {
+                crate::link::send_peer(theirs, *its_at, &b)?;
+                crate::link::send_peer(&ours, at, &a)
+            });
+            if let Err(e) = made {
+                crate::info!(
+                    "[spawner] a provider is not linked to its peer at {at} until that one \
+                     starts again: {e}"
+                );
             }
         }
         self.channels.insert(r, (child, ours));
     }
 
-    /// `child` has ended: its link channel goes, unless a later start of
-    /// its record holds the record's channel now.
-    fn ended(&mut self, child: u32) {
-        self.channels.retain(|_, (c, _)| *c != Some(child));
+    /// `child`, a start of `r`, has ended: its link channel goes, unless a
+    /// later start of `r` holds the record's channel now.
+    pub fn ended(&mut self, r: &RecordRef, child: u32) {
+        if self.channels.get(r).is_some_and(|(c, _)| *c == Some(child)) {
+            self.channels.remove(r);
+        }
     }
 }
 
@@ -591,6 +757,7 @@ pub fn read_sealed(fd: &OwnedFd) -> std::io::Result<Vec<u8>> {
 
 struct Running {
     id: u32,
+    record: RecordRef,
     child: Child,
     pidfd: Option<OwnedFd>,
 }
@@ -698,7 +865,7 @@ impl Spawner {
                     self.links
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .ended(r.id);
+                        .ended(&r.record, r.id);
                     let _ = ctl.send(
                         &Exited {
                             child: r.id,
@@ -881,7 +1048,12 @@ impl Spawner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .started(m.record, Some(id), ours);
         }
-        self.children.push(Running { id, child, pidfd });
+        self.children.push(Running {
+            id,
+            record: m.record,
+            child,
+            pidfd,
+        });
         Ok(Spawned {
             request: m.request,
             child: id,
@@ -1489,30 +1661,47 @@ pub mod local {
         records_of(&l.records).insert(r, Ok(record));
     }
 
-    /// Declare the records `a` and `b` peers: each start of either while
-    /// the other runs links them afresh.
+    /// Declare the records `a` and `b` peers, each the first in the other's
+    /// list: each start of either while the other runs links them afresh.
     pub fn link(a: RecordRef, b: RecordRef) {
+        link_at(a, 0, b, 0);
+    }
+
+    /// Declare the records `a` and `b` peers, `b` at `at_a` of `a`'s list
+    /// and `a` at `at_b` of `b`'s ([`Links::declare`]).
+    pub fn link_at(a: RecordRef, at_a: u8, b: RecordRef, at_b: u8) {
         let l = LOCAL.get().expect("local::start first");
         l.links
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .declare(a, b)
-            .expect("one peer each");
+            .declare(a, at_a, b, at_b)
+            .expect("one peer at each place");
     }
 
-    /// Make the rig the peer of record `r`: answer the rig's link channel,
-    /// on which the spawner hands it a fresh link at each start of `r`
-    /// ([`crate::link::Link::from_channel`]).
+    /// Make the rig the first peer of record `r`: answer the rig's link
+    /// channel, on which the spawner hands it a fresh link at each start of
+    /// `r` ([`crate::link::Link::from_channel`]).
     pub fn give_link(r: RecordRef) -> crate::link::Link {
+        give_link_at(r, 0)
+    }
+
+    /// As [`give_link`], the rig at `at` of `r`'s list, and `r` the first
+    /// of the rig's.
+    pub fn give_link_at(r: RecordRef, at: u8) -> crate::link::Link {
         let l = LOCAL.get().expect("local::start first");
         let mut rig = [0u8; 32];
         assert!(crate::fill_random(&mut rig), "a fresh reference");
-        let (ours, theirs) = Control::pair().expect("a link channel");
         let mut links = l
             .links
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        links.declare(r, rig).expect("one peer each");
+        links
+            .declare(r, at, rig, 0)
+            .expect("one peer at each place");
+        let (ours, theirs) = links
+            .channel_for(&rig)
+            .expect("a link channel")
+            .expect("the rig has a peer");
         links.started(rig, None, ours);
         crate::link::Link::from_channel(Control::from_fd(theirs))
     }

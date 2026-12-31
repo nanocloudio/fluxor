@@ -33,6 +33,15 @@ fluxor-contracts = { path = "../../../crates/fluxor-contracts", default-features
 # loop, which is the reason that thread exists.
 wgpu = { version = "26.0.1", default-features = false, features = ["vulkan", "wgsl"] }
 pollster = "0.4.0"
+# The adapter every provider of the host opens, and pictures in GPU memory
+# that a display has open too.
+fluxor-gpu-picture = { path = "../picture" }
+
+[dev-dependencies]
+# What the translator of the rasteriser's rules parses them with: the suite
+# mounts that one file, `tools/src/shader_rules.rs`, and runs what it makes.
+proc-macro2 = { version = "1.0.106", features = ["span-locations"] }
+syn = { version = "2.0.117", features = ["full"] }
 
 [lints]
 workspace = true

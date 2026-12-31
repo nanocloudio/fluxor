@@ -12,7 +12,7 @@
 //!
 //! | kind | body | meaning |
 //! |---|---|---|
-//! | `HELLO` | `"FXRC"[count:1]` then per channel `[ct_len:1][content_type][max_record:4 LE]`, then `[side:1]` when the table carries an exchange endpoint | the sender's whole channel table |
+//! | `HELLO` | `"FXRC"[count:1]` then per channel `[ct_len:1][content_type][max_record:4 LE]`, the top bit of `max_record` set for a lossy channel, then `[side:1]` when the table carries an exchange endpoint | the sender's whole channel table |
 //! | `REFUSE` | `[reason:1]` | the sender is ending the session, and why |
 //! | `CREDIT` | `[bytes:4 LE]` | the receiver can take `bytes` more record bytes on `channel` |
 //! | `BEGIN` | `[record_len:4 LE][first bytes]` | a record starts on `channel` |
@@ -20,6 +20,7 @@
 //! | `ACK` | `[seq:8 LE]` | (resume) every record on `channel` through `seq` has arrived whole |
 //! | `RBEGIN` | `[record_len:4 LE][seq:8 LE][first bytes]` | (resume) record `seq` starts on `channel` |
 //! | `PING` | — | the sender is alive and has had nothing else to send for `keepalive_ms` (a resume session sends `ACK` instead) |
+//! | `LATEST` | `[number:8 LE][record]` | (lossy) record `number` of `channel`, whole |
 //!
 //! A record's bytes, and a fixed charge of four bytes per record (the length
 //! the receiver files it under), are counted against the credit the receiver
@@ -30,15 +31,38 @@
 //! `REFUSE` name [`CONTROL`]. On the `mux` carrier each channel has a stream
 //! of its own, every frame on it names that stream's channel, and `HELLO`
 //! opens every stream in both directions — it is how the accepting side
-//! learns which channel a stream carries.
+//! learns which channel a stream carries. The accepting side answers each
+//! table on its stream and sends on from the last answer. Streams do not wait
+//! for each other, so what it sends on one can arrive ahead of its answer on
+//! another: a `BEGIN`, `RBEGIN`, `LATEST`, `ACK` or `PING` behind any answer
+//! opens the session on the other side too. An answer that comes later is
+//! still compared, and nothing on a stream goes ahead of that stream's own.
+//!
+//! ## Lossy channels
+//!
+//! A `channels` entry marked `:lossy` carries records of which only the
+//! newest counts. Each is one `LATEST` frame, never cut: on `mux` a datagram
+//! of its own, when every lossy record of the table fits one on that
+//! session, otherwise in order on the channel's stream; on `net` always in
+//! the one stream. The receiver reads either form on any session. The
+//! records are outside the credit, are never acknowledged, and are not
+//! resumed.
+//!
+//! The sender numbers the records it takes for a session from 1, per channel
+//! and direction. The receiver delivers a record only when its number is
+//! above the last one it took in this session, so what the network repeats
+//! or delivers late is never seen after something newer, and the numbers
+//! passed over are the records that did not arrive in time. Numbers belong
+//! to the session: a sender that restarts comes back on a new one, and both
+//! ends start again.
 //!
 //! ## Resume
 //!
-//! A table with `resume` set numbers every record on every channel from 1,
-//! per direction, within the sender's incarnation (16 random bytes drawn at
-//! construction). The sender keeps each record in a retained window until
-//! the receiver acknowledges it (`ACK`), so a session that ends takes
-//! nothing with it: the `HELLO` trailer
+//! A table with `resume` set numbers every record on every channel that is
+//! not lossy from 1, per direction, within the sender's incarnation (16
+//! random bytes drawn at construction). The sender keeps each record in a
+//! retained window until the receiver acknowledges it (`ACK`), so a session
+//! that ends takes nothing with it: the `HELLO` trailer
 //!
 //! ```text
 //! ['R'][incarnation:16][held:16][next:8 LE × resumed channels]
@@ -66,9 +90,9 @@
 //! the near side to the far side and answers on the second the other way;
 //! the `HELLO` trailer names the sender's side, and a peer's table matches
 //! only when its side is the other one. Under `resume` the endpoint's two
-//! channels are the ones not resumed: their records are `BEGIN`, never
+//! channels are not resumed: their records are `BEGIN`, never
 //! `RBEGIN`, nothing on them is acknowledged, and the trailer's `next` list
-//! covers only the `channels` entries — an exchange a session leaves open
+//! covers no entry for them — an exchange a session leaves open
 //! is ended with it and issued again by its requester (the exchange
 //! contract's LINK), whatever the channels beside it resume.
 
@@ -83,6 +107,8 @@ pub const FRAME_HDR: usize = 4;
 pub const BEGIN_PREFIX: usize = 4;
 /// `RBEGIN`'s record-length and sequence prefix.
 pub const RBEGIN_PREFIX: usize = 12;
+/// `LATEST`'s record-number prefix.
+pub const LATEST_PREFIX: usize = 8;
 
 pub const KIND_HELLO: u8 = 1;
 pub const KIND_REFUSE: u8 = 2;
@@ -97,6 +123,8 @@ pub const KIND_RBEGIN: u8 = 7;
 /// nothing else to send for `keepalive_ms` (a resume session sends an
 /// `ACK` instead, which proves the same and says more).
 pub const KIND_PING: u8 = 8;
+/// A lossy channel's record, whole behind its number.
+pub const KIND_LATEST: u8 = 9;
 
 /// The channel byte of a `net` carrier's `HELLO` and `REFUSE`.
 pub const CONTROL: u8 = 0xFF;
@@ -113,6 +141,17 @@ pub const PORT_CHANNELS: usize = 8;
 /// (`request_in` …) and so take no port pair. Each is a reassembly region
 /// and a send state, and on `quic` a stream.
 pub const MAX_CHANNELS: usize = PORT_CHANNELS + 2;
+
+/// Largest record a lossy channel may declare. A QUIC packet of the size
+/// every path carries has room for a datagram of 1,024 bytes; its own frame
+/// (3), a WebTransport session's id ahead of it (8) and this frame's header
+/// and number (12) come off that, rounded down.
+pub const LOSSY_RECORD_MAX: usize = 1000;
+/// The mark that makes a `channels` entry lossy, after its `max_record`.
+const LOSSY_MARK: &[u8] = b"lossy";
+/// The bit of a `HELLO` entry's `max_record` that says its channel is lossy.
+/// No record is long enough to reach it.
+const LOSSY_BIT: u32 = 1 << 31;
 
 /// Longest content-type name a `HELLO` entry carries: the channel table's.
 pub const CT_NAME_MAX: usize = 32;
@@ -184,18 +223,44 @@ pub struct Table {
     /// Records are numbered and retained until acknowledged, and a session
     /// resumes where the last left off (see the module docs, Resume).
     pub resume: bool,
+    /// The `channels` entries marked `:lossy`, bit = index.
+    pub lossy: u8,
 }
+const _: () = assert!(PORT_CHANNELS <= u8::BITS as usize);
 
 impl Table {
-    /// The channels `resume` numbers, retains and resumes: the `channels`
-    /// entries, never an exchange endpoint's two, which its requester
-    /// issues again when a session ends (they are the table's last).
-    pub const fn resumed(&self) -> usize {
-        if self.side == side::NONE {
+    /// Whether channel `i` is lossy. An exchange endpoint's two never are.
+    pub const fn is_lossy(&self, i: usize) -> bool {
+        i < PORT_CHANNELS && self.lossy & (1 << i) != 0
+    }
+
+    /// Whether `resume` numbers, retains and resumes channel `i`: a
+    /// `channels` entry that is not lossy, never an exchange endpoint's two,
+    /// which its requester issues again when a session ends (they are the
+    /// table's last).
+    pub const fn resumes(&self, i: usize) -> bool {
+        let entries = if self.side == side::NONE {
             self.channels as usize
         } else {
             (self.channels as usize).saturating_sub(2)
-        }
+        };
+        i < entries && !self.is_lossy(i)
+    }
+
+    /// How many channels `resume` covers ([`resumes`](Self::resumes)).
+    pub fn resumed(&self) -> usize {
+        (0..MAX_CHANNELS).filter(|&i| self.resumes(i)).count()
+    }
+
+    /// The largest record any lossy channel declares, or `None` when the
+    /// table has none.
+    pub fn lossy_max(&self) -> Option<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.is_lossy(*i))
+            .map(|(_, e)| e.max_record as usize)
+            .max()
     }
 
     pub const EMPTY: Table = Table {
@@ -204,6 +269,7 @@ impl Table {
         side: side::NONE,
         exchange_at: 0,
         resume: false,
+        lossy: 0,
     };
 
     /// Append an exchange endpoint's two channels, `max_record` each, as
@@ -228,14 +294,79 @@ impl Table {
     }
 }
 
-/// Parse `content_type:framing:max_record;…` (the shared channel-table
-/// vocabulary) into a table of at most [`PORT_CHANNELS`] entries. Each
-/// ceiling refuses; none is clamped.
+/// Parse `content_type:framing:max_record[:lossy];…` into a table of at most
+/// [`PORT_CHANNELS`] entries: the shared channel-table vocabulary, and the
+/// mark, which is this protocol's own. Each ceiling refuses; none is clamped.
+/// What a marked entry may be is [`check_lossy`]'s.
 pub fn parse_table(text: &[u8], limit: u32) -> Result<Table, TableError> {
     let mut t = Table::EMPTY;
-    let n = channel_table::parse_into(text, limit, &mut t.entries[..PORT_CHANNELS])?;
+    let mut n = 0usize;
+    for item in text.split(|&b| b == b';') {
+        let item = item.trim_ascii();
+        if item.is_empty() {
+            continue;
+        }
+        if n == PORT_CHANNELS {
+            return Err(TableError::TooManyChannels);
+        }
+        let (plain, lossy) = unmark(item);
+        if plain.is_empty() {
+            return Err(TableError::Syntax);
+        }
+        channel_table::parse_into(plain, limit, &mut t.entries[n..n + 1])?;
+        if lossy {
+            t.lossy |= 1 << n;
+        }
+        n += 1;
+    }
+    if n == 0 {
+        return Err(TableError::Empty);
+    }
     t.channels = n as u8;
     Ok(t)
+}
+
+/// A `channels` item without its `:lossy`, and whether it had one.
+fn unmark(item: &[u8]) -> (&[u8], bool) {
+    if let Some(at) = item.iter().rposition(|&b| b == b':') {
+        let (plain, mark) = item.split_at(at);
+        if mark[1..].trim_ascii() == LOSSY_MARK {
+            return (plain.trim_ascii(), true);
+        }
+    }
+    (item, false)
+}
+
+/// Why a channel cannot be lossy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LossyError {
+    /// Its `max_record` is over [`LOSSY_RECORD_MAX`].
+    Oversize = 0,
+    /// It is `bytes`: a stream has no records to choose the newest of.
+    Bytes = 1,
+    /// It is named as an exchange endpoint's: a request or an answer counts
+    /// whatever follows it.
+    Exchange = 2,
+}
+
+/// Whether every lossy entry of `t` is one a lossy channel can be.
+pub fn check_lossy(t: &Table) -> Result<(), LossyError> {
+    for (i, e) in t.entries.iter().enumerate() {
+        if !t.is_lossy(i) {
+            continue;
+        }
+        if e.framing == framing::BYTES {
+            return Err(LossyError::Bytes);
+        }
+        if e.content_type() == EXCHANGE_REQUEST || e.content_type() == EXCHANGE_RESPONSE {
+            return Err(LossyError::Exchange);
+        }
+        if e.max_record as usize > LOSSY_RECORD_MAX {
+            return Err(LossyError::Oversize);
+        }
+    }
+    Ok(())
 }
 
 /// Encode a `HELLO` body. Returns its length.
@@ -243,12 +374,13 @@ pub fn encode_hello(t: &Table, out: &mut [u8; HELLO_MAX]) -> usize {
     out[..4].copy_from_slice(&HELLO_MAGIC);
     out[4] = t.channels;
     let mut at = 5;
-    for e in &t.entries[..t.channels as usize] {
+    for (i, e) in t.entries[..t.channels as usize].iter().enumerate() {
         out[at] = e.ct_len;
         at += 1;
         out[at..at + e.ct_len as usize].copy_from_slice(e.content_type());
         at += e.ct_len as usize;
-        out[at..at + 4].copy_from_slice(&e.max_record.to_le_bytes());
+        let mark = if t.is_lossy(i) { LOSSY_BIT } else { 0 };
+        out[at..at + 4].copy_from_slice(&(e.max_record | mark).to_le_bytes());
         at += 4;
     }
     if t.side != side::NONE {
@@ -269,7 +401,7 @@ pub fn resume_trailer_len(t: &Table) -> usize {
 
 /// Append the resume trailer to a `HELLO` body of `at` bytes: this side's
 /// incarnation, the peer incarnation whose streams it holds, and the next
-/// record it expects on each resumed channel ([`Table::resumed`]). Returns
+/// record it expects on each resumed channel ([`Table::resumes`]). Returns
 /// the new length.
 pub fn encode_resume(
     t: &Table,
@@ -289,16 +421,18 @@ pub fn encode_resume(
     at += INCARNATION_LEN;
     out[at..at + INCARNATION_LEN].copy_from_slice(held);
     at += INCARNATION_LEN;
-    for n in &next[..t.resumed()] {
-        out[at..at + 8].copy_from_slice(&n.to_le_bytes());
-        at += 8;
+    for (i, n) in next.iter().enumerate() {
+        if t.resumes(i) {
+            out[at..at + 8].copy_from_slice(&n.to_le_bytes());
+            at += 8;
+        }
     }
     at
 }
 
 /// A peer's resume trailer: its incarnation, the incarnation whose streams
-/// it holds, and the next record it expects per resumed channel (the
-/// exchange endpoint's two entries are not resumed and stay 0 here).
+/// it holds, and the next record it expects per resumed channel (a lossy
+/// entry and the exchange endpoint's two are not resumed and stay 0 here).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resume {
     pub incarnation: [u8; INCARNATION_LEN],
@@ -307,9 +441,9 @@ pub struct Resume {
 }
 
 /// Does a peer's `HELLO` body state exactly this table? Same channel count,
-/// per index the same content type and maximum record, an exchange
-/// endpoint on the other side of the one this table carries, and a resume
-/// trailer exactly when this table resumes.
+/// per index the same content type and maximum record and the channel lossy
+/// or not alike, an exchange endpoint on the other side of the one this table
+/// carries, and a resume trailer exactly when this table resumes.
 pub fn hello_matches(t: &Table, body: &[u8]) -> bool {
     hello_parse(t, body).is_some()
 }
@@ -341,7 +475,7 @@ pub fn hello_parse(t: &Table, body: &[u8]) -> Option<Option<Resume>> {
     out.held
         .copy_from_slice(&r[1 + INCARNATION_LEN..1 + 2 * INCARNATION_LEN]);
     let mut at = 1 + 2 * INCARNATION_LEN;
-    for k in 0..t.resumed() {
+    for k in (0..MAX_CHANNELS).filter(|&k| t.resumes(k)) {
         let mut b = [0u8; 8];
         b.copy_from_slice(&r[at..at + 8]);
         out.next[k] = u64::from_le_bytes(b);
@@ -363,6 +497,26 @@ pub fn header(kind: u8, channel: u8, len: usize, out: &mut [u8]) {
     out[2..4].copy_from_slice(&(len as u16).to_le_bytes());
 }
 
+/// The record bytes of a `LATEST` frame of body length `len`, or `None` for
+/// a length no such frame has: a lossy record is never empty and never over
+/// [`LOSSY_RECORD_MAX`].
+fn latest_len(len: usize) -> Option<usize> {
+    len.checked_sub(LATEST_PREFIX)
+        .filter(|n| (1..=LOSSY_RECORD_MAX).contains(n))
+}
+
+/// `(channel, number, record)` of a datagram, or `None` unless it is exactly
+/// one `LATEST` frame.
+pub fn latest_parts(d: &[u8]) -> Option<(u8, u64, &[u8])> {
+    let (h, rest) = d.split_at_checked(FRAME_HDR)?;
+    let (number, record) = rest.split_at_checked(LATEST_PREFIX)?;
+    let len = latest_len(u16::from_le_bytes([h[2], h[3]]) as usize)?;
+    if h[0] != KIND_LATEST || record.len() != len {
+        return None;
+    }
+    Some((h[1], u64::from_le_bytes(number.try_into().ok()?), record))
+}
+
 /// What one [`Parser::next`] call found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event<'a> {
@@ -380,6 +534,8 @@ pub enum Event<'a> {
     Ack(u8, u64),
     /// The peer is alive and had nothing else to say.
     Ping,
+    /// Lossy: record `number`, of `len` bytes, starts on the channel.
+    Latest(u8, u32, u64),
     /// Record bytes on the channel.
     Data(u8, &'a [u8]),
     /// Not a frame this protocol has; the stream cannot be resynchronised.
@@ -422,10 +578,14 @@ impl Parser {
         self.ctrl_len = 0;
     }
 
-    fn header_len(kind: u8) -> usize {
-        match kind {
+    /// Bytes ahead of the data of the frame whose first bytes are in `hdr`.
+    /// A `LATEST` whose length no such frame has is refused at its header.
+    fn header_len(&self) -> usize {
+        let len = u16::from_le_bytes([self.hdr[2], self.hdr[3]]) as usize;
+        match self.hdr[0] {
             KIND_BEGIN => FRAME_HDR + BEGIN_PREFIX,
             KIND_RBEGIN => FRAME_HDR + RBEGIN_PREFIX,
+            KIND_LATEST if latest_len(len).is_some() => FRAME_HDR + LATEST_PREFIX,
             _ => FRAME_HDR,
         }
     }
@@ -436,10 +596,10 @@ impl Parser {
         let mut used = 0;
         if !self.in_body {
             loop {
-                let need = if self.have == 0 {
+                let need = if (self.have as usize) < FRAME_HDR {
                     FRAME_HDR
                 } else {
-                    Self::header_len(self.hdr[0]).max(FRAME_HDR)
+                    self.header_len()
                 };
                 if self.have as usize >= need {
                     break;
@@ -479,6 +639,15 @@ impl Parser {
                     self.in_body = self.remaining > 0;
                     return (used, Event::Begin(self.channel, rl));
                 }
+                KIND_LATEST if latest_len(len).is_some() => {
+                    let h = &self.hdr;
+                    let number =
+                        u64::from_le_bytes([h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11]]);
+                    self.remaining = (len - LATEST_PREFIX) as u16;
+                    self.in_body = true;
+                    let rl = self.remaining as u32;
+                    return (used, Event::Latest(self.channel, rl, number));
+                }
                 _ => return (used, Event::Error),
             }
             self.remaining = len as u16;
@@ -491,7 +660,10 @@ impl Parser {
         if self.remaining == 0 {
             self.in_body = false;
         }
-        if matches!(self.kind, KIND_BEGIN | KIND_RBEGIN | KIND_MORE) {
+        if matches!(
+            self.kind,
+            KIND_BEGIN | KIND_RBEGIN | KIND_MORE | KIND_LATEST
+        ) {
             return if take == 0 {
                 (used, Event::None)
             } else {
